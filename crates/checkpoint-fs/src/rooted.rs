@@ -771,3 +771,4 @@ mod windows;
 pub use fresh::{FreshDir, FreshTree};
 pub use lock::LockOpen;
 pub use read::AppendParentSync;
+pub use tree::workspace::ChildName;

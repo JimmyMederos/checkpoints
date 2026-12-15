@@ -106,8 +106,10 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     ///   the destination. On Linux, when `options.fsync` is set and a
     ///   destination directory had to be created, its parent is synced
     ///   immediately after `mkdir` before anything is placed in it; macOS
-    ///   syncs all proper destination ancestors after the rename. Win32
-    ///   answers the honest `dir_synced: false`.
+    ///   syncs all proper destination ancestors after the rename. Windows
+    ///   flushes the destination on NTFS (through a write handle reopened
+    ///   from the held one) and answers the honest `dir_synced: false`
+    ///   elsewhere.
     ///
     /// On ANY error the staged file is swept through authority (Drop) and
     /// the refusal propagates.

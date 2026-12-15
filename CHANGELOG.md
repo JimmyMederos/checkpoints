@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Windows: `ws new` builds the tree in private staging** (HAZARDS W28). The
+  staging folder is owned by you and open to you and the system only from the
+  moment it is created, whatever the parent folder lets others do; the placed
+  workspace has the same access list. A staging folder whose access list was
+  changed since is reported, not placed from or emptied
+  (`fs/private-dir-changed`). CLI.md says how to let another account read a
+  workspace.
+- **Windows: directories are flushed on NTFS** (W13). A store write now flushes
+  the folders it renames into (`dir_synced` is `true` on NTFS); `save`
+  measured no slower.
+- **Workspace removals are safer on Windows** (groundwork for `ws reclaim`;
+  today the cleanup of a failed `ws new`). Read-only files and folders are
+  deleted; a file another program has open or mapped for writing is kept;
+  cloud placeholders and other reparse points that are not links, a
+  case-sensitive folder, a tree in a sync client's folder or off a local NTFS
+  volume are refused (`fs/reparse-point-refused`,
+  `fs/case-sensitive-directory`, `fs/cloud-sync-root`,
+  `fs/unsupported-volume`, `fs/delete-semantics-unavailable`). On every
+  platform, names such as `CON` or `trail.` under an ignored folder are deleted
+  instead of stopping the removal (W34-W38).
+
 - **Quieter everyday output** (from dogfooding). `ws list` hides reclaimed and
   recycled workspaces behind a one-line count; `--all` lists them, and
   `--json` still lists every record. `ws reclaim` with nothing ignored says

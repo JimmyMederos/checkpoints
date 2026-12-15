@@ -134,6 +134,16 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
+    /// [`Self::create_fresh_tree`] for a workspace's tree: its root is made
+    /// by [`Self::create_workspace_tree_root`].
+    pub fn create_fresh_workspace_tree(&self, name: &str) -> Result<FreshTree<D>, CheckpointError> {
+        let root = self.create_workspace_tree_root(name)?;
+        Ok(FreshTree {
+            root,
+            dirs: HashMap::new(),
+        })
+    }
+
     /// Create a private, uniquely named directory `<prefix><pid>-<random>`
     /// in this directory and return its name and authority: the staging
     /// container a whole tree is built in before one rename places it. It is
@@ -142,7 +152,10 @@ impl<D: DirHandle> RootedDir<D> {
     /// its held handle (the umask may have taken more). The name is OS
     /// randomness (no deterministic fallback); exclusivity rests on the
     /// creating syscall. Windows has no POSIX modes: the container gets the
-    /// parent's inherited permissions there.
+    /// parent's inherited permissions there, and so does the tree, which
+    /// keeps them when it is placed (`ckpt materialize`: a folder others may
+    /// read stays one). A workspace's staging is private on Windows too
+    /// ([`Self::create_private_child_root`]).
     pub fn create_private_dir(
         &self,
         prefix: &str,
@@ -164,7 +177,7 @@ impl<D: DirHandle> RootedDir<D> {
     /// fsync THIS directory through the held handle, with no path resolved
     /// and no binding check: for a rename into it that has already happened
     /// and must be made durable whatever its name now is. `false` where
-    /// directories cannot be synced (Windows).
+    /// the directory cannot be synced (some volumes on Windows; NTFS can).
     pub fn sync_held_directory(&self) -> Result<bool, CheckpointError> {
         self.root
             .sync_dir()

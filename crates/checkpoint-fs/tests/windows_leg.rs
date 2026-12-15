@@ -11,7 +11,8 @@
 //! - link targets may point anywhere (A5): stored verbatim, never followed;
 //! - chmod maps to the read-only attribute through a no-follow handle and
 //!   never touches a link's target;
-//! - durable publication works; `dir_synced` is honestly `false` (R5);
+//! - durable publication works; `dir_synced` is `true` on NTFS, where the
+//!   directory is flushed through a write handle (B9), and honest elsewhere (R5);
 //! - absent is an answer (C8); hostile path strings refuse before any
 //!   syscall (C5).
 //!
@@ -43,6 +44,8 @@ mod groundwork;
 mod names;
 #[path = "windows_leg/parent_acl.rs"]
 mod parent_acl;
+#[path = "windows_leg/private_dir.rs"]
+mod private_dir;
 #[path = "windows_leg/sharing.rs"]
 mod sharing;
 #[path = "windows_leg/short_names.rs"]

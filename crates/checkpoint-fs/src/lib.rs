@@ -145,7 +145,7 @@ pub use backend::open_directory_nofollow;
 pub use backend::{
     file_id, open_regular_nofollow, DirEntryInfo, DirSemanticsProbe, EntryKind, EntryMeta, FileId,
     HandleIdentity, NameSemantics, ReplaceProbe, SharingConflict, SpecialKind, StatFacts,
-    SyncVerified,
+    SyncVerified, Unlinked, WorkspaceRefusal,
 };
 pub use budget::ByteBudget;
 pub use path::{
@@ -153,10 +153,10 @@ pub use path::{
     MAX_PATH_COMPONENTS,
 };
 pub use rooted::{
-    is_removal_marker_name, parse_removal_marker_name, ContentExpectation, Existing, ExistingGuard,
-    FileObservation, FreshDir, FreshTree, LockOpen, PublishOptions, PublishOutcome, RemovalWitness,
-    RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome, WriteStagingCheck,
-    WriteStagingPhase, MODE_MASK,
+    is_removal_marker_name, parse_removal_marker_name, ChildName, ContentExpectation, Existing,
+    ExistingGuard, FileObservation, FreshDir, FreshTree, LockOpen, PublishOptions, PublishOutcome,
+    RemovalWitness, RootedDir, StagedPublication, StagedRemoval, StreamOutcome, SymlinkOutcome,
+    WriteStagingCheck, WriteStagingPhase, MODE_MASK,
 };
 
 /// Whether this platform's production backend ([`PlatformRootedDir`]) makes

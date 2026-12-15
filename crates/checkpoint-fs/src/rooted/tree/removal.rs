@@ -8,11 +8,12 @@ use crate::backend::{same_file, DirHandle, EntryKind};
 use crate::error::{io as io_err, type_mismatch};
 use crate::path::validate_rel_path;
 
-use super::super::displace::{displace, Displaced};
+use super::super::displace::{displace_as, unlink_named, unlink_opened, Displaced, Unlink};
 use super::super::{
     hold_existing, is_absent, nofollow_refused, ExistingGuard, Held, RemovalWitness, RootedDir,
     StagedRemoval,
 };
+use crate::backend::Unlinked;
 
 #[cfg(all(test, unix))]
 #[path = "removal_tests.rs"]
@@ -593,11 +594,7 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if is_absent(&e) => return guard(super::super::Existing::Absent),
             Err(e) => return Err(io_err(e, "inspect", rel)),
         }
-        match displace(&dir, name, rel, guard)? {
-            Displaced::Nothing | Displaced::Removed => Ok(()),
-            Displaced::Aside(aside) => aside.discard(),
-            Displaced::Unsupported => remove_in_place_checked(&dir, name, rel, guard),
-        }
+        removed_after_displace(&dir, name, rel, guard, Unlink::Plain).map(drop)
     }
 
     /// [`Self::remove_empty_dir`] with the same refusal to cross a mount.
@@ -629,6 +626,24 @@ impl<D: DirHandle> RootedDir<D> {
         })?;
         dir.remove_dir(OsStr::new(last))
             .map_err(|e| io_err(e, "rmdir", rel))
+    }
+}
+
+/// Move `name` aside (or hold it, on Windows), show it to `guard`, and
+/// unlink it as `how` says: the second half of
+/// [`RootedDir::remove_entry_no_xdev_guarded`] and its workspace form.
+pub(super) fn removed_after_displace<D: DirHandle>(
+    dir: &D,
+    name: &OsStr,
+    rel: &str,
+    guard: ExistingGuard<'_>,
+    how: Unlink,
+) -> Result<Unlinked, CheckpointError> {
+    match displace_as(dir, name, rel, guard, how)? {
+        Displaced::Nothing => Ok(Unlinked::default()),
+        Displaced::Removed(unlinked) => Ok(unlinked),
+        Displaced::Aside(aside) => aside.discard_counted(),
+        Displaced::Unsupported => remove_in_place_checked(dir, name, rel, guard, how),
     }
 }
 
@@ -699,19 +714,20 @@ fn remove_in_place_checked<D: DirHandle>(
     name: &OsStr,
     rel: &str,
     guard: ExistingGuard<'_>,
-) -> Result<(), CheckpointError> {
+    how: Unlink,
+) -> Result<Unlinked, CheckpointError> {
     let held = hold_existing(dir, name, true, rel)?;
     if matches!(held, Held::Directory) {
         return Err(type_mismatch(rel, "file or symlink to unlink", "directory"));
     }
     guard(held.as_existing())?;
     match held {
-        Held::Absent | Held::Directory => Ok(()),
-        Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => dir
-            .remove_opened_file(name, &handle)
-            .map_err(|e| io_err(e, "unlink", rel)),
+        Held::Absent | Held::Directory => Ok(Unlinked::default()),
+        Held::Link(_, Some(handle)) | Held::Other(Some(handle)) => {
+            unlink_opened(dir, name, &handle, how).map_err(|e| io_err(e, "unlink", rel))
+        }
         Held::Link(_, None) | Held::Other(None) => {
-            dir.remove_file(name).map_err(|e| io_err(e, "unlink", rel))
+            unlink_named(dir, name, how).map_err(|e| io_err(e, "unlink", rel))
         }
         Held::File(file) => {
             #[cfg(not(windows))]
@@ -721,7 +737,7 @@ fn remove_in_place_checked<D: DirHandle>(
                         crate::backend::publication_identity(&now).ok()
                             == crate::backend::publication_identity(&file).ok()
                     }
-                    Err(e) if is_absent(&e) => return Ok(()),
+                    Err(e) if is_absent(&e) => return Ok(Unlinked::default()),
                     Err(_) => false,
                 };
                 if !same {
@@ -737,8 +753,7 @@ fn remove_in_place_checked<D: DirHandle>(
                     ));
                 }
             }
-            dir.remove_opened_file(name, &file)
-                .map_err(|e| io_err(e, "unlink", rel))
+            unlink_opened(dir, name, &file, how).map_err(|e| io_err(e, "unlink", rel))
         }
     }
 }

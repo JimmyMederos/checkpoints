@@ -10,6 +10,10 @@
 //! - W31: `ws new` refuses a path a workspace holds, in any letter case.
 //! - W32: `ws new` refuses a case-sensitive parent folder, and one inside a
 //!   folder a cloud sync client keeps.
+//! - W28 (B5): `ws new` builds the tree in private staging, so nobody but
+//!   this user and SYSTEM can rename or delete it while it is written.
+//!   `ckpt materialize` is not a workspace: its folder has its parent's
+//!   permissions.
 
 #![cfg(windows)]
 
@@ -288,4 +292,132 @@ fn ws_status_counts_names_win32_would_rename_and_names_a_bind_link_as_a_mount() 
         std::fs::metadata(outside.join("big.bin")).unwrap().len(),
         100_000
     );
+}
+
+/// W28, B5: the staging container and the tree built in it are private from
+/// their first instant (owner the user, a protected list for the user and
+/// SYSTEM), so the placed workspace has exactly those two entries and nothing
+/// from the folder it is placed in, and everything below inherits them. And
+/// it stays so when its owner gives one more account access, as CLI.md says
+/// to: a tree that had only inherited the container's entries took the
+/// parent's (Authenticated Users' Modify on a secondary drive) at the first
+/// `icacls /grant`, although `Get-Acl` showed it as protected.
+#[test]
+fn ws_new_builds_the_tree_in_private_staging() {
+    let scratch = Scratch::new("ws-private");
+    let project = git_project(&scratch);
+    let tree = scratch.path("w1");
+    must_succeed(ckpt(
+        &project,
+        &["ws", "new", "w1", "--path", tree.to_str().unwrap()],
+    ));
+    assert!(tree.join("a.txt").is_file(), "{}", tree.display());
+    let ps = |script: String| {
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // As the system spells it in SDDL: the SID, or its alias where it has one
+    // (the built-in Administrator, the hosted runner's user, is `LA`).
+    let me = ps(
+        "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; \
+         (New-Object System.Security.AccessControl.RawSecurityDescriptor('O:' + $me))\
+         .GetSddlForm('Owner').Substring(2)"
+            .into(),
+    );
+    // (path, the access list's flags, each entry's flags)
+    for (path, protected, entry_flags) in [
+        (tree.clone(), true, "OICI"),
+        (tree.join("a.txt"), false, "ID"),
+    ] {
+        let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
+        let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();
+        let (flags, rest) = dacl.split_once('(').unwrap();
+        assert_eq!(flags.contains('P'), protected, "{}: {sddl}", path.display());
+        let mut sids: Vec<&str> = rest
+            .split('(')
+            .map(|ace| ace.trim_end_matches(')'))
+            .map(|ace| {
+                let fields: Vec<&str> = ace.split(';').collect();
+                assert_eq!(
+                    (fields[0], fields[1], fields[2]),
+                    ("A", entry_flags, "FA"),
+                    "{}: {sddl}",
+                    path.display()
+                );
+                fields[5]
+            })
+            .collect();
+        sids.sort();
+        let mut want = vec![me.as_str(), "SY"];
+        want.sort();
+        assert_eq!(sids, want, "{}: {sddl}", path.display());
+    }
+    // Local Service may read it now, below the top too, and nobody else.
+    let out = Command::new("icacls")
+        .arg(&tree)
+        .args(["/grant", "*S-1-5-19:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for path in [tree.clone(), tree.join("a.txt")] {
+        let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
+        let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();
+        // Still protected, whatever the parent's own list holds.
+        let flags = dacl.split('(').next().unwrap();
+        assert_eq!(flags.contains('P'), path == tree, "{sddl}");
+        let mut sids: Vec<&str> = dacl
+            .split('(')
+            .skip(1)
+            .filter_map(|ace| ace.trim_end_matches(')').split(';').nth(5))
+            .collect();
+        sids.sort();
+        let mut want = vec![me.as_str(), "SY", "LS"];
+        want.sort();
+        assert_eq!(sids, want, "{}: {sddl}", path.display());
+    }
+}
+
+/// `ckpt materialize` makes an ordinary folder, not a workspace: it and what
+/// is in it have the permissions its parent gives a new folder (CLI.md), so
+/// an account that may read the parent may read it. Making its staging
+/// private, as a workspace's is, would shut that account out.
+#[test]
+fn materialize_keeps_the_permissions_of_the_parent_folder() {
+    let scratch = Scratch::new("mat-acl");
+    let project = git_project(&scratch);
+    must_succeed(ckpt(&project, &["save", "-m", "one"]));
+    let shared = scratch.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let granted = Command::new("icacls")
+        .arg(&shared)
+        .args(["/grant", "*S-1-5-19:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(granted.status.success(), "{granted:?}");
+    let out = shared.join("out");
+    let made = must_succeed(ckpt(
+        &project,
+        &["materialize", "main", out.to_str().unwrap(), "--json"],
+    ));
+    // NTFS flushes directories, so the new tree is reported durable.
+    let report = parse_json(made.stdout.trim()).unwrap();
+    assert_eq!(get(&report, &["synced"]), &JsonValue::Bool(true));
+    for path in [out.clone(), out.join("a.txt")] {
+        let sddl = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()))
+            .output()
+            .unwrap();
+        assert!(sddl.status.success(), "{sddl:?}");
+        let sddl = String::from_utf8_lossy(&sddl.stdout).trim().to_string();
+        assert!(
+            sddl.contains(";;;LS)"),
+            "{}: Local Service may read the parent: {sddl}",
+            path.display()
+        );
+    }
 }

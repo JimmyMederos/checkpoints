@@ -32,9 +32,8 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     let sname = run
         .staging_name()
         .ok_or_else(|| fail("ws/new-staging", "the record names no staging directory"))?;
-    #[cfg(not(target_os = "macos"))]
-    let container = parent.create_child_root_exclusive(&sname);
-    #[cfg(target_os = "macos")]
+    // Private from its first instant (Windows: owned by the user, with a
+    // protected access list for the user and SYSTEM only; HAZARDS W28).
     let container = parent.create_private_child_root(&sname);
     let container = container.map_err(|err| {
         fail(
@@ -50,7 +49,7 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     parent.chmod_dir(&sname, 0o700)?;
     // Held from before git writes anything, so the barrier below reports a
     // writeback error met by git's checkout too (as H132's review found).
-    let tree = container.create_child_root_exclusive("tree")?;
+    let tree = container.create_workspace_tree_root("tree")?;
     let private = PathBuf::from(&run.register_info().private);
     #[cfg(target_os = "macos")]
     {

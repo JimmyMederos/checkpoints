@@ -66,7 +66,7 @@ fn malformed(what: &str) -> io::Error {
 /// The string form (`S-1-5-32-544`) of the SID at the start of `bytes`, as
 /// `ConvertSidToStringSidW` writes it. `InvalidData` when the SID is not
 /// revision 1 or does not fit in `bytes`.
-fn parse_sid(bytes: &[u8]) -> io::Result<String> {
+pub(super) fn parse_sid(bytes: &[u8]) -> io::Result<String> {
     let (Some(&revision), Some(&count)) = (bytes.first(), bytes.get(1)) else {
         return Err(malformed("a SID shorter than its header"));
     };

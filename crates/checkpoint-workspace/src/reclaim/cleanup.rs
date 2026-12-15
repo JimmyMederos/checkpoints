@@ -253,7 +253,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         let entry = parent.open_child_root(name)?;
         remove_contents(&entry, &mut |_| {})?;
         drop(entry);
-        parent.remove_empty_dir(name)
+        crate::staging::remove_emptied(&parent, name)
     })();
     match removal {
         Ok(()) => finished(cleanup, "done", "removed the worktree registration"),

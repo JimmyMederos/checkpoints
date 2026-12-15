@@ -55,9 +55,9 @@
 //!
 //! ## What this backend deliberately does NOT do
 //!
-//! - `sync_dir` returns `Ok(false)`: fsync on a directory handle has no
-//!   win32 equivalent, so this is a documented no-op
-//!   (R5).
+//! - `sync_dir` flushes only on NTFS (through a fresh handle with
+//!   `FILE_ADD_FILE`, the access NTFS asks for); elsewhere it returns
+//!   `Ok(false)` and `dir_synced` says so (R5).
 //! - `chmod` maps to the only mode surface win32 has: the read-only
 //!   attribute, toggled by the owner-write bit through a no-follow opened
 //!   handle (fchmod discipline). No modes are observed on win32, so this
@@ -101,10 +101,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
     FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -129,6 +129,10 @@ mod directory_entries;
 mod facts;
 #[path = "windows_impl/owner.rs"]
 mod owner;
+#[path = "windows_impl/private_dir.rs"]
+mod private_dir;
+#[path = "windows_impl/probe.rs"]
+mod probe;
 #[path = "windows_impl/process.rs"]
 mod process;
 #[path = "windows_impl/root.rs"]
@@ -137,6 +141,8 @@ mod root;
 mod sync_roots;
 #[path = "windows_impl/volume.rs"]
 mod volume;
+#[path = "windows_impl/workspace.rs"]
+mod workspace;
 pub use facts::{NtfsFacts, UsnJournal};
 pub use owner::owner_is_mine;
 pub use process::{
@@ -424,6 +430,32 @@ fn nt_open_unchecked(
     reparse: Reparse,
     share: FILE_SHARE_MODE,
 ) -> io::Result<File> {
+    let none = ptr::null_mut();
+    nt_open_unchecked_with(
+        root,
+        name,
+        access,
+        disposition,
+        options,
+        reparse,
+        share,
+        none,
+    )
+}
+
+/// [`nt_open_unchecked`] that gives a created entry the security descriptor
+/// `descriptor` (null: inherited from the parent). Private directories only.
+#[allow(clippy::too_many_arguments)]
+fn nt_open_unchecked_with(
+    root: HANDLE,
+    name: &OsStr,
+    access: FILE_ACCESS_RIGHTS,
+    disposition: u32,
+    options: u32,
+    reparse: Reparse,
+    share: FILE_SHARE_MODE,
+    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
+) -> io::Result<File> {
     // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
     let name_wide: Vec<u16> = name.encode_wide().collect();
     // `Length` is a u16 count of BYTES: a longer name would wrap, and the
@@ -443,7 +475,7 @@ fn nt_open_unchecked(
             Reparse::NoFollow => (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) as u32,
             Reparse::OpenTheLink => OBJ_CASE_INSENSITIVE as u32,
         },
-        SecurityDescriptor: ptr::null(),
+        SecurityDescriptor: descriptor.cast_const(),
         SecurityQualityOfService: ptr::null(),
     };
     // Safety: every pointer references live stack/heap storage for the
@@ -623,88 +655,7 @@ impl DirHandle for WinDir {
     }
 
     fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
-        // Attributes first, through a handle that opens the entry itself (a
-        // link is not followed): the read-only attribute is what makes a
-        // delete or replace fail with an access error, and it is the one
-        // refusal worth naming apart.
-        let probe = match nt_open_reparse(
-            self.raw(),
-            name,
-            FILE_READ_ATTRIBUTES,
-            FILE_OPEN,
-            0,
-            Reparse::OpenTheLink,
-        ) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let info = file_information(probe.as_raw_handle() as HANDLE)?;
-        drop(probe);
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            // A directory is never replaced by a restore (and an empty one is
-            // removed by the husk pass, which tolerates failure).
-            return Ok(Some(ReplaceProbe::Free));
-        }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
-            return Ok(Some(ReplaceProbe::ReadOnly));
-        }
-        // Then the access both a delete and a replace need, with the sharing
-        // another process's handle allows: opened and closed at once, nothing
-        // is marked or renamed.
-        let open = |access: FILE_ACCESS_RIGHTS| {
-            nt_open_reparse(
-                self.raw(),
-                name,
-                access | SYNCHRONIZE,
-                FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                Reparse::OpenTheLink,
-            )
-        };
-        // A DELETE open SUCCEEDS on a running program's image (and on a loaded
-        // DLL): the refusal only comes when the name is marked or renamed, in
-        // the middle of a restore. Write access is what a mapped image refuses
-        // at the open (a sharing violation), so ask for that too. Both opens
-        // use full sharing, so neither disturbs another process, and neither
-        // writes a byte (HAZARDS W2). The write probe is deliberately
-        // conservative: a holder that did not share write also answers
-        // "held", where POSIX would have replaced the file under it. A deny-write
-        // ACE on the file answers "denied" for the same reason, although the
-        // replace itself needs only DELETE access.
-        // The third open is the one the restore itself will make to look at
-        // the file before it removes or replaces it (`open_file_for_removal`):
-        // it denies writers for as long as it is held, so a program that has
-        // the file open for writing (and shares everything else) fails it,
-        // and the restore is refused HERE, before anything is changed, rather
-        // than part way (HAZARDS W16, S2-2).
-        let exclusive = || {
-            nt_open_shared(
-                self.raw(),
-                name,
-                GENERIC_READ | DELETE | SYNCHRONIZE,
-                FILE_OPEN,
-                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
-                Reparse::OpenTheLink,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
-            )
-        };
-        // One open at a time: a probe handle still open would itself be the
-        // writer the last open refuses.
-        let verdict = open(DELETE)
-            .map(drop)
-            .and_then(|()| open(FILE_WRITE_DATA).map(drop))
-            .and_then(|()| exclusive().map(drop));
-        match verdict {
-            Ok(_) => Ok(Some(ReplaceProbe::Free)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            // ERROR_SHARING_VIOLATION: another handle without FILE_SHARE_DELETE
-            // or FILE_SHARE_WRITE, or a mapped image.
-            Err(e) if e.raw_os_error() == Some(32) => Ok(Some(ReplaceProbe::HeldOpen)),
-            // ERROR_ACCESS_DENIED.
-            Err(e) if e.raw_os_error() == Some(5) => Ok(Some(ReplaceProbe::Denied)),
-            Err(e) => Err(e),
-        }
+        probe::probe_replace(self, name)
     }
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {
@@ -857,6 +808,38 @@ impl DirHandle for WinDir {
         mark_deleted(opened, false)
     }
 
+    fn remove_file_for_workspace(&self, name: &OsStr) -> io::Result<crate::backend::Unlinked> {
+        workspace::remove_file(self, name)
+    }
+
+    fn remove_opened_file_for_workspace(
+        &self,
+        _name: &OsStr,
+        opened: &File,
+    ) -> io::Result<crate::backend::Unlinked> {
+        workspace::remove_opened_file(opened)
+    }
+
+    fn remove_dir_for_workspace(&self, name: &OsStr) -> io::Result<crate::backend::Unlinked> {
+        workspace::remove_dir(self, name)
+    }
+
+    fn check_workspace_dir(&self) -> io::Result<()> {
+        workspace::check_dir(self)
+    }
+
+    fn check_workspace_root(&self) -> io::Result<()> {
+        workspace::check_root(self)
+    }
+
+    fn create_private_dir(&self, name: &OsStr) -> io::Result<()> {
+        private_dir::create(self, name)
+    }
+
+    fn check_private_dir(&self) -> io::Result<()> {
+        private_dir::check(self)
+    }
+
     fn open_entry_for_removal(&self, name: &OsStr) -> io::Result<File> {
         // The entry itself (a link is opened, not followed), with DELETE so
         // that `remove_opened_file` marks THIS object deleted. No
@@ -929,10 +912,9 @@ impl DirHandle for WinDir {
     }
 
     fn sync_dir(&self) -> io::Result<bool> {
-        // The documented win32 answer (R5):
-        // no directory fsync exists; the file-level fsync + atomic rename
-        // still hold and PublishOutcome.dir_synced reports false honestly.
-        Ok(false)
+        // B9: `FlushFileBuffers` through a fresh write handle on the held
+        // directory; `Ok(false)` off NTFS (R5).
+        workspace::sync_dir(self)
     }
 
     fn held_path(&self) -> io::Result<Option<PathBuf>> {

@@ -15,15 +15,16 @@ impl Run<'_> {
                 format!("the recycle is in phase {phase}: its staging directory is not removed"),
             ));
         }
-        let parent = PlatformRootedDir::open(&self.parent_path())?;
+        let parent_path = self.parent_path();
+        let parent = PlatformRootedDir::open(&parent_path)?;
         let name = self.staging_name();
         if name.is_empty() || parent.metadata(&name)?.is_none() {
             return Ok(false);
         }
-        let container = parent.open_child_root(&name)?;
+        let container = staging::reopen(&parent, &parent_path, &name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
         drop(container);
-        parent.remove_empty_dir(&name)?;
+        staging::remove_emptied(&parent, &name)?;
         let _ = parent.sync_directory("");
         Ok(true)
     }
@@ -44,7 +45,7 @@ impl Run<'_> {
                 "the record names no staging directory of this recycle beside the tree",
             ));
         }
-        let container = parent.create_child_root_exclusive(&name).map_err(|err| {
+        let container = parent.create_private_child_root(&name).map_err(|err| {
             fail(
                 "ws/recycle-staging",
                 format!(
@@ -108,7 +109,8 @@ impl Run<'_> {
         let Ok(parent) = PlatformRootedDir::open(&self.parent_path()) else {
             return false;
         };
-        let Ok(container) = parent.open_child_root(&self.staging_name()) else {
+        // Private still (B5), or nothing in it is vouched for.
+        let Ok(container) = parent.open_private_child_root(&self.staging_name()) else {
             return false;
         };
         let want: HashMap<&str, &ManifestEntry> = self

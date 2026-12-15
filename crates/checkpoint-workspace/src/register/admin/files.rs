@@ -2,6 +2,7 @@
 //! created new (never replacing anything) and synced before the directory
 //! holding it is published; directories are flushed best effort.
 
+use checkpoint_format::CheckpointError;
 use std::path::Path;
 
 use super::fail;
@@ -56,31 +57,15 @@ pub(super) fn sync_all_of(files: Vec<(std::path::PathBuf, std::fs::File)>) -> Re
 }
 
 /// Flush a directory's entries, best effort (git's own files are not synced
-/// either). On Windows `File::open` cannot open a directory (it needs
-/// `FILE_FLAG_BACKUP_SEMANTICS`) and NTFS flushes a directory only through a
-/// handle with write access to it (`FILE_ADD_FILE`), so the plain open
-/// skipped the flush every time (HAZARDS W30).
+/// either). Through the platform's rooted authority: on Windows a plain
+/// `File::open` cannot open a directory, and NTFS flushes one only through a
+/// handle with write access to it (HAZARDS W30, DESIGN B9).
 pub(super) fn sync_dir(path: &Path) {
-    if let Ok(dir) = open_dir_for_sync(path) {
-        let _ = dir.sync_all();
-    }
+    let _ = sync_dir_reporting(path);
 }
 
-#[cfg(not(windows))]
-pub(super) fn open_dir_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
-    std::fs::File::open(path)
-}
-
-#[cfg(windows)]
-pub(super) fn open_dir_for_sync(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_ADD_FILE: u32 = 0x0002;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const FILE_SHARE_ALL: u32 = 0x7;
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    std::fs::OpenOptions::new()
-        .access_mode(FILE_ADD_FILE | SYNCHRONIZE)
-        .share_mode(FILE_SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
+/// [`sync_dir`], saying whether the directory was flushed (`Ok(false)`: the
+/// platform or the volume cannot flush a directory).
+pub(super) fn sync_dir_reporting(path: &Path) -> Result<bool, CheckpointError> {
+    checkpoint_fs::PlatformRootedDir::open(path)?.sync_held_directory()
 }

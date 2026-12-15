@@ -188,3 +188,52 @@ fn replace_does_not_fall_back_on_any_other_error() {
         assert_eq!(now, "OLD", "the target is untouched");
     }
 }
+
+/// B6a: a WORKSPACE removal never takes the legacy fallback. When the
+/// extended call is unknown (1, 50, 87) it refuses
+/// (`WorkspaceRefusal::DeleteSemantics`) and the file, read-only or not, is
+/// left exactly as it was: the legacy path would have to clear the
+/// read-only attribute first, which changes it for every hard link.
+#[test]
+fn a_workspace_unlink_refuses_instead_of_falling_back() {
+    for code in [1, 50, 87] {
+        for readonly in [false, true] {
+            let spec = format!("posix-unlink={code}");
+            let tmp = TempDir::new("fb-workspace");
+            let root = tmp.path().join("root");
+            std::fs::create_dir_all(&root).unwrap();
+            let file = root.join("f.txt");
+            std::fs::write(&file, "bytes").unwrap();
+            if readonly {
+                let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&file, permissions).unwrap();
+            }
+            let dir = WinDir::open_root(&root).unwrap();
+            let result = with_forced(Some(&spec), true, || {
+                dir.remove_file_for_workspace(OsStr::new("f.txt"))
+            });
+            let err = result.expect_err(&format!("code {code}: must refuse, not fall back"));
+            let marker = err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<checkpoint_fs::WorkspaceRefusal>());
+            assert_eq!(
+                marker,
+                Some(&checkpoint_fs::WorkspaceRefusal::DeleteSemantics(code)),
+                "{err}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "bytes");
+            assert_eq!(
+                std::fs::metadata(&file).unwrap().permissions().readonly(),
+                readonly,
+                "code {code}: the attribute is untouched"
+            );
+            // Unforced, the same call deletes it, read-only or not.
+            with_forced(None, true, || {
+                dir.remove_file_for_workspace(OsStr::new("f.txt"))
+            })
+            .unwrap();
+            assert!(!file.exists(), "code {code}: deleted once unforced");
+        }
+    }
+}

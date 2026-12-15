@@ -218,7 +218,7 @@ impl Run<'_> {
         // leaves a container the record still names.
         self.op.staging.push(spath.to_string_lossy().into_owned());
         self.record_op()?;
-        let container = parent.create_child_root_exclusive(&sname).map_err(|err| {
+        let container = parent.create_private_child_root(&sname).map_err(|err| {
             refusal(
                 "ws/restore-staging-unavailable",
                 format!("cannot create {}: {}", spath.display(), err.message),
@@ -246,7 +246,7 @@ impl Run<'_> {
         self.parent = Some(parent.try_clone()?);
         // `tree` is made here, exclusively, so it is this run's own directory
         // and not one somebody made in the moment before the chmod.
-        let mut fresh = container.create_fresh_tree("tree")?;
+        let mut fresh = container.create_fresh_workspace_tree("tree")?;
 
         // 2. Materialize: the fresh-tree writer `ckpt materialize` uses
         // (each directory made once, entries written a directory at a time
@@ -438,7 +438,7 @@ impl Run<'_> {
         // nothing else.
         let _ = container.remove_entry(SENTINEL);
         drop(container);
-        let _ = parent.remove_empty_dir(&sname);
+        let _ = crate::staging::remove_emptied(&parent, &sname);
         // Placed and recorded, the sentinel and S gone, not yet ready.
         crash_point("ws-restore:staging-cleared");
         Ok(())
@@ -604,7 +604,7 @@ impl Run<'_> {
             let removed = crate::reclaim::delete::remove_contents(&staging.container, &mut |_| {})
                 .and_then(|_| {
                     drop(staging.container);
-                    parent.remove_empty_dir(&staging.name)
+                    crate::staging::remove_emptied(parent, &staging.name)
                 });
             if removed.is_err() {
                 left.push(staging.path.to_string_lossy().into_owned());

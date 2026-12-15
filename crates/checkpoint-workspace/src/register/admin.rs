@@ -141,9 +141,7 @@ pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String
     // Windows refuses to delete a directory while this process still holds
     // a handle to it without delete sharing; never hold it across.
     drop(dir);
-    staging
-        .remove_empty_dir_no_xdev(name)
-        .map_err(|e| e.message)
+    crate::staging::remove_emptied(&staging, name).map_err(|e| e.message)
 }
 
 /// Step 1: P from nothing, created exclusively: anything already at P is

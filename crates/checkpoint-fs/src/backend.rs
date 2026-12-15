@@ -784,6 +784,69 @@ pub trait DirHandle: Sized {
     /// recursive removal — the kernel refusal IS the husk-pass guard.
     fn remove_dir(&self, name: &OsStr) -> io::Result<()>;
 
+    /// WORKSPACE REMOVAL (a reclaim's delete, a recycle's clear, a staging
+    /// cleanup; never `restore-files`, `load` or `take`, where a read-only
+    /// file is a refusal): [`Self::remove_file`], except that a read-only
+    /// entry goes too, a regular file is opened so that writers are kept out
+    /// while it is deleted, and an entry that is neither a regular file nor a
+    /// link to another name is refused ([`WorkspaceRefusal`]). The default is
+    /// [`Self::remove_file`]: a POSIX unlink already ignores the entry's own
+    /// mode. Windows overrides all four `*_for_workspace` methods and
+    /// [`Self::check_workspace_dir`].
+    fn remove_file_for_workspace(&self, name: &OsStr) -> io::Result<Unlinked> {
+        self.remove_file(name).map(|()| Unlinked::default())
+    }
+
+    /// [`Self::remove_opened_file`] for a workspace removal (see
+    /// [`Self::remove_file_for_workspace`]).
+    fn remove_opened_file_for_workspace(
+        &self,
+        name: &OsStr,
+        opened: &File,
+    ) -> io::Result<Unlinked> {
+        self.remove_opened_file(name, opened)
+            .map(|()| Unlinked::default())
+    }
+
+    /// [`Self::remove_dir`] for a workspace removal (see
+    /// [`Self::remove_file_for_workspace`]): a read-only empty directory
+    /// goes too.
+    fn remove_dir_for_workspace(&self, name: &OsStr) -> io::Result<Unlinked> {
+        self.remove_dir(name).map(|()| Unlinked::default())
+    }
+
+    /// May a workspace removal empty THIS directory? Windows refuses a
+    /// case-sensitive directory and one carrying a reparse point that is not
+    /// a link ([`WorkspaceRefusal`]). The default has nothing to refuse.
+    fn check_workspace_dir(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// [`Self::check_workspace_dir`] for the top of what a workspace removal
+    /// deletes. Windows also refuses a volume other than a local fixed NTFS
+    /// one and a folder in a cloud files sync root (D9). The default has
+    /// nothing to refuse.
+    fn check_workspace_root(&self) -> io::Result<()> {
+        self.check_workspace_dir()
+    }
+
+    /// Create a direct child directory only its creator can use, from its
+    /// first instant: mode 0700 by default (the umask may take more; the
+    /// caller sets the mode again on the handle). Windows creates it with an
+    /// explicit owner (the user) and a protected access list that gives full
+    /// control to the user and SYSTEM only (DESIGN B5).
+    fn create_private_dir(&self, name: &OsStr) -> io::Result<()> {
+        self.create_dir_with_mode(name, 0o700)
+    }
+
+    /// Is THIS directory still exactly as [`Self::create_private_dir`] made
+    /// it? Windows reads the owner and access list back and refuses anything
+    /// else (`WorkspaceRefusal::PrivateDirChanged`). The default checks
+    /// nothing (the callers set and check modes themselves).
+    fn check_private_dir(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Create a symlink at direct child `name` pointing at `target`
     /// VERBATIM. The target is data, never a path the engine resolves: it is
     /// not validated, not required to exist, and may point anywhere — inside
@@ -802,7 +865,7 @@ pub trait DirHandle: Sized {
     fn chmod(&self, name: &OsStr, mode: u32) -> io::Result<()>;
 
     /// fsync this directory handle (R5). Returns `Ok(false)` where the
-    /// platform cannot sync a directory (a no-op on win32);
+    /// platform cannot sync a directory (Windows off NTFS);
     /// on Linux this is `Ok(true)` after a real fsync.
     fn sync_dir(&self) -> io::Result<bool>;
 
@@ -853,53 +916,18 @@ pub trait DirHandle: Sized {
     }
 }
 
-/// A DISTINGUISHED marker error type: ONLY the fallback backend's refusals
-/// carry it, so the error layer maps exactly those to the typed
-/// `fs/platform-unavailable` verdict — generic Unsupported errors from any
-/// other source keep their own spelling (a blanket kind-mapping would
-/// misdiagnose unrelated unsupported operations as whole-platform gaps).
-#[derive(Debug)]
-pub struct PlatformGap(pub &'static str);
-
-impl std::fmt::Display for PlatformGap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}: ckpt cannot do this safely on this platform yet (there is no filesystem backend that guarantees it stays inside the directory)",
-            self.0
-        )
-    }
+/// What a workspace removal (`*_for_workspace`) removed besides the entry's
+/// own data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unlinked {
+    /// Named data streams the entry carried other than `Zone.Identifier`
+    /// (Windows alternate data streams: never saved, so never rescued; HAZARDS
+    /// W7). Zero where the platform has none.
+    pub named_streams: u32,
 }
 
-impl std::error::Error for PlatformGap {}
-
-/// A DISTINGUISHED marker error type for an entry reached under a name that
-/// is not its own (a Windows bind link): the error layer maps `Crossed` to
-/// `fs/mount-boundary` and `CannotTell` to `fs/mount-guard-unavailable`, the
-/// codes a mount crossing has on Linux and macOS.
-#[derive(Debug)]
-pub enum NameCrossing {
-    /// The entry opened is not the held directory's own entry of that name.
-    Crossed,
-    /// The filesystem could not answer, so it is not known.
-    CannotTell(String),
-}
-
-impl std::fmt::Display for NameCrossing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NameCrossing::Crossed => f.write_str(
-                "the name leads outside the directory (a bind link or another virtualized name)",
-            ),
-            NameCrossing::CannotTell(why) => write!(
-                f,
-                "cannot show that the name is the directory's own entry: {why}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for NameCrossing {}
+mod markers;
+pub use markers::{NameCrossing, PlatformGap, WorkspaceRefusal};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_nofollow_or_dir(e: &io::Error) -> bool {
@@ -953,45 +981,4 @@ pub mod windows_impl;
 pub mod unavailable_impl;
 
 #[cfg(test)]
-mod entry_id_tests {
-    use super::*;
-
-    fn meta(device: Option<u64>, inode: Option<u128>) -> EntryMeta {
-        EntryMeta {
-            kind: EntryKind::File,
-            len: 0,
-            mode: None,
-            special: None,
-            facts: Some(StatFacts {
-                mtime_ns: 0,
-                ctime_ns: None,
-                birth_ns: None,
-                inode,
-                device,
-                st_mode: None,
-            }),
-        }
-    }
-
-    /// A placeholder identity (inode 0 on a FUSE or network volume, an
-    /// all-zero FILE_ID_INFO) would make every entry look like every other:
-    /// it is "not proven", never an identity.
-    #[test]
-    fn an_all_zero_identity_is_not_proven() {
-        assert_eq!(meta(Some(7), Some(0)).proven_entry_id(), None);
-        assert_eq!(meta(None, Some(9)).proven_entry_id(), None);
-        assert_eq!(meta(Some(7), None).proven_entry_id(), None);
-        let proven = meta(Some(7), Some(9)).proven_entry_id().unwrap();
-        assert_eq!(meta(Some(7), Some(9)).proven_entry_id(), Some(proven));
-        assert_ne!(meta(Some(8), Some(9)).proven_entry_id(), Some(proven));
-        let zero = FileId(PublicationIdentity {
-            volume: 7,
-            file_id: [0; 16],
-        });
-        assert_eq!(
-            proven_entry_id(zero).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(proven_entry_id(proven).unwrap(), proven);
-    }
-}
+mod entry_id_tests;

@@ -115,6 +115,7 @@ use crate::registry::{
     RECYCLE_PLACING, STATE_CREATING, STATE_READY, STATE_RECYCLED, STATE_RECYCLING,
 };
 use crate::restore::git::{q, registration_of, GitOutcome};
+use crate::staging;
 
 mod attach;
 mod eligible;

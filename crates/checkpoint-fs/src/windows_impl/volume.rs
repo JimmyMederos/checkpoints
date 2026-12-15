@@ -201,7 +201,7 @@ pub(super) fn unsupported_volume(volume: &VolumeFacts) -> Option<String> {
 }
 
 /// Does the directory `dir` compare names exactly?
-fn case_sensitive(dir: &File) -> io::Result<bool> {
+pub(super) fn case_sensitive(dir: &File) -> io::Result<bool> {
     let mut flags = 0u32;
     // Safety: FILE_CASE_SENSITIVE_INFO is one u32; `flags` is that out-param.
     let ok = unsafe {
@@ -259,7 +259,7 @@ fn attribute_tag(file: &File) -> io::Result<(u32, u32)> {
 
 /// How the open directory `dir` was seen to be inside a sync root, or
 /// `None`.
-fn cloud_sync(dir: &File) -> io::Result<Option<String>> {
+pub(super) fn cloud_sync(dir: &File) -> io::Result<Option<String>> {
     // The path the handle has now (links resolved).
     let real = handle_path(dir)?;
     if sync_root_answer(dir)? {

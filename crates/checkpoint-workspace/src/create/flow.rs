@@ -717,7 +717,7 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
             let sname = run.staging_name().unwrap_or_default();
             if matches!(parent.metadata(&format!("{sname}/tree")), Ok(None)) {
                 let _ = parent.remove_entry(&format!("{sname}/{}", evidence::SENTINEL));
-                let _ = parent.remove_empty_dir(&sname);
+                let _ = crate::staging::remove_emptied(&parent, &sname);
             }
         }
     }

@@ -497,7 +497,7 @@ pub(super) fn abandon_attached(
         if let Some(sname) = staging.file_name().and_then(|n| n.to_str()) {
             if matches!(dir.metadata(&format!("{sname}/tree")), Ok(None)) {
                 let _ = dir.remove_entry(&format!("{sname}/{}", evidence::SENTINEL));
-                let _ = dir.remove_empty_dir(sname);
+                let _ = crate::staging::remove_emptied(&dir, sname);
             }
         }
     }
