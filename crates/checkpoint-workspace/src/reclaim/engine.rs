@@ -387,8 +387,9 @@ impl<'a> Run<'a> {
                 JsonObject::from([(
                     "recover",
                     JsonValue::from(format!(
-                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `{}` and run `ckpt ws reclaim {} --dry-run` to plan afresh under the policy now in force",
-                        self.way_back(trash), advice::word(&self.record.name)
+                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `{}` and run {} to plan afresh under the policy now in force",
+                        self.way_back(trash),
+                        advice::named_command(&self.store, &self.record.name, "--dry-run")
                     )),
                 )]),
             ));
@@ -1262,20 +1263,19 @@ impl<'a> Run<'a> {
 
     /// [`Self::undo_rename`] refusing with `code`.
     fn undo_rename_as(&self, trash: &Trash, why: &str, code: &'static str) -> CheckpointError {
-        // A purge never moves the tree back on its own: whatever stops it
-        // (a check that cannot be completed, a refusing history, a change)
-        // holds the tree in quarantine, where `--move-back` returns it.
+        wait_limit::with_reserve(|| self.undo_rename_now(trash, why, code))
+    }
+
+    fn undo_rename_now(&self, trash: &Trash, why: &str, code: &'static str) -> CheckpointError {
+        // A purge never moves the tree back on its own.
         if self.purging {
-            return self.hold(why);
+            return self.stop_purge(why, code);
         }
         if let Err(err) = self.check_trash_restore(trash) {
             return err;
         }
         drop(trash.tree.take());
-        let back = wait_limit::with_reserve(|| {
-            tree_checks::rename(&trash.parent, &trash.rel(), &trash.name)
-        });
-        match back {
+        match tree_checks::rename(&trash.parent, &trash.rel(), &trash.name) {
             Ok(()) => match self.rollback_intent() {
                 Ok(()) => refusal(
                     code,

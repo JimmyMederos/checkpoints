@@ -144,8 +144,11 @@ impl Run<'_> {
         }
         // An earlier run may have begun to free the ignored output, which is a
         // change to the tree; what it proved before that still holds.
-        let streams = self.current().reclaim.and_then(|info| info.streams);
-        if !streams.is_some_and(|streams| streams.deleting) {
+        let freeing_began = || {
+            let streams = self.current().reclaim.and_then(|info| info.streams);
+            streams.is_some_and(|streams| streams.deleting)
+        };
+        if cfg!(windows) && !freeing_began() {
             if let Some(b) = self.still_idle(&trash.path, true) {
                 return Err(self.undo_rename_as(&trash, &b.message, b.code));
             }
@@ -222,9 +225,26 @@ impl Run<'_> {
         })
     }
 
+    /// Something stops a purge before its delete. A change, or a history that
+    /// refuses, holds the tree in quarantine, where `--move-back` returns it.
+    /// So does a check that could not be completed, but on Windows, where that
+    /// may be over by itself: there the next stale run makes it again.
+    pub(super) fn stop_purge(&self, why: &str, code: &'static str) -> CheckpointError {
+        let blocker = Blocker::from_code(code, why);
+        if cfg!(windows) && blocker.cannot_tell {
+            return self.purge_later(&blocker);
+        }
+        self.hold(why)
+    }
+
     /// Keep the tree where it is in the trash area and mark the workspace
-    /// held: nothing deletes it, `--move-back` returns it.
+    /// held: nothing deletes it, `--move-back` returns it. The record may be
+    /// waited for when nothing else may any more.
     pub(super) fn hold(&self, why: &str) -> CheckpointError {
+        wait_limit::with_reserve(|| self.hold_now(why))
+    }
+
+    fn hold_now(&self, why: &str) -> CheckpointError {
         let op = self.op.clone();
         let note = why.to_string();
         let written = self
@@ -298,7 +318,7 @@ pub fn quarantine(
                     JsonObject::new(),
                 ));
             }
-            if let Some(blocker) = undisclosed_streams(&plan) {
+            if let Some(blocker) = undisclosed_streams(registry.store(), &plan) {
                 return Err(blocker.refuse("Nothing was changed"));
             }
             let mut run = Run::new(registry, ident, &plan.record, &plan.op);
@@ -332,15 +352,15 @@ pub fn quarantine(
 
 /// Windows: a stale reclaim takes no tree with named data streams. No checkpoint
 /// holds them, and nobody reads the plan that would tell of them before they go.
-pub fn undisclosed_streams(plan: &ReclaimPlan) -> Option<Blocker> {
+pub fn undisclosed_streams(store: &Path, plan: &ReclaimPlan) -> Option<Blocker> {
     let found = plan.named_streams.as_ref()?.sentence()?;
-    let name = advice::word(&plan.record.name);
+    let look = advice::named_command(store, &plan.record.name, "--dry-run");
     Some(Blocker::verdict(
         "ws/named-streams",
         format!(
             "{found}. A stale reclaim deletes no such tree, because nobody would be told first: \
-             look at them, copy what you need, and take the workspace by its name (`ckpt ws \
-             reclaim {name} --dry-run`, then --yes)"
+             look at them, copy what you need, and take the workspace by its name ({look}, \
+             then --yes)"
         ),
     ))
 }
@@ -684,10 +704,28 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, Check
         // stopped after it: nothing is left to do but the record.
         back_at_its_path(registry, &record, &info)?;
     }
+    called_back(registry, &record, &info)
+}
+
+/// The record of a tree that is at its path again: ready, and its Git
+/// registration unlocked. That may wait when nothing else may any more.
+pub(super) fn called_back(
+    registry: &Registry,
+    record: &Record,
+    info: &ReclaimInfo,
+) -> Result<MovedBack, CheckpointError> {
+    wait_limit::with_reserve(|| called_back_now(registry, record, info))
+}
+
+fn called_back_now(
+    registry: &Registry,
+    record: &Record,
+    info: &ReclaimInfo,
+) -> Result<MovedBack, CheckpointError> {
     let mut note = None;
     if let Some(cleanup) = &info.vcs_cleanup {
         super::super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op);
-        note = lock_left(cleanup);
+        note = lock_left(cleanup, &record.workspace_id, &info.op);
     }
     let now = now_iso();
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
@@ -706,9 +744,9 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, Check
 
 /// Windows: the lock of the quarantine could not be removed, because a program
 /// has it open. Git refuses to remove or prune the worktree while it is there.
-fn lock_left(cleanup: &VcsCleanup) -> Option<String> {
+fn lock_left(cleanup: &VcsCleanup, workspace_id: &str, op: &str) -> Option<String> {
     let admin = Path::new(&cleanup.admin_dir);
-    if !cfg!(windows) || !super::super::cleanup::is_quarantine_lock(admin) {
+    if !cfg!(windows) || !super::super::cleanup::is_lock_of(admin, workspace_id, op) {
         return None;
     }
     let dotgit = Path::new(&cleanup.gitdir_expect);

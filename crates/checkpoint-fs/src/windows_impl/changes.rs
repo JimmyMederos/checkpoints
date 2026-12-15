@@ -309,6 +309,29 @@ mod tests {
         assert!(same_journal(first, Err(io::Error::other("no answer"))).is_err());
     }
 
+    /// An entry that is listed and then gone cannot be asked when it changed:
+    /// it changed now.
+    #[test]
+    fn an_entry_that_goes_during_the_look_is_a_change_now() {
+        let before = SystemTime::now();
+        let walk = Walk {
+            volume: 0,
+            found: Mutex::default(),
+            owners: Mutex::default(),
+        };
+        let parent = Node {
+            dir: WinDir::open_root(&std::env::temp_dir()).unwrap(),
+            path: "build".into(),
+        };
+        let name = format!("ckpt-never-made-{}", std::process::id());
+        assert!(walk.entry(&parent, OsStr::new(&name)).is_empty());
+        let found = walk.found.into_inner().unwrap();
+        assert_eq!((found.entries, found.unread.entries), (0, 0));
+        let (at, path) = found.below.change.unwrap();
+        assert!(at >= before);
+        assert_eq!(path, format!("build/{name}"));
+    }
+
     #[test]
     fn a_filetime_is_read_as_the_time_it_stands_for() {
         assert_eq!(system_time(UNIX_TICKS), UNIX_EPOCH);

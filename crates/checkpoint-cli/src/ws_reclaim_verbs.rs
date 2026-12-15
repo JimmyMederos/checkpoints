@@ -883,8 +883,8 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             };
             Some(match phase {
                 "deleting" => format!(
-                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; {sweep} (or `ckpt ws reclaim {} --yes`) finishes it",
-                    reclaim::advised_word(&record.name)
+                    "RECLAIMING: its purge matched the rescue and the delete stopped part way; {sweep} (or {}) finishes it",
+                    reclaim::named_command(store, &record.name, "--yes")
                 ),
                 "purging" => format!(
                     "RECLAIMING: a purge stopped part way; {sweep} purges it again (every check repeated), {back} returns it"
@@ -895,8 +895,8 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             })
         }
         STATE_RECLAIMING => Some(format!(
-            "RECLAIMING: finish it with `ckpt ws reclaim {} --yes`",
-            reclaim::advised_word(&record.name)
+            "RECLAIMING: finish it with {}",
+            reclaim::named_command(store, &record.name, "--yes")
         )),
         STATE_RECYCLING => {
             let info = record.recycle.as_ref();

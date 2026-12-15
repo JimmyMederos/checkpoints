@@ -88,7 +88,7 @@ fn a_workspace_with_named_streams_is_left_to_a_person() {
         let row = w.skipped("ws/named-streams", &["--idle", "0s"]);
         let why = reasons(&row)["ws/named-streams"].clone();
         assert!(
-            why.contains("(late)") && why.contains("ckpt ws reclaim alpha --dry-run"),
+            why.contains("(late)") && why.contains("`ckpt ws reclaim alpha --store="),
             "{why}"
         );
         assert_eq!(stream(&entry).as_deref(), Some("in no checkpoint\n"));
@@ -185,8 +185,11 @@ fn every_stream_that_was_deleted_is_counted_over_every_run() {
         let record = w.sb.record(&w.id);
         let said = get(&record, &["reclaim", "streams", "deleting"]);
         assert_eq!(said, &JsonValue::Bool(true), "{seam}");
-        let (out, _) = stale(&w.sb, &[&NOW[..], &["--grace", "0s"]].concat());
+        let text = [&STALE[..3], &NOW[..], &["--grace", "0s"]].concat();
+        let out = w.sb.ckpt(&text);
         assert_eq!(out.code, 0, "{}", out.stdout);
+        let said = "a run that was interrupted did not say how many";
+        assert!(out.stdout.contains(said), "{seam}: {}", out.stdout);
         if !moved {
             let (_, doc) = stale(&w.sb, &["--yes", "--purge-only"]);
             assert_eq!(result(&doc), "purged");
@@ -266,6 +269,51 @@ fn a_purge_leaves_a_tree_it_cannot_be_sure_of() {
         w.quarantined();
     }
     w.purges(&work);
+}
+
+/// A question to git that got no answer in a purge, once the tree matched its
+/// rescue, may get one the next time: the tree stays where it is, whole, and no
+/// person has to move it back first.
+#[test]
+fn a_purge_that_git_gives_no_answer_waits() {
+    for hangs in [true, false] {
+        let w = World::new("trash-no-answer");
+        let work = everything(&w.tree);
+        let held = w.quarantined();
+        let before = everything(&held);
+        let purge = [&STALE[..], &["--yes", "--purge-only"]].concat();
+        let index = ws_sandbox::only_entry(&w.sb.project().join(".git/worktrees")).join("index");
+        let good = std::fs::read(&index).unwrap();
+        for _ in 0..2 {
+            let out = if hangs {
+                let bin = ws_sandbox::fake_git(&w.sb, ws_sandbox::FakeGit::Hangs);
+                let path = ws_sandbox::path_with(&bin);
+                let env = [
+                    ("PATH", path.to_str().unwrap()),
+                    ("CKPT_GIT_TIMEOUT_SECS", "2"),
+                ];
+                w.sb.ckpt_env(&env, &purge)
+            } else {
+                std::fs::write(&index, "not an index").unwrap();
+                w.sb.ckpt(&purge)
+            };
+            assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+            let doc = json(&out);
+            let row = action(&doc, "alpha").unwrap();
+            assert_eq!(text(row, &["result"]), "cannot_tell", "{row:?}");
+            let said = text(row, &["message"]);
+            assert!(
+                said.contains("next stale reclaim looks at it again"),
+                "{said}"
+            );
+            assert_eq!(w.state(), "reclaiming");
+            same(&everything(&held), &before);
+            let listed = w.sb.ckpt(&["ws", "list"]).stdout;
+            assert!(listed.contains("a purge stopped part way"), "{listed}");
+        }
+        std::fs::write(&index, good).unwrap();
+        w.purges(&work);
+    }
 }
 
 /// An action's row holds what the refusal's details say of the programs.

@@ -219,6 +219,30 @@ fn a_lock_that_stays_is_said_with_the_command_that_removes_it() {
     assert!(!admin.join("locked").exists());
 }
 
+/// A name that PowerShell would read as something else, and a delete that was
+/// stopped: the command in `ws list` finishes it, from any folder.
+#[test]
+fn a_stopped_delete_is_finished_as_the_list_says() {
+    let w = World::new("back-list O'x");
+    for name in ["@spread", "-dash"] {
+        let out = w.sb.ckpt(&["ws", "new", name, "--detach", "--json"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let made = json(&out);
+        let id = text(&made, &["workspace", "workspace_id"]).to_string();
+        let path = text(&made, &["workspace", "path"]).to_string();
+        write(Path::new(&path), "notes/todo.md", "work\n");
+        let args = ["ws", "reclaim", name, "--yes"];
+        let out = w.sb.ckpt_crash("ws-reclaim:mid-delete", &args);
+        assert!(out.stdout.contains("mid-delete"), "{}", out.stdout);
+        let listed = w.sb.ckpt(&["ws", "list"]).stdout;
+        let finish = advised(&listed, "--yes");
+        assert_eq!(finish.len(), 1, "{listed}");
+        let out = pasted(&w.sb.0, finish[0]);
+        assert_eq!(out.code, 0, "{}: {}{}", finish[0], out.stdout, out.stderr);
+        assert_eq!(text(&w.sb.record(&id), &["state"]), "reclaimed", "{name}");
+    }
+}
+
 /// Every command the stale reclaim prints, pasted into PowerShell in another
 /// folder than the project's.
 #[test]
@@ -259,6 +283,30 @@ fn what_it_says_to_run_runs_as_printed() {
     let out = pasted(&w.sb.0, advised(&listed, "--move-back")[0]);
     assert_eq!(out.code, 0, "{listed}: {}{}", out.stdout, out.stderr);
     assert_eq!(w.state(), "ready");
+    // With another policy than it was saved under, a purge says how to go on.
+    let held = w.quarantined();
+    write(&held, ".ckptignore", "build/\nmore/\n");
+    let purge = ["ws", "reclaim", "--stale", "--yes", "--purge-only"];
+    let said = w.sb.ckpt(&purge).stdout;
+    assert!(said.contains("ws/policy-changed"), "{said}");
+    let (back, look) = (advised(&said, "--move-back"), advised(&said, "--dry-run"));
+    assert_eq!((back.len(), look.len()), (1, 1), "{said}");
+    let (_, doc) = stale(&w.sb, &["--yes", "--purge-only"]);
+    let recover = text(action(&doc, "alpha").unwrap(), &["recover"]).to_string();
+    assert!(said.contains(&recover), "{recover}");
+    for command in [back[0], look[0]] {
+        let out = pasted(&w.sb.0, command);
+        assert_eq!(out.code, 0, "{command}: {}{}", out.stdout, out.stderr);
+    }
+    assert_eq!(w.state(), "ready");
+    // A stream that keeps it from being taken: the named command looks.
+    let stream = w.at("notes/todo.md:late");
+    std::fs::write(&stream, "in no checkpoint\n").unwrap();
+    let (_, doc) = stale(&w.sb, &["--dry-run", "--idle", "0s"]);
+    let why = reasons(row(&doc, "alpha"))["ws/named-streams"].clone();
+    let out = pasted(&w.sb.0, advised(&why, "--dry-run")[0]);
+    assert_eq!(out.code, 0, "{why}: {}{}", out.stdout, out.stderr);
+    std::fs::remove_file(&stream).unwrap();
     // And the sweep: the tree was used just now, so it stays.
     let out = pasted(&w.sb.0, sweep[0]);
     assert!(out.stdout.contains("stale/recent-change"), "{}", out.stdout);

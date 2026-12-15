@@ -1208,11 +1208,12 @@ On Windows `--stale` and `--move-back` do the same, with these differences
   entry that says it is older than the journal shows. When there is nothing
   to compare with, the row is `stale/age-unproven` (cannot tell, exit 3): the
   first run on a store made by an older ckpt, a volume without a journal, a
-  journal that was made anew. The message says when a run can tell. `--idle 0s`
-  asks for no idle time and needs no proof.
+  journal that was made anew, a clock that was set back. The message says when a
+  run can tell. `--idle 0s` asks for no idle time and needs no proof.
 - **Every program counts**, one that only reads or has only mapped a file
   included, whoever runs it: `stale/in-use` with `holders` as `ws reclaim
-  <workspace>` lists them. An entry that gives no answer is
+  <workspace>` lists them, or `ws/in-use` for those that would stop a delete,
+  which its plan finds first. An entry that gives no answer is
   `stale/use-unknown` (cannot tell) and is in `unanswered`. `--sudo-scan` (and
   `CKPT_SUDO_SCAN`) does nothing, and the flag says so.
 - **The same is asked again** right before the tree is moved and once it is in
@@ -1225,10 +1226,11 @@ On Windows `--stale` and `--move-back` do the same, with these differences
   (`ws/streams-changed`), or holds it once it is in quarantine. One added after
   the very last look is deleted and counted (`named_streams_deleted` and
   `named_streams_deleted_at_least` in the action).
-- **A purge that cannot be sure waits**: with an entry that gives no answer, or
-  a program whose owner is another account or not known, the tree stays in
-  quarantine, whole, and the next run looks again. A program of yours in it
-  holds it, as on Linux.
+- **A purge that cannot be sure waits**: with an entry that gives no answer, a
+  question to git that gets none, or a program whose owner is another account
+  or not known, the tree stays in quarantine, whole, and the next run looks
+  again. A program of yours in it holds it, as on Linux. Where a refused action
+  has a way out, `recover` and the line give it.
 - **The 120 seconds** that a command waits for programs which do not let go are
   for all its workspaces together. Once they are used up it begins no other
   workspace, and the action says so (`ws/cannot-tell`).

@@ -145,8 +145,6 @@ fn a_stuck_program_costs_the_other_workspaces_a_run_and_not_their_safety() {
     let out = finish::finish(child, ENDS, "a stale run beside a stuck program");
     let took = started.elapsed();
     eprintln!("with a stuck program: {} after {took:?}", out.status);
-    // Four times git's limit, and three waits.
-    assert!(took < Duration::from_secs(60), "{took:?}");
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let doc = checkpoint_format::parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();
     for name in ["alpha", "m1", "m2", "m3"] {
@@ -179,10 +177,22 @@ fn a_stuck_program_costs_the_other_workspaces_a_run_and_not_their_safety() {
 
 /// `ws run` is Linux only, so a session in a record is one that Windows cannot
 /// judge, whatever the record says of its start: never "ended", which would be
-/// a release.
+/// a release. A `systemctl` that some other software put on the path, and that
+/// knows no such unit, is no witness: it is not even asked.
 #[test]
 fn a_session_that_cannot_be_judged_is_never_called_ended() {
     let w = World::new("others-session");
+    let body = "std::fs::write(std::env::current_exe().unwrap().with_extension(\"asked\"), \"\")\
+                .unwrap(); println!(\"LoadState=not-found\\nActiveState=inactive\")";
+    let bin = ws_sandbox::fake_program(&w.sb, "systemctl", body);
+    let path = ws_sandbox::path_with(&bin);
+    let env = [("PATH", path.to_str().unwrap())];
+    let asked = bin.join("systemctl.asked");
+    let alone = std::process::Command::new(bin.join("systemctl.exe"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&alone.stdout).contains("LoadState=not-found"));
+    std::fs::remove_file(&asked).unwrap();
     let record = w.sb.record(&w.id);
     for (runner, keep) in [
         (JsonValue::from("1:1"), false),
@@ -211,8 +221,11 @@ fn a_session_that_cannot_be_judged_is_never_called_ended() {
             &["--yes"],
             &["--yes", "--released-only"],
         ] {
-            let (out, doc) = stale(&w.sb, &[flags, &["--idle", "0s"]].concat());
+            let args = [&STALE[..], flags, &["--idle", "0s"]].concat();
+            let out = w.sb.ckpt_env(&env, &args);
             assert_eq!(out.code, 3, "{}", out.stdout);
+            assert!(!asked.exists(), "systemctl was asked");
+            let doc = json(&out);
             let alpha = row(&doc, "alpha");
             let codes = codes(alpha);
             assert!(

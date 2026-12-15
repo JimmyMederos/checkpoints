@@ -4,8 +4,7 @@
 //! one completes. Proven through the compiled binary at the reclaim's pause
 //! seams.
 //!
-//! Linux and Windows; the `--stale` and `--move-back` cases are Linux only
-//! because Windows refuses those flags.
+//! Linux and Windows.
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 

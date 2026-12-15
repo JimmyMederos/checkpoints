@@ -11,17 +11,6 @@ pub(crate) fn quoted(text: &str) -> String {
     checkpoint_format::shell_quote(text)
 }
 
-/// `name` in a command given as advice: on Windows quoted when PowerShell
-/// would not take it as it is; elsewhere as it has always been printed.
-pub fn word(name: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    if cfg!(windows) && !name.chars().all(plain) {
-        quoted(name)
-    } else {
-        name.to_string()
-    }
-}
-
 /// `text` as [`move_back`] takes it where it has always been quoted: for a
 /// POSIX shell here, by `move_back` itself on Windows.
 pub(super) fn posix(text: &str) -> String {
@@ -126,20 +115,22 @@ pub fn sweep_command(store: &Path) -> String {
 /// What returns the quarantined or held tree of `name`, as a command between
 /// backticks.
 pub fn move_back_command(store: &Path, name: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws reclaim", Some(name), &["--move-back"])
-    } else {
-        format!("`ckpt ws reclaim {name} --move-back`")
-    }
+    named_command(store, name, "--move-back")
 }
 
 /// What takes the one workspace `name` with its unpushed commits kept on
 /// their branch, as a command between backticks.
 pub fn keep_branch_command(store: &Path, name: &str) -> String {
+    named_command(store, name, "--keep-branch")
+}
+
+/// `ws reclaim` of the one workspace `name`, with `flag`, as a command between
+/// backticks.
+pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
     if cfg!(windows) {
-        command(store, "ws reclaim", Some(name), &["--keep-branch"])
+        command(store, "ws reclaim", Some(name), &[flag])
     } else {
-        format!("`ckpt ws reclaim {name} --keep-branch`")
+        format!("`ckpt ws reclaim {name} {flag}`")
     }
 }
 
@@ -189,8 +180,6 @@ mod tests {
     #[test]
     fn windows_is_told_powershell_commands_and_no_verb_it_refuses() {
         assert_eq!(quoted(r"C:\it's"), r"'C:\it''s'");
-        assert_eq!(word("agent-5.x_y"), "agent-5.x_y");
-        assert_eq!(word("O'Brien & x"), "'O''Brien & x'");
         // Each names the store, so it works from any folder.
         let store = Path::new(r"C:\my store");
         assert_eq!(
@@ -201,6 +190,19 @@ mod tests {
             move_back_command(store, "it's"),
             r"`ckpt ws reclaim 'it''s' --store='C:\my store' --move-back`"
         );
+        for (name, word) in [
+            ("agent-5.x_y", "agent-5.x_y"),
+            ("O'Brien & x", "'O''Brien & x'"),
+            ("@a", "'@a'"),
+            ("a@b", "a@b"),
+            ("-x", "'-x'"),
+        ] {
+            let said = named_command(Path::new(r"C:\s"), name, "--yes");
+            assert_eq!(
+                said,
+                format!(r"`ckpt ws reclaim {word} --store='C:\s' --yes`")
+            );
+        }
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),
@@ -228,12 +230,15 @@ mod tests {
     #[test]
     fn the_other_platforms_keep_their_words() {
         assert_eq!(move_back("/t/x", "/w"), "mv /t/x /w");
-        assert_eq!(word("my tree"), "my tree");
         let store = Path::new("/my store");
         assert_eq!(sweep_command(store), "`ckpt ws reclaim --stale --yes`");
         assert_eq!(
             move_back_command(store, "a b"),
             "`ckpt ws reclaim a b --move-back`"
+        );
+        assert_eq!(
+            named_command(store, "@a", "--yes"),
+            "`ckpt ws reclaim @a --yes`"
         );
         assert_eq!(remove_folder("/a b"), "rm -rf -- '/a b'");
         assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");

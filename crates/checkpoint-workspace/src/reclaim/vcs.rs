@@ -551,6 +551,35 @@ pub fn probe(root: &Path) -> VcsReclaim {
 mod tests {
     use super::*;
 
+    /// A program that is shown to be this user's is not over by itself; one
+    /// whose owner Windows does not tell may be, and a look without an answer.
+    #[test]
+    fn only_this_users_program_is_there_to_stay() {
+        use crate::reclaim::{Holding, InUse};
+        let held_by = |mine: &[Option<bool>]| Blocker {
+            in_use: Some(Box::new(InUse {
+                holders: mine
+                    .iter()
+                    .map(|mine| Holding {
+                        pid: 7,
+                        command: None,
+                        mine: *mine,
+                        how: "file",
+                        path: "a".into(),
+                        entries: 1,
+                    })
+                    .collect(),
+                ..InUse::default()
+            })),
+            ..Blocker::verdict("ws/in-use", "in use")
+        };
+        assert!(held_by(&[None]).passing() && held_by(&[Some(false), None]).passing());
+        assert!(!held_by(&[Some(true)]).passing());
+        assert!(!held_by(&[None, Some(true)]).passing());
+        assert!(Blocker::cannot_tell("ws/cannot-tell", "no answer").passing());
+        assert!(!Blocker::verdict("ws/unpushed-commits", "work").passing());
+    }
+
     fn linked() -> GitReclaim {
         GitReclaim {
             storage: Storage::Outside,

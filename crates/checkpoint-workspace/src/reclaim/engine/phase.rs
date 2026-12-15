@@ -10,7 +10,13 @@ impl Run<'_> {
     /// been deleted ([`may_roll_back`]): a record another run moved on
     /// (`deleting`, `reclaimed`, quarantined, held, ready again) is left as
     /// it is and the answer is `ws/busy` (H170).
+    ///
+    /// It may wait when nothing else may any more: the tree is in its place.
     pub(super) fn rollback_intent(&self) -> Result<(), CheckpointError> {
+        wait_limit::with_reserve(|| self.rollback_intent_now())
+    }
+
+    fn rollback_intent_now(&self) -> Result<(), CheckpointError> {
         let op = self.op.clone();
         let stale = self.stale.is_some();
         let (_, cleanup) = self
@@ -118,7 +124,8 @@ impl Run<'_> {
         record: &Record,
         err: &CheckpointError,
     ) -> Option<CheckpointError> {
-        let here = match trash.parent.open_child_root(&trash.name) {
+        let look = || trash.parent.open_child_root(&trash.name);
+        let here = match wait_limit::with_reserve(look) {
             Ok(dir) if dir.identity() == identity => return None,
             Ok(_) => format!("is no longer at {}", record.path),
             Err(look) if look.code == "ENOENT" => format!("is no longer at {}", record.path),
@@ -142,8 +149,8 @@ impl Run<'_> {
                 record.path,
                 err.message,
                 self.stale_retry().unwrap_or_else(|| format!(
-                    "a reclaiming record is finished or reported by `ckpt ws reclaim {} --yes`",
-                    advice::word(&record.name)
+                    "a reclaiming record is finished or reported by {}",
+                    advice::named_command(&self.store, &record.name, "--yes")
                 ))
             ),
             JsonObject::from([("code", JsonValue::from(err.code))]),

@@ -442,15 +442,22 @@ pub fn fake_git(sb: &Sandbox, what: FakeGit) -> PathBuf {
 /// tiny one is compiled, with the compiler that built this test.
 #[cfg(windows)]
 pub fn fake_git(sb: &Sandbox, what: FakeGit) -> PathBuf {
-    let bin = sb.0.join("fakegit");
     let body = match what {
         FakeGit::Hangs => "std::thread::sleep(std::time::Duration::from_secs(300))".to_string(),
         FakeGit::Fails(message) => format!("eprintln!({message:?}); std::process::exit(128)"),
     };
-    write(&bin, "git.rs", &format!("fn main() {{ {body} }}\n"));
+    fake_program(sb, "git", &body)
+}
+
+/// A directory holding a program `name` whose `main` is `body`.
+#[cfg(windows)]
+pub fn fake_program(sb: &Sandbox, name: &str, body: &str) -> PathBuf {
+    let bin = sb.0.join(format!("fake{name}"));
+    let source = format!("{name}.rs");
+    write(&bin, &source, &format!("fn main() {{ {body} }}\n"));
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let out = Command::new(rustc)
-        .args(["git.rs", "-o", "git.exe"])
+        .args([source.as_str(), "-o", &format!("{name}.exe")])
         .current_dir(&bin)
         .output()
         .expect("run rustc");

@@ -431,9 +431,9 @@ fn record_action_outcome(
             if let Some(processes) = err.detail.get(activity::UNINSPECTABLE) {
                 row.set(activity::UNINSPECTABLE, processes.clone());
             }
-            on_windows::programs(&err, &mut row);
+            let recover = on_windows::refused(&err, &mut row);
             let line = format!(
-                "  {:<11} {name}: {}: {}",
+                "  {:<11} {name}: {}: {}{recover}",
                 result.to_uppercase(),
                 err.code,
                 err.message
@@ -634,7 +634,7 @@ fn judge(
                 let ignored = &status.classification.ignored;
                 judged.sizes = Some((saved_files, saved_bytes, ignored.files, ignored.bytes));
             }
-            if let Some(b) = reclaim::undisclosed_streams(&plan) {
+            if let Some(b) = reclaim::undisclosed_streams(registry.store(), &plan) {
                 judged.reasons.push(Reason::skip(b.code, b.message));
             }
             judged.in_use = plan.blockers.iter().find_map(|b| b.in_use.clone());

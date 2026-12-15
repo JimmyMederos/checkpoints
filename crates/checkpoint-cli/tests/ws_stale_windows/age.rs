@@ -96,7 +96,9 @@ fn a_tree_left_alone_since_a_sample_is_idle_and_is_taken() {
     // Shown for two days and not for more.
     let row = w.skipped("stale/age-unproven", &["--idle", "60h"]);
     let why = reasons(&row)["stale/age-unproven"].clone();
-    assert!(why.contains("unchanged for 2d 0h only"), "{why}");
+    // A clock that is set by a server may step while this runs.
+    let shown = ["unchanged for 2d 0h only", "unchanged for 1d 23h only"];
+    assert!(shown.iter().any(|shown| why.contains(shown)), "{why}");
     let work = everything(&w.tree);
     let (out, doc) = stale(&w.sb, &["--yes", "--grace", "0s"]);
     assert_eq!(result(&doc), "quarantined", "{}", out.stdout);
@@ -194,6 +196,8 @@ fn without_a_change_journal_the_age_is_not_known() {
         ("usn-journal=1179", "keeps no change journal"),
         ("usn-journal=1178", "keeps no change journal"),
         ("file-usn=1179", "has no number for"),
+        // A number like any other, but Windows gives it to what has none.
+        ("file-usn=0", "has no number for"),
     ] {
         let env = [
             ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
@@ -297,8 +301,117 @@ fn a_tree_used_after_it_was_judged_is_not_taken() {
     }
 }
 
-/// Right before the move the top folder is asked too. After it nothing can tell
-/// of a file that came and went there: the move changes that folder's time.
+/// A volume whose journal was deleted while the tree was looked at (the answer
+/// is made up): the numbers of that look are no proof.
+#[test]
+fn a_journal_that_goes_during_the_look_proves_nothing() {
+    let (w, _) = idle_world("age-journal-goes");
+    let before = everything(&w.tree);
+    let env = [
+        ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
+        ("CHECKPOINT_RS_FORCE_WIN32_ERROR", "usn-journal-last=1179"),
+    ];
+    for run in ["--dry-run", "--yes"] {
+        let out = w.sb.ckpt_env(&env, &[&STALE[..], &[run]].concat());
+        assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+        let doc = json(&out);
+        let why = reasons(row(&doc, "alpha"));
+        assert!(
+            why["stale/unreadable"].contains("made anew during the look"),
+            "{why:?}"
+        );
+    }
+    w.untouched(&before);
+}
+
+/// Work that reaches the tree without a new time in it: a folder moved in with
+/// old files, and a file written by its other name, which is elsewhere.
+#[test]
+fn what_is_moved_in_or_written_from_outside_is_a_change() {
+    for moved_in in [true, false] {
+        let (w, _) = idle_world("age-from-outside");
+        let outside = w.sb.0.join("outside");
+        if moved_in {
+            write(&outside, "deep/old.txt", "old work\n");
+            age_everything(&outside, 3 * DAY);
+        } else {
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::hard_link(w.at("notes/todo.md"), outside.join("twin.txt")).unwrap();
+            set_all_times(&w.at("notes/todo.md"), ticks_ago(3 * DAY));
+        }
+        // The change so far is old: two samples after it.
+        let sample = taken(&sample_now(&w), 2 * DAY);
+        let later = taken(&sample_now(&w), 3600);
+        set_samples(&w, vec![sample, later]);
+        is_candidate(&w, &[]);
+        if moved_in {
+            std::fs::rename(&outside, w.at("notes/moved")).unwrap();
+            set_all_times(&w.at("notes"), ticks_ago(3 * DAY));
+        } else {
+            let twin = outside.join("twin.txt");
+            std::fs::write(&twin, "written by its other name\n").unwrap();
+            set_all_times(&twin, ticks_ago(3 * DAY));
+        }
+        w.skipped("stale/recent-change", &[]);
+    }
+}
+
+/// The samples are for later. When one cannot be written, `ws new` and
+/// `ws release` do their work all the same, and no age is made up.
+#[test]
+fn a_sample_that_cannot_be_written_stops_nothing() {
+    let (w, _) = idle_world("age-no-sample");
+    std::fs::remove_file(samples_file(&w)).unwrap();
+    std::fs::create_dir(samples_file(&w)).unwrap();
+    write(&samples_file(&w), "in-the-way.txt", "x");
+    let out = w.sb.ckpt(&["ws", "new", "beta", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let out = w.sb.ckpt(&["ws", "release", "alpha"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for run in ["--dry-run", "--yes"] {
+        let (_, doc) = stale(&w.sb, &[run]);
+        assert_eq!(codes(row(&doc, "alpha")), ["stale/age-unproven"]);
+    }
+    assert!(samples_file(&w).join("in-the-way.txt").exists());
+}
+
+/// Between the last look and the move nothing is asked of the top folder; in
+/// the trash its write time tells what came to it or went from it then. An
+/// ignored file there is in no rescue, so nothing else could.
+#[test]
+fn what_came_or_went_at_the_top_just_before_the_move_is_seen_after_it() {
+    for goes in [true, false] {
+        let (w, _) = idle_world("age-top-late");
+        // Another build folder than the one that is there.
+        write(&w.tree, "build/late.bin", "z");
+        std::fs::write(w.at("build.log"), "log\n").unwrap();
+        write(&w.tree, ".ckptignore", "build/\nbuild.log\n");
+        let ignored = "build/\n.checkpoints/\n.ckptignore\nbuild.log\n";
+        write(&w.tree, ".gitignore", ignored);
+        age_everything(&w.tree, 3 * DAY);
+        let sample = sample_now(&w);
+        set_samples(&w, vec![taken(&sample, 2 * DAY)]);
+        is_candidate(&w, &[]);
+        let args = [&STALE[..], &["--yes"]].concat();
+        let seam = "ws-reclaim:intent-recorded-before-rename";
+        let out = w.paused_command(&args, seam, &[], || {
+            if goes {
+                std::fs::remove_file(w.at("build.log")).unwrap();
+            } else {
+                std::fs::write(w.at("passing.txt"), "here and gone\n").unwrap();
+                std::fs::remove_file(w.at("passing.txt")).unwrap();
+            }
+        });
+        let doc = json(&out);
+        let action = action(&doc, "alpha").unwrap_or_else(|| panic!("{}", out.stdout));
+        assert_eq!(text(action, &["code"]), "ws/stale-changed", "{action:?}");
+        assert!(text(action, &["message"]).contains("moved back"));
+        assert_eq!(w.state(), "ready");
+        assert!(w.at("build/late.bin").exists());
+    }
+}
+
+/// Right before the move the top folder is asked too.
 #[test]
 fn a_file_that_came_and_went_at_the_top_is_seen_before_the_move() {
     let (w, _) = idle_world("age-top");

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use checkpoint_fs::wait_limit::{within, Limits};
-use checkpoint_fs::{TreeChanges, WinRootedDir};
+use checkpoint_fs::{windows_directory_shared_with, TreeChanges, WinRootedDir};
 
 #[path = "support/holder.rs"]
 mod holder;
@@ -137,6 +137,28 @@ fn a_deleted_child_is_seen_in_its_folder() {
     }
 }
 
+/// The top's write time moves when a child comes or goes, and stays when the
+/// folder itself is renamed: what comes and goes at the top just before a move
+/// is seen after it.
+#[test]
+fn the_tops_write_time_tells_of_its_children_and_not_of_its_move() {
+    let (tmp, tree) = tree("changes-top");
+    all_old(&tree);
+    let before = look(&tree).top_written.unwrap();
+    assert!(is_old(before));
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&tree, &moved).unwrap();
+    let after = look(&moved);
+    assert_eq!(after.top_written, Some(before));
+    assert!(!is_old(after.top.change.unwrap().0), "the move changed it");
+    std::fs::write(moved.join("a.txt"), "other bytes").unwrap();
+    std::fs::remove_file(moved.join("src/deep/d.txt")).unwrap();
+    assert_eq!(look(&moved).top_written, Some(before));
+    std::fs::write(moved.join("new.txt"), "").unwrap();
+    std::fs::remove_file(moved.join("new.txt")).unwrap();
+    assert!(!is_old(look(&moved).top_written.unwrap()));
+}
+
 /// The walk stays in the tree: a link counts as itself, and what is behind it
 /// may change as it likes.
 #[test]
@@ -232,11 +254,16 @@ fn a_program_that_never_lets_go_leaves_its_file_unread() {
                 let started = Instant::now();
                 let found = within(limits, || root.tree_changes(1));
                 let owner = within(limits, || root.owner_sid("src/deep/c.txt"));
-                tell.send((found, owner, started.elapsed())).unwrap();
+                // So does the list of who may use it.
+                let file = path.join("src/deep/c.txt");
+                let rights = within(limits, || windows_directory_shared_with(&file));
+                let rights = rights.map(drop).map_err(|e| e.kind());
+                tell.send((found, owner, rights, started.elapsed()))
+                    .unwrap();
             });
             let told = told.recv_timeout(Duration::from_secs(30));
             program.release();
-            let (found, owner, took) =
+            let (found, owner, rights, took) =
                 told.unwrap_or_else(|_| panic!("{lease:?} {at_break:?}: hangs"));
             eprintln!(
                 "{lease:?} {at_break:?}: {} unread, after {took:?}",
@@ -251,10 +278,12 @@ fn a_program_that_never_lets_go_leaves_its_file_unread() {
             if unread.is_empty() {
                 assert_eq!(found.entries, 7);
                 owner.unwrap().unwrap();
+                assert_eq!(rights, Ok(()), "{lease:?}");
             } else {
                 assert!(!answers, "{lease:?}: {unread:?}");
                 assert_eq!(unread, [("src/deep/c.txt", "fs/held-open")]);
                 assert_eq!(owner.unwrap_err().code, "fs/held-open");
+                assert_eq!(rights, Err(std::io::ErrorKind::TimedOut));
             }
         }
     }

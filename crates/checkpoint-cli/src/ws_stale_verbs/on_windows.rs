@@ -91,13 +91,19 @@ pub(super) fn describe(judged: &Judged, row: &mut JsonObject) {
     );
 }
 
-/// The programs a refusal names, in the row of its action.
-pub(super) fn programs(refusal: &CheckpointError, row: &mut JsonObject) {
-    for key in ["holders", "unanswered"] {
-        if let Some(named) = refusal.detail.get(key).filter(|_| cfg!(windows)) {
+/// The programs a refusal names and the way out it gives, in the row of its
+/// action; the way out again, for the line.
+pub(super) fn refused(refusal: &CheckpointError, row: &mut JsonObject) -> String {
+    if !cfg!(windows) {
+        return String::new();
+    }
+    for key in ["holders", "unanswered", "recover"] {
+        if let Some(named) = refusal.detail.get(key) {
             row.set(key, named.clone());
         }
     }
+    let recover = refusal.detail.get("recover").and_then(JsonValue::as_str);
+    recover.map_or(String::new(), |way| format!(". To go on: {way}"))
 }
 
 /// How many entries went with named data streams, over every run; the words
@@ -112,11 +118,10 @@ pub(super) fn streams_deleted(report: &ReclaimReport, row: &mut JsonObject) -> S
         "named_streams_deleted_at_least",
         JsonValue::Bool(streams.at_least),
     );
-    match (streams.deleted, streams.at_least) {
-        (0, false) => String::new(),
-        (n, least) => format!(
-            "; {}{n} entries with named data streams, which no checkpoint holds, went with it",
-            if least { "at least " } else { "" }
-        ),
+    if (streams.deleted, streams.at_least) == (0, false) {
+        return String::new();
     }
+    streams
+        .sentence()
+        .map_or(String::new(), |said| format!("; {said}"))
 }
