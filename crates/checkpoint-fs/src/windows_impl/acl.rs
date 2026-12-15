@@ -121,12 +121,15 @@ fn display(sid: &str) -> String {
 /// How the directory at `path` lets someone other than the current user
 /// rename or delete its entries, or `None` when nobody else can.
 pub fn directory_shared_with(path: &Path) -> io::Result<Option<String>> {
-    // waits: no, it reads attributes or the access list.
-    let dir = OpenOptions::new()
-        .access_mode(READ_CONTROL)
-        .share_mode(SHARE_ALL)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+    // No lease on a folder makes this wait, but one on a file does, and the
+    // path may lead to one.
+    let dir = super::wait_limit::bounded(|| {
+        OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    })?;
     let me = current_user()?;
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();

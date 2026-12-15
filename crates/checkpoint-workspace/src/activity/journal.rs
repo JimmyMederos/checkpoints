@@ -17,9 +17,14 @@
 //! without the store's lock and a damaged one counts as empty.
 //!
 //! What ends a sample's worth: another journal id (the journal was deleted and
-//! made anew, and its numbers began again), a journal that is behind the
-//! sample (the volume was put back to an earlier state), and a time in the
-//! future (the clock was set back).
+//! made anew, and its numbers began again), and a journal that is behind the
+//! sample (the volume was put back to an earlier state).
+//!
+//! The clock can be set back and forth, and the numbers cannot. So a sample
+//! with a higher number than another was taken after it, whatever the clock
+//! said, and counts as no older ([`judge`]); it is written down that way
+//! ([`with`]), so that thinning takes no such evidence away. When the latest of
+//! them is still to come, nothing is shown until the clock has passed it.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -43,7 +48,8 @@ pub(super) struct Sample {
     pub journal: u64,
     /// Every change made before `at` has a lower number.
     pub next_usn: i64,
-    /// Milliseconds since 1970, UTC.
+    /// Milliseconds since 1970, UTC. Never less than that of a sample of the
+    /// same journal with a lower number.
     pub at: i64,
 }
 
@@ -95,7 +101,7 @@ pub(super) fn judge(samples: &[Sample], seen: &Seen<'_>, now: i64) -> Quiet {
     let mut usable: Vec<&Sample> = samples
         .iter()
         .filter(|s| (s.volume, s.journal) == (seen.volume, journal))
-        .filter(|s| s.next_usn <= next_usn && s.at <= now)
+        .filter(|s| s.next_usn > 0 && s.next_usn <= next_usn)
         .collect();
     usable.sort_by_key(|s| (s.next_usn, s.at));
     let highest = seen.newest.map_or(i64::MIN, |(usn, _)| usn);
@@ -103,7 +109,9 @@ pub(super) fn judge(samples: &[Sample], seen: &Seen<'_>, now: i64) -> Quiet {
     // the clock said then.
     let mut latest = None;
     let mut quiet = Quiet::default();
-    for sample in usable {
+    for group in usable.chunk_by(|a, b| a.next_usn == b.next_usn) {
+        // The last of a group has its latest time.
+        let sample = group[group.len() - 1];
         latest = latest.max(Some(sample.at));
         if sample.next_usn > highest {
             quiet.since = latest.map(time);
@@ -113,6 +121,15 @@ pub(super) fn judge(samples: &[Sample], seen: &Seen<'_>, now: i64) -> Quiet {
             let path = seen.newest.map_or(".", |(_, path)| path);
             (time(at), path.to_string())
         });
+    }
+    if let Some(ahead) = latest.filter(|at| *at > now) {
+        // What was before it and what after it, the clock does not say.
+        return unknown(format!(
+            "the clock was set back: ckpt looked at the volume's change journal at {}, which is \
+             still to come. From then on it can tell; if that time was wrong, remove \
+             workspaces/{FILE} from the store, and the looks begin anew",
+            checkpoint_store::iso_ms_utc(ahead)
+        ));
     }
     if let Some((entries, first)) = seen.unnumbered {
         quiet.since = None;
@@ -134,26 +151,42 @@ pub(super) fn judge(samples: &[Sample], seen: &Seen<'_>, now: i64) -> Quiet {
 
 /// `samples` with `new` in it, without those that are worth nothing any more
 /// and no longer than the limits. `None`: nothing to write.
-fn with(samples: &[Sample], new: Sample) -> Option<Vec<Sample>> {
+fn with(samples: &[Sample], mut new: Sample) -> Option<Vec<Sample>> {
     let dead = |s: &Sample| {
-        s.volume == new.volume
-            && (s.journal != new.journal || s.next_usn > new.next_usn || s.at > new.at)
+        s.volume == new.volume && (s.journal != new.journal || s.next_usn > new.next_usn)
     };
     let mut kept: Vec<Sample> = samples.iter().copied().filter(|s| !dead(s)).collect();
-    let same =
-        |s: &Sample| (s.volume, s.journal, s.next_usn) == (new.volume, new.journal, new.next_usn);
+    let of_volume = |s: &&Sample| s.volume == new.volume;
     // The journal has not moved: the earlier sample shows all this one would.
-    if kept.iter().any(same) {
+    // Taking the later time instead would make a volume that nobody writes to
+    // look used at every run.
+    if kept
+        .iter()
+        .any(|s| of_volume(&s) && s.next_usn == new.next_usn)
+    {
         return (kept.len() != samples.len()).then_some(kept);
     }
+    // All that is left of this volume was taken before it.
+    let before = kept.iter().filter(of_volume).map(|s| s.at).max();
+    new.at = before.map_or(new.at, |at| at.max(new.at));
     kept.push(new);
-    kept.sort_by_key(|s| s.at);
-    while kept.iter().filter(|s| s.volume == new.volume).count() > PER_VOLUME {
+    kept.sort_by_key(|s| (s.volume, s.next_usn));
+    while kept.iter().filter(of_volume).count() > PER_VOLUME {
         let at = most_dispensable(&kept, new)?;
         kept.remove(at);
     }
-    let over = kept.len().saturating_sub(ALL);
-    Some(kept.split_off(over))
+    // Whole volumes go, the one not looked at for longest first.
+    while kept.len() > ALL {
+        let others = kept.iter().filter(|s| !of_volume(s));
+        let mut last = std::collections::BTreeMap::new();
+        for s in others {
+            let at = last.entry(s.volume).or_insert(s.at);
+            *at = s.at.max(*at);
+        }
+        let (gone, _) = last.into_iter().min_by_key(|(_, at)| *at)?;
+        kept.retain(|s| s.volume != gone);
+    }
+    Some(kept)
 }
 
 /// The sample of the volume of `new` that is missed least: the one whose going
@@ -320,7 +353,7 @@ mod tests {
         let shown = |s: Sample| judge(&[s], &seen(100), 10 * HOUR).since.is_some();
         assert!(shown(good));
         // Another volume, a journal made anew, one that went back, a clock
-        // that was set back.
+        // that was set back, and no number at all.
         assert!(!shown(Sample { volume: 8, ..good }));
         assert!(!shown(Sample { journal: 6, ..good }));
         assert!(!shown(Sample {
@@ -331,6 +364,76 @@ mod tests {
             at: 11 * HOUR,
             ..good
         }));
+        assert!(judge(&[sample(0, HOUR)], &seen(-1), 10 * HOUR)
+            .since
+            .is_none());
+    }
+
+    /// The clock steps back, a file is edited, a second sample is taken, and the
+    /// clock is put right: the edit was minutes ago, whatever it and the second
+    /// sample say.
+    #[test]
+    fn a_clock_that_was_wrong_for_a_while_makes_nothing_look_old() {
+        let edited = 1050;
+        let later = 100 * HOUR + HOUR / 10;
+        let tree = Seen {
+            journal: Some((5, 1200)),
+            ..seen(edited)
+        };
+        let mut samples = with(&[], sample(1000, 100 * HOUR)).unwrap();
+        samples = with(&samples, sample(1100, 50 * HOUR)).unwrap();
+        assert_eq!(since(&judge(&samples, &tree, later)), Some(100 * HOUR));
+        // Nor after any number of others, however they are thinned.
+        for n in 0..3 * PER_VOLUME as i64 {
+            let next = sample(1101 + n, 50 * HOUR + n * HOUR / 100);
+            samples = with(&samples, next).unwrap();
+            let tree = Seen {
+                journal: Some((5, 5000)),
+                ..seen(edited)
+            };
+            let quiet = judge(&samples, &tree, later);
+            assert!(since(&quiet).is_some_and(|at| at >= 100 * HOUR), "{n}");
+        }
+        assert_eq!(samples.len(), PER_VOLUME);
+        // While the clock is still wrong nothing is shown, and it says why.
+        let quiet = judge(&samples, &tree, 60 * HOUR);
+        assert!(quiet.since.is_none() && quiet.changed_after.is_none());
+        assert!(quiet.why.unwrap().contains("the clock was set back"));
+    }
+
+    #[test]
+    fn of_two_samples_with_one_number_the_later_counts() {
+        for samples in [
+            [sample(200, HOUR), sample(200, 5 * HOUR)],
+            [sample(200, 5 * HOUR), sample(200, HOUR)],
+        ] {
+            let quiet = judge(&samples, &seen(150), 9 * HOUR);
+            assert_eq!(since(&quiet), Some(5 * HOUR));
+        }
+    }
+
+    #[test]
+    fn too_many_volumes_lose_the_one_not_looked_at_for_longest() {
+        let of = |volume, n: i64| Sample {
+            volume,
+            ..sample(n, (volume as i64 * 100 + n) * HOUR)
+        };
+        let mut samples = Vec::new();
+        for volume in [3, 1, 2, 4, 5, 6, 8, 9, 10, 11] {
+            samples.extend((1..=PER_VOLUME as i64).map(|n| of(volume, n)));
+        }
+        assert_eq!(samples.len(), ALL);
+        // The one written to now is the oldest of all, and stays.
+        let kept = with(&samples, of(1, 101)).unwrap();
+        assert_eq!(kept.len(), ALL);
+        let new = Sample {
+            volume: 12,
+            ..sample(1, HOUR)
+        };
+        let kept = with(&kept, new).unwrap();
+        let left: std::collections::BTreeSet<u64> = kept.iter().map(|s| s.volume).collect();
+        assert!(!left.contains(&1) && left.contains(&12) && left.len() == 10);
+        assert_eq!(kept.len(), ALL - PER_VOLUME + 1);
     }
 
     #[test]
@@ -375,15 +478,19 @@ mod tests {
                 ..sample(1, HOUR)
             },
             sample(501, HOUR),
-            sample(400, 11 * HOUR),
         ];
         let other = Sample {
             volume: 8,
             ..dead[0]
         };
-        let samples = [dead[0], sample(100, HOUR), dead[1], dead[2], other];
+        let samples = [dead[0], sample(100, HOUR), dead[1], other];
         let kept = with(&samples, new).unwrap();
-        assert_eq!(kept, [sample(100, HOUR), other, new]);
+        assert_eq!(kept, [sample(100, HOUR), new, other]);
+        // One from a later time is no dead one: the clock was set back since,
+        // and the new one was taken after it all the same.
+        let ahead = [sample(400, 11 * HOUR)];
+        let kept_ahead = with(&ahead, new).unwrap();
+        assert_eq!(kept_ahead, [ahead[0], sample(500, 11 * HOUR)]);
         // The journal did not move: the earlier one stays, nothing is written.
         let again = sample(500, 12 * HOUR);
         assert_eq!(with(&kept, again), None);

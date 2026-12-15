@@ -21,6 +21,11 @@ pub fn age(duration: Duration) -> String {
     }
 }
 
+/// Up to the next whole second: "in 0s" would say now.
+fn whole_seconds(duration: Duration) -> Duration {
+    Duration::from_secs(duration.as_secs() + u64::from(duration.subsec_nanos() > 0))
+}
+
 /// Why the tree does not count as idle for `idle` at `now`; `None`: it does.
 pub fn age_blocker(seen: &Activity, idle: Duration, now: SystemTime) -> Option<Blocker> {
     let recent = |message| Some(Blocker::verdict("stale/recent-change", message));
@@ -65,7 +70,7 @@ pub fn age_blocker(seen: &Activity, idle: Duration, now: SystemTime) -> Option<B
              in {} can tell",
             age(ago(since)),
             age(idle),
-            age(idle.saturating_sub(ago(since)))
+            age(whole_seconds(idle.saturating_sub(ago(since))))
         ),
         (None, why) => format!(
             "whether it was idle for {} cannot be shown: {}. {again}",

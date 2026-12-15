@@ -13,7 +13,8 @@ use crate::registry::Registry;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
     Whole,
-    /// All but its top folder, which moving the tree changes.
+    /// All but its top folder, which moving the tree changes; of that, only
+    /// when an entry last came or went.
     BelowTheTop,
 }
 
@@ -42,7 +43,13 @@ pub(crate) fn observe(registry: &Registry, tree: &Path, part: Part) -> Activity 
     let below = std::iter::once(&found.below);
     let top = (part == Part::Whole).then_some(&found.top);
     let newest: Vec<_> = below.chain(top).collect();
-    let change = newest.iter().filter_map(|n| n.change.as_ref()).max();
+    // An entry that came to the top folder or went from it moves its last write
+    // time as well, and a move of the tree does not. So after the move that
+    // time still tells, and it is asked before it too: a tree that it would
+    // send back is not moved.
+    let written = found.top_written.map(|at| (at, ".".to_string()));
+    let change = newest.iter().filter_map(|n| n.change.as_ref());
+    let change = change.chain(written.as_ref()).max();
     // A folder with nothing in it: nothing below it changed.
     activity.newest_change = change
         .cloned()

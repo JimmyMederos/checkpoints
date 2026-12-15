@@ -66,11 +66,14 @@ pub struct Newest {
 }
 
 impl Newest {
-    fn add(&mut self, path: &str, facts: &NtfsFacts) {
-        let change = system_time(facts.change_time);
-        if self.change.as_ref().is_none_or(|(at, _)| change > *at) {
-            self.change = Some((change, path.to_string()));
+    fn change_at(&mut self, at: SystemTime, path: &str) {
+        if self.change.as_ref().is_none_or(|(newest, _)| at > *newest) {
+            self.change = Some((at, path.to_string()));
         }
+    }
+
+    fn add(&mut self, path: &str, facts: &NtfsFacts) {
+        self.change_at(system_time(facts.change_time), path);
         if let Some(usn) = facts.usn {
             if self.usn.as_ref().is_none_or(|(highest, _)| usn > *highest) {
                 self.usn = Some((usn, path.to_string()));
@@ -91,6 +94,9 @@ pub struct TreeChanges {
     pub journal: Option<UsnJournal>,
     /// The tree's top alone: moving the tree changes it.
     pub top: Newest,
+    /// When an entry last came to the top folder, or went from it: its last
+    /// write time, which moving the tree does not change (measured).
+    pub top_written: Option<SystemTime>,
     /// Everything below the top.
     pub below: Newest,
     /// Entries the journal has no number for: it has not seen them change
@@ -143,12 +149,12 @@ pub(crate) fn changes(root: &WinDir, workers: usize) -> TreeChanges {
             entries: 1,
             volume: facts.volume,
             journal: facts.journal,
+            top_written: Some(system_time(facts.last_write_time)),
             ..TreeChanges::default()
         }),
         owners: Mutex::default(),
     };
     walk.note(".", &file, &facts);
-    drop(file);
     let node = Node {
         dir,
         path: String::new(),
@@ -157,7 +163,33 @@ pub(crate) fn changes(root: &WinDir, workers: usize) -> TreeChanges {
         Job::Top(node) => walk.list(node),
         Job::Entry(parent, name) => walk.entry(&parent, &name),
     });
-    walk.found.into_inner().unwrap_or_else(|e| e.into_inner())
+    let mut found = walk.found.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some(first) = found.journal {
+        if let Err(e) = same_journal(first, last_journal(&file)) {
+            found.unread.add(".", failed(e, "."));
+        }
+    }
+    found
+}
+
+/// The volume's journal once every entry has been asked.
+fn last_journal(file: &File) -> io::Result<Option<UsnJournal>> {
+    if super::disposition::forced_win32_error("usn-journal-last").is_some() {
+        return Ok(None);
+    }
+    Ok(facts_of(file)?.journal)
+}
+
+/// The numbers of a walk compare only when they come from one journal. One
+/// made anew begins its numbers again, and has another id; asked at the end,
+/// that shows whenever in between it was made.
+fn same_journal(first: UsnJournal, last: io::Result<Option<UsnJournal>>) -> io::Result<()> {
+    match last? {
+        Some(last) if last.id == first.id && last.next_usn >= first.next_usn => Ok(()),
+        _ => Err(io::Error::other(
+            "the volume's change journal was deleted or made anew during the look",
+        )),
+    }
 }
 
 fn failed(error: io::Error, path: &str) -> CheckpointError {
@@ -194,9 +226,12 @@ impl Walk {
         match self.look(&parent.dir, name, &path) {
             Ok(None) => Vec::new(),
             Ok(Some(dir)) => self.list(Node { dir, path }),
-            // Gone since the listing: its folder changed, which the next look
-            // sees.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            // Gone since the listing: that is a change, and nothing that is
+            // left to ask may ever tell of it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lock(&self.found).below.change_at(SystemTime::now(), &path);
+                Vec::new()
+            }
             Err(e) => {
                 lock(&self.found).unread.add(&path, failed(e, &path));
                 Vec::new()
@@ -260,6 +295,19 @@ impl Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_of_a_journal_made_anew_do_not_count() {
+        let first = UsnJournal {
+            id: 5,
+            next_usn: 1000,
+        };
+        let with = |id, next_usn| same_journal(first, Ok(Some(UsnJournal { id, next_usn })));
+        assert!(with(5, 1000).is_ok() && with(5, 2000).is_ok());
+        assert!(with(6, 2000).is_err() && with(5, 999).is_err());
+        assert!(same_journal(first, Ok(None)).is_err());
+        assert!(same_journal(first, Err(io::Error::other("no answer"))).is_err());
+    }
 
     #[test]
     fn a_filetime_is_read_as_the_time_it_stands_for() {

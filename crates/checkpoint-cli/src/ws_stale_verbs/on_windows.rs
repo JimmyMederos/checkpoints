@@ -2,6 +2,7 @@
 //! does nothing on the other platforms.
 
 use std::path::Path;
+use std::time::SystemTime;
 
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_workspace::activity::journal;
@@ -23,6 +24,17 @@ pub(super) fn note_sudo_scan(parsed: &ParsedArgs, doc: &mut JsonValue, lines: &m
         doc.set("note", JsonValue::from(note));
     }
     lines.push(note.to_string());
+}
+
+/// The time a tree's age is measured at: after the look at it, or what changed
+/// while the others were looked at is "in the future". Elsewhere the time the
+/// run began, as it has always been.
+pub(super) fn after_the_look(began: SystemTime) -> SystemTime {
+    if cfg!(windows) {
+        SystemTime::now()
+    } else {
+        began
+    }
 }
 
 /// Write down how far the change journal of every volume with a workspace is,

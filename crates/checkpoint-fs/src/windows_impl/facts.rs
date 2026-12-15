@@ -215,6 +215,11 @@ fn journal(handle: HANDLE) -> io::Result<Option<UsnJournal>> {
 /// The entry's USN from its own journal record; `None` when the volume
 /// keeps no journal.
 fn usn(handle: HANDLE) -> io::Result<Option<i64>> {
+    // Tests only: what a file answers that has not changed since the journal
+    // was made.
+    if super::disposition::forced_win32_error("file-usn") == Some(0) {
+        return Ok(Some(0));
+    }
     // READ_FILE_USN_DATA { MinMajorVersion: 2, MaxMajorVersion: 3 }: a V2
     // record has the USN at byte 24, a V3 one (128-bit references) at 40.
     let input: [u8; 4] = [2, 0, 3, 0];

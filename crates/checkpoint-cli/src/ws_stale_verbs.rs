@@ -619,6 +619,7 @@ fn judge(
                 .push(Reason::unknown("stale/sudo-scan-failed", why));
         }
     }
+    let now = on_windows::after_the_look(now);
     judged.idle_for = seen.idle_for(now);
     activity_reasons(&seen, now, idle, scan, &mut judged.reasons);
     judged.activity = Some(seen);
