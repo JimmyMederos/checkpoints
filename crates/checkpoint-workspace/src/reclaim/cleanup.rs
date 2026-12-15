@@ -142,15 +142,19 @@ pub(crate) fn quarantine_lock(
 
 /// Remove this operation's quarantine lock, and only it. Best effort: a
 /// registration that is gone or locked by someone else is left as it is.
-pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &str) {
-    let Ok(admin) = proven_entry(cleanup) else {
-        return;
-    };
+/// Returns whether this operation's lock may still be there.
+pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &str) -> bool {
+    let admin = Path::new(&cleanup.admin_dir);
+    if proven_entry(cleanup).is_err() {
+        return is_lock_of(admin, workspace_id, op);
+    }
     let lock = admin.join("locked");
-    if checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock))
-        .is_ok_and(|text| text == lock_reason(workspace_id, op))
-    {
-        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock));
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock)) {
+        Ok(text) if text == lock_reason(workspace_id, op) => {
+            checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock)).is_err()
+        }
+        Ok(_) => false,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
     }
 }
 

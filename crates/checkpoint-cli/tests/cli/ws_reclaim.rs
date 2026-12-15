@@ -14,8 +14,8 @@ use std::path::Path;
 use checkpoint_format::JsonValue;
 
 use super::ws_sandbox::{
-    dirty, files_under, get, git, git_available, int, json, link_dir, repo, text, unreadable,
-    with_origin, write, Sandbox,
+    dirty, files_under, get, git, git_available, int, json, link_dir, repo, snapshot, text,
+    unreadable, with_origin, write, Sandbox,
 };
 
 #[path = "ws_reclaim/interrupted_restore.rs"]
@@ -123,6 +123,30 @@ fn save_captures_the_tree_onto_its_own_head_and_an_unchanged_tree_writes_nothing
         "{}",
         human.stdout
     );
+}
+
+/// The plan says that nothing can be saved yet, not the run that has been told
+/// to go on. (`ws_stale.rs` has the same of a stale run.)
+#[test]
+fn a_plan_says_that_the_project_was_never_saved() {
+    let sb = Sandbox::bare("plan-no-head");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let before = snapshot(&tree);
+    for flag in ["--dry-run", "--yes"] {
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", flag]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        let said = format!("{}{}", out.stdout, out.stderr);
+        assert!(said.contains("ws/no-project-head"), "{flag}: {said}");
+        assert!(said.contains("ckpt save"), "{flag}: {said}");
+    }
+    assert_eq!(snapshot(&tree), before);
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    assert!(sb.head(&id).is_none());
+    let out = sb.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 // Linux: `ws save` is refused on Windows.

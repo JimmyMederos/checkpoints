@@ -452,7 +452,9 @@ and `ckpt show`.
   damage, unless a live record still reaches them.
 - **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
   missing) and refuses the project directory itself, `ws/adopt-project-root`,
-  and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
+  and a workspace being reclaimed or any path inside one, `ws/reclaiming`. A
+  name that reads as a flag (`--foo`, `-m`) is refused, `ws/bad-name`, by
+  `ws new` too; a folder called that gets the name without the dashes.
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
   `--dry-run` explicitly requests that preview. When GC (or a save that
@@ -1228,8 +1230,9 @@ On Windows `--stale` and `--move-back` do the same, with these differences
   `named_streams_deleted_at_least` in the action).
 - **A purge that cannot be sure waits**: with an entry that gives no answer, a
   question to git that gets none, or a program whose owner is another account
-  or not known, the tree stays in quarantine, whole, and the next run looks
-  again. A program of yours in it holds it, as on Linux. Where a refused action
+  or not known, the tree stays in the trash area, whole, and the next run looks
+  again. (If the purge had got as far as its last look, the workspace is
+  `RECLAIMING` by then, and `ws list` says that a purge stopped part way.) A program of yours in it holds it, as on Linux. Where a refused action
   has a way out, `recover` and the line give it.
 - **The 120 seconds** that a command waits for programs which do not let go are
   for all its workspaces together. Once they are used up it begins no other

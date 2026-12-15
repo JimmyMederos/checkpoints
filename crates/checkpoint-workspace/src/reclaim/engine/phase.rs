@@ -161,7 +161,9 @@ impl Run<'_> {
     /// none in the folder the workspace was in, so no tree of this operation is
     /// in one either (another reclaim removes the trash area when it has
     /// emptied it). One that is there and cannot be opened, or is not as ckpt
-    /// makes it, is an error.
+    /// makes it, is an error. So is a folder on another disk than the tree was
+    /// on: the mount point of a disk that is not mounted says nothing about
+    /// what is on the disk.
     pub(super) fn reopen_trash(
         &self,
         record: &Record,
@@ -176,7 +178,7 @@ impl Run<'_> {
             )
         })?;
         let expect = parent_path.join(TRASH_DIR).join(&info.op);
-        if path != expect {
+        if !checkpoint_fs::ntfs::same_path(&path, &expect) {
             return Err(refusal(
                 "ws/trash-mismatch",
                 format!(
@@ -193,10 +195,28 @@ impl Run<'_> {
             .unwrap_or_default()
             .to_string();
         let parent = PlatformRootedDir::open(parent_path)?;
-        if parent.metadata(TRASH_DIR)?.is_none() {
+        let absent = |gone: bool| {
+            if gone && on_another_disk(&parent, info) {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "{} is on another disk now than when {} was moved to {}: the disk with \
+                         the tree is most likely not mounted there. Nothing was changed; mount \
+                         it and run this again",
+                        parent_path.display(),
+                        record.name,
+                        path.display()
+                    ),
+                    JsonObject::new(),
+                ));
+            }
+            Ok(gone)
+        };
+        if absent(parent.metadata(TRASH_DIR)?.is_none())? {
             return Ok(None);
         }
         let root = tree_checks::open_trash(&parent, parent_path, false)?;
+        absent(root.metadata(&info.op)?.is_none())?;
         Ok(Some(Trash {
             parent,
             name,
@@ -206,6 +226,16 @@ impl Run<'_> {
             tree: RefCell::default(),
         }))
     }
+}
+
+/// Is `parent` on another disk than the tree whose identity the record holds
+/// (`device:inode`)? The trash area is always beside the tree, on its disk.
+fn on_another_disk(parent: &PlatformRootedDir, info: &ReclaimInfo) -> bool {
+    let was = info.dir_identity.as_deref().and_then(|text| {
+        let (device, _) = text.split_once(':')?;
+        device.parse::<u64>().ok()
+    });
+    was.is_some_and(|device| device != parent.identity().device)
 }
 
 /// May a run of operation `op` put this record back to `ready`? Only while

@@ -31,6 +31,13 @@ impl Sandbox {
         Registry::open(self.0.join("store"))
     }
 
+    /// A path under the sandbox as the registry spells it.
+    fn registry_path(&self, below: &[&str]) -> String {
+        let mut path = crate::registry::canonical_tree(&self.0).unwrap();
+        path.extend(below);
+        path.to_str().unwrap().to_string()
+    }
+
     /// A registered workspace whose record says `state` with a reclaim of
     /// `op` at `phase`.
     fn workspace(&self, state: &str, info: Option<ReclaimInfo>) -> (Registry, Record) {
@@ -490,6 +497,65 @@ fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
     // A missing record is still "gone from the registry".
     fs::remove_file(&file).unwrap();
     assert!(run.reread().unwrap().is_none());
+}
+
+/// The folder a disk was mounted on, with the disk away, has no trash area
+/// either. That says nothing about the tree on the disk: no purge holds it and
+/// no move back gives up on it.
+#[test]
+fn the_folder_of_a_disk_that_is_away_is_not_an_empty_trash_area() {
+    let ident = identity();
+    for away in [false, true] {
+        let sb = Sandbox::new("disk-away");
+        let here = PlatformRootedDir::open(&sb.0).unwrap().identity().device;
+        let device = here + u64::from(away);
+        let mut info = info(OP, PHASE_QUARANTINED, false);
+        info.trash_path = sb.registry_path(&[TRASH_DIR, OP]);
+        info.dir_identity = Some(format!("{device}:1234"));
+        info.due_at = Some("2026-12-06T00:00:00.000Z".into());
+        let (registry, record) = sb.workspace(STATE_QUARANTINED, Some(info.clone()));
+        let run = Run::new(&registry, &ident, &record, OP);
+        let expect = |found: Result<Option<Trash>, CheckpointError>| match found {
+            Ok(None) => assert!(!away),
+            Ok(Some(_)) => panic!("there is none"),
+            Err(err) => {
+                assert!(away, "{}", err.message);
+                assert_eq!(err.code, "ws/cannot-tell");
+                assert!(err.message.contains("mount it"), "{}", err.message);
+            }
+        };
+        expect(run.reopen_trash(&record, &info));
+        // One of another workspace there changes nothing.
+        let trash = sb.0.join(TRASH_DIR);
+        let dir = PlatformRootedDir::open(&sb.0).unwrap();
+        drop(tree_checks::open_trash(&dir, &sb.0, true).unwrap());
+        match run.reopen_trash(&record, &info) {
+            Ok(Some(_)) => assert!(!away),
+            other => {
+                assert!(away);
+                expect(other);
+            }
+        }
+        fs::remove_dir(&trash).unwrap();
+
+        let stale = StaleOptions {
+            idle: std::time::Duration::ZERO,
+            grace: std::time::Duration::ZERO,
+            released_only: false,
+            sudo_scan: false,
+        };
+        let purge = stale::purge(&registry, &ident, record.clone(), &stale).unwrap_err();
+        let state = registry.resolve("alpha").unwrap().state;
+        if away {
+            assert_eq!(purge.code, "ws/cannot-tell");
+            assert_eq!(state, STATE_QUARANTINED);
+            let back = stale::move_back(&registry, record.clone()).unwrap_err();
+            assert_eq!(back.code, "ws/cannot-tell");
+        } else {
+            assert_eq!(state, STATE_HELD);
+        }
+        assert!(Path::new(&record.path).join("file.txt").exists());
+    }
 }
 
 /// A command that has used up the time it may wait still leaves things whole:

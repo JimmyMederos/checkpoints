@@ -107,8 +107,11 @@ pub(crate) fn require_project_head(store: &Path) -> Result<(), CheckpointError> 
     } else {
         Err(refusal(
             "ws/no-project-head",
-            "this store has no current head yet; save the project first (run `ckpt save` in the \
-             project directory) so a workspace's save line never becomes the project's",
+            format!(
+                "this store has no current head yet; save the project first ({}) so a \
+                 workspace's save line never becomes the project's",
+                super::advice::first_project_save(store)
+            ),
             JsonObject::from([("store", JsonValue::from(store.display().to_string()))]),
         ))
     }

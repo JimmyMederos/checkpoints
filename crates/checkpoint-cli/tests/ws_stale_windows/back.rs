@@ -3,7 +3,7 @@
 
 use std::process::Command;
 
-use super::holder::{Hold, Holder, GENERIC_READ};
+use super::holder::{Break, Hold, Holder, Lease, GENERIC_READ};
 use super::*;
 
 /// PowerShell in `dir`, as the person who pastes an advised command has it.
@@ -311,4 +311,66 @@ fn what_it_says_to_run_runs_as_printed() {
     let out = pasted(&w.sb.0, sweep[0]);
     assert!(out.stdout.contains("stale/recent-change"), "{}", out.stdout);
     assert_eq!(w.state(), "ready");
+}
+
+/// A program that has the lock on the Git registration open and never answers
+/// takes the time there was for the lock, not what is kept back for the record:
+/// the tree is at its path, and the registry says so.
+#[test]
+fn a_lock_that_is_never_let_go_does_not_cost_the_record() {
+    use checkpoint_fs::wait_limit::{within, Limits};
+    use checkpoint_workspace::{reclaim, registry::Registry};
+    let w = World::new("back-lock-leased");
+    w.quarantined();
+    let entry = ws_sandbox::only_entry(&w.sb.project().join(".git/worktrees"));
+    let lock = entry.join("locked");
+    let stuck = Holder::new(Hold::Lease(Lease::Batch, Break::Ignored), &lock);
+    let registry = Registry::open(w.sb.store());
+    let record = registry.resolve("alpha").unwrap();
+    // As late in a command as it can be: one wait uses up all there is left.
+    let limits = Limits {
+        one: Duration::from_secs(8),
+        all: Duration::from_secs(1),
+    };
+    let done = within(limits, || reclaim::move_back(&registry, record)).unwrap();
+    assert!(w.tree.join("src/main.rs").exists());
+    assert_eq!(w.state(), "ready");
+    let note = done.note.expect("the lock is still there");
+    stuck.release();
+    let unlock = note.split('`').find(|part| part.starts_with("git -C"));
+    let unlocked = pasted(&w.sb.0, unlock.expect("a command"));
+    assert_eq!(unlocked.code, 0, "{}", unlocked.stderr);
+    assert!(!lock.exists());
+}
+
+/// A folder above the workspace that was renamed in letter case only is the
+/// same folder: a reclaim, a purge and a `--move-back` go on.
+#[test]
+fn a_parent_renamed_in_case_only_changes_nothing() {
+    let w = World::new("back-case");
+    let parent = w.tree.parent().unwrap().to_path_buf();
+    let name = parent.file_name().unwrap().to_str().unwrap();
+    let swap = |to: &str| {
+        let now = std::fs::canonicalize(&parent).unwrap();
+        std::fs::rename(now, parent.with_file_name(to)).unwrap();
+        let real = std::fs::canonicalize(&parent).unwrap();
+        assert_eq!(real.file_name().unwrap().to_str(), Some(to));
+    };
+    let upper = name.to_uppercase();
+    assert_ne!(upper, name);
+    let work = everything(&w.tree);
+    // A `--move-back` that stopped before the record, then the rename.
+    w.quarantined();
+    let args = ["ws", "reclaim", "alpha", "--move-back"];
+    let seam = "ws-reclaim:moved-back-record-unwritten";
+    let killed = w.sb.ckpt_crash(seam, &args);
+    assert!(killed.stdout.contains(seam), "{}", killed.stdout);
+    swap(&upper);
+    w.moved_back();
+    // The rename, then quarantine, and the other way round, purge.
+    w.quarantined();
+    swap(name);
+    w.moved_back();
+    swap(&upper);
+    w.finishes(&rescued_part(&work));
 }

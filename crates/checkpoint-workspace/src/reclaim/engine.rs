@@ -468,7 +468,7 @@ impl<'a> Run<'a> {
         self.keep_branch = plan.keep_branch;
         let record = plan.record.clone();
         let canonical = canonical_tree(Path::new(&record.path))?;
-        if canonical.to_str() != Some(record.path.as_str()) {
+        if !checkpoint_fs::ntfs::same_path(&canonical, Path::new(&record.path)) {
             return Err(refusal(
                 "ws/path-moved",
                 advice::path_resolves_elsewhere(&record.path, &canonical),

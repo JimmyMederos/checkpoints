@@ -143,6 +143,20 @@ pub fn release_command(store: &Path, name: &str) -> String {
     }
 }
 
+/// How the project of `store` is saved for the first time.
+pub(super) fn first_project_save(store: &Path) -> String {
+    if !cfg!(windows) {
+        "run `ckpt save` in the project directory".to_string()
+    } else if store.file_name().is_some_and(|name| name == ".checkpoints") {
+        format!("run {}", command(store, "save", None, &[]))
+    } else {
+        format!(
+            "with `ckpt save`, whose --root names the project's folder and whose --store names {}",
+            store.display()
+        )
+    }
+}
+
 /// A state only ckpt on Linux brings a workspace into, and only ckpt there can
 /// go on from: no command to give here. `None` on the other platforms.
 /// The refusal's code, and what to say.

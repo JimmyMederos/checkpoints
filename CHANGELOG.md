@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`ws reclaim` says in its plan that the project was never saved**
+  (`ws/no-project-head`), as do the reports and dry runs of `--stale`. They
+  said that the workspace would go, and `--yes` then refused.
+- **A purge while the disk is not mounted no longer holds the workspace**
+  (HAZARDS H188). The empty folder that a disk is mounted on read as "the tree
+  is gone"; now a purge and `--move-back` answer `ws/cannot-tell`, and change
+  nothing.
+- **A workspace name that reads as a flag is refused** (`--foo`, `-m`:
+  `ws/bad-name`, H189). No command could name such a workspace.
 - **Windows: `ckpt ws reclaim --stale` and `--move-back` run** (HAZARDS
   W43-W46), with every flag they have on Linux (`--sudo-scan` is taken and does
   nothing). A stale run leaves alone every workspace it is not sure of, and

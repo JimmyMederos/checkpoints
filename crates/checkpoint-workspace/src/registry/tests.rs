@@ -529,7 +529,18 @@ fn names_are_derived_numbered_or_refused() {
         })
     };
     assert_eq!(named(&c, "repo").unwrap_err().code, "ws/name-taken");
-    assert_eq!(named(&c, "a/b").unwrap_err().code, "ws/bad-name");
+    // No command could name one that reads as a flag.
+    for bad in ["a/b", "--foo", "-m", "--"] {
+        assert_eq!(named(&c, bad).unwrap_err().code, "ws/bad-name", "{bad}");
+    }
+    for (folder, name) in [
+        ("--foo", "foo"),
+        ("-m", "m"),
+        ("--", "workspace"),
+        ("-x", "-x"),
+    ] {
+        assert_eq!(adopt(&reg, &sb.tree(folder)).record.name, name);
+    }
     assert_eq!(named(&c, "mine").unwrap().record.name, "mine");
     // A refusal wrote nothing into the tree it refused.
     let d = sb.tree("four/repo");

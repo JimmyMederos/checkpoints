@@ -532,6 +532,18 @@ pub fn plan(
         }
     };
 
+    // The rescue is a save, and a store whose project was never saved takes
+    // none of a workspace. Say it here, not once the owner has said yes.
+    if !blockers.iter().any(|b| b.code == "ws/no-store") {
+        if let Err(err) = require_project_head(store) {
+            blockers.push(if err.code == "ws/no-project-head" {
+                Blocker::verdict(err.code, err.message)
+            } else {
+                Blocker::cannot_tell(err.code, err.message)
+            });
+        }
+    }
+
     // The store must not be inside what is about to be deleted.
     let store_real = real_store(store);
     if store_inside(&store_real, &tree) {
