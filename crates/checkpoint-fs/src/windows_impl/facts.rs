@@ -144,6 +144,15 @@ fn info<T>(handle: HANDLE, class: i32) -> io::Result<T> {
 
 /// One `DeviceIoControl` into `out`; the bytes written, or the error.
 fn fsctl(handle: HANDLE, code: u32, input: &[u8], out: &mut [u64]) -> io::Result<usize> {
+    // Tests only: what a volume without a journal answers, or a file of which
+    // the journal knows nothing.
+    let asked = match code {
+        FSCTL_QUERY_USN_JOURNAL => "usn-journal",
+        _ => "file-usn",
+    };
+    if let Some(code) = super::disposition::forced_win32_error(asked) {
+        return Err(io::Error::from_raw_os_error(code));
+    }
     let mut written = 0u32;
     // Safety: both buffers are live for the call with the lengths given; the
     // handle is synchronous (opened with FILE_SYNCHRONOUS_IO_NONALERT), so no

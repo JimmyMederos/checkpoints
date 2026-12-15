@@ -28,7 +28,8 @@ use windows_sys::Win32::Security::{
     SID_IDENTIFIER_AUTHORITY, TOKEN_MANDATORY_LABEL,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    ReadDirectoryChangesW, FILE_FLAG_OVERLAPPED, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FileBasicInfo, ReadDirectoryChangesW, SetFileInformationByHandle, FILE_BASIC_INFO,
+    FILE_FLAG_OVERLAPPED, FILE_NOTIFY_CHANGE_FILE_NAME,
 };
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Memory::{
@@ -472,6 +473,29 @@ fn take_lease(path: &Path, share: u32, lease: Lease, at_break: Break) -> Option<
 /// A reparse tag that is nobody's and no link's, with the bit that lets a
 /// folder which carries it hold entries, as a cloud placeholder's has.
 pub const FOREIGN_TAG: u32 = 0x1000_c0de;
+
+/// Set every time of `path` itself (the change time too, which no ordinary
+/// tool sets) to `ticks`, 100 ns since 1601.
+pub fn set_all_times(path: &Path, ticks: i64) {
+    let file = open(path, 0x100, 7, BACKUP_SEMANTICS | OPEN_THE_LINK);
+    let times = FILE_BASIC_INFO {
+        CreationTime: ticks,
+        LastAccessTime: ticks,
+        LastWriteTime: ticks,
+        ChangeTime: ticks,
+        FileAttributes: 0,
+    };
+    // SAFETY: the structure of this class, with its size; the handle is open.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle().cast(),
+            FileBasicInfo,
+            std::ptr::from_ref(&times).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+}
 
 /// A file or folder with a [`FOREIGN_TAG`] reparse point, which is taken away
 /// again when this is dropped, so a failed test leaves nothing that cannot be

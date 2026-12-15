@@ -46,7 +46,7 @@ impl<T> Default for Sampled<T> {
 }
 
 impl<T> Sampled<T> {
-    fn add(&mut self, path: &str, what: T) {
+    pub(super) fn add(&mut self, path: &str, what: T) {
         self.entries += 1;
         let at = self
             .sample

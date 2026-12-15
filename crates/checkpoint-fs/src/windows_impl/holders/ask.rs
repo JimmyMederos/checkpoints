@@ -123,6 +123,9 @@ fn open_stream(file: &File, stream: &[u16]) -> io::Result<File> {
     if !is_stream_name(stream) {
         return Err(malformed("stream name"));
     }
+    if let Some(code) = forced_win32_error("open-stream") {
+        return Err(io::Error::from_raw_os_error(code));
+    }
     let opened = nt_open_unchecked(
         file.as_raw_handle() as HANDLE,
         &OsString::from_wide(stream),
