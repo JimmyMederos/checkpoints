@@ -258,3 +258,28 @@ fn a_program_that_never_answers_stops_the_delete_and_not_for_ever() {
     program.unwrap().release();
     w.finishes(&before);
 }
+
+/// A step of more than two seconds is named on standard error, for a person
+/// and not with `--json`; and the command ends (the thread that names it once
+/// waited for the lock the command held, and the command for the thread).
+#[test]
+fn a_long_step_is_named_and_the_command_still_ends() {
+    for (flags, named) in [(&["--yes"][..], true), (&["--yes", "--json"], false)] {
+        let w = World::new("stopped-progress");
+        let env = [
+            ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
+            ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "3500"),
+        ];
+        let mut program = None;
+        let out = w.paused_with(flags, BEFORE_DELETE, &env, || {
+            let hold = Hold::Lease(Lease::Batch, Break::Ignored);
+            program = Some(Holder::new(hold, &w.trashed().join("build/out.bin")));
+        });
+        assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let said = out.stderr.contains("ckpt: deleting the tree (");
+        assert_eq!(said, named, "{flags:?}: {}", out.stderr);
+        program.unwrap().release();
+        let done = w.reclaim(&["--yes"]);
+        assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    }
+}

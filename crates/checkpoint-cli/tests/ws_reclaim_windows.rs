@@ -169,13 +169,26 @@ impl World {
     /// `ws reclaim alpha --yes --json` paused at `seam`; `during` runs while
     /// it waits there.
     pub fn paused(&self, seam: &str, env: &[(&str, &str)], during: impl FnOnce()) -> Out {
+        self.paused_with(&["--yes", "--json"], seam, env, during)
+    }
+
+    /// [`World::paused`] with these flags. A run that does not end is ended
+    /// after two minutes and fails the test.
+    pub fn paused_with(
+        &self,
+        flags: &[&str],
+        seam: &str,
+        env: &[(&str, &str)],
+        during: impl FnOnce(),
+    ) -> Out {
         let signal = self.sb.0.join("pause.signal");
         let release = self.sb.0.join("pause.release");
         let _ = std::fs::remove_file(&signal);
         let _ = std::fs::remove_file(&release);
-        let child = Command::new(ws_sandbox::BIN)
+        let mut child = Command::new(ws_sandbox::BIN)
             .current_dir(self.sb.project())
-            .args(["ws", "reclaim", "alpha", "--yes", "--json"])
+            .args(["ws", "reclaim", "alpha"])
+            .args(flags)
             .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
             .env("CHECKPOINT_PAUSE_AT", seam)
             .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
@@ -192,6 +205,15 @@ impl World {
         }
         during();
         std::fs::write(&release, b"go\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!("{seam}: it did not end: {output:?}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let output = child.wait_with_output().unwrap();
         Out {
             code: output.status.code().unwrap_or(-1),

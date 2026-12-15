@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// A step that takes longer is named, and again every `AGAIN`.
@@ -27,10 +26,13 @@ fn now() -> MutexGuard<'static, Option<Now>> {
 
 /// While this lives, a step that takes more than two seconds is handed to
 /// `say`, from a thread of its own.
+///
+/// The thread ends by itself once this is dropped. It is not waited for: `say`
+/// may be waiting for something its caller holds (the lock of standard error,
+/// which `ckpt` takes for its whole run), and then neither would go on.
 #[must_use]
 pub struct Shown {
-    stop: Option<Sender<()>>,
-    thread: Option<JoinHandle<()>>,
+    _stop: Sender<()>,
 }
 
 pub fn show(say: impl Fn(&str) + Send + 'static) -> Shown {
@@ -47,19 +49,13 @@ pub fn show(say: impl Fn(&str) + Send + 'static) -> Shown {
         })
         .ok();
     ON.store(thread.is_some(), Ordering::Relaxed);
-    Shown {
-        stop: Some(stop),
-        thread,
-    }
+    Shown { _stop: stop }
 }
 
 impl Drop for Shown {
     fn drop(&mut self) {
         ON.store(false, Ordering::Relaxed);
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        *now() = None;
     }
 }
 
@@ -128,5 +124,21 @@ mod tests {
         drop(deleting);
         assert_eq!(due(begun + 60 * second), None);
         ON.store(false, Ordering::Relaxed);
+
+        // What `say` waits for may be held by the thread that drops `Shown`:
+        // neither may then wait for the other. (Here and not in a test of its
+        // own: the step is the process's.)
+        let (reached, waits) = channel();
+        let held: &'static Mutex<()> = Box::leak(Box::default());
+        let here = held.lock().unwrap();
+        let shown = show(move |_| {
+            let _ = reached.send(());
+            drop(held.lock());
+        });
+        let slow = step("deleting the tree");
+        waits.recv_timeout(30 * second).unwrap();
+        drop(slow);
+        drop(shown);
+        drop(here);
     }
 }

@@ -319,10 +319,8 @@ fn reclaim_in_store(
         stale: false,
     };
     let name = record.name.clone();
-    // Windows: a reclaim asks every entry of the tree who uses it, which takes
-    // seconds for a large one.
-    let _progress = (cfg!(windows) && !parsed.flag_bool("json"))
-        .then(|| reclaim::progress::show(|line| eprintln!("ckpt: {line}")));
+    #[cfg(windows)]
+    let _progress = (!parsed.flag_bool("json")).then(show_progress);
     let plan = reclaim::plan(&registry, record, &options)?;
 
     match &plan {
@@ -408,6 +406,20 @@ fn reclaim_in_store(
             }
         }
     }
+}
+
+/// Windows: a reclaim asks every entry of the tree who uses it, which takes
+/// seconds for a large one, so what takes long is named on standard error.
+/// Through a handle of its own: this run holds the lock of `std::io::stderr`
+/// from its beginning to its end, and another thread would wait for that.
+#[cfg(windows)]
+fn show_progress() -> Option<reclaim::progress::Shown> {
+    use std::os::windows::io::AsHandle;
+    let own = std::io::stderr().as_handle().try_clone_to_owned().ok()?;
+    let own = std::fs::File::from(own);
+    Some(reclaim::progress::show(move |line| {
+        let _ = (&own).write_all(format!("ckpt: {line}\n").as_bytes());
+    }))
 }
 
 fn needs_yes(name: &str) -> CliError {
