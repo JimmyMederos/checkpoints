@@ -24,6 +24,7 @@ use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
     Record, RecordState, Registry, MARKER_FILE, STATE_READY,
 };
+use checkpoint_workspace::session::NO_SESSIONS_ON;
 use checkpoint_workspace::{workspace_status, WorkspaceStatus};
 
 use crate::args::ParsedArgs;
@@ -400,7 +401,7 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
         .iter()
         .map(|row| {
             let mut object = public_record(&row.record);
-            if cfg!(target_os = "macos") && row.record.session.is_some() {
+            if NO_SESSIONS_ON.is_some() && row.record.session.is_some() {
                 object.set("session_state", JsonValue::from("unknown"));
             }
             object.set("health", JsonValue::from(row_health(row)));
@@ -702,12 +703,14 @@ pub(crate) fn cmd_ws_release(
         ),
     };
     let mut lines = vec![line];
-    if cfg!(target_os = "macos") && undo && record.session.is_some() {
-        let note = "macOS cannot establish whether the recorded systemd session ended. \
-                    The session was preserved and your intent to keep the workspace was recorded.";
+    if let Some(os) = NO_SESSIONS_ON.filter(|_| undo && record.session.is_some()) {
+        let note = format!(
+            "{os} cannot establish whether the recorded systemd session ended. The session was \
+             preserved and your intent to keep the workspace was recorded."
+        );
         doc.set("session_state", JsonValue::from("unknown"));
-        doc.set("note", JsonValue::from(note));
-        lines.push(note.to_string());
+        doc.set("note", JsonValue::from(note.as_str()));
+        lines.push(note);
     }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(0)

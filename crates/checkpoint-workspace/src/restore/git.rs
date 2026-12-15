@@ -304,7 +304,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> Result<GitPlan, CheckpointE
     }
     // What a registration ckpt makes by hand cannot serve (R2.5).
     crate::create::refuse_unregistrable(&common, &common, "ws/restore")?;
-    if let Some(reg) = registered_at(&common, target) {
+    if let Some(reg) = registered_at(&common, target).map_err(unanswered)? {
         return Ok(files_only(
             format!(
                 "{} (left by the reclaim, or by an abandoned recycle?)",

@@ -20,11 +20,25 @@ const GIT_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
 /// an unbounded read (review round 9: a `.git` that is a FIFO hung every
 /// verb).
 fn read_small(path: &Path) -> Option<String> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 64 * 1024 {
-        return None;
+    read_if_there(path).ok().flatten()
+}
+
+/// [`read_small`], where a file that is there and cannot be read is an error:
+/// no permission, or a program that holds it. `None`: there is no such file,
+/// or it is none of git's (a folder, too large, not text).
+fn read_if_there(path: &Path) -> std::io::Result<Option<String>> {
+    use std::io::ErrorKind::{InvalidData, NotADirectory, NotFound};
+    let read = || {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return Ok(None);
+        }
+        checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(path)).map(Some)
+    };
+    match read() {
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory | InvalidData) => Ok(None),
+        answer => answer,
     }
-    checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(path)).ok()
 }
 
 /// The `.git` path a registration's admin directory names (its `gitdir`
@@ -33,7 +47,11 @@ fn read_small(path: &Path) -> Option<String> {
 /// never this process's working directory. The one reader of that file for
 /// [`registration_of`] and [`registrations`] (review round 6, finding 7a).
 pub(crate) fn gitdir_of(admin: &Path) -> Option<PathBuf> {
-    let text = read_small(&admin.join("gitdir"))?;
+    gitdir_in(admin, &read_small(&admin.join("gitdir"))?)
+}
+
+/// What `text`, the `gitdir` file of `admin`, names.
+fn gitdir_in(admin: &Path, text: &str) -> Option<PathBuf> {
     let back = PathBuf::from(text.trim_end_matches(GIT_SPACE));
     if back.as_os_str().is_empty() {
         return None;
@@ -162,39 +180,78 @@ pub(crate) struct Registration {
 
 /// Every worktree registration of `common`, read from the files (no git
 /// process), each `gitdir` read by [`gitdir_of`]. Best effort: what cannot
-/// be read is left out.
+/// be read is left out ([`registered_at`] does not leave it out).
 pub(crate) fn registrations(common: &Path) -> Vec<Registration> {
-    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
-        return Vec::new();
+    registrations_and_unread(common).0
+}
+
+/// [`registrations`], and why the first one left out could not be read.
+fn registrations_and_unread(common: &Path) -> (Vec<Registration>, Option<String>) {
+    let mut unread = None;
+    let mut cannot = |path: &Path, e: std::io::Error| {
+        unread.get_or_insert_with(|| format!("{} cannot be read ({e})", path.display()));
     };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let admin = entry.path();
-            let back = gitdir_of(&admin)?;
-            let tree = checkpoint_fs::lexical_resolve(&back)
-                .parent()?
-                .to_path_buf();
-            Some(Registration {
-                locked: std::fs::symlink_metadata(admin.join("locked")).is_ok(),
-                lock: lock_reason_of(&admin),
-                admin,
-                tree,
-            })
-        })
-        .collect()
+    let worktrees = common.join("worktrees");
+    let entries = match std::fs::read_dir(&worktrees) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            cannot(&worktrees, e);
+            None
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries.into_iter().flatten() {
+        let admin = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                cannot(&worktrees, e);
+                continue;
+            }
+        };
+        let gitdir = admin.join("gitdir");
+        let back = match read_if_there(&gitdir) {
+            Ok(text) => text.and_then(|text| gitdir_in(&admin, &text)),
+            Err(e) => {
+                cannot(&gitdir, e);
+                continue;
+            }
+        };
+        let Some(tree) = back.and_then(|back| {
+            let back = checkpoint_fs::lexical_resolve(&back);
+            back.parent().map(Path::to_path_buf)
+        }) else {
+            continue;
+        };
+        found.push(Registration {
+            locked: std::fs::symlink_metadata(admin.join("locked")).is_ok(),
+            lock: lock_reason_of(&admin),
+            admin,
+            tree,
+        });
+    }
+    (found, unread)
 }
 
 /// The registration of `common` whose tree is at `path` ([`same_place`],
-/// case-insensitive when the repository says its filesystem is).
-pub(crate) fn registered_at(common: &Path, path: &Path) -> Option<Registration> {
-    let all = registrations(common);
-    if all.is_empty() {
-        return None;
+/// case-insensitive when the repository says its filesystem is). `Err`: none
+/// was found, but one could not be read, and that may be it.
+pub(crate) fn registered_at(common: &Path, path: &Path) -> Result<Option<Registration>, String> {
+    let (all, unread) = registrations_and_unread(common);
+    if !all.is_empty() {
+        let ignorecase = crate::git::ignorecase(common);
+        let mut all = all.into_iter();
+        if let Some(reg) = all.find(|r| same_place(&r.tree, path, ignorecase)) {
+            return Ok(Some(reg));
+        }
     }
-    let ignorecase = crate::git::ignorecase(common);
-    all.into_iter()
-        .find(|r| same_place(&r.tree, path, ignorecase))
+    match unread {
+        None => Ok(None),
+        Some(why) => Err(format!(
+            "whether git has a worktree registered at {} cannot be told: {why}",
+            path.display()
+        )),
+    }
 }
 
 /// The reason `admin` is locked with, when it is.
@@ -296,6 +353,11 @@ pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
                  tree is on removable media or a disk not mounted right now, and git keeps it \
                  for that"
             ),
+            None if reg.locked => "Its tree is not there, and it is LOCKED, for a reason that \
+                                   could not be read: a lock usually means its tree is on \
+                                   removable media or a disk not mounted right now, and git \
+                                   keeps it for that"
+                .to_string(),
             None => "Its tree is not there (moved away by hand, on a disk not mounted, or \
                      deleted)"
                 .to_string(),
@@ -376,6 +438,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// A registration that cannot be read may be the one at the path; one that
+    /// is no registration, or that is found, is no reason to stop.
+    #[test]
+    fn a_registration_that_cannot_be_read_is_not_taken_for_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = scratch("unread");
+        let common = base.join("repo.git");
+        let path = base.join("gone/tree");
+        assert!(matches!(registered_at(&common, &path), Ok(None)));
+        for entry in ["other", "half-made", "odd", "here"] {
+            std::fs::create_dir_all(common.join("worktrees").join(entry)).unwrap();
+        }
+        let gitdir = |entry: &str| common.join("worktrees").join(entry).join("gitdir");
+        std::fs::write(common.join("worktrees/a-file"), "x").unwrap();
+        std::fs::write(gitdir("odd"), b"/\xff/.git\n").unwrap();
+        std::fs::write(gitdir("other"), "/elsewhere/.git\n").unwrap();
+        assert!(matches!(registered_at(&common, &path), Ok(None)));
+
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(gitdir("other"), mode(0o000)).unwrap();
+        if std::fs::read(gitdir("other")).is_err() {
+            // Not as root, who may read it all the same.
+            let why = registered_at(&common, &path).unwrap_err();
+            assert!(why.contains("other/gitdir cannot be read"), "{why}");
+            assert!(registrations(&common).is_empty());
+        }
+        let here = format!("{}\n", path.join(".git").display());
+        std::fs::write(gitdir("here"), here).unwrap();
+        let found = registered_at(&common, &path).unwrap().unwrap();
+        assert_eq!(found.admin, common.join("worktrees/here"));
+        std::fs::set_permissions(gitdir("other"), mode(0o600)).unwrap();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn only_the_exact_reason_is_ckpts_lock() {
         let base = scratch("lock");
@@ -426,6 +522,12 @@ mod tests {
                 assert!(said.contains(&format!("`{reason}`")), "{said}");
             }
         }
+        let unread = Registration {
+            locked: true,
+            ..reg(None)
+        };
+        let said = stale_registration(&common, &unread);
+        assert!(said.contains("a reason that could not be read"), "{said}");
         let ours = stale_registration(&common, &reg(Some("ckpt 0123")));
         assert!(ours.contains("--abandon"), "{ours}");
         let _ = std::fs::remove_dir_all(base);

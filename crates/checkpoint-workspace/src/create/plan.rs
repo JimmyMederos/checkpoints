@@ -511,7 +511,9 @@ pub(super) fn plan_target(
     // A path git still has a worktree registered at, whatever the branch
     // mode: the new registration would name the same tree as that one, its
     // branch and its index (review round 5, finding 1).
-    if let Some(reg) = crate::restore::git::registered_at(common_dir, &target) {
+    let registered = crate::restore::git::registered_at(common_dir, &target)
+        .map_err(|why| fail("ws/cannot-tell", format!("{why}; nothing was written")))?;
+    if let Some(reg) = registered {
         return Err(refusal(
             "ws/new-target-registered",
             format!(
