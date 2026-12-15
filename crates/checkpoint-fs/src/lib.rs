@@ -207,8 +207,8 @@ pub use backend::windows_impl::{
     process_probe as windows_process_probe, volume_facts as windows_volume_facts,
     windows_boot_time, windows_boot_time_ms, windows_machine_guid, windows_uptime_ms,
     workspace_admission as windows_workspace_admission, HeldAs, Holder, HolderAnswer,
-    HolderOptions, Holders, NtfsFacts, ProcessProbe, RemovalCheck, Unadmitted, Unanswered,
-    UsnJournal, VolumeFacts,
+    HolderOptions, NtfsFacts, ProcessProbe, RemovalCheck, Unadmitted, Unanswered, UsnJournal,
+    VolumeFacts,
 };
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).

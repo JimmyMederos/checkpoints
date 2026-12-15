@@ -95,8 +95,8 @@ use windows_sys::Win32::Foundation::{
     DuplicateHandle, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
     ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILENAME_EXCED_RANGE, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
-    UNICODE_STRING,
+    GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
@@ -147,7 +147,7 @@ mod volume;
 mod workspace;
 pub use facts::{NtfsFacts, UsnJournal};
 pub(crate) use holders::{scan_everything, scan_removal_blockers};
-pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, Holders, RemovalCheck, Unanswered};
+pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, RemovalCheck, Unanswered};
 pub use owner::owner_is_mine;
 pub use process::{
     process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
@@ -533,7 +533,14 @@ fn nt_open_unchecked_with(
     }
     // Safety: success means `handle` is a valid open handle whose ownership
     // transfers to the File.
-    Ok(unsafe { File::from_raw_handle(handle) })
+    let file = unsafe { File::from_raw_handle(handle) };
+    if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
+        // Only with FILE_COMPLETE_IF_OPLOCKED: another program has not let go
+        // of the file yet. The plain open would still wait for it, so this is
+        // not the open that was asked for (ERROR_OPLOCK_BREAK_IN_PROGRESS).
+        return Err(nt_err(status));
+    }
+    Ok(file)
 }
 
 #[path = "windows_impl/handle_path.rs"]

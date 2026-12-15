@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileProcessIdsUsingFileInformation, NtQueryInformationFile,
+    FileProcessIdsUsingFileInformation, NtQueryInformationFile, FILE_COMPLETE_IF_OPLOCKED,
 };
 use windows_sys::Win32::Foundation::{
     HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL, STATUS_INFO_LENGTH_MISMATCH,
@@ -184,13 +184,21 @@ pub(super) fn open_entry(dir: &WinDir, name: &OsStr) -> io::Result<File> {
 /// - `FILE_WRITE_DATA`, sharing everything, is refused for an image: a loaded
 ///   DLL or a running program, whose delete is refused later.
 /// - `DELETE`, not sharing writes, is the removal's own open
-///   (`workspace::remove_file`): refused while a program has the file or one
-///   of its streams open for writing, has it mapped for writing with its
-///   handles closed, or denies deletes.
+///   (`workspace::remove_file`): refused while a program has the file open for
+///   writing, has it mapped for writing with its handles closed, or has the
+///   file or one of its streams open without sharing deletes. A program that
+///   writes to a STREAM and shares everything refuses neither (measured).
 ///
 /// One after the other, since the second would refuse the first. While one is
 /// open, some few microseconds, another program's open that conflicts with it
 /// fails: the tree is about to be removed.
+///
+/// Neither waits. A program that holds an oplock on the file (it asked to be
+/// told before anyone else opens it) is told by these opens, and a plain open
+/// then waits until it answers, for ever if it never does (measured). With
+/// `FILE_COMPLETE_IF_OPLOCKED` that is an error, as any refusal. Every other
+/// open of the scan is for attributes only, or of a directory, and breaks no
+/// oplock (measured).
 pub(super) fn removal_opens(dir: &WinDir, name: &OsStr) -> io::Result<File> {
     let open = |access, share| {
         nt_open_shared(
@@ -198,7 +206,7 @@ pub(super) fn removal_opens(dir: &WinDir, name: &OsStr) -> io::Result<File> {
             name,
             access,
             FILE_OPEN,
-            0,
+            FILE_COMPLETE_IF_OPLOCKED,
             Reparse::OpenTheLink,
             share,
         )
@@ -249,7 +257,8 @@ pub(super) fn process_ids(file: &File, room: usize) -> io::Result<Vec<u32>> {
         if status < 0 {
             return Err(nt_err(status));
         }
-        let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let filled = buffer.iter().take(iosb.Information.div_ceil(8));
+        let bytes: Vec<u8> = filled.flat_map(|word| word.to_le_bytes()).collect();
         return bytes
             .get(..iosb.Information)
             .and_then(parse_process_ids)

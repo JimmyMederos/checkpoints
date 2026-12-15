@@ -46,7 +46,9 @@ pub(super) fn now() -> i64 {
     let since = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    i64::try_from(since.as_nanos() / 100).map_or(i64::MAX, |ticks| ticks + UNIX_EPOCH_TICKS)
+    i64::try_from(since.as_nanos() / 100)
+        .unwrap_or(i64::MAX)
+        .saturating_add(UNIX_EPOCH_TICKS)
 }
 
 /// Every process, by pid. `SystemProcessInformation` covers protected and
@@ -76,7 +78,8 @@ pub(super) fn snapshot() -> io::Result<HashMap<u32, Process>> {
         if status < 0 {
             return Err(nt_err(status));
         }
-        let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let filled = buffer.iter().take((written as usize).div_ceil(8));
+        let bytes: Vec<u8> = filled.flat_map(|word| word.to_le_bytes()).collect();
         let mut running = bytes
             .get(..written as usize)
             .and_then(|bytes| parse(bytes, buffer.as_ptr().addr()))
@@ -91,7 +94,7 @@ pub(super) fn snapshot() -> io::Result<HashMap<u32, Process>> {
 
 /// The records in `bytes`, whose names are pointers into the buffer that was
 /// at `base` when the kernel filled it. `None` when a record or a name lies
-/// outside it.
+/// outside it, or a name is not whole UTF-16 units.
 pub(super) fn parse(bytes: &[u8], base: usize) -> Option<HashMap<u32, Process>> {
     const WORD: usize = size_of::<usize>();
     // Reserved1 begins at 8; CreateTime is 24 bytes into it.
@@ -109,6 +112,9 @@ pub(super) fn parse(bytes: &[u8], base: usize) -> Option<HashMap<u32, Process>> 
         let next = u32_at(offset_of!(SYSTEM_PROCESS_INFORMATION, NextEntryOffset))? as usize;
         let len_at = NAME + offset_of!(UNICODE_STRING, Length);
         let len = u16::from_le_bytes(field(len_at, 2)?.try_into().ok()?) as usize;
+        if !len.is_multiple_of(2) {
+            return None;
+        }
         let name = match word_at(NAME + offset_of!(UNICODE_STRING, Buffer))? {
             0 => None,
             pointer => {
@@ -178,13 +184,20 @@ fn add_accounts(running: &mut HashMap<u32, Process>) {
 }
 
 /// Does `row` name the program `name`?
-fn same_name(row: &WTS_PROCESS_INFO_EXW, name: Option<&str>) -> bool {
+pub(super) fn same_name(row: &WTS_PROCESS_INFO_EXW, name: Option<&str>) -> bool {
     let (Some(name), false) = (name, row.pProcessName.is_null()) else {
         return false;
     };
-    // Compared one unit at a time, so nothing past the terminator is read.
-    let mut expected = name.encode_utf16().chain([0]).enumerate();
-    // Safety: a NUL-terminated string of the live row; the comparison stops at
-    // the first unit that differs, the terminator included.
-    expected.all(|(at, unit)| unsafe { *row.pProcessName.add(at) } == unit)
+    // `name` comes from a counted string, which may hold a NUL itself. The
+    // row's string ends at its first one, so nothing is read after it.
+    let len = name.encode_utf16().count();
+    for (at, unit) in name.encode_utf16().chain([0]).enumerate() {
+        // Safety: a NUL-terminated string of the live row, none of whose units
+        // before `at` was the NUL.
+        let theirs = unsafe { *row.pProcessName.add(at) };
+        if theirs != unit || theirs == 0 {
+            return theirs == unit && at == len;
+        }
+    }
+    false
 }

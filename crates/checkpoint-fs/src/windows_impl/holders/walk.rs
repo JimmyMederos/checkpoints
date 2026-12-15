@@ -19,6 +19,10 @@ use crate::backend::{DirHandle, EntryKind, WorkspaceRefusal};
 
 /// Listings of the whole tree before it counts as one that will not settle.
 const MAX_PASSES: usize = 8;
+/// More threads than this gain nothing (measured: 32 hardly beat 16).
+const MOST_WORKERS: usize = 64;
+/// The most entries without an answer that are kept by name.
+pub(super) const SAMPLES: usize = 5;
 
 /// An entry's names from the tree's top; none for the top itself.
 pub(super) type Place = Vec<OsString>;
@@ -62,22 +66,55 @@ impl Found {
     }
 }
 
-/// An entry that did not answer, or a folder whose entries could not be
-/// listed.
-#[derive(Debug)]
-pub(super) struct Unasked {
-    pub place: Place,
-    pub error: io::Error,
-    id: Option<u64>,
+/// The entries that did not answer, and the folders that could not be listed:
+/// how many, and the first few by place. Every one could fail, so their paths
+/// are not kept.
+#[derive(Debug, Default)]
+pub(super) struct Failures {
+    /// Counted by id: two failures of one entry are one, and two entries that
+    /// had the same name in turn are two.
+    ids: HashSet<u64>,
+    /// The tree as a whole.
+    whole: bool,
+    pub sample: Vec<(Place, io::Error)>,
 }
 
-impl Unasked {
-    pub(super) fn whole_tree(error: io::Error) -> Unasked {
-        Unasked {
-            place: Vec::new(),
-            error,
-            id: None,
+impl Failures {
+    pub(super) fn whole_tree(error: io::Error) -> Failures {
+        let mut failures = Failures::default();
+        failures.add(None, Vec::new(), error);
+        failures
+    }
+
+    /// `id`: `None` for the tree as a whole.
+    fn add(&mut self, id: Option<u64>, place: Place, error: io::Error) {
+        let new = match id {
+            Some(id) => self.ids.insert(id),
+            None => !std::mem::replace(&mut self.whole, true),
+        };
+        let at = self.sample.partition_point(|(other, _)| *other <= place);
+        if new && at < SAMPLES {
+            self.sample.insert(at, (place, error));
+            self.sample.truncate(SAMPLES);
         }
+    }
+
+    pub(super) fn count(&self) -> u64 {
+        self.ids.len() as u64 + u64::from(self.whole)
+    }
+}
+
+/// What the entries asked since the last answer said.
+#[derive(Debug, Default)]
+pub(super) struct Answers {
+    pub found: Vec<Found>,
+    pub failed: Failures,
+}
+
+impl Answers {
+    /// No process was seen, and no entry failed to answer.
+    pub(super) fn is_clean(&self) -> bool {
+        self.found.is_empty() && self.failed.count() == 0
     }
 }
 
@@ -101,9 +138,17 @@ impl Node {
 
 enum Job {
     Top,
-    Directory(Arc<Node>, OsString),
-    /// A file or a link, with the id the listing gave it.
-    Entry(Arc<Node>, OsString, u64),
+    /// A directory, with the id the listing gave it.
+    Directory(Arc<Node>, OsString, u64),
+    /// A file or a reparse point.
+    Entry(Arc<Node>, Listed),
+}
+
+struct Listed {
+    name: OsString,
+    id: u64,
+    /// A link, or a placeholder of some kind.
+    reparse: bool,
 }
 
 #[derive(Default)]
@@ -112,17 +157,18 @@ struct Queue {
     running: usize,
 }
 
+/// One look at the tree. A new one has asked nothing.
 pub(super) struct Walk<'a> {
     root: &'a WinDir,
     look: Look,
-    workers: usize,
+    pub(super) workers: usize,
     hook: &'a Hook<'a>,
     /// The files asked, by id: a file that moves, or has two names, is asked
     /// once. A thread claims an id before it asks, so two never open the same
     /// file against each other in the removal check.
     asked: Mutex<HashSet<u64>>,
     found: Mutex<BTreeMap<u64, Found>>,
-    unasked: Mutex<BTreeMap<Place, Unasked>>,
+    failed: Mutex<Failures>,
     /// This pass met something no earlier one asked, or that changed under it.
     news: AtomicBool,
     queue: Mutex<Queue>,
@@ -145,11 +191,11 @@ impl<'a> Walk<'a> {
         Walk {
             root,
             look,
-            workers: workers.max(1),
+            workers: workers.clamp(1, MOST_WORKERS),
             hook,
             asked: Mutex::default(),
             found: Mutex::default(),
-            unasked: Mutex::default(),
+            failed: Mutex::default(),
             news: AtomicBool::new(false),
             queue: Mutex::default(),
             wake: Condvar::new(),
@@ -159,37 +205,35 @@ impl<'a> Walk<'a> {
     /// Walk the tree until a walk meets nothing that was not asked: then
     /// every entry the last listing showed has been, and one that moved to a
     /// folder listed before it did was found there.
-    pub(super) fn settle(&self) {
+    pub(super) fn settle(&self) -> Answers {
+        let mut settled = false;
         for _ in 0..MAX_PASSES {
             self.news.store(false, Ordering::Relaxed);
             self.pass();
-            if !self.news.load(Ordering::Relaxed) {
-                return;
+            settled = !self.news.load(Ordering::Relaxed);
+            if settled {
+                break;
             }
         }
-        self.no_answer(
-            Vec::new(),
-            None,
-            io::Error::other("the tree kept changing while its entries were asked"),
-        );
-    }
-
-    /// What has been found, and what did not answer.
-    pub(super) fn take(&self) -> (Vec<Found>, Vec<Unasked>) {
+        if !settled {
+            let why = "the tree kept changing while its entries were asked";
+            self.no_answer(None, Vec::new(), io::Error::other(why));
+        }
         let found = std::mem::take(&mut *lock(&self.found));
-        let unasked = std::mem::take(&mut *lock(&self.unasked));
-        (
-            found.into_values().collect(),
-            unasked.into_values().collect(),
-        )
+        Answers {
+            found: found.into_values().collect(),
+            failed: std::mem::take(&mut *lock(&self.failed)),
+        }
     }
 
-    /// Have the next [`Self::settle`] ask these again, wherever they are.
-    pub(super) fn forget(&self, found: &[Found], unasked: &[Unasked]) {
+    /// Have the next [`Self::settle`] ask again what did not come out clean,
+    /// wherever it is by then. Its answer covers no more than that: every
+    /// other entry's is as old as it was.
+    pub(super) fn forget(&self, answers: &Answers) {
         let mut asked = lock(&self.asked);
-        let ids = found.iter().map(|entry| entry.id);
-        for id in ids.chain(unasked.iter().filter_map(|entry| entry.id)) {
-            asked.remove(&id);
+        let found = answers.found.iter().map(|entry| &entry.id);
+        for id in found.chain(&answers.failed.ids) {
+            asked.remove(id);
         }
     }
 
@@ -235,12 +279,13 @@ impl<'a> Walk<'a> {
             };
             let _running = Running(self);
             let children = match job {
-                Job::Top => self.directory(Vec::new(), self.root.try_clone()),
-                Job::Directory(parent, name) => {
-                    self.directory(parent.child(&name), parent.dir.open_subdir_read(&name))
+                Job::Top => self.directory(Vec::new(), None, self.root.try_clone()),
+                Job::Directory(parent, name, id) => {
+                    let opened = parent.dir.open_subdir_read(&name);
+                    self.directory(parent.child(&name), Some(id), opened)
                 }
-                Job::Entry(parent, name, id) => {
-                    self.entry(&parent, &name, id);
+                Job::Entry(parent, entry) => {
+                    self.entry(&parent, &entry);
                     Vec::new()
                 }
             };
@@ -251,56 +296,67 @@ impl<'a> Walk<'a> {
     }
 
     /// Ask a directory, once, and list it, on every pass. The jobs for what it
-    /// holds.
-    fn directory(&self, place: Place, opened: io::Result<WinDir>) -> Vec<Job> {
-        let dir = match opened.and_then(|dir| workspace::check_dir(&dir).map(|()| dir)) {
-            Ok(dir) => dir,
+    /// holds. `listed`: its id in its parent's listing; the top has none.
+    fn directory(&self, place: Place, listed: Option<u64>, opened: io::Result<WinDir>) -> Vec<Job> {
+        let opened = opened.and_then(|dir| {
+            workspace::check_dir(&dir)?;
+            Ok((reference(&dir.file)?, dir))
+        });
+        let (id, dir) = match opened {
+            Ok(opened) => opened,
             // Gone, or not a directory any more: the next listing says.
             Err(e) if is_gone(&e) || is_other_type(&e) => {
                 self.changed();
                 return Vec::new();
             }
             Err(e) => {
-                self.no_answer(place, None, e);
+                self.no_answer(listed, place, e);
                 return Vec::new();
             }
         };
-        if let Err(e) = self.ask_directory(&dir, &place) {
-            self.no_answer(place.clone(), None, e);
+        if listed.is_some_and(|listed| listed != id) {
+            // Another directory has the name; the one listed may be elsewhere.
+            self.changed();
+        }
+        if self.claim(id) {
+            match self.ask_directory(&dir) {
+                Ok(users) => self.record(&place, true, id, users),
+                Err(e) => self.no_answer(Some(id), place.clone(), e),
+            }
         }
         let entries = match dir.entries_with_ids() {
             Ok(entries) => entries,
             Err(e) => {
-                self.no_answer(place, None, e);
+                self.no_answer(Some(id), place, e);
                 return Vec::new();
             }
         };
         (self.hook)(&place);
         let node = Arc::new(Node { dir, place });
         let job = |(entry, id): (crate::DirEntryInfo, u64)| match entry.kind {
-            EntryKind::Dir => Some(Job::Directory(node.clone(), entry.name)),
-            _ => self
-                .claim(id)
-                .then(|| Job::Entry(node.clone(), entry.name, id)),
+            EntryKind::Dir => Some(Job::Directory(node.clone(), entry.name, id)),
+            kind => self.claim(id).then(|| {
+                let (name, reparse) = (entry.name, kind == EntryKind::Symlink);
+                Job::Entry(node.clone(), Listed { name, id, reparse })
+            }),
         };
         entries.into_iter().filter_map(job).collect()
     }
 
     /// Ask the directory itself, through a handle of its own. The walk holds
     /// `dir` besides, so the answer must name this process.
-    fn ask_directory(&self, dir: &WinDir, place: &[OsString]) -> io::Result<()> {
+    fn ask_directory(&self, dir: &WinDir) -> io::Result<Users> {
         let file = nt_open_self(dir.raw(), FILE_READ_ATTRIBUTES, 0)?;
-        let id = reference(&file)?;
-        if self.claim(id) {
-            self.record(place, true, id, vouched(users_of(&file)));
-        }
-        Ok(())
+        Ok(vouched(users_of(&file)))
     }
 
-    /// Ask a file or a link.
-    fn entry(&self, parent: &Node, name: &OsStr, listed: u64) {
+    /// Ask a file or a reparse point.
+    fn entry(&self, parent: &Node, entry: &Listed) {
+        let (name, listed) = (&entry.name, entry.id);
         let mut refused = None;
-        if self.look == Look::RemovalBlockers {
+        // A reparse point is always asked: what it is decides whether the
+        // walk may pass it by (below), and the two opens say nothing of that.
+        if self.look == Look::RemovalBlockers && !entry.reparse {
             match removal_opens(&parent.dir, name).and_then(|file| reference(&file)) {
                 Ok(id) if id == listed => return,
                 Ok(_) => return self.replaced(listed),
@@ -313,7 +369,7 @@ impl<'a> Walk<'a> {
         let (id, (attributes, tag), file) = match opened {
             Ok(opened) => opened,
             Err(e) if is_gone(&e) => return self.replaced(listed),
-            Err(e) => return self.no_answer(parent.child(name), Some(listed), e),
+            Err(e) => return self.no_answer(Some(listed), parent.child(name), e),
         };
         if id != listed {
             return self.replaced(listed);
@@ -336,12 +392,13 @@ impl<'a> Walk<'a> {
             && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
             && !is_name_surrogate(tag)
         {
-            self.no_answer(place, Some(id), WorkspaceRefusal::ReparseTag(tag).into_io());
+            let why = WorkspaceRefusal::ReparseTag(tag).into_io();
+            self.no_answer(Some(id), place, why);
         }
     }
 
     /// Is `id` this thread's to ask?
-    fn claim(&self, id: u64) -> bool {
+    pub(super) fn claim(&self, id: u64) -> bool {
         let new = lock(&self.asked).insert(id);
         if new {
             self.changed();
@@ -374,13 +431,12 @@ impl<'a> Walk<'a> {
             );
         }
         if let Some(error) = users.failed {
-            self.no_answer(place.to_vec(), Some(id), error);
+            self.no_answer(Some(id), place.to_vec(), error);
         }
     }
 
-    fn no_answer(&self, place: Place, id: Option<u64>, error: io::Error) {
-        let entry = Unasked { place, error, id };
-        lock(&self.unasked).insert(entry.place.clone(), entry);
+    pub(super) fn no_answer(&self, id: Option<u64>, place: Place, error: io::Error) {
+        lock(&self.failed).add(id, place, error);
     }
 }
 

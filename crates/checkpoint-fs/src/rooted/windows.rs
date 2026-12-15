@@ -49,10 +49,13 @@ impl RootedDir<WinDir> {
     }
 
     /// Would a process stop a removal of this tree half way (B13): a program
-    /// that writes to a file, has one mapped for writing, or runs or has
-    /// loaded one, or uses a directory? A few microseconds a file. A program
-    /// that only reads is not found: its answer is never
-    /// [`HolderAnswer::Free`].
+    /// that writes to a file, has one mapped for writing, runs or has loaded
+    /// one, has one or a stream of it open without sharing deletes, or uses a
+    /// directory? A few microseconds a file.
+    ///
+    /// Not found: a program that only reads a file and shares everything, or
+    /// that reads or WRITES a named stream of a file and shares everything.
+    /// So the answer is never [`HolderAnswer::Free`].
     pub fn removal_blockers(&self, options: HolderOptions) -> RemovalCheck {
         scan_removal_blockers(&self.root, options)
     }

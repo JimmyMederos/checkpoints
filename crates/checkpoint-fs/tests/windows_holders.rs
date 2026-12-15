@@ -10,17 +10,16 @@
 #![cfg(windows)]
 
 use std::ffi::OsStr;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use checkpoint_fs::{
-    HeldAs, HolderAnswer, HolderOptions, Holders, RemovalCheck, Unanswered, WinRootedDir,
-};
+use checkpoint_fs::{HeldAs, HolderAnswer, HolderOptions, RemovalCheck, Unanswered, WinRootedDir};
 
 #[path = "support/holder.rs"]
 mod holder;
 mod support;
-use holder::{Hold, Holder, GENERIC_READ, READ_WRITE};
+use holder::{foreign_reparse_point, Hold, Holder, GENERIC_READ, READ_WRITE};
 use support::bindlink::bind_or_skip;
 use support::TempDir;
 
@@ -28,8 +27,9 @@ use support::TempDir;
 #[test]
 fn holder_child() {
     holder::child(|tree| match look(tree) {
-        HolderAnswer::Held(held) => {
-            let pids = held.processes.iter().map(|holder| holder.pid.to_string());
+        HolderAnswer::Held { by, unanswered } => {
+            assert!(unanswered.is_none(), "{unanswered:?}");
+            let pids = by.iter().map(|holder| holder.pid.to_string());
             format!("held {}", pids.collect::<Vec<_>>().join(" "))
         }
         HolderAnswer::Free => "free".to_string(),
@@ -87,15 +87,14 @@ impl Tree {
             other => panic!("not free: {other:?}"),
         }
         match check(&self.root) {
-            RemovalCheck::Clear => {}
-            other => panic!("not clear: {other:?}"),
+            RemovalCheck::NoBlockerSeen => {}
+            other => panic!("a blocker: {other:?}"),
         }
     }
 
     /// Is the child `pid` reported, as this user's, using `path`?
-    fn assert_seen(&self, held: &Holders, pid: u32, how: HeldAs, path: &str) {
+    fn assert_seen(&self, held: &[checkpoint_fs::Holder], pid: u32, how: HeldAs, path: &str) {
         let row = held
-            .processes
             .iter()
             .find(|row| row.pid == pid)
             .unwrap_or_else(|| panic!("{pid} is missing: {held:?}"));
@@ -106,12 +105,12 @@ impl Tree {
         assert!(command.ends_with(".exe"), "{row:?}");
         // This process is never in the answer, though it holds the tree.
         let me = std::process::id();
-        assert!(held.processes.iter().all(|row| row.pid != me), "{held:?}");
+        assert!(held.iter().all(|row| row.pid != me), "{held:?}");
     }
 
     fn assert_held(&self, pid: u32, how: HeldAs, path: &str) {
         match look(&self.root) {
-            HolderAnswer::Held(held) => self.assert_seen(&held, pid, how, path),
+            HolderAnswer::Held { by, .. } => self.assert_seen(&by, pid, how, path),
             other => panic!("{path} is held, not {other:?}"),
         }
     }
@@ -121,8 +120,10 @@ impl Tree {
     fn row(&self, holder: Holder, how: HeldAs, path: &str, blocks: bool) {
         self.assert_held(holder.pid, how, path);
         match check(&self.root) {
-            RemovalCheck::Blocked(held) if blocks => self.assert_seen(&held, holder.pid, how, path),
-            RemovalCheck::Clear if !blocks => {}
+            RemovalCheck::Blocked { by, .. } if blocks => {
+                self.assert_seen(&by, holder.pid, how, path)
+            }
+            RemovalCheck::NoBlockerSeen if !blocks => {}
             other => panic!("{path}, blocks={blocks}: {other:?}"),
         }
         holder.release();
@@ -217,8 +218,12 @@ fn a_stream_of_a_file_open_for_writing_holds_the_tree() {
     // Opened with no sharing at all, it answers just the same.
     let holder = Holder::new(Hold::Open(READ_WRITE, 0), &tree.at(stream));
     tree.row(holder, HeldAs::Stream, stream, true);
-    let holder = Holder::new(Hold::Open(GENERIC_READ, ALL), &tree.at(stream));
-    tree.row(holder, HeldAs::Stream, stream, false);
+    // Sharing everything, not even a writer keeps the file from being deleted:
+    // only the full scan sees it.
+    for access in [GENERIC_READ, READ_WRITE] {
+        let holder = Holder::new(Hold::Open(access, ALL), &tree.at(stream));
+        tree.row(holder, HeldAs::Stream, stream, false);
+    }
 }
 
 /// Directories have named streams too, and an answer for the directory itself
@@ -246,10 +251,15 @@ fn a_running_program_holds_the_tree() {
     let program = tree.at("sub/deep/app.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     let holder = Holder::from_program(&program, Hold::Run, Path::new("."));
-    let HolderAnswer::Held(held) = look(&tree.root) else {
+    let HolderAnswer::Held {
+        by: held,
+        unanswered,
+    } = look(&tree.root)
+    else {
         panic!("a running program is a holder");
     };
-    let row = held.processes.iter().find(|row| row.pid == holder.pid);
+    assert!(unanswered.is_none(), "{unanswered:?}");
+    let row = held.iter().find(|row| row.pid == holder.pid);
     assert_eq!(row.unwrap().command.as_deref(), Some("app.exe"));
     tree.row(holder, HeldAs::File, "sub/deep/app.exe", true);
 }
@@ -278,17 +288,35 @@ fn each_process_is_one_row_with_its_first_entry_and_how_many() {
     let cwd = Holder::new(Hold::Cwd, &tree.at("sub"));
     let first = Holder::new(Hold::Open(GENERIC_READ, ALL), &tree.at("a.txt"));
     let second = Holder::new(Hold::Open(GENERIC_READ, ALL), &tree.at("a.txt"));
-    let HolderAnswer::Held(held) = look(&tree.root) else {
+    let HolderAnswer::Held {
+        by: held,
+        unanswered,
+    } = look(&tree.root)
+    else {
         panic!("three processes hold the tree");
     };
     tree.assert_seen(&held, cwd.pid, HeldAs::Directory, "sub");
     tree.assert_seen(&held, first.pid, HeldAs::File, "a.txt");
     tree.assert_seen(&held, second.pid, HeldAs::File, "a.txt");
-    let pids: Vec<u32> = held.processes.iter().map(|row| row.pid).collect();
+    let pids: Vec<u32> = held.iter().map(|row| row.pid).collect();
     assert!(pids.is_sorted_by(|a, b| a < b), "{pids:?}");
-    let mut mine = held.processes.iter().filter(|row| row.mine == Some(true));
+    let mut mine = held.iter().filter(|row| row.mine == Some(true));
     assert!(mine.all(|row| row.entries == 1), "{held:?}");
-    assert_eq!(held.unanswered.entries, 0, "{held:?}");
+    assert!(unanswered.is_none(), "{unanswered:?}");
+    drop((cwd, first, second));
+
+    // One that holds several is still one row: the first by path, and how
+    // many, a stream counted by itself.
+    let entries =
+        ["sub/deep/file.txt:side", "sub/b.txt", "a.txt", "sub/deep"].map(|rel| tree.at(rel));
+    let paths = entries.each_ref().map(PathBuf::as_path);
+    let busy = Holder::of_all(Hold::Open(GENERIC_READ, ALL), &paths);
+    let HolderAnswer::Held { by: held, .. } = look(&tree.root) else {
+        panic!("a process holds the tree");
+    };
+    tree.assert_seen(&held, busy.pid, HeldAs::File, "a.txt");
+    let rows: Vec<_> = held.iter().filter(|row| row.pid == busy.pid).collect();
+    assert_eq!((rows.len(), rows[0].entries), (1, 4), "{held:?}");
 }
 
 /// Both directions across elevation. (The tests run elevated in CI; without
@@ -342,10 +370,10 @@ fn another_accounts_holder_blocks_after_the_retry() {
         ..HolderOptions::default()
     });
     assert!(started.elapsed() >= retry, "{:?}", started.elapsed());
-    let HolderAnswer::Held(held) = answer else {
+    let HolderAnswer::Held { by: held, .. } = answer else {
         panic!("{answer:?}");
     };
-    let row = held.processes.iter().find(|row| row.pid == 4).unwrap();
+    let row = held.iter().find(|row| row.pid == 4).unwrap();
     assert_eq!(row.command.as_deref(), Some("System"), "{row:?}");
     // Windows gives System's account to nobody: not known to be mine.
     assert_eq!((row.mine, row.session), (None, Some(0)), "{row:?}");
@@ -355,7 +383,7 @@ fn another_accounts_holder_blocks_after_the_retry() {
     let started = Instant::now();
     let answer = root.holders(patient());
     assert!(started.elapsed() < Duration::from_secs(30));
-    let HolderAnswer::Held(held) = answer else {
+    let HolderAnswer::Held { by: held, .. } = answer else {
         panic!("{answer:?}");
     };
     tree.assert_seen(&held, mine.pid, HeldAs::Directory, ".");
@@ -386,21 +414,21 @@ fn cannot_tell(tree: &Path) -> Unanswered {
     };
     let root = WinRootedDir::open(tree).unwrap();
     let started = Instant::now();
-    let passing = |held: &Holders| {
+    let passing = |held: &[checkpoint_fs::Holder]| {
         assert!(started.elapsed() < Duration::from_secs(60), "{held:?}");
-        held.processes.iter().all(|row| row.mine != Some(true))
+        held.iter().all(|row| row.mine != Some(true))
     };
     let full = loop {
         match root.holders(options) {
             HolderAnswer::CannotTell(why) => break why,
-            HolderAnswer::Held(held) if passing(&held) => {}
+            HolderAnswer::Held { by, .. } if passing(&by) => {}
             other => panic!("{other:?}"),
         }
     };
     let removal = loop {
         match root.removal_blockers(options) {
             RemovalCheck::CannotTell(why) => break why,
-            RemovalCheck::Blocked(held) if passing(&held) => {}
+            RemovalCheck::Blocked { by, .. } if passing(&by) => {}
             other => panic!("{other:?}"),
         }
     };
@@ -467,6 +495,17 @@ fn run(program: &str, arguments: &[&OsStr]) {
 fn a_folder_that_cannot_be_listed_cannot_be_told() {
     let tree = Tree::new("holders-denied");
     let denied = tree.at("sub/deep");
+    /// Takes the denial away, also when the test fails: the scratch folder
+    /// could not be removed with it.
+    struct AllowedAgain(PathBuf);
+    impl Drop for AllowedAgain {
+        fn drop(&mut self) {
+            let everyone = [OsStr::new("/remove:d"), OsStr::new("*S-1-1-0")];
+            let mut icacls = std::process::Command::new("icacls");
+            let _ = icacls.arg(&self.0).args(everyone).output();
+        }
+    }
+    let allowed_again = AllowedAgain(denied.clone());
     let everyone = OsStr::new("*S-1-1-0:(RD)");
     run(
         "icacls",
@@ -479,13 +518,16 @@ fn a_folder_that_cannot_be_listed_cannot_be_told() {
     assert_eq!(why.sample[0].1.code, "EACCES", "{why:?}");
 
     let seen = Holder::new(Hold::Open(GENERIC_READ, ALL), &tree.at("a.txt"));
-    let HolderAnswer::Held(held) = look(&tree.root) else {
+    let HolderAnswer::Held {
+        by: held,
+        unanswered,
+    } = look(&tree.root)
+    else {
         panic!("a holder was there to be seen");
     };
     tree.assert_seen(&held, seen.pid, HeldAs::File, "a.txt");
-    assert_eq!(held.unanswered.entries, 1, "{held:?}");
-    let remove = [OsStr::new("/remove:d"), OsStr::new("*S-1-1-0")];
-    run("icacls", &[denied.as_os_str(), remove[0], remove[1]]);
+    assert_eq!(unanswered.map(|why| why.entries), Some(1), "{held:?}");
+    drop(allowed_again);
     drop(seen);
     let path = "sub/deep/file.txt";
     tree.row(hidden, HeldAs::File, path, false);
@@ -528,6 +570,152 @@ fn nothing_behind_a_link_is_the_trees() {
     assert_eq!(why.entries, 1, "{why:?}");
     assert_eq!(why.sample[0].0, "bound");
     assert_eq!(why.sample[0].1.code, "fs/mount-boundary", "{why:?}");
+}
+
+/// A folder under a reparse point that is not a link (a cloud files folder is
+/// one) holds entries that the scan does not open, so neither look may pass
+/// it: what is in use below it is not seen.
+#[test]
+fn a_folder_that_is_a_foreign_reparse_point_cannot_be_told() {
+    let tree = Tree::new("holders-placeholder");
+    let folder = tree.at("sub/deep");
+    let hidden = Holder::new(Hold::Open(READ_WRITE, 3), &folder.join("file.txt"));
+    foreign_reparse_point(&folder, true);
+    let why = cannot_tell(&tree.root);
+    foreign_reparse_point(&folder, false);
+    assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "sub/deep"));
+    assert_eq!(why.sample[0].1.code, "fs/reparse-point-refused", "{why:?}");
+    tree.row(hidden, HeldAs::File, "sub/deep/file.txt", true);
+
+    // A file that is one hides nothing: it is asked as itself.
+    let file = tree.at("sub/placeholder.bin");
+    std::fs::write(&file, b"").unwrap();
+    foreign_reparse_point(&file, true);
+    tree.assert_free();
+    std::fs::remove_file(&file).unwrap();
+}
+
+/// One file under two names is one entry, whichever name it was opened by,
+/// also when that is outside the tree. The removal check's own threads do not
+/// refuse each other on it.
+#[test]
+fn a_file_with_two_names_is_asked_once_and_held_through_either() {
+    let tree = Tree::new("holders-links-hard");
+    let outside = tree.tmp.path().join("outside.txt");
+    for link in [tree.at("sub/again.txt"), outside.clone()] {
+        std::fs::hard_link(tree.at("a.txt"), link).unwrap();
+    }
+    for _ in 0..20 {
+        tree.assert_free();
+    }
+    for opened in [outside, tree.at("sub/again.txt")] {
+        let holder = Holder::new(Hold::Open(READ_WRITE, 3), &opened);
+        let HolderAnswer::Held { by, .. } = look(&tree.root) else {
+            panic!("the file is held");
+        };
+        let row = by.iter().find(|row| row.pid == holder.pid).unwrap();
+        assert_eq!(row.entries, 1, "{row:?}");
+        assert!(["a.txt", "sub/again.txt"].contains(&row.path.as_str()));
+        let RemovalCheck::Blocked { by, .. } = check(&tree.root) else {
+            panic!("the file cannot be deleted");
+        };
+        assert!(by.iter().any(|row| row.pid == holder.pid), "{by:?}");
+    }
+}
+
+/// Names that Win32 paths cannot spell are entries like any other.
+#[test]
+fn a_file_with_a_name_only_the_kernel_takes_is_asked() {
+    let tree = Tree::new("holders-names");
+    for name in ["CON", "dot.", "space "] {
+        let path = PathBuf::from(format!(r"\\?\{}\{name}", tree.root.display()));
+        std::fs::write(&path, b"x").unwrap();
+        tree.assert_free();
+        let holder = Holder::new(Hold::Open(READ_WRITE, 3), &path);
+        tree.row(holder, HeldAs::File, name, true);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+/// A file deleted the old way keeps its name until its last user lets go, and
+/// opens for nobody: there is a user, and it cannot be asked who.
+#[test]
+fn a_file_whose_delete_is_pending_cannot_be_told() {
+    let tree = Tree::new("holders-pending");
+    let file = tree.at("sub/b.txt");
+    let holder = Holder::new(Hold::Open(GENERIC_READ, ALL), &file);
+    // FILE_FLAG_DELETE_ON_CLOSE, opened and closed.
+    let deleted = std::fs::OpenOptions::new()
+        .access_mode(0x0001_0000)
+        .share_mode(ALL)
+        .custom_flags(0x0400_0000)
+        .open(&file);
+    drop(deleted.unwrap());
+    let why = cannot_tell(&tree.root);
+    assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "sub/b.txt"));
+    holder.release();
+    tree.assert_free();
+    assert!(!file.exists());
+}
+
+/// An open the removal needs is refused as in use and no process is found:
+/// not clear. Here the user is this process, which is left out of answers.
+#[test]
+fn a_refused_open_that_no_process_explains_is_not_clear() {
+    let tree = Tree::new("holders-unexplained");
+    let own = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(READ_ONLY_SHARE)
+        .open(tree.at("sub/b.txt"))
+        .unwrap();
+    let options = HolderOptions {
+        retry: Duration::ZERO,
+        ..HolderOptions::default()
+    };
+    let root = WinRootedDir::open(&tree.root).unwrap();
+    let started = Instant::now();
+    let why = loop {
+        match root.removal_blockers(options) {
+            RemovalCheck::CannotTell(why) => break why,
+            // A virus scanner passing through.
+            RemovalCheck::Blocked { .. } if started.elapsed() < patient().retry => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "sub/b.txt"));
+    assert!(matches!(look(&tree.root), HolderAnswer::Free));
+    drop(own);
+    tree.assert_free();
+}
+
+/// A program may ask to be told before anyone else opens its file, and the
+/// open then waits for its answer. One that never answers must not stop the
+/// scan: the removal's opens give up at once and name it, also the reader that
+/// shares everything, for which the delete itself would wait.
+#[test]
+fn a_program_that_never_answers_an_oplock_break_does_not_hang_the_scan() {
+    let tree = Tree::new("holders-oplock");
+    let path = "sub/b.txt";
+    for writer in [true, false] {
+        let holder = Holder::new(Hold::Oplock { writer }, &tree.at(path));
+        let pid = holder.pid;
+        let (tell, told) = std::sync::mpsc::channel();
+        let root = tree.root.clone();
+        let scan = std::thread::spawn(move || tell.send((look(&root), check(&root))));
+        let answer = told.recv_timeout(Duration::from_secs(30));
+        // Ends the oplock, and with it a scan that waits for it.
+        holder.release();
+        let (full, removal) = answer.expect("the scan waited for the oplock's holder");
+        scan.join().unwrap().unwrap();
+        match (full, removal) {
+            (HolderAnswer::Held { by: full, .. }, RemovalCheck::Blocked { by: removal, .. }) => {
+                tree.assert_seen(&full, pid, HeldAs::File, path);
+                tree.assert_seen(&removal, pid, HeldAs::File, path);
+            }
+            other => panic!("writer={writer}: the holder was not seen: {other:?}"),
+        }
+        tree.assert_free();
+    }
 }
 
 /// The removal check opens files for writing and for deletion. Nothing about

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use super::super::process;
@@ -15,7 +16,7 @@ use crate::backend::DirHandle;
 
 #[path = "../../../tests/support/holder.rs"]
 mod holder;
-use holder::{Hold, Holder as Child, GENERIC_READ};
+use holder::{Hold, Holder as Child, GENERIC_READ, READ_WRITE};
 
 /// The child's side of [`holder`]: nothing in a normal run.
 #[test]
@@ -24,6 +25,8 @@ fn holder_child() {
 }
 
 const ALL: u32 = 7;
+/// An account that runs nothing here.
+const ANOTHER: &str = "S-1-5-21-1-2-3-1002";
 /// Long enough for a virus scanner to pass through.
 const PATIENT: Duration = Duration::from_secs(60);
 
@@ -62,26 +65,34 @@ fn open(path: &Path) -> std::fs::File {
 /// Scan with one thread, so directories are listed in a known order, calling
 /// `step` with the number of the listing (from 0) and the directory.
 fn scan_with(tree: &Path, retry: Duration, step: impl Fn(usize, &str) + Send + Sync) -> Outcome {
-    let listed = Mutex::new(0usize);
+    let me = owner::current_user().unwrap();
+    scan_for(&me, tree, Look::Everything, retry, step)
+}
+
+/// [`scan_with`] for the account `me`: for another one's, this user's children
+/// are a virus scanner's kind of holder, which is waited for.
+fn scan_for(
+    me: &str,
+    tree: &Path,
+    look: Look,
+    retry: Duration,
+    step: impl Fn(usize, &str) + Send + Sync,
+) -> Outcome {
+    let listed = AtomicUsize::new(0);
     let hook = |place: &[OsString]| {
-        let number = {
-            let mut listed = listed.lock().unwrap();
-            *listed += 1;
-            *listed - 1
-        };
-        step(number, &walk::shown(place));
+        step(listed.fetch_add(1, Ordering::SeqCst), &walk::shown(place));
     };
     let options = HolderOptions { workers: 1, retry };
     let root = WinDir::open_root(tree).unwrap();
-    scan(&root, Look::Everything, options, &hook)
+    scan_as(Some(me), &root, look, options, &hook)
 }
 
 fn assert_seen(outcome: Outcome, pid: u32, path: &str) {
-    let Outcome::Seen(held) = outcome else {
+    let Outcome::Seen(by, _) = outcome else {
         panic!("{pid} holds {path}");
     };
-    let row = held.processes.iter().find(|row| row.pid == pid);
-    assert_eq!(row.map(|row| row.path.as_str()), Some(path), "{held:?}");
+    let row = by.iter().find(|row| row.pid == pid);
+    assert_eq!(row.map(|row| row.path.as_str()), Some(path), "{by:?}");
 }
 
 #[test]
@@ -101,7 +112,7 @@ fn an_entry_that_vanishes_before_it_is_asked_needs_no_answer() {
     match outcome {
         Outcome::Nothing => {}
         // A virus scanner passing through.
-        Outcome::Seen(held) => assert_eq!(held.unanswered.entries, 0, "{held:?}"),
+        Outcome::Seen(_, unanswered) => assert!(unanswered.is_none(), "{unanswered:?}"),
         Outcome::CannotTell(why) => panic!("{why:?}"),
     }
 }
@@ -164,6 +175,189 @@ fn a_holder_that_exits_during_the_scan_does_not_hold_the_tree() {
     assert!(matches!(outcome, Outcome::Nothing));
 }
 
+/// The wait for a holder covers only what it was seen using. A process that
+/// meanwhile moves to an entry asked before holds the tree as much as it did:
+/// only a fresh look at all of it may say that nobody does.
+#[test]
+fn a_holder_that_moves_to_an_entry_already_asked_is_seen() {
+    for look in [Look::Everything, Look::RemovalBlockers] {
+        let scratch = Scratch::new("shift");
+        let [from, to] = ["a.txt", "b.txt"].map(|name| scratch.file(name));
+        let hold = Hold::Open(READ_WRITE, ALL);
+        let first = Mutex::new(Some(Child::new(hold, &from)));
+        let second = Mutex::new(None);
+        let retry = Duration::from_secs(1);
+        let started = Instant::now();
+        let outcome = scan_for(ANOTHER, &scratch.0, look, retry, |number, _| {
+            // The first look lists the one folder twice. The third listing is
+            // the wait's, which asks `a.txt` again and nothing else. There is
+            // no moment at which neither file is held.
+            if number == 2 {
+                *second.lock().unwrap() = Some(Child::new(hold, &to));
+                first.lock().unwrap().take().unwrap().release();
+            }
+        });
+        assert!(
+            first.into_inner().unwrap().is_none(),
+            "nothing was waited for"
+        );
+        let second = second.into_inner().unwrap().unwrap();
+        assert_seen(outcome, second.pid, "b.txt");
+        // And it was waited for, but not for ever.
+        let took = started.elapsed();
+        assert!(took >= retry && took < Duration::from_secs(30), "{took:?}");
+    }
+}
+
+/// The time to wait begins after the first look, however long that took: a
+/// real project takes longer to look at than any wait.
+#[test]
+fn a_slow_first_look_does_not_use_up_the_wait() {
+    let retry = Duration::from_millis(500);
+    // Again when a virus scanner is in the way for longer than that.
+    for _ in 0..20 {
+        let scratch = Scratch::new("slow");
+        let file = scratch.file("held.txt");
+        let child = Child::new(Hold::Open(GENERIC_READ, ALL), &file);
+        let pid = child.pid;
+        let child = Mutex::new(Some(child));
+        let outcome = scan_with(&scratch.0, retry, |number, _| match number {
+            0 => std::thread::sleep(retry * 2),
+            // Asked by now, and seen.
+            1 => child.lock().unwrap().take().unwrap().release(),
+            _ => {}
+        });
+        match outcome {
+            Outcome::Nothing => return,
+            Outcome::Seen(by, _) => assert!(by.iter().all(|row| row.pid != pid), "{by:?}"),
+            Outcome::CannotTell(why) => panic!("{why:?}"),
+        }
+    }
+    panic!("another account's process held a new file twenty times");
+}
+
+/// A tree nobody uses costs one look: every folder listed twice, the second
+/// time to see that nothing was missed.
+#[test]
+fn a_free_tree_is_looked_at_once() {
+    let scratch = Scratch::new("once");
+    scratch.file("folder/file.txt");
+    for _ in 0..20 {
+        let listed = AtomicUsize::new(0);
+        let outcome = scan_with(&scratch.0, PATIENT, |_, _| {
+            listed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(matches!(outcome, Outcome::Nothing));
+        // More when a virus scanner was waited for.
+        if listed.into_inner() == 4 {
+            return;
+        }
+    }
+    panic!("a free tree was looked at more than once, twenty times");
+}
+
+/// A folder listed, and gone from there before it is opened, while one that
+/// was asked before has its name: that open finds nothing new, and yet the
+/// tree has to be listed again for the folder that moved.
+#[test]
+fn a_folder_whose_name_another_one_took_is_looked_for() {
+    let scratch = Scratch::new("swap");
+    let [asked, new, moved] = ["p/c", "m", "p/moved"].map(|name| scratch.0.join(name));
+    std::fs::create_dir_all(&asked).unwrap();
+    let order = Mutex::new(Vec::new());
+    let child = Mutex::new(None);
+    let outcome = scan_with(&scratch.0, PATIENT, |number, place| {
+        order.lock().unwrap().push(place.to_string());
+        match number {
+            // The end of the first pass: the top was listed without it.
+            2 => {
+                std::fs::create_dir(&new).unwrap();
+                std::fs::write(new.join("held.txt"), b"bytes").unwrap();
+            }
+            // The top was listed with it, and `p` is already listed.
+            5 => {
+                std::fs::rename(&new, &moved).unwrap();
+                std::fs::rename(&asked, &new).unwrap();
+                let hold = Hold::Open(GENERIC_READ, ALL);
+                *child.lock().unwrap() = Some(Child::new(hold, &moved.join("held.txt")));
+            }
+            _ => {}
+        }
+    });
+    let order = order.into_inner().unwrap();
+    assert_eq!(order[..7], [".", "p", "p/c", ".", "p", "p/c", "m"]);
+    let child = child.into_inner().unwrap().unwrap();
+    assert_seen(outcome, child.pid, "p/moved/held.txt");
+}
+
+/// What failed is asked again by its id, whatever else failed under the same
+/// name, and only the first few are kept by name.
+#[test]
+fn every_failure_is_counted_and_asked_again() {
+    let scratch = Scratch::new("failures");
+    let root = WinDir::open_root(&scratch.0).unwrap();
+    let walk = Walk::new(&root, Look::Everything, usize::MAX, &|_| {});
+    assert_eq!(walk.workers, 64);
+    let error = || io::Error::from_raw_os_error(5);
+    let place = |name: &str| vec![OsString::from(name)];
+    assert!((0..100).all(|id| walk.claim(id)));
+    // One entry twice, and another one that came to have its name.
+    walk.no_answer(Some(0), place("same"), error());
+    walk.no_answer(Some(0), place("same"), error());
+    walk.no_answer(Some(1), place("same"), error());
+    walk.no_answer(None, Vec::new(), error());
+    (2..100).for_each(|id| walk.no_answer(Some(id), place(&format!("z{id}")), error()));
+    let answers = walk.settle();
+    assert_eq!(answers.failed.count(), 101);
+    let shown: Vec<_> = answers
+        .failed
+        .sample
+        .iter()
+        .map(|(at, _)| walk::shown(at))
+        .collect();
+    assert_eq!(shown, [".", "same", "same", "z10", "z11"]);
+    assert!((0..100).all(|id| !walk.claim(id)));
+    walk.forget(&answers);
+    assert!((0..100).all(|id| walk.claim(id)));
+}
+
+/// Through a share the question is answered, without the holders on this
+/// machine (measured): neither look may get as far as asking it.
+#[test]
+fn a_tree_on_a_share_cannot_be_told() {
+    let scratch = Scratch::new("share");
+    let file = scratch.file("held.txt");
+    let child = Child::new(Hold::Open(READ_WRITE, ALL), &file);
+    let local = scratch.0.display().to_string();
+    let (drive, rest) = local.split_once(":\\").unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    if std::fs::metadata(&share).is_err() {
+        eprintln!("SKIP-LOUD: {share:?} is not reachable; the network leg did not run");
+        return;
+    }
+    let through_share = process_ids(&open(&share.join("held.txt")), 4096).unwrap();
+    assert!(!through_share.contains(&child.pid), "{through_share:?}");
+    // The backend opens no root on a share. The scan does not rely on that.
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = WinDir {
+        file: std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&share)
+            .unwrap(),
+    };
+    let options = HolderOptions::default();
+    let HolderAnswer::CannotTell(full) = scan_everything(&root, options) else {
+        panic!("a share was asked");
+    };
+    let RemovalCheck::CannotTell(removal) = scan_removal_blockers(&root, options) else {
+        panic!("a share was asked");
+    };
+    for why in [full, removal] {
+        assert_eq!((why.entries, why.sample[0].0.as_str()), (1, "."), "{why:?}");
+    }
+}
+
 /// A tree that never stops changing is not free.
 #[test]
 fn a_tree_that_keeps_changing_cannot_be_told() {
@@ -180,7 +374,9 @@ fn a_tree_that_keeps_changing_cannot_be_told() {
         retry: Duration::ZERO,
     };
     let root = WinDir::open_root(&scratch.0).unwrap();
-    let Outcome::CannotTell(why) = scan(&root, Look::Everything, options, &hook) else {
+    let me = owner::current_user().unwrap();
+    let outcome = scan_as(Some(&me), &root, Look::Everything, options, &hook);
+    let Outcome::CannotTell(why) = outcome else {
         panic!("not every entry was asked");
     };
     assert_eq!(why.sample[0].0, ".");
@@ -222,22 +418,20 @@ fn an_answer_that_leaves_this_process_out_is_no_answer() {
 
 #[test]
 fn a_malformed_list_of_processes_is_no_answer() {
-    let list = |count: u32, ids: &[u64]| {
-        let mut bytes = u64::from(count).to_le_bytes().to_vec();
+    // The count, padded to the size of a pointer, and pointer-sized ids.
+    let list = |count: u32, ids: &[usize]| {
+        let mut bytes = (count as usize).to_le_bytes().to_vec();
         ids.iter().for_each(|id| bytes.extend(id.to_le_bytes()));
         bytes
     };
     assert_eq!(parse_process_ids(&list(0, &[])), Some(vec![]));
     assert_eq!(parse_process_ids(&list(2, &[4, 1234])), Some(vec![4, 1234]));
-    for malformed in [
-        Vec::new(),
-        list(2, &[4]),
-        list(u32::MAX, &[4]),
-        // Not a pid.
-        list(1, &[1 << 32]),
-    ] {
+    for malformed in [Vec::new(), list(2, &[4]), list(u32::MAX, &[4])] {
         assert_eq!(parse_process_ids(&malformed), None, "{malformed:?}");
     }
+    // Not a pid.
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(parse_process_ids(&list(1, &[1 << 32])), None);
 }
 
 #[test]
@@ -287,6 +481,7 @@ fn the_snapshot_names_every_process() {
 #[test]
 fn a_malformed_snapshot_is_refused() {
     use std::mem::offset_of;
+    use windows_sys::Win32::Foundation::UNICODE_STRING;
     use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION as Row;
     const BASE: usize = 0x10_0000;
     let row = |next: u32, name_at: usize, len: u16| {
@@ -295,7 +490,8 @@ fn a_malformed_snapshot_is_refused() {
         put(0, &next.to_le_bytes());
         let name = offset_of!(Row, ImageName);
         put(name, &len.to_le_bytes());
-        put(name + 8, &name_at.to_le_bytes());
+        let buffer = name + offset_of!(UNICODE_STRING, Buffer);
+        put(buffer, &name_at.to_le_bytes());
         put(offset_of!(Row, UniqueProcessId), &1234usize.to_le_bytes());
         put(offset_of!(Row, SessionId), &7u32.to_le_bytes());
         bytes.extend("x.exe".encode_utf16().flat_map(u16::to_le_bytes));
@@ -309,11 +505,45 @@ fn a_malformed_snapshot_is_refused() {
         // A name past the end, before the start, and a record past the end.
         row(0, BASE + end, 12),
         row(0, BASE - 2, 10),
+        // Half a UTF-16 unit.
+        row(0, BASE + end, 9),
         row(u32::MAX, BASE + end, 10),
         row(end as u32, BASE + end, 10),
     ] {
         assert_eq!(processes::parse(&malformed, BASE), None);
     }
+}
+
+/// A name from a counted string may hold a NUL; the other one ends there, and
+/// nothing behind it is its own.
+#[test]
+fn a_name_is_compared_up_to_the_first_nul_of_either() {
+    use windows_sys::Win32::System::RemoteDesktop::WTS_PROCESS_INFO_EXW;
+    let same = |theirs: &str, name: Option<&str>| {
+        let mut theirs: Vec<u16> = theirs.encode_utf16().chain([0]).collect();
+        let row = WTS_PROCESS_INFO_EXW {
+            SessionId: 0,
+            ProcessId: 4,
+            pProcessName: theirs.as_mut_ptr(),
+            pUserSid: std::ptr::null_mut(),
+            NumberOfThreads: 0,
+            HandleCount: 0,
+            PagefileUsage: 0,
+            PeakPagefileUsage: 0,
+            WorkingSetSize: 0,
+            PeakWorkingSetSize: 0,
+            UserTime: 0,
+            KernelTime: 0,
+        };
+        processes::same_name(&row, name)
+    };
+    assert!(same("a.exe", Some("a.exe")) && same("", Some("")));
+    for (theirs, name) in [("a.exe", "a.ex"), ("a.ex", "a.exe"), ("a.exe", "b.exe")] {
+        assert!(!same(theirs, Some(name)), "{theirs} {name}");
+    }
+    assert!(!same("a.exe", None));
+    // The string in memory goes on as `name` does, behind its end.
+    assert!(!same("a\0b", Some("a\0b")));
 }
 
 const ME: &str = "S-1-5-21-1-2-3-1001";

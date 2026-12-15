@@ -1,6 +1,6 @@
 //! Real child processes that hold a tree (Windows), for the holder scan's
 //! tests. A child is this test binary again, running only its `holder_child`
-//! test with `hold=` and `path=` among its arguments: libtest takes those for
+//! test with `hold=` and a `path=` or more among its arguments: libtest takes those for
 //! filters that match nothing.
 //!
 //! No sleeps and no strays: the child says on its standard output when it
@@ -38,13 +38,14 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION,
     STARTF_USESTDHANDLES, STARTUPINFOW,
 };
+use windows_sys::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
 
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const READ_WRITE: u32 = 0xC000_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const READY: &str = "HOLDER-SAYS ";
 
-/// What a child does with the path it is given.
+/// What a child does with each path it is given.
 #[derive(Debug, Clone, Copy)]
 pub enum Hold {
     /// Makes it its working directory.
@@ -59,6 +60,9 @@ pub enum Hold {
     Load,
     /// Runs, and does nothing: the path is the program itself.
     Run,
+    /// Opens a file, shares everything, and has an oplock on it whose break it
+    /// never answers: a writer's batch oplock, or a reader's filter oplock.
+    Oplock { writer: bool },
     /// Scans the tree there and says what it found.
     Scan,
 }
@@ -72,6 +76,7 @@ impl Hold {
             Hold::View { writable } => format!("view:{writable}"),
             Hold::Load => "load".into(),
             Hold::Run => "run".into(),
+            Hold::Oplock { writer } => format!("oplock:{writer}"),
             Hold::Scan => "scan".into(),
         }
     }
@@ -89,6 +94,9 @@ impl Hold {
             },
             "load" => Hold::Load,
             "run" => Hold::Run,
+            "oplock" => Hold::Oplock {
+                writer: text.ends_with("true"),
+            },
             "scan" => Hold::Scan,
             _ => panic!("{text}"),
         }
@@ -111,11 +119,20 @@ impl Holder {
         Holder::from_program(&std::env::current_exe().unwrap(), hold, path)
     }
 
+    /// One child that holds every one of `paths`.
+    pub fn of_all(hold: Hold, paths: &[&Path]) -> Holder {
+        Holder::spawn(&std::env::current_exe().unwrap(), hold, paths)
+    }
+
     /// [`Holder::new`], running `program` (a copy of this one).
     pub fn from_program(program: &Path, hold: Hold, path: &Path) -> Holder {
+        Holder::spawn(program, hold, &[path])
+    }
+
+    fn spawn(program: &Path, hold: Hold, paths: &[&Path]) -> Holder {
         use std::process::{Command, Stdio};
         let mut child = Command::new(program)
-            .args(arguments(hold, path))
+            .args(arguments(hold, paths))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -137,7 +154,7 @@ impl Holder {
             "\"{}\"",
             std::env::current_exe().unwrap().display()
         )];
-        line.extend(arguments(hold, path).map(|argument| format!("\"{argument}\"")));
+        line.extend(arguments(hold, &[path]).map(|argument| format!("\"{argument}\"")));
         let mut line: Vec<u16> = line.join(" ").encode_utf16().chain([0]).collect();
         // SAFETY: both structs are plain data, for which zero is valid; every
         // pointer is live for its call, and the command line is writable and
@@ -226,7 +243,7 @@ impl Drop for Holder {
     }
 }
 
-fn arguments(hold: Hold, path: &Path) -> impl Iterator<Item = String> {
+fn arguments(hold: Hold, paths: &[&Path]) -> impl Iterator<Item = String> {
     // `holder_child` stands next to this module in the binary that includes
     // it; libtest names a test without the crate.
     let here = module_path!();
@@ -235,47 +252,58 @@ fn arguments(hold: Hold, path: &Path) -> impl Iterator<Item = String> {
         Some((module, _)) => format!("{module}::holder_child"),
         None => "holder_child".to_string(),
     };
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|path| format!("path={}", path.display()))
+        .collect();
     [
         test,
         "--exact".into(),
         "--nocapture".into(),
         "--test-threads=1".into(),
         format!("hold={}", hold.spell()),
-        format!("path={}", path.display()),
     ]
     .into_iter()
+    .chain(paths)
 }
 
 /// The child's side. Does nothing in a normal run of the tests.
 pub fn child(scan: impl Fn(&Path) -> String) {
-    let argument = |key: &str| std::env::args().find_map(|a| a.strip_prefix(key).map(String::from));
-    let (Some(hold), Some(path)) = (argument("hold="), argument("path=")) else {
+    let arguments = |key: &'static str| {
+        std::env::args().filter_map(move |a| a.strip_prefix(key).map(String::from))
+    };
+    let Some(hold) = arguments("hold=").next() else {
         return;
     };
-    let path = Path::new(&path);
     let mut said = "holding".to_string();
     let mut held: Vec<File> = Vec::new();
-    match Hold::read(&hold) {
-        Hold::Cwd => std::env::set_current_dir(path).unwrap(),
-        Hold::Open(access, share) => held.push(
-            OpenOptions::new()
-                .access_mode(access)
-                .share_mode(share)
-                .custom_flags(BACKUP_SEMANTICS)
-                .open(path)
-                .unwrap(),
-        ),
-        Hold::Watch => held.push(watch(path)),
-        Hold::View { writable } => map(path, writable),
-        Hold::Load => load(path),
-        Hold::Run => {}
-        Hold::Scan => said = scan(path),
+    for path in arguments("path=") {
+        let path = Path::new(&path);
+        match Hold::read(&hold) {
+            Hold::Cwd => std::env::set_current_dir(path).unwrap(),
+            Hold::Open(access, share) => held.push(open(path, access, share, BACKUP_SEMANTICS)),
+            Hold::Watch => held.push(watch(path)),
+            Hold::View { writable } => map(path, writable),
+            Hold::Load => load(path),
+            Hold::Run => {}
+            Hold::Oplock { writer } => held.push(oplock(path, writer)),
+            Hold::Scan => said = scan(path),
+        }
     }
     println!("{READY}{said}");
     std::io::stdout().flush().unwrap();
     // The parent lets go of the pipe, or is gone.
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
     drop(held);
+}
+
+fn open(path: &Path, access: u32, share: u32, flags: u32) -> File {
+    OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags(flags)
+        .open(path)
+        .unwrap()
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -314,12 +342,8 @@ fn map(path: &Path, writable: bool) {
 
 /// A pending directory watch, as a file watcher keeps one.
 fn watch(path: &Path) -> File {
-    let directory = OpenOptions::new()
-        .access_mode(1) // FILE_LIST_DIRECTORY
-        .share_mode(7)
-        .custom_flags(BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
-        .open(path)
-        .unwrap();
+    let flags = BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED;
+    let directory = open(path, 1 /* FILE_LIST_DIRECTORY */, 7, flags);
     // Written when the watch completes: they live as long as the child.
     let buffer: &'static mut [u32] = Vec::leak(vec![0; 1024]);
     // SAFETY: a directory handle opened for overlapped use; the buffer and the
@@ -339,6 +363,78 @@ fn watch(path: &Path) -> File {
     };
     assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
     directory
+}
+
+/// A granted oplock. Nobody waits for its break, so it is never
+/// acknowledged.
+fn oplock(path: &Path, writer: bool) -> File {
+    const FSCTL_REQUEST_BATCH_OPLOCK: u32 = 0x0009_0008;
+    const FSCTL_REQUEST_FILTER_OPLOCK: u32 = 0x0009_005c;
+    const ERROR_IO_PENDING: i32 = 997;
+    let (access, request) = if writer {
+        (READ_WRITE, FSCTL_REQUEST_BATCH_OPLOCK)
+    } else {
+        (GENERIC_READ, FSCTL_REQUEST_FILTER_OPLOCK)
+    };
+    let file = open(path, access, 7, FILE_FLAG_OVERLAPPED);
+    // Written when the oplock breaks: it lives as long as the child.
+    // SAFETY: plain data, for which zero is valid.
+    let overlapped: &'static mut OVERLAPPED = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+    let error = control(&file, request, &[], overlapped).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_IO_PENDING), "{error}");
+    file
+}
+
+/// A reparse tag that is nobody's and no link's, with the bit that lets a
+/// folder which carries it hold entries, as a cloud placeholder's has.
+pub const FOREIGN_TAG: u32 = 0x1000_c0de;
+
+/// Give the file or folder at `path` a reparse point with [`FOREIGN_TAG`], or
+/// take it away.
+pub fn foreign_reparse_point(path: &Path, set: bool) {
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+    const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00ac;
+    // FILE_FLAG_OPEN_REPARSE_POINT: the entry itself.
+    let file = open(path, READ_WRITE, 7, BACKUP_SEMANTICS | 0x0020_0000);
+    // REPARSE_GUID_DATA_BUFFER: the tag, the data's length, reserved, a GUID,
+    // and no data.
+    let mut point = FOREIGN_TAG.to_le_bytes().to_vec();
+    point.extend([0; 4]);
+    point.extend([0x5a; 16]);
+    let code = if set {
+        FSCTL_SET_REPARSE_POINT
+    } else {
+        FSCTL_DELETE_REPARSE_POINT
+    };
+    control(&file, code, &point, null_mut()).unwrap();
+}
+
+/// `overlapped`: null, or live until the request completes.
+fn control(
+    file: &File,
+    code: u32,
+    input: &[u8],
+    overlapped: *mut OVERLAPPED,
+) -> std::io::Result<()> {
+    let mut returned = 0;
+    // SAFETY: `input` is live for the length passed and there is no output;
+    // both callers keep to what is said of `overlapped`.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            code,
+            input.as_ptr().cast(),
+            input.len() as u32,
+            null_mut(),
+            0,
+            &mut returned,
+            overlapped,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// This process's token as the NORMALUSER safer level leaves it, at medium

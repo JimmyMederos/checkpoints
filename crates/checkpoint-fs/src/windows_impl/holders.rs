@@ -15,15 +15,17 @@
 //! Two looks at a tree:
 //! - [`scan_everything`] (B7) asks every entry. Only this one can say
 //!   [`HolderAnswer::Free`].
-//! - [`scan_removal_blockers`] (B13) asks every directory, and of each file
-//!   only whether the two opens a delete needs would be refused, which is a
-//!   few hundred times cheaper. It cannot see a program that reads a file and
-//!   shares everything, so its answer has a type of its own.
+//! - [`scan_removal_blockers`] (B13) asks every directory and every reparse
+//!   point, and of each file only whether the two opens a delete needs would
+//!   be refused, which is far cheaper. It cannot see a program that reads a
+//!   file, or uses one of its streams, and shares everything, so its answer
+//!   has a type of its own.
 //!
 //! What an answer means:
 //! - Held: a process was actually seen using an entry. An error is never
 //!   held.
-//! - Free / Clear: every entry was asked and every answer was empty. "Every
+//! - Free / no blocker seen: ONE look asked every entry and every answer was
+//!   empty, never a sum of partial looks ([`scan_as`]). "Every
 //!   entry" is checked: the tree is listed again until a listing shows no
 //!   entry that was not asked, so an entry that appears, or moves to a folder
 //!   already listed, is asked too. A process that begins to use the tree
@@ -60,10 +62,8 @@ mod processes;
 mod walk;
 
 use processes::Process;
-use walk::{Found, Hook, Look, Unasked, Walk};
+use walk::{Failures, Found, Hook, Look, Walk};
 
-/// The most unanswered entries an answer names; the count stays exact.
-const SAMPLES: usize = 5;
 /// Between two looks at the same entries: the first pause and the longest.
 const FIRST_PAUSE: Duration = Duration::from_millis(20);
 const LONGEST_PAUSE: Duration = Duration::from_millis(250);
@@ -75,12 +75,17 @@ const CLOCK_SLACK: i64 = 20 * 10_000;
 /// How a scan runs.
 #[derive(Debug, Clone, Copy)]
 pub struct HolderOptions {
-    /// Threads that ask. One question costs milliseconds of kernel time.
+    /// Threads that ask, 64 at most. One question costs milliseconds of
+    /// kernel time.
     pub workers: usize,
-    /// How long to look again when every holder seen is another account's (a
+    /// How long to wait when every holder seen is another account's (a
     /// virus scanner, an indexer, a backup agent), has exited, or an entry
     /// gave no answer. None is ever allowed: one still there at the end
     /// holds the tree. A process of this user's is reported at once.
+    ///
+    /// The clock starts when the first look at the tree ends. The whole scan
+    /// takes at most two looks, this long, and one more question to the
+    /// entries waited for. A tree nobody uses takes one look.
     pub retry: Duration,
 }
 
@@ -136,7 +141,7 @@ pub struct Holder {
     pub entries: u64,
 }
 
-/// The entries that gave no answer.
+/// The entries that gave no answer: at least one.
 #[derive(Debug)]
 pub struct Unanswered {
     pub entries: u64,
@@ -144,20 +149,18 @@ pub struct Unanswered {
     pub sample: Vec<(String, CheckpointError)>,
 }
 
-/// The processes that use the tree, never none, and what else was not
-/// answered.
-#[derive(Debug)]
-pub struct Holders {
-    pub processes: Vec<Holder>,
-    pub unanswered: Unanswered,
-}
-
 /// Does any process use the tree?
 #[derive(Debug)]
 #[must_use]
 pub enum HolderAnswer {
-    Held(Holders),
-    /// Every entry was asked, and no process but this one uses any.
+    Held {
+        /// One row per process, never none.
+        by: Vec<Holder>,
+        /// What may hide more of them.
+        unanswered: Option<Unanswered>,
+    },
+    /// Every entry was asked in one look, and no process but this one uses
+    /// any.
     Free,
     /// No holder was seen, and not every entry answered. Not free.
     CannotTell(Unanswered),
@@ -167,25 +170,31 @@ pub enum HolderAnswer {
 #[derive(Debug)]
 #[must_use]
 pub enum RemovalCheck {
-    Blocked(Holders),
-    /// Nothing that stops a delete. NOT the same as [`HolderAnswer::Free`]:
-    /// a program that reads a file and shares everything is not seen.
-    Clear,
-    /// No holder was seen, and not every entry answered. Not clear.
+    Blocked {
+        /// One row per process, never none.
+        by: Vec<Holder>,
+        /// What may hide more of them.
+        unanswered: Option<Unanswered>,
+    },
+    /// Nothing was seen that stops a delete. This does NOT say the tree is
+    /// free, which only [`HolderAnswer::Free`] does: a program that reads a
+    /// file, or uses one of its streams, and shares everything is not seen.
+    NoBlockerSeen,
+    /// No holder was seen, and not every entry answered.
     CannotTell(Unanswered),
 }
 
 /// What both looks come to.
 enum Outcome {
-    Seen(Holders),
+    Seen(Vec<Holder>, Option<Unanswered>),
     Nothing,
     CannotTell(Unanswered),
 }
 
 /// B7: ask every entry of `root`.
 pub(crate) fn scan_everything(root: &WinDir, options: HolderOptions) -> HolderAnswer {
-    match scan(root, Look::Everything, options, &|_| {}) {
-        Outcome::Seen(holders) => HolderAnswer::Held(holders),
+    match scan(root, Look::Everything, options) {
+        Outcome::Seen(by, unanswered) => HolderAnswer::Held { by, unanswered },
         Outcome::Nothing => HolderAnswer::Free,
         Outcome::CannotTell(why) => HolderAnswer::CannotTell(why),
     }
@@ -193,47 +202,67 @@ pub(crate) fn scan_everything(root: &WinDir, options: HolderOptions) -> HolderAn
 
 /// B13: ask every directory of `root`, and each file the two opens.
 pub(crate) fn scan_removal_blockers(root: &WinDir, options: HolderOptions) -> RemovalCheck {
-    match scan(root, Look::RemovalBlockers, options, &|_| {}) {
-        Outcome::Seen(holders) => RemovalCheck::Blocked(holders),
-        Outcome::Nothing => RemovalCheck::Clear,
+    match scan(root, Look::RemovalBlockers, options) {
+        Outcome::Seen(by, unanswered) => RemovalCheck::Blocked { by, unanswered },
+        Outcome::Nothing => RemovalCheck::NoBlockerSeen,
         Outcome::CannotTell(why) => RemovalCheck::CannotTell(why),
     }
 }
 
-fn scan(root: &WinDir, look: Look, options: HolderOptions, hook: &Hook) -> Outcome {
+fn scan(root: &WinDir, look: Look, options: HolderOptions) -> Outcome {
+    let me = owner::current_user().ok();
+    scan_as(me.as_deref(), root, look, options, &|_| {})
+}
+
+/// The scan, for the account `me`.
+///
+/// [`Outcome::Nothing`] comes from one place: a look that began with no entry
+/// marked as asked, asked every one, saw no process and met no failure. What
+/// did not come out clean is asked again only to WAIT for it, which is cheap;
+/// the rest was asked before that wait, so a process may have moved there, and
+/// when the wait ends well the whole tree is looked at afresh.
+///
+/// Time: at most two whole looks, `options.retry`, and one more question to
+/// the entries waited for. The clock starts when the first look ends, and once
+/// it has run out nothing is begun but the one look that could say "nothing".
+fn scan_as(
+    me: Option<&str>,
+    root: &WinDir,
+    look: Look,
+    options: HolderOptions,
+    hook: &Hook,
+) -> Outcome {
     // First: on a volume that fails this, an empty answer means nothing.
     if let Err(error) = workspace::check_root(root) {
-        return Outcome::CannotTell(unanswered(vec![Unasked::whole_tree(error)]));
+        return Outcome::CannotTell(unanswered(Failures::whole_tree(error)));
     }
-    let me = owner::current_user().ok();
-    let walk = Walk::new(root, look, options.workers, hook);
-    let started = Instant::now();
+    let mut waiting: Option<Instant> = None;
     let mut pause = FIRST_PAUSE;
     loop {
-        walk.settle();
-        let (found, unasked) = walk.take();
-        if found.is_empty() && unasked.is_empty() {
+        let walk = Walk::new(root, look, options.workers, hook);
+        let mut answers = walk.settle();
+        if answers.is_clean() {
             return Outcome::Nothing;
         }
-        // Names only: without them every holder stays, nameless.
-        let running = processes::snapshot().unwrap_or_default();
-        let (processes, settled) = attribute(&found, &running, me.as_deref());
-        let left = options.retry.saturating_sub(started.elapsed());
-        if settled || left.is_zero() {
-            let unanswered = unanswered(unasked);
-            return if processes.is_empty() {
-                Outcome::CannotTell(unanswered)
-            } else {
-                Outcome::Seen(Holders {
-                    processes,
-                    unanswered,
-                })
-            };
+        let since = *waiting.get_or_insert_with(Instant::now);
+        while !answers.is_clean() {
+            // Names only: without them every holder stays, nameless.
+            let running = processes::snapshot().unwrap_or_default();
+            let (by, settled) = attribute(&answers.found, &running, me);
+            let left = options.retry.saturating_sub(since.elapsed());
+            if settled || left.is_zero() {
+                let failed = answers.failed;
+                return match (by.is_empty(), failed.count()) {
+                    (true, _) => Outcome::CannotTell(unanswered(failed)),
+                    (false, 0) => Outcome::Seen(by, None),
+                    (false, _) => Outcome::Seen(by, Some(unanswered(failed))),
+                };
+            }
+            walk.forget(&answers);
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(LONGEST_PAUSE);
+            answers = walk.settle();
         }
-        // Ask again what did not come out clean, wherever it is now.
-        walk.forget(&found, &unasked);
-        std::thread::sleep(pause.min(left));
-        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
@@ -296,15 +325,15 @@ fn attribute(
     (rows.into_values().collect(), settled)
 }
 
-fn unanswered(unasked: Vec<Unasked>) -> Unanswered {
+fn unanswered(failed: Failures) -> Unanswered {
     Unanswered {
-        entries: unasked.len() as u64,
-        sample: unasked
+        entries: failed.count(),
+        sample: failed
+            .sample
             .into_iter()
-            .take(SAMPLES)
-            .map(|entry| {
-                let place = walk::shown(&entry.place);
-                let error = crate::error::io(entry.error, "ask which processes use", &place);
+            .map(|(place, error)| {
+                let place = walk::shown(&place);
+                let error = crate::error::io(error, "ask which processes use", &place);
                 (place, error)
             })
             .collect(),
