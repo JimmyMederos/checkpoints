@@ -76,6 +76,23 @@ pub(super) fn list_files(
     Ok(())
 }
 
+/// Flush the directory at `rel` beneath `dir`. One the platform or the volume
+/// cannot flush is an error: what a recycle records next says it is durable.
+/// (Linux and macOS always flush or fail.)
+pub(super) fn sync_directory(dir: &PlatformRootedDir, rel: &str) -> Result<(), CheckpointError> {
+    if dir.sync_directory(rel)? {
+        return Ok(());
+    }
+    Err(fail(
+        "ws/recycle-not-durable",
+        format!(
+            "the directory {:?} could not be flushed to disk (its volume or its permissions do \
+             not allow it)",
+            if rel.is_empty() { "." } else { rel }
+        ),
+    ))
+}
+
 /// fsync the directory holding each of `paths` (and the root).
 pub(super) fn sync_dirs<'a>(
     tree: &PlatformRootedDir,
@@ -97,7 +114,7 @@ pub(super) fn sync_dirs<'a>(
                 .metadata(&dir)?
                 .is_some_and(|m| m.kind == EntryKind::Dir)
         {
-            tree.sync_directory(&dir)?;
+            sync_directory(tree, &dir)?;
         }
     }
     Ok(())

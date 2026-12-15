@@ -134,6 +134,16 @@ impl<D: DirHandle> RootedDir<D> {
         })
     }
 
+    /// [`Self::create_fresh_tree`] for a workspace's tree: its root is made
+    /// by [`Self::create_workspace_tree_root`].
+    pub fn create_fresh_workspace_tree(&self, name: &str) -> Result<FreshTree<D>, CheckpointError> {
+        let root = self.create_workspace_tree_root(name)?;
+        Ok(FreshTree {
+            root,
+            dirs: HashMap::new(),
+        })
+    }
+
     /// Create a private, uniquely named directory `<prefix><pid>-<random>`
     /// in this directory and return its name and authority: the staging
     /// container a whole tree is built in before one rename places it. It is

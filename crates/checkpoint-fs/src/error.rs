@@ -233,8 +233,8 @@ pub fn workspace_refusal(
         ),
         R::ReparseTag(_) => (
             "fs/reparse-point-refused",
-            "nothing was removed from it; remove or dehydrate it yourself (a cloud files \
-             placeholder's delete reaches the cloud)",
+            "it was not removed; if it is a cloud files placeholder, move it out of the synced \
+             folder first (deleting it there deletes it in the cloud), or remove it yourself",
         ),
         R::DeleteSemantics(_) => (
             "fs/delete-semantics-unavailable",
@@ -261,6 +261,7 @@ pub fn workspace_refusal(
         JsonObject::from([
             ("op", JsonValue::from(op)),
             ("path", JsonValue::from(path)),
+            ("reason", JsonValue::from(refused.to_string())),
             ("hint", JsonValue::from(hint)),
         ]),
     )

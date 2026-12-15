@@ -52,6 +52,23 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(child)
     }
 
+    /// Claim the directory a workspace's tree is built in, inside its private
+    /// container, before one rename places it. On Linux and macOS it gets the
+    /// user's usual permissions ([`Self::create_child_root_exclusive`]). On
+    /// Windows it is private itself ([`Self::create_private_child_root`]),
+    /// because the placed tree takes its own access list with it, not the
+    /// container's: entries it only inherited from the container are not
+    /// PROTECTED on disk, so the first change made to the list afterwards
+    /// (`icacls <tree> /grant`) would add the new parent's entries, such as
+    /// Authenticated Users' Modify (measured; HAZARDS W28).
+    pub fn create_workspace_tree_root(&self, name: &str) -> Result<RootedDir<D>, CheckpointError> {
+        if cfg!(windows) {
+            self.create_private_child_root(name)
+        } else {
+            self.create_child_root_exclusive(name)
+        }
+    }
+
     /// Claim a directory others may read but only its owner may change,
     /// mode 0755 from its first instant on Unix (a stricter umask still
     /// applies). The same exclusive-open rules apply.

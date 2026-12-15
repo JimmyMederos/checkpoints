@@ -413,7 +413,7 @@ pub(super) fn stage(
             ),
         ));
     }
-    let mut fresh = container.create_fresh_tree("tree")?;
+    let mut fresh = container.create_fresh_workspace_tree("tree")?;
     let checkout = manifest_for_checkout(manifest, umask())?;
     let reader = StoreReader::new(&run.plan.request.store);
     let rplan = fresh_plan(&checkout, fresh.name_semantics())?;

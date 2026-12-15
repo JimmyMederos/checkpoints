@@ -186,10 +186,21 @@ fn parse_streams(bytes: &[u8]) -> io::Result<Vec<String>> {
     let mut out = Vec::new();
     let mut at = 0usize;
     loop {
-        let header = bytes.get(at..at + 24).ok_or_else(malformed)?;
+        let name_at = at.checked_add(24).ok_or_else(malformed)?;
+        let header = bytes.get(at..name_at).ok_or_else(malformed)?;
         let next = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
         let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        let name = bytes.get(at + 24..at + 24 + len).ok_or_else(malformed)?;
+        // Success with nothing written (a filter that answers so instead of
+        // ERROR_HANDLE_EOF): no stream. A stream always has a name.
+        if at == 0 && next == 0 && len == 0 {
+            return Ok(out);
+        }
+        // UTF-16: an odd length is not a name.
+        if !len.is_multiple_of(2) {
+            return Err(malformed());
+        }
+        let end = name_at.checked_add(len).ok_or_else(malformed)?;
+        let name = bytes.get(name_at..end).ok_or_else(malformed)?;
         let units: Vec<u16> = name
             .as_chunks::<2>()
             .0
@@ -385,6 +396,26 @@ mod tests {
             parse_streams(&bytes).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn an_odd_name_length_is_malformed_and_an_unwritten_buffer_has_no_stream() {
+        let mut odd = record(0, ":side:$DATA");
+        odd[4..8].copy_from_slice(&21u32.to_le_bytes());
+        assert_eq!(
+            parse_streams(&odd).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // The furthest lengths and offsets do not wrap.
+        for field in [0..4, 4..8] {
+            let mut far = record(0, ":side:$DATA");
+            far[field].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+            assert_eq!(
+                parse_streams(&far).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert!(parse_streams(&[0u8; 4096]).unwrap().is_empty());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::gitio::{self, Answer};
 use crate::registry::{
     RegisterInfo, PHASE_BRANCHING, PHASE_PLACED, PHASE_PLACING, PHASE_REGISTERING,
 };
+use crate::staging;
 
 /// Where the operation records its progress (the `creating` or
 /// `restoring` record), durably, before each step.
@@ -319,11 +320,11 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         .unwrap_or_default();
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_none() {
         #[cfg(not(target_os = "macos"))]
-        let container = parent.open_child_root(&sname)?;
+        let container = staging::reopen(&parent, parent_path, &sname)?;
         #[cfg(target_os = "macos")]
         let container = match journal.fresh_authorities() {
             Some(auth) => auth.staging.try_clone()?,
-            None => parent.open_child_root(&sname)?,
+            None => staging::reopen(&parent, parent_path, &sname)?,
         };
         container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
         crash_point(spec.seams.sentinel);
@@ -339,7 +340,7 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
             return Err(blocked(spec));
         }
         #[cfg(not(target_os = "macos"))]
-        let container = parent.open_child_root(&sname)?;
+        let container = staging::reopen(&parent, parent_path, &sname)?;
         #[cfg(target_os = "macos")]
         let container = match journal.fresh_authorities() {
             Some(auth) => {
@@ -348,7 +349,7 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
                 crate::darwin::held_at(auth.staging, "tree", auth.tree, "the staged tree")?;
                 auth.staging.try_clone()?
             }
-            None => parent.open_child_root(&sname)?,
+            None => staging::reopen(&parent, parent_path, &sname)?,
         };
         if let Err(err) = container.rename_noreplace_into("tree", &parent, &tname) {
             return Err(if parent.metadata(&tname)?.is_some() {
@@ -482,7 +483,7 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {
         parent.remove_entry(&format!("{sname}/{SENTINEL}"))?;
     }
-    let _ = parent.remove_empty_dir(&sname);
+    let _ = staging::remove_emptied(&parent, &sname);
     Ok(())
 }
 

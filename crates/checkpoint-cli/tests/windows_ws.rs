@@ -292,15 +292,14 @@ fn ws_status_counts_names_win32_would_rename_and_names_a_bind_link_as_a_mount() 
     );
 }
 
-/// W28, B5: the staging container is private from its first instant (owner
-/// the user, a protected list for the user and SYSTEM), so the tree built in
-/// it carries exactly those two entries and nothing from the folder it is
-/// placed in. Measured on NTFS: when the tree is renamed out of the
-/// container, the entries it inherited become its own, protected (`P`, not
-/// inherited), and everything below keeps inheriting them; so the placed
-/// workspace stays the user's and SYSTEM's only. It used to inherit the
-/// parent's list (Authenticated Users' Modify on a secondary drive's root
-/// included).
+/// W28, B5: the staging container and the tree built in it are private from
+/// their first instant (owner the user, a protected list for the user and
+/// SYSTEM), so the placed workspace has exactly those two entries and nothing
+/// from the folder it is placed in, and everything below inherits them. And
+/// it stays so when its owner gives one more account access, as CLI.md says
+/// to: a tree that had only inherited the container's entries took the
+/// parent's (Authenticated Users' Modify on a secondary drive) at the first
+/// `icacls /grant`, although `Get-Acl` showed it as protected.
 #[test]
 fn ws_new_builds_the_tree_in_private_staging() {
     let scratch = Scratch::new("ws-private");
@@ -352,6 +351,26 @@ fn ws_new_builds_the_tree_in_private_staging() {
             .collect();
         sids.sort();
         let mut want = vec![me.as_str(), "SY"];
+        want.sort();
+        assert_eq!(sids, want, "{}: {sddl}", path.display());
+    }
+    // Local Service may read it now, below the top too, and nobody else.
+    let out = Command::new("icacls")
+        .arg(&tree)
+        .args(["/grant", "*S-1-5-19:(OI)(CI)(RX)"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for path in [tree.clone(), tree.join("a.txt")] {
+        let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
+        let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();
+        let mut sids: Vec<&str> = dacl
+            .split('(')
+            .skip(1)
+            .filter_map(|ace| ace.trim_end_matches(')').split(';').nth(5))
+            .collect();
+        sids.sort();
+        let mut want = vec![me.as_str(), "SY", "LS"];
         want.sort();
         assert_eq!(sids, want, "{}: {sddl}", path.display());
     }

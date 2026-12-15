@@ -53,6 +53,7 @@ pub mod registry;
 pub mod restore;
 pub mod saved;
 pub mod session;
+pub(crate) mod staging;
 pub mod starter;
 pub mod status;
 mod status_identity;

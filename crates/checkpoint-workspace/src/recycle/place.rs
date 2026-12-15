@@ -49,7 +49,7 @@ impl Run<'_> {
         // wrong is written again from the store first. Nothing unverified
         // reaches the tree.
         let container = match parent.metadata(&sname)? {
-            Some(_) => parent.open_private_child_root(&sname)?,
+            Some(_) => staging::reopen(&parent, &self.parent_path(), &sname)?,
             None if need.is_empty() => {
                 return self.finish_place(&parent, &tree, &sname, &same_tree, BTreeSet::new(), t)
             }
@@ -224,7 +224,7 @@ impl Run<'_> {
             );
         }
         for dir in &touched {
-            tree.sync_directory(dir)?;
+            sync_directory(tree, dir)?;
         }
         if !same_tree(parent) {
             return Err(fail(
@@ -237,7 +237,7 @@ impl Run<'_> {
         }
         // The staging container is empty of files now: only `rmdir`.
         if parent.metadata(sname)?.is_some() {
-            let container = parent.open_child_root(sname)?;
+            let container = staging::reopen(parent, &self.parent_path(), sname)?;
             let mut listed: Vec<(String, bool)> = Vec::new();
             list_files(&container, "", &mut listed)?;
             let mut dirs: Vec<&String> =
@@ -247,11 +247,11 @@ impl Run<'_> {
                 let _ = container.remove_empty_dir(dir);
             }
             drop(container);
-            if parent.remove_empty_dir(sname).is_err() {
+            if staging::remove_emptied(parent, sname).is_err() {
                 self.notes.push(self.staging_left_note());
             }
         }
-        parent.sync_directory("")?;
+        sync_directory(parent, "")?;
         self.timings.push(("place", ms(t)));
         Ok(())
     }

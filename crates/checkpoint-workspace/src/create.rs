@@ -94,6 +94,7 @@ use crate::registry::{
     CREATE_DONE, CREATE_INTENT, MARKER_FILE, STATE_CREATING, STATE_READY,
 };
 use crate::restore::git::GitOutcome;
+use crate::staging;
 use import::{GitTree, TreeVerdict};
 
 #[cfg(target_os = "macos")]
@@ -452,10 +453,10 @@ impl Run<'_> {
         }
         // Private since it was made (B5): a container whose owner or access
         // list changed since is reported, never emptied.
-        let container = parent.open_private_child_root(&name)?;
+        let container = staging::reopen(&parent, &self.parent_path(), &name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
         drop(container);
-        parent.remove_empty_dir(&name)?;
+        staging::remove_emptied(&parent, &name)?;
         Ok(true)
     }
 }

@@ -5,8 +5,10 @@
 - **Windows: `ws new` builds the tree in private staging** (HAZARDS W28). The
   staging folder is owned by you and open to you and the system only from the
   moment it is created, whatever the parent folder lets others do; the placed
-  workspace keeps that access list. A staging folder whose access list was
-  changed since is reported, not emptied (`fs/private-dir-changed`).
+  workspace has the same access list. A staging folder whose access list was
+  changed since is reported, not placed from or emptied
+  (`fs/private-dir-changed`). CLI.md says how to let another account read a
+  workspace.
 - **Windows: directories are flushed on NTFS** (W13). A store write now flushes
   the folders it renames into (`dir_synced` is `true` on NTFS); `save`
   measured no slower.

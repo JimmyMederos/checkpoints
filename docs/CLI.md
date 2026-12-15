@@ -122,9 +122,25 @@ is accepted: the tree is built in a staging folder that is private from the
 moment it is created (owned by you, with an access list that gives full
 control to you and the system only and inherits nothing from the parent), so
 no other account can rename or delete it while `ws new` writes it (HAZARDS
-W28). The placed workspace keeps that list: on Windows a new workspace is
-yours and the system's only (`icacls <workspace>` shows it), where on Linux it
-gets your usual permissions.
+W28). The workspace's own folder is made with the same list and keeps it when
+it is placed: on Windows a new workspace is yours and the system's only
+(`icacls <workspace>` shows it), where on Linux it gets your usual
+permissions.
+
+To let another account or a service (a web server, a build agent) read a
+workspace, add it to that list:
+
+```
+icacls <workspace> /grant "<account>:(OI)(CI)(RX)"
+```
+
+It reaches everything in the workspace, what is made later included, and
+gives nobody else anything; `icacls <workspace> /remove:g "<account>"` takes it
+back. `(M)` instead of `(RX)` also lets the account change, rename and delete
+what is there. Do not use `icacls <workspace> /inheritance:e` for this: it adds
+every entry of the parent folder, which on a secondary drive lets every
+account that signs in to the machine change and delete the workspace's files
+(what W28 is about).
 
 `ws new` on Windows also needs its parent folder (or, for the default
 `<project>.ws` folder it creates, that folder's parent) to be:
@@ -166,8 +182,11 @@ than deletes:
   (`fs/cloud-sync-root`);
 - on a volume or Windows that cannot delete with POSIX semantics
   (`fs/delete-semantics-unavailable`);
-- a private staging folder whose owner or access list was changed since ckpt
-  made it (`fs/private-dir-changed`): nothing in it is removed.
+- a private staging folder whose owner or access list is not what ckpt gives
+  one, because it was changed or an older ckpt made it
+  (`fs/private-dir-changed`): nothing in it is removed, nor placed as a
+  workspace. The message gives its full path; look at it, remove it yourself,
+  then run the command again with `--abandon` or `--continue`.
 
 Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 `trail.`) are deleted by the name Windows lists.

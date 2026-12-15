@@ -1683,7 +1683,7 @@ impl<'a> Run<'a> {
             pause_point("ws-reclaim:contents-deleted-git-standing");
             self.git_gate(&trash.path, snapshot.as_deref())
         };
-        let removed = remove_known_gated(
+        let mut removed = remove_known_gated(
             &tree,
             known,
             &mut |n| {
@@ -1726,7 +1726,7 @@ impl<'a> Run<'a> {
         drop(tree);
         // Another run finishing the same reclaim may have removed the
         // root first: absence is the goal either way.
-        if let Err(err) = trash.root.remove_empty_dir(&trash.op) {
+        if let Err(err) = removed.remove_root(&trash.root, &trash.op) {
             if trash.root.metadata(&trash.op)?.is_some() {
                 return Err(self.stopped(
                     format!("removing the emptied tree failed: {}", err.message),

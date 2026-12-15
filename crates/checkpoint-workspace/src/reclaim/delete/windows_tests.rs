@@ -226,11 +226,61 @@ fn a_case_sensitive_directory_is_refused_and_kept() {
         refused.message
     );
     assert_eq!(std::fs::read(cs.join("A.txt")).unwrap(), b"A");
+    // So are disposable contents whose own top is one: its direct files
+    // used to go before anything looked at it.
+    let dir = PlatformRootedDir::open(&cs).unwrap();
+    let refused = remove_contents(&dir, &mut |_| {});
+    assert_eq!(std::fs::read(cs.join("a.txt")).unwrap(), b"a");
+    assert_eq!(std::fs::read(cs.join("A.txt")).unwrap(), b"A");
+    assert_eq!(refused.unwrap_err().code, "fs/case-sensitive-directory");
     let _ = std::process::Command::new("fsutil")
         .args(["file", "setCaseSensitiveInfo"])
         .arg(&cs)
         .arg("disable")
         .output();
+}
+
+/// B6a, B6e for the emptied tree itself, the last step of a reclaim: a
+/// read-only one goes (it used to stop there with access denied), and a
+/// named stream on it is counted with its contents'.
+#[test]
+fn a_read_only_emptied_tree_goes_and_its_own_stream_is_counted() {
+    let scratch = Scratch::new("root");
+    let tree = scratch.path().join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(scratch.path().join("tree:notes"), b"a stream").unwrap();
+    set_readonly(&tree);
+    let parent = PlatformRootedDir::open(scratch.path()).unwrap();
+    let mut removed = Removed::default();
+    removed
+        .remove_root(&parent, "tree")
+        .unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert!(!tree.exists());
+    assert_eq!(removed.with_streams, 1);
+}
+
+/// `IGNORE_READONLY` deletes a read-only file without clearing the
+/// attribute, which belongs to the file, not to the name: another hard link
+/// of it outside the tree stays read-only, with its bytes.
+#[test]
+fn a_hard_link_outside_keeps_its_read_only_attribute() {
+    let scratch = Scratch::new("hardlink");
+    let tree = scratch.path().join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let outside = scratch.path().join("outside.txt");
+    std::fs::write(&outside, b"shared").unwrap();
+    std::fs::hard_link(&outside, tree.join("inside.txt")).unwrap();
+    set_readonly(&outside);
+    let dir = PlatformRootedDir::open(&tree).unwrap();
+    let removed =
+        remove_contents(&dir, &mut |_| {}).unwrap_or_else(|e| panic!("{}: {}", e.code, e.message));
+    assert_eq!(removed.files, 1);
+    assert!(!tree.join("inside.txt").exists());
+    assert!(std::fs::metadata(&outside)
+        .unwrap()
+        .permissions()
+        .readonly());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"shared");
 }
 
 /// D9 (B6b): a tree under a folder that carries a cloud file's mark (here

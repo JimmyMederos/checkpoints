@@ -143,8 +143,9 @@ impl<'a> SweptLog<'a> {
         file.sync_all()
             .map_err(|e| checkpoint_fs::error::io(e, "sync swept receipt", &self.rel))?;
         if !self.dir_synced {
-            self.authority.sync_directory(&self.run_dir)?;
-            self.dir_synced = true;
+            // `false`: the platform did not flush it. It is asked again at
+            // the next barrier, never recorded as done.
+            self.dir_synced = self.authority.sync_directory(&self.run_dir)?;
         }
         self.unsynced_rows = 0;
         self.unsynced_bytes = 0;
@@ -547,6 +548,47 @@ mod tests {
             std::fs::read(root.join("run").join("swept.jsonl")).unwrap(),
             encoded
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A directory flush the platform did not do (here: the user may not add
+    /// files to the held directory, which NTFS needs of a flush) is not
+    /// recorded as done; the next barrier asks again. It used to be recorded
+    /// whatever the answer.
+    #[cfg(windows)]
+    #[test]
+    fn a_directory_that_was_not_flushed_is_not_recorded_as_flushed() {
+        use super::SweptLog;
+        use checkpoint_format::{JsonObject, JsonValue};
+        use checkpoint_fs::PlatformRootedDir;
+
+        let root = std::env::temp_dir().join(format!("ckpt-swept-sync-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let icacls = |args: &[&str]| {
+            let out = std::process::Command::new("icacls")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        // The held directory itself is the run's: one below it would be
+        // refused at its open, before any flush.
+        let authority = PlatformRootedDir::open(&root).unwrap();
+        let mut log = SweptLog::new(&authority, "");
+        log.file = Some(std::fs::File::create(root.join("swept.jsonl")).unwrap());
+        let row = JsonValue::Object(JsonObject::from([("kind", JsonValue::from("blob"))]));
+        log.append(row).unwrap();
+        // Everyone, add-file, on this folder only.
+        icacls(&["/deny", "*S-1-1-0:(WD)"]);
+        let denied = log.sync();
+        let recorded = log.dir_synced;
+        icacls(&["/remove:d", "*S-1-1-0"]);
+        denied.unwrap();
+        assert!(!recorded, "a flush that was denied was recorded as done");
+        log.sync().unwrap();
+        assert!(log.dir_synced);
+        log.finish().unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

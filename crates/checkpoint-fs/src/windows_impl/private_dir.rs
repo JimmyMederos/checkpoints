@@ -15,7 +15,8 @@
 //!   (object and container inherit).
 //!
 //! Every reopen reads the owner and the access list back and requires
-//! exactly that ([`check`]); anything else is `fs/private-dir-changed`, and
+//! exactly that ([`check`]; when ckpt runs as SYSTEM the two entries are the
+//! same account's, so there is one); anything else is `fs/private-dir-changed`, and
 //! the caller removes nothing in it.
 
 use std::ffi::OsStr;
@@ -49,9 +50,23 @@ const FULL_CONTROL: u32 = 0x001f_01ff;
 const OI_CI: u8 = 0x01 | 0x02;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
+/// Who a private directory of the user `me` gives full control to, each
+/// once: the user and SYSTEM, or only SYSTEM when that is the user.
+fn allowed(me: &str) -> Vec<&str> {
+    if me == SYSTEM {
+        vec![SYSTEM]
+    } else {
+        vec![me, SYSTEM]
+    }
+}
+
 /// The descriptor as SDDL, for the user `me`.
 fn sddl(me: &str) -> String {
-    format!("O:{me}D:P(A;OICI;FA;;;{me})(A;OICI;FA;;;SY)")
+    let entries: String = allowed(me)
+        .iter()
+        .map(|sid| format!("(A;OICI;FA;;;{sid})"))
+        .collect();
+    format!("O:{me}D:P{entries}")
 }
 
 /// A security descriptor built from SDDL, freed on drop.
@@ -187,10 +202,11 @@ fn verdict(
         .get(..size)
         .filter(|a| a.len() >= 8)
         .ok_or_else(malformed)?;
-    let mut want = vec![me.to_string(), SYSTEM.to_string()];
+    let mut want = allowed(me);
     if count != want.len() {
         return Ok(Some(format!(
-            "its access list has {count} entries, not the two ckpt gave it"
+            "its access list has {count} entries, not the {} ckpt gave it",
+            want.len()
         )));
     }
     let mut at = 8;
@@ -203,12 +219,20 @@ fn verdict(
             .ok_or_else(malformed)?;
         at += ace_size;
         let mask = u32::from_le_bytes([ace[4], ace[5], ace[6], ace[7]]);
-        let sid = parse_sid(&ace[8..])?;
-        if ace[0] != ACCESS_ALLOWED_ACE_TYPE || ace[1] != OI_CI || mask != FULL_CONTROL {
+        // The type first: only a plain allow entry has its SID at byte 8 (an
+        // object entry has flags and GUIDs there).
+        if ace[0] != ACCESS_ALLOWED_ACE_TYPE {
             return Ok(Some(format!(
-                "an access entry for {sid} is not the full-control entry ckpt gave it (type \
-                 {}, flags {:#04x}, rights {mask:#010x})",
-                ace[0], ace[1]
+                "its access list has an entry of type {}, which ckpt does not make",
+                ace[0]
+            )));
+        }
+        let sid = parse_sid(&ace[8..])?;
+        if ace[1] != OI_CI || mask != FULL_CONTROL {
+            return Ok(Some(format!(
+                "an access entry for {sid} is not the full-control entry ckpt gave it (flags \
+                 {:#04x}, rights {mask:#010x})",
+                ace[1]
             )));
         }
         match want.iter().position(|w| *w == sid) {
@@ -302,6 +326,19 @@ mod tests {
         ] {
             assert!(verdict(ME, true, Some(&changed), ME).unwrap().is_some());
         }
+        // An object entry (type 5): its SID is not where a plain entry's is,
+        // so it is a change, not a list ckpt cannot read.
+        let object = acl(&[
+            ace(0, OI_CI, FULL_CONTROL, &ME_BYTES),
+            ace(
+                5,
+                OI_CI,
+                FULL_CONTROL,
+                &[1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+            ),
+        ]);
+        let why = verdict(ME, true, Some(&object), ME).unwrap().unwrap();
+        assert!(why.contains("type 5"), "{why}");
         // A list that claims more than its bytes is malformed, never private.
         let mut short = good.clone();
         short[2..4].copy_from_slice(&4096u16.to_le_bytes());
@@ -312,9 +349,26 @@ mod tests {
     fn the_descriptor_text_names_the_user_as_owner_and_protects_the_list() {
         assert_eq!(
             sddl(ME),
-            format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FA;;;SY)")
+            format!("O:{ME}D:P(A;OICI;FA;;;{ME})(A;OICI;FA;;;{SYSTEM})")
         );
         // It parses.
         Descriptor::from_sddl(&sddl(ME)).unwrap();
+    }
+
+    /// ckpt run as SYSTEM: the user and SYSTEM are one account, with one
+    /// entry, and a directory so made is private on reopen.
+    #[test]
+    fn run_as_system_the_list_has_one_entry() {
+        assert_eq!(sddl(SYSTEM), format!("O:{SYSTEM}D:P(A;OICI;FA;;;{SYSTEM})"));
+        Descriptor::from_sddl(&sddl(SYSTEM)).unwrap();
+        let one = acl(&[ace(0, OI_CI, FULL_CONTROL, &SYSTEM_BYTES)]);
+        assert_eq!(verdict(SYSTEM, true, Some(&one), SYSTEM).unwrap(), None);
+        let two = acl(&[
+            ace(0, OI_CI, FULL_CONTROL, &SYSTEM_BYTES),
+            ace(0, OI_CI, FULL_CONTROL, &EVERYONE),
+        ]);
+        assert!(verdict(SYSTEM, true, Some(&two), SYSTEM).unwrap().is_some());
+        // For another user, SYSTEM's entry alone is not enough.
+        assert!(verdict(ME, true, Some(&one), ME).unwrap().is_some());
     }
 }

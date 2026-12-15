@@ -93,6 +93,17 @@ impl<D: DirHandle> RootedDir<D> {
             .map_err(|e| io_err(e, "check the tree for a workspace removal", "<root>"))
     }
 
+    /// The part of [`Self::check_workspace_root`] that holds for any
+    /// directory a removal empties, the top of disposable contents too (a
+    /// staging container, a worktree's administrative directory): not
+    /// case-sensitive, not a reparse point other than a link. The volume and
+    /// the sync root are not asked about.
+    pub fn check_workspace_dir(&self) -> Result<(), CheckpointError> {
+        self.root
+            .check_workspace_dir()
+            .map_err(|e| io_err(e, "check the directory for a workspace removal", "<root>"))
+    }
+
     /// lstat the direct child `name`. `Ok(None)` = absent.
     pub fn workspace_child_metadata(
         &self,

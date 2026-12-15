@@ -105,6 +105,18 @@ impl Removed {
             self.with_streams += 1;
         }
     }
+
+    /// Remove the emptied tree itself, `name` in `parent`, as its contents
+    /// went (read-only or not), and count its own named streams with theirs.
+    pub fn remove_root(
+        &mut self,
+        parent: &PlatformRootedDir,
+        name: &str,
+    ) -> Result<(), CheckpointError> {
+        let unlinked = parent.remove_empty_workspace_child_dir(ChildName::Checked(name))?;
+        self.count_streams(unlinked);
+        Ok(())
+    }
 }
 
 /// How a verified file is recognised again right before it is unlinked.
@@ -408,11 +420,15 @@ fn remove_with(
     // The top of a workspace tree (Windows: a local NTFS volume, not in a
     // cloud sync root, not case-sensitive, not a reparse point other than a
     // link). Disposable contents (`remove_contents`: a staging container, a
-    // worktree's administrative directory) are not a workspace tree; every
-    // directory inside them is still checked as it is opened.
-    if !known.unrestricted {
-        dir.check_workspace_root().map_err(|err| refused(err, ""))?;
+    // worktree's administrative directory) are not a workspace tree, so the
+    // volume and the sync root are not asked about; the rest is, here and
+    // of every directory inside as it is opened.
+    if known.unrestricted {
+        dir.check_workspace_dir()
+    } else {
+        dir.check_workspace_root()
     }
+    .map_err(|err| refused(err, ""))?;
     let mut walk = Walk {
         removed: Removed::default(),
         after_each,

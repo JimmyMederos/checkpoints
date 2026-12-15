@@ -11,7 +11,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_workspace::reclaim::delete::remove_contents;
+use checkpoint_workspace::reclaim::delete::{remove_contents, remove_known, Known};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
@@ -125,14 +125,24 @@ fn a_writable_mapping_with_its_handles_closed_keeps_its_file() {
 
 /// `FSCTL_SET_REPARSE_POINT`.
 const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00a4;
+/// `FSCTL_DELETE_REPARSE_POINT`.
+const FSCTL_DELETE_REPARSE_POINT: u32 = 0x0009_00ac;
 /// A third-party tag (not Microsoft's, not a name surrogate): what a backup
 /// agent's or a sync engine's placeholder looks like to anyone but its own
 /// filter.
 const FOREIGN_TAG: u32 = 0x0000_c0de;
+/// The same with the directory bit, which lets a folder that carries the
+/// tag hold entries (as a cloud files folder's tag does).
+const FOREIGN_DIR_TAG: u32 = 0x1000_c0de;
 
-/// Give the file at `path` a reparse point with `FOREIGN_TAG`
-/// (`REPARSE_GUID_DATA_BUFFER`, no data).
+/// Give the file at `path` a reparse point with `FOREIGN_TAG`.
 fn set_foreign_reparse_point(path: &Path) {
+    foreign_reparse_point(path, FOREIGN_TAG, FSCTL_SET_REPARSE_POINT);
+}
+
+/// Set or delete (`control`) the reparse point `tag` of the entry at `path`
+/// (`REPARSE_GUID_DATA_BUFFER`, no data).
+fn foreign_reparse_point(path: &Path, tag: u32, control: u32) {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
@@ -145,7 +155,7 @@ fn set_foreign_reparse_point(path: &Path) {
     // ReparseTag (u32), ReparseDataLength (u16), Reserved (u16), ReparseGuid
     // (16 bytes), then the data (none).
     let mut buffer = Vec::new();
-    buffer.extend_from_slice(&FOREIGN_TAG.to_le_bytes());
+    buffer.extend_from_slice(&tag.to_le_bytes());
     buffer.extend_from_slice(&0u16.to_le_bytes());
     buffer.extend_from_slice(&0u16.to_le_bytes());
     buffer.extend_from_slice(&[0x5a; 16]);
@@ -154,7 +164,7 @@ fn set_foreign_reparse_point(path: &Path) {
     let ok = unsafe {
         windows_sys::Win32::System::IO::DeviceIoControl(
             file.as_raw_handle() as HANDLE,
-            FSCTL_SET_REPARSE_POINT,
+            control,
             buffer.as_ptr().cast(),
             buffer.len() as u32,
             std::ptr::null_mut(),
@@ -198,4 +208,50 @@ fn a_reparse_point_that_is_not_a_link_is_refused_and_kept() {
     );
     // std removes it (as the link-like entry it opens), so the scratch goes.
     std::fs::remove_file(&placeholder).unwrap();
+}
+
+/// B6b for a FOLDER that is a reparse point other than a link (a cloud files
+/// folder is one): refused and kept with what it holds, met inside the tree
+/// and as the very top of what is removed, for disposable contents and for a
+/// workspace tree alike. The top's direct files used to go first.
+#[test]
+fn a_folder_that_is_a_foreign_reparse_point_is_refused_as_child_and_as_top() {
+    let scratch = Scratch::new("reparse-dir");
+    let tree = scratch.0.join("tree");
+    let folder = tree.join("target").join("placeholder");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("kept.txt"), b"kept").unwrap();
+    foreign_reparse_point(&folder, FOREIGN_DIR_TAG, FSCTL_SET_REPARSE_POINT);
+
+    let as_child = contents_removed(&tree);
+    let as_known_child = PlatformRootedDir::open(&tree)
+        .and_then(|dir| remove_known(&dir, &Known::default(), &mut |_| {}))
+        .map(drop);
+    // The top, opened as the callers open it: a child of a held folder.
+    let top = PlatformRootedDir::open(&tree.join("target"))
+        .and_then(|parent| parent.open_child_root("placeholder"));
+    let (as_top, as_known_top) = match &top {
+        Ok(dir) => (
+            remove_contents(dir, &mut |_| {}).map(drop),
+            remove_known(dir, &Known::default(), &mut |_| {}).map(drop),
+        ),
+        Err(err) => panic!("the folder could not be opened: {}", err.message),
+    };
+    drop(top);
+    foreign_reparse_point(&folder, FOREIGN_DIR_TAG, FSCTL_DELETE_REPARSE_POINT);
+
+    assert_eq!(std::fs::read(folder.join("kept.txt")).unwrap(), b"kept");
+    for (what, refused, code) in [
+        ("child of contents", as_child, "fs/reparse-point-refused"),
+        // In project data no rescue can hold it: it stops there already.
+        ("child of a tree", as_known_child, "ws/changed-after-verify"),
+        ("top of contents", as_top, "fs/reparse-point-refused"),
+        ("top of a tree", as_known_top, "fs/reparse-point-refused"),
+    ] {
+        let refused = refused.expect_err(what);
+        assert_eq!(refused.code, code, "{what}: {}", refused.message);
+    }
+    // A folder again, it goes.
+    contents_removed(&tree).unwrap();
+    assert!(!tree.join("target").exists());
 }

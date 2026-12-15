@@ -49,7 +49,7 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     parent.chmod_dir(&sname, 0o700)?;
     // Held from before git writes anything, so the barrier below reports a
     // writeback error met by git's checkout too (as H132's review found).
-    let tree = container.create_child_root_exclusive("tree")?;
+    let tree = container.create_workspace_tree_root("tree")?;
     let private = PathBuf::from(&run.register_info().private);
     #[cfg(target_os = "macos")]
     {
