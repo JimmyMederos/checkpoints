@@ -164,7 +164,11 @@ fn survey(root: &PlatformRootedDir, disposable: &(dyn Fn(&str) -> bool + Sync)) 
 
 fn delete_blocker(root: &PlatformRootedDir) -> Option<Blocker> {
     let _step = progress::step("looking for programs that would stop the delete");
-    match root.removal_blockers(HolderOptions::default()) {
+    blocker_of(root.removal_blockers(HolderOptions::default()))
+}
+
+fn blocker_of(answer: RemovalCheck) -> Option<Blocker> {
+    match answer {
         RemovalCheck::NoBlockerSeen => None,
         RemovalCheck::Blocked { by, unanswered } => Some(held(by, unanswered)),
         RemovalCheck::CannotTell(why) => Some(not_told(why)),
@@ -458,4 +462,75 @@ pub(in crate::reclaim) fn open_trash(
 pub(in crate::reclaim) fn remove_trash(parent: &PlatformRootedDir) -> Result<(), CheckpointError> {
     drop(parent.open_private_child_root(TRASH_DIR)?);
     crate::staging::remove_emptied(parent, TRASH_DIR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_answer(path: &str) -> Unanswered {
+        let error = refusal(
+            "EACCES",
+            format!("open failed for {path:?}"),
+            JsonObject::new(),
+        );
+        Unanswered {
+            entries: 7,
+            sample: vec![(path.to_string(), error)],
+        }
+    }
+
+    #[test]
+    fn an_entry_without_an_answer_is_cannot_tell_and_never_in_use() {
+        let blocker = blocker_of(RemovalCheck::CannotTell(no_answer("a/b.txt"))).unwrap();
+        assert!(blocker.cannot_tell);
+        assert_eq!(blocker.code, "ws/cannot-tell");
+        assert!(blocker
+            .message
+            .contains("7 entries gave no answer: a/b.txt"));
+        assert!(!blocker.message.contains("in use"), "{}", blocker.message);
+        let in_use = blocker.in_use.unwrap();
+        assert_eq!((in_use.holders.len(), in_use.unanswered), (0, 7));
+        assert!(blocker_of(RemovalCheck::NoBlockerSeen).is_none());
+    }
+
+    #[test]
+    fn what_gave_no_answer_is_shown_beside_the_programs() {
+        let program = Holder {
+            pid: 4321,
+            command: Some("editor.exe".to_string()),
+            account: None,
+            session: None,
+            mine: Some(false),
+            how: checkpoint_fs::HeldAs::File,
+            path: "a.txt".to_string(),
+            entries: 3,
+        };
+        let blocker = blocker_of(RemovalCheck::Blocked {
+            by: vec![program],
+            unanswered: Some(no_answer("b.txt")),
+        })
+        .unwrap();
+        assert!(!blocker.cannot_tell);
+        assert_eq!(blocker.code, "ws/in-use");
+        for part in [
+            "editor.exe (pid 4321, another account's), which has a.txt and 2 more",
+            "There may be others: 7 entries gave no answer: b.txt",
+        ] {
+            assert!(blocker.message.contains(part), "{}", blocker.message);
+        }
+    }
+
+    #[test]
+    fn an_entry_the_survey_could_not_read_is_cannot_tell() {
+        let mut found = TreeSurvey::default();
+        assert!(survey_blockers(&found).is_empty());
+        let why = no_answer("a/b.txt");
+        found.unread.entries = why.entries;
+        found.unread.sample = why.sample;
+        let blockers = survey_blockers(&found);
+        assert_eq!(blockers.len(), 1);
+        assert!(blockers[0].cannot_tell && blockers[0].code == "ws/cannot-tell");
+        assert!(blockers[0].message.contains("a/b.txt"));
+    }
 }

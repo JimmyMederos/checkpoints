@@ -25,7 +25,7 @@ UNSAFE_COUNTS = {
     "crates/checkpoint-fs/src/windows_impl/process.rs": 4,
     "crates/checkpoint-fs/src/windows_impl/replace.rs": 1,
     "crates/checkpoint-fs/src/windows_impl/root.rs": 1,
-    "crates/checkpoint-fs/src/windows_impl/survey.rs": 2,
+    "crates/checkpoint-fs/src/windows_impl/survey.rs": 3,
     "crates/checkpoint-fs/src/windows_impl/sync_roots.rs": 6,
     "crates/checkpoint-fs/src/windows_impl/volume.rs": 7,
     "crates/checkpoint-fs/src/windows_impl/wait_limit.rs": 3,

@@ -283,3 +283,32 @@ fn a_long_step_is_named_and_the_command_still_ends() {
         assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
     }
 }
+
+/// The save takes long, and a program may begin to use the tree meanwhile: it
+/// is asked again before anything is recorded or moved. A run that went on
+/// would die at the seam after the record.
+#[test]
+fn a_library_loaded_during_the_save_is_seen_before_the_tree_is_moved() {
+    let w = World::new("stopped-save");
+    dll(&w.at("build/lib.dll"));
+    let before = everything(&w.tree);
+    let mut program = None;
+    let env = [
+        ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+        (
+            "CHECKPOINT_CRASH_AT",
+            "ws-reclaim:intent-recorded-tree-in-place",
+        ),
+    ];
+    let out = w.paused("store:lock-held-before-work", &env, || {
+        program = Some(Holder::new(Hold::Load, &w.at("build/lib.dll")));
+    });
+    let program = program.unwrap();
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let refusal = json(&out);
+    assert_eq!(text(&refusal, &["code"]), "ws/in-use");
+    holder_row(get(&refusal, &["details"]), program.pid);
+    program.release();
+    w.untouched(&before);
+    w.finishes(&before);
+}

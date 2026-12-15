@@ -297,15 +297,16 @@ fn a_folder_whose_name_another_one_took_is_looked_for() {
 fn a_folder_that_becomes_a_placeholder_after_it_was_asked_is_not_passed_by() {
     for look in [Look::Everything, Look::RemovalBlockers] {
         let scratch = Scratch::new("turns");
-        scratch.file("folder/in.txt");
         let folder = scratch.0.join("folder");
+        std::fs::create_dir(&folder).unwrap();
         let point = Mutex::new(None);
         let order = Mutex::new(Vec::new());
         let me = owner::current_user().unwrap();
         let outcome = scan_for(&me, &scratch.0, look, Duration::ZERO, |number, place| {
             order.lock().unwrap().push(place.to_string());
-            // The first pass has listed and asked both folders.
-            if number == 2 {
+            // The first pass has listed and asked both folders, and the
+            // second has listed none: it meets the placeholder.
+            if number == 1 {
                 *point.lock().unwrap() = Some(ForeignPoint::set(&folder));
             }
         });

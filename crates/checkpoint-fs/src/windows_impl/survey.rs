@@ -232,6 +232,16 @@ impl Survey<'_> {
     }
 }
 
+/// What the entry is; a refusal for one whose content is elsewhere, whether or
+/// not its filter shows the tag.
+fn kind_on_this_disk(attributes: u32, tag: u32) -> io::Result<Kind> {
+    let kind = workspace::kind_from(attributes, tag)?;
+    if kind != Kind::Link && attributes & RECALL != 0 {
+        return Err(WorkspaceRefusal::ReparseTag(tag).into_io());
+    }
+    Ok(kind)
+}
+
 /// The entry's streams, and the folder to go on in; none for a link.
 fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<WinDir>)>> {
     let file = nt_open_reparse(
@@ -243,12 +253,9 @@ fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<Wi
         Reparse::OpenTheLink,
     )?;
     let (attributes, tag) = workspace::attribute_tag(&file)?;
-    let kind = workspace::kind_from(attributes, tag)?;
+    let kind = kind_on_this_disk(attributes, tag)?;
     if kind == Kind::Link {
         return Ok(None);
-    }
-    if attributes & RECALL != 0 {
-        return Err(WorkspaceRefusal::ReparseTag(tag).into_io());
     }
     let streams = workspace::named_streams(&file)?;
     if kind == Kind::File {
@@ -266,11 +273,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn this_process_is_shown_placeholders() {
+    fn a_survey_is_shown_placeholders() {
+        // Safety: takes a value and changes only this process's own setting
+        // (PHCM_DISGUISE_PLACEHOLDER: what Windows gives a program it does not
+        // know).
+        unsafe { RtlSetProcessPlaceholderCompatibilityMode(1) };
+        let dir = std::env::temp_dir().join(format!("ckpt-survey-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        survey(&WinDir::open_root(&dir).unwrap(), &|_| false, 1);
+        std::fs::remove_dir(&dir).unwrap();
         // Safety: reads this process's own setting.
-        let mode = || unsafe { RtlQueryProcessPlaceholderCompatibilityMode() };
-        eprintln!("placeholder mode before: {}", mode());
-        see_placeholders();
-        assert_eq!(mode(), EXPOSE_PLACEHOLDERS);
+        let mode = unsafe { RtlQueryProcessPlaceholderCompatibilityMode() };
+        assert_eq!(mode, EXPOSE_PLACEHOLDERS);
+    }
+
+    /// Only a filter can set these attributes, so no test file has them.
+    #[test]
+    fn an_entry_whose_content_is_elsewhere_is_refused_without_a_tag_too() {
+        const ORDINARY: u32 = 0x80;
+        const FOLDER: u32 = 0x10;
+        for recall in [0x0004_0000, 0x0040_0000] {
+            for attributes in [ORDINARY, FOLDER] {
+                assert!(kind_on_this_disk(attributes, 0).is_ok());
+                let refused = kind_on_this_disk(attributes | recall, 0).err().unwrap();
+                let refused = refused.get_ref().unwrap();
+                assert!(refused.downcast_ref::<WorkspaceRefusal>().is_some());
+            }
+        }
     }
 }
