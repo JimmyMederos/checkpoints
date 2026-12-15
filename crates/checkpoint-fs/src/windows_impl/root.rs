@@ -30,8 +30,9 @@ pub(super) fn open(path: &Path) -> io::Result<File> {
         return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY));
     }
     // The same object, whatever the path names by now, as a folder to list.
-    // However long that takes: a folder can carry only a read-handle lease,
-    // and an open that shares everything breaks none (measured, tested).
+    // A folder can carry only a read-handle lease, and an open that shares
+    // everything breaks none (measured, tested), so it waits for no program,
+    // and one that is merely slow is left alone.
     let file = super::nt_open_self(
         found.as_raw_handle() as HANDLE,
         FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE,

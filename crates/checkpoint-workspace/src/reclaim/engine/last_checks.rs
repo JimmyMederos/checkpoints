@@ -91,6 +91,9 @@ impl Run<'_> {
     /// says that a delete begins, and how it ended ([`Self::streams_deleted`],
     /// or the last record). Where there are no streams it is not written.
     pub(super) fn streams_deleting(&self) -> Result<(), CheckpointError> {
+        if !cfg!(windows) {
+            return Ok(());
+        }
         let told = self.current().reclaim.and_then(|info| info.streams);
         if told.is_none_or(|told| told.entries == 0) {
             return Ok(());

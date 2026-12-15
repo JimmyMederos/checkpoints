@@ -289,7 +289,7 @@ pub(super) fn sync_directories(
             #[cfg(unix)]
             let opened = checkpoint_fs::open_directory_nofollow(&tree.path.join(dir));
             #[cfg(not(unix))]
-            // waits: no, a folder opened to be read breaks no lease.
+            // waits: no, never made: this returned at once on Windows.
             let opened = std::fs::File::open(tree.path.join(dir)).map(Some);
             let Some(handle) = opened.map_err(|e| not_durable(record, shown, e.to_string()))?
             else {
