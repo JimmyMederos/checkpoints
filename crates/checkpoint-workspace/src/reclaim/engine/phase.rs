@@ -149,6 +149,56 @@ impl Run<'_> {
             JsonObject::from([("code", JsonValue::from(err.code))]),
         ))
     }
+
+    /// The trash area that the record names, opened again. `None`: there is
+    /// none in the folder the workspace was in, so no tree of this operation is
+    /// in one either (another reclaim removes the trash area when it has
+    /// emptied it). One that is there and cannot be opened, or is not as ckpt
+    /// makes it, is an error.
+    pub(super) fn reopen_trash(
+        &self,
+        record: &Record,
+        info: &ReclaimInfo,
+    ) -> Result<Option<Trash>, CheckpointError> {
+        let path = PathBuf::from(&info.trash_path);
+        let parent_path = Path::new(&record.path).parent().ok_or_else(|| {
+            refusal(
+                "ws/trash-mismatch",
+                "the recorded path has no parent",
+                JsonObject::new(),
+            )
+        })?;
+        let expect = parent_path.join(TRASH_DIR).join(&info.op);
+        if path != expect {
+            return Err(refusal(
+                "ws/trash-mismatch",
+                format!(
+                    "the recorded trash path {} is not {}",
+                    path.display(),
+                    expect.display()
+                ),
+                JsonObject::new(),
+            ));
+        }
+        let name = Path::new(&record.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let parent = PlatformRootedDir::open(parent_path)?;
+        if parent.metadata(TRASH_DIR)?.is_none() {
+            return Ok(None);
+        }
+        let root = tree_checks::open_trash(&parent, parent_path, false)?;
+        Ok(Some(Trash {
+            parent,
+            name,
+            root,
+            op: info.op.clone(),
+            path,
+            tree: RefCell::default(),
+        }))
+    }
 }
 
 /// May a run of operation `op` put this record back to `ready`? Only while

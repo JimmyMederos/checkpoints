@@ -15,6 +15,8 @@
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
+#[path = "windows_common/finish.rs"]
+mod finish;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
@@ -207,6 +209,33 @@ impl World {
             .ckpt(&["ws", "reclaim", "wt1", "--move-back", "--json"])
     }
 
+    /// The tree is at its path again, and the record still says `quarantined`.
+    fn move_back_killed(&self) {
+        self.quarantined();
+        self.killed(MOVE_BACK, &["ws", "reclaim", "wt1", "--move-back"]);
+        self.whole(true, MOVE_BACK);
+        assert_eq!(self.state(), "quarantined");
+    }
+
+    fn record_file(&self) -> PathBuf {
+        let records = self.sb.store().join("workspaces");
+        records.join(format!("{}.json", self.id))
+    }
+
+    /// `--move-back` refuses and changes nothing, in the record or in `tree`.
+    fn refuses_to_call_it_back(&self, tree: &Path, why: &str) {
+        let record = fs::read(self.record_file()).unwrap();
+        let before = files_under(tree);
+        let out = self.move_back();
+        assert_eq!(out.code, 1, "{why}: {}{}", out.stdout, out.stderr);
+        let refusal = json(&out);
+        assert_eq!(text(&refusal, &["code"]), "ws/move-back-failed", "{why}");
+        let said = text(&refusal, &["message"]);
+        assert!(said.contains(why), "{why}: {said}");
+        assert_eq!(fs::read(self.record_file()).unwrap(), record, "{why}");
+        assert_eq!(files_under(tree), before, "{why}");
+    }
+
     fn quarantined(&self) {
         let out = self.sweep(|| self.sb.ckpt(&sweep()));
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
@@ -289,32 +318,23 @@ fn a_purge_killed_at(seam: &str) {
 }
 
 /// The tree is back and the record does not say so yet. No stale run deletes
-/// it or moves it. Windows also finishes the move back; on Linux that is
-/// refused, with the tree whole at its path.
+/// it or moves it, and `--move-back` finishes what it began: at once, after a
+/// stale run in between (which holds it), and after the trash area went with
+/// another reclaim's last tree.
 fn a_move_back_killed() {
-    let w = World::new("stale-kill-b");
-    w.quarantined();
-    w.killed(MOVE_BACK, &["ws", "reclaim", "wt1", "--move-back"]);
-    w.whole(true, MOVE_BACK);
-    assert_eq!(w.state(), "quarantined");
-    if cfg!(windows) {
+    for (sweep_between, trash_gone) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let w = World::new("stale-kill-b");
+        w.move_back_killed();
+        if trash_gone {
+            fs::remove_dir(w.sb.ws_dir().join(".ckpt-trash")).unwrap();
+        }
+        if sweep_between {
+            w.sweep(|| w.sb.ckpt(&sweep()));
+            w.whole(true, MOVE_BACK);
+            assert_eq!(w.state(), "held", "no trash area: {trash_gone}");
+        }
         w.returned(MOVE_BACK);
-        // And with a stale run in between.
-        let w = World::new("stale-kill-b2");
-        w.quarantined();
-        w.killed(MOVE_BACK, &["ws", "reclaim", "wt1", "--move-back"]);
-        w.sb.ckpt(&sweep());
-        w.whole(true, MOVE_BACK);
-        w.returned(MOVE_BACK);
-        return;
-    }
-    for _ in 0..2 {
-        w.sb.ckpt(&sweep());
-        w.whole(true, MOVE_BACK);
-        let out = w.move_back();
-        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-        assert_eq!(text(&json(&out), &["code"]), "ws/move-back-failed");
-        w.whole(true, MOVE_BACK);
     }
 }
 
@@ -345,6 +365,135 @@ fn every_seam_of_a_stale_reclaim_is_killed_and_recovered() {
     assert_eq!(executed, declared);
 }
 
+/// Two workspaces share a trash area, and the one whose tree is back by a
+/// `--move-back` that was killed, or was never moved, finds it gone: the purge
+/// of the other removed it.
+#[test]
+fn another_workspaces_purge_leaves_the_way_back_open() {
+    if !can_sweep() {
+        return;
+    }
+    let w = World::new("stale-kill-sibling");
+    w.move_back_killed();
+    let trash = w.sb.ws_dir().join(".ckpt-trash");
+    assert!(trash.exists());
+    let other_id = w.sb.adopt(&w.sb.tree("other"));
+    let state = |id: &str| text(&w.sb.record(id), &["state"]).to_string();
+    for _ in 0..3 {
+        if state(&other_id) != "reclaimed" {
+            w.sweep(|| w.sb.ckpt(&sweep()));
+        }
+    }
+    assert_eq!(state(&other_id), "reclaimed");
+    assert!(!trash.exists(), "the last tree was in it");
+    w.whole(true, MOVE_BACK);
+    w.returned(MOVE_BACK);
+
+    let seam = "ws-reclaim:intent-recorded-tree-in-place";
+    let w = World::new("stale-kill-sibling-2");
+    w.killed(seam, &sweep());
+    fs::remove_dir(w.sb.ws_dir().join(".ckpt-trash")).unwrap();
+    w.returned(seam);
+    let w = World::new("stale-kill-sibling-3");
+    w.killed(seam, &sweep());
+    fs::remove_dir(w.sb.ws_dir().join(".ckpt-trash")).unwrap();
+    w.swept(seam);
+}
+
+/// The number of a folder that is gone is given to another one, so the number
+/// alone is no proof; nor is the marker, which a copy has too. What is at the
+/// path must have both.
+#[test]
+fn another_folder_at_the_path_is_not_taken_for_the_tree() {
+    if !can_sweep() {
+        return;
+    }
+    let w = World::new("stale-other-folder");
+    w.move_back_killed();
+    let aside = w.sb.0.join("aside");
+    fs::rename(&w.tree, &aside).unwrap();
+    let not_it = "is not the tree that was quarantined";
+    // Nothing at all.
+    w.refuses_to_call_it_back(&aside, "its tree could not be found at");
+    // A copy, with the marker.
+    ws_sandbox::write(&w.tree, "src/main.rs", "mine\n");
+    let marker = ".checkpoint-workspace";
+    fs::copy(aside.join(marker), w.tree.join(marker)).unwrap();
+    w.refuses_to_call_it_back(&w.tree, not_it);
+    // Another folder, with the recorded number.
+    fs::remove_file(w.tree.join(marker)).unwrap();
+    let record = fs::read_to_string(w.record_file()).unwrap();
+    let number = |dir: &Path| {
+        let id = checkpoint_fs::PlatformRootedDir::open(dir)
+            .unwrap()
+            .identity();
+        format!("{}:{}", id.device, id.inode)
+    };
+    let (was, now) = (number(&aside), number(&w.tree));
+    assert!(record.contains(&was), "{record}");
+    fs::write(w.record_file(), record.replace(&was, &now)).unwrap();
+    w.refuses_to_call_it_back(&w.tree, not_it);
+    // And with a marker of another workspace.
+    let other = World::new("stale-other-marker");
+    fs::copy(other.tree.join(marker), w.tree.join(marker)).unwrap();
+    w.refuses_to_call_it_back(&w.tree, not_it);
+
+    fs::remove_dir_all(&w.tree).unwrap();
+    fs::rename(&aside, &w.tree).unwrap();
+    fs::write(w.record_file(), record).unwrap();
+    w.returned(MOVE_BACK);
+}
+
+/// A link at the path, or on the way to it, that leads to the tree itself.
+#[test]
+fn a_link_at_the_path_is_not_taken_for_the_tree() {
+    if !can_sweep() {
+        return;
+    }
+    let w = World::new("stale-link-at-path");
+    w.move_back_killed();
+    let leads = "which is not the tree that was quarantined";
+    for linked in [w.tree.clone(), w.sb.ws_dir()] {
+        let aside = w.sb.0.join("aside");
+        fs::rename(&linked, &aside).unwrap();
+        ws_sandbox::link_dir(&aside, &linked);
+        w.refuses_to_call_it_back(&aside, leads);
+        ws_sandbox::unlink_dir(&linked);
+        fs::rename(&aside, &linked).unwrap();
+    }
+    w.returned(MOVE_BACK);
+}
+
+/// A restore into the tree that was interrupted has its record at this path:
+/// the workspace is not called ready over it.
+#[test]
+fn an_unfinished_restore_into_the_tree_keeps_it_from_being_called_back() {
+    if !can_sweep() {
+        return;
+    }
+    let w = World::new("stale-restore-in-it");
+    w.move_back_killed();
+    let seam = "restore:rescued-nothing-deleted";
+    let root = w.tree.to_str().unwrap();
+    let restore = [
+        "restore-files",
+        "main",
+        "--root",
+        root,
+        "--accept-different-root",
+        "--yes",
+        "--confirm-unusual",
+    ];
+    let out = w.sb.ckpt_crash(seam, &restore);
+    assert!(out.stdout.contains(seam), "{}{}", out.stdout, out.stderr);
+    let record = fs::read(w.record_file()).unwrap();
+    let out = w.move_back();
+    let refusal = json(&out);
+    assert_eq!(text(&refusal, &["code"]), "ws/restore-interrupted-here");
+    assert_eq!(fs::read(w.record_file()).unwrap(), record);
+    w.whole(true, MOVE_BACK);
+}
+
 /// Something that appears at the path at the last moment, after every look, is
 /// not replaced by the move: the tree stays in the trash.
 #[test]
@@ -359,7 +508,7 @@ fn a_path_taken_at_the_last_moment_is_not_replaced() {
         w.quarantined();
         let signal = w.sb.0.join("pause.signal");
         let release = w.sb.0.join("pause.release");
-        let child = Command::new(ws_sandbox::BIN)
+        let mut child = Command::new(ws_sandbox::BIN)
             .current_dir(w.sb.project())
             .args(["ws", "reclaim", "wt1", "--move-back", "--json"])
             .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
@@ -372,7 +521,12 @@ fn a_path_taken_at_the_last_moment_is_not_replaced() {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         while !signal.exists() {
-            assert!(Instant::now() < deadline, "{seam} never engaged");
+            let ended = child.try_wait().unwrap();
+            if ended.is_some() || Instant::now() > deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!("{seam} never engaged ({ended:?}): {out:?}");
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
         fs::create_dir(&w.tree).unwrap();
@@ -380,7 +534,7 @@ fn a_path_taken_at_the_last_moment_is_not_replaced() {
             fs::write(w.tree.join("theirs.txt"), "somebody else's").unwrap();
         }
         fs::write(&release, b"go\n").unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = finish::finish(child, Duration::from_secs(120), seam);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let refusal: JsonValue =
             checkpoint_format::parse_json(&String::from_utf8_lossy(&out.stdout)).unwrap();

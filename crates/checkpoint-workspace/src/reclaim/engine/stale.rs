@@ -406,7 +406,14 @@ pub fn purge(
     }
     let mut run = Run::new(registry, ident, &record, &info.op);
     run.stale = Some(stale.clone());
-    let trash = run.reopen_trash(&record, &info)?;
+    // No trash area: what was in it is at its path again, after a `--move-back`
+    // that stopped before its record, or is gone. `--move-back` finds out.
+    let Some(trash) = run.reopen_trash(&record, &info)? else {
+        return Err(run.hold(&format!(
+            "its quarantined tree is not at {}",
+            info.trash_path
+        )));
+    };
     let in_trash = match trash.root.open_child_root(&trash.op) {
         Ok(dir) => dir,
         Err(err) => {
@@ -543,6 +550,61 @@ fn cannot_go_back(trash: &Trash, record: &Record) -> Option<CheckpointError> {
     ))
 }
 
+/// `Ok` when the tree that `record` was quarantined with is at its path. A
+/// folder's number is given again to another folder once it is free, so the
+/// number alone does not tell: the path must be the recorded one, with no link
+/// on the way or at its end, and the folder there must hold the workspace's
+/// marker. Nor may a restore into it be unfinished.
+fn back_at_its_path(
+    registry: &Registry,
+    record: &Record,
+    info: &ReclaimInfo,
+) -> Result<(), CheckpointError> {
+    let path = Path::new(&record.path);
+    let refuse = |why: String| {
+        refusal(
+            "ws/move-back-failed",
+            format!(
+                "{} is not in the trash area, and {why}. Nothing was changed",
+                record.name
+            ),
+            JsonObject::new(),
+        )
+    };
+    let unread = |err: CheckpointError| {
+        refuse(format!(
+            "its tree could not be found at {} ({})",
+            record.path, err.message
+        ))
+    };
+    let resolved = canonical_tree(path).map_err(unread)?;
+    if resolved.to_str() != Some(record.path.as_str()) {
+        return Err(refuse(format!(
+            "{} leads to {}, which is not the tree that was quarantined",
+            record.path,
+            resolved.display()
+        )));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return Err(refuse(format!("{} has no parent", record.path)));
+    };
+    let here = PlatformRootedDir::open(parent)
+        .and_then(|parent| parent.open_child_root(name))
+        .map_err(unread)?;
+    if info.dir_identity.as_deref() != Some(identity_text(here.identity()).as_str())
+        || !marker_agrees(&here, record)
+    {
+        return Err(refuse(format!(
+            "{} is not the tree that was quarantined",
+            record.path
+        )));
+    }
+    super::super::refuse_restore_in(registry, path, |b| {
+        refusal(b.code, b.message, JsonObject::new())
+    })
+}
+
 /// Return a quarantined or held tree to its own path, as a ready workspace.
 /// Its ignored output, freed when it was quarantined, does not come back.
 pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, CheckpointError> {
@@ -574,9 +636,11 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, Check
         root_id: String::new(),
     };
     let run = Run::new(registry, &ident, &record, &info.op);
-    let trash = run.reopen_trash(&record, &info)?;
-    let in_trash_now = trash.root.metadata(&trash.op)?.is_some();
-    if in_trash_now {
+    let trash = match run.reopen_trash(&record, &info)? {
+        Some(trash) if trash.root.metadata(&trash.op)?.is_some() => Some(trash),
+        _ => None,
+    };
+    if let Some(trash) = trash {
         let in_trash = trash.root.open_child_root(&trash.op)?;
         if info.dir_identity.as_deref() != Some(identity_text(in_trash.identity()).as_str()) {
             return Err(refusal(
@@ -616,32 +680,9 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, Check
         })?;
         crash_point("ws-reclaim:moved-back-record-unwritten");
     } else {
-        // A stale reclaim interrupted before its move: the tree must still
-        // be at its path, and be the one the reclaim began with.
-        let here = PlatformRootedDir::open(Path::new(&record.path)).map_err(|err| {
-            refusal(
-                "ws/move-back-failed",
-                format!(
-                    "{} is neither in the trash area nor at {} ({})",
-                    record.name, record.path, err.message
-                ),
-                JsonObject::new(),
-            )
-        })?;
-        // Windows: or a `--move-back` that stopped after its move. The same
-        // directory is at the path, so there is nothing left but the record.
-        if !(interrupted || cfg!(windows))
-            || info.dir_identity.as_deref() != Some(identity_text(here.identity()).as_str())
-        {
-            return Err(refusal(
-                "ws/move-back-failed",
-                format!(
-                    "{} is not in the trash area, and {} is not the tree that was quarantined",
-                    record.name, record.path
-                ),
-                JsonObject::new(),
-            ));
-        }
+        // A stale reclaim interrupted before its move, or a `--move-back` that
+        // stopped after it: nothing is left to do but the record.
+        back_at_its_path(registry, &record, &info)?;
     }
     let mut note = None;
     if let Some(cleanup) = &info.vcs_cleanup {

@@ -12,6 +12,11 @@
   `stale/age-unproven` and a run after `--idle` can tell. And a workspace with
   named data streams, which no checkpoint holds, is never taken
   (`ws/named-streams`).
+- **A `ckpt ws reclaim --move-back` that was killed is finished by the next
+  one**, on every system (HAZARDS H187). The tree was back at its path, but Linux
+  refused to set its record, and once another workspace's purge had removed the
+  empty `.ckpt-trash` nothing could be done with it. The tree at the path must
+  be the recorded one, by its number and its marker, with no link on the way.
 - **Windows: reading who owns a file cannot hang ckpt.** A program with a batch
   lease on the file was waited for without a limit.
 - **Windows: `ckpt ws reclaim <workspace>` runs**, with `--dry-run`, `--yes`

@@ -1846,7 +1846,13 @@ impl<'a> Run<'a> {
         };
         self.op = info.op.clone();
         let mut report = if plan.location == super::Location::InTrash {
-            let trash = self.reopen_trash(&record, &info)?;
+            let trash = self.reopen_trash(&record, &info)?.ok_or_else(|| {
+                refusal(
+                    "ENOENT",
+                    format!("{} is gone since the plan was made", info.trash_path),
+                    JsonObject::new(),
+                )
+            })?;
             if trash.root.metadata(&trash.op)?.is_none() {
                 // Another run finished the deletion between the plan and
                 // now: only the record is left. (Or the tree was removed by
@@ -1922,43 +1928,5 @@ impl<'a> Run<'a> {
         };
         report.resumed = true;
         Ok(report)
-    }
-
-    fn reopen_trash(&self, record: &Record, info: &ReclaimInfo) -> Result<Trash, CheckpointError> {
-        let path = PathBuf::from(&info.trash_path);
-        let parent_path = Path::new(&record.path).parent().ok_or_else(|| {
-            refusal(
-                "ws/trash-mismatch",
-                "the recorded path has no parent",
-                JsonObject::new(),
-            )
-        })?;
-        let expect = parent_path.join(TRASH_DIR).join(&info.op);
-        if path != expect {
-            return Err(refusal(
-                "ws/trash-mismatch",
-                format!(
-                    "the recorded trash path {} is not {}",
-                    path.display(),
-                    expect.display()
-                ),
-                JsonObject::new(),
-            ));
-        }
-        let name = Path::new(&record.path)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-            .to_string();
-        let parent = PlatformRootedDir::open(parent_path)?;
-        let root = tree_checks::open_trash(&parent, parent_path, false)?;
-        Ok(Trash {
-            parent,
-            name,
-            root,
-            op: info.op.clone(),
-            path,
-            tree: RefCell::default(),
-        })
     }
 }

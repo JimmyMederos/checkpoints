@@ -1188,7 +1188,9 @@ that resumes a stale reclaim interrupted before its quarantine was recorded
 finishes the quarantine instead of deleting. `ckpt ws reclaim <workspace>
 --move-back` returns a quarantined or held tree to its path as a ready
 workspace (`ws/not-quarantined` for any other state, `ws/move-back-failed`
-when the path is taken). An interrupted restore rooted in the trash tree
+when the path is taken). One that was stopped after the move is finished by
+running it again, when the folder at the path is the recorded tree: its number
+and its marker match, and no link leads to it. An interrupted restore rooted in the trash tree
 blocks the move (`ws/restore-interrupted-here`), and an unreadable or
 unresolvable record gives `ws/cannot-tell`. Build output freed in quarantine
 does not come back.
@@ -1233,9 +1235,8 @@ On Windows `--stale` and `--move-back` do the same, with these differences
 - **A recorded `ws run` session** cannot be judged on Windows:
   `stale/session-unknown`, never ended.
 - **`--move-back`** looks at the path first, and names the programs when
-  Windows refuses the move (`ws/in-use`, nothing changed). A run that was
-  stopped after the move is finished by running it again. If the Git lock could
-  not be removed, `note` gives the command that does.
+  Windows refuses the move (`ws/in-use`, nothing changed). If the Git
+  lock could not be removed, `note` gives the command that does.
 
 Exit 0, or 3 when any row or action is `cannot_tell`, a registry file is
 damaged, or an interrupted restore blocks a quarantine or purge
