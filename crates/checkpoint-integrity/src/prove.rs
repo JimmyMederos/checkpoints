@@ -136,8 +136,41 @@ pub fn prove_checkpoint(
     root: Option<&Path>,
     now: impl Fn() -> f64,
 ) -> Result<JsonValue, Error> {
-    orchestration::prove_inner(store, reference, into, keep, root, &now, None, &|path| {
-        std::fs::remove_dir_all(path)
+    orchestration::prove_inner(
+        store,
+        reference,
+        into,
+        keep,
+        root,
+        &now,
+        None,
+        &remove_scratch,
+    )
+}
+
+/// Remove the scratch copy. On Windows a program that has a lease on a file in
+/// it can keep the removal waiting for ever. The removal of a large copy has no
+/// other limit of its own, so it gets long enough for any, and one that does
+/// not end is reported as a failed one is (the thread ends with the process).
+fn remove_scratch(path: &Path) -> std::io::Result<()> {
+    // The removal may wait for another program; this thread does not wait
+    // with it for ever.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(600);
+    if !cfg!(windows) {
+        // waits: no, not Windows.
+        return std::fs::remove_dir_all(path);
+    }
+    let (tell, told) = std::sync::mpsc::channel();
+    let scratch = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("ckpt-remove-scratch".into())
+        // waits: yes, see above.
+        .spawn(move || tell.send(std::fs::remove_dir_all(scratch)))?;
+    told.recv_timeout(LONGEST).unwrap_or_else(|_| {
+        Err(std::io::Error::other(format!(
+            "its removal had not ended after {} s",
+            LONGEST.as_secs()
+        )))
     })
 }
 
@@ -163,7 +196,7 @@ pub fn prove_checkpoint_for_testing(
         root,
         &now,
         sabotage,
-        &|path| std::fs::remove_dir_all(path),
+        &remove_scratch,
     )
 }
 

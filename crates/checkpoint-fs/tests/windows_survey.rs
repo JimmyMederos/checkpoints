@@ -146,17 +146,24 @@ fn nothing_behind_a_link_is_looked_at() {
 #[test]
 fn a_folder_that_cannot_be_listed_is_unread() {
     let (_tmp, tree) = tree("survey-unread");
-    let icacls = |args: &[&str]| {
-        let out = Command::new("icacls")
-            .arg(tree.join("build/out"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-    };
-    icacls(&["/deny", "*S-1-1-0:(RD)"]);
+    /// Taken back however the test ends, or the folder could not be removed.
+    struct Denied(PathBuf);
+    impl Denied {
+        fn icacls(&self, args: &[&str]) -> std::process::Output {
+            let mut icacls = Command::new("icacls");
+            icacls.arg(&self.0).args(args).output().unwrap()
+        }
+    }
+    impl Drop for Denied {
+        fn drop(&mut self) {
+            self.icacls(&["/remove:d", "*S-1-1-0"]);
+        }
+    }
+    let denied = Denied(tree.join("build/out"));
+    let out = denied.icacls(&["/deny", "*S-1-1-0:(RD)"]);
+    assert!(out.status.success(), "{out:?}");
     let found = survey(&tree);
-    icacls(&["/remove:d", "*S-1-1-0"]);
+    drop(denied);
     assert_eq!(refused(&found), []);
     assert_eq!(found.unread.entries, 1, "{found:?}");
     assert_eq!(found.unread.sample[0].0, "build/out");

@@ -252,7 +252,8 @@ impl PreviewScratch {
 
 impl Drop for PreviewScratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // A few small files.
+        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_dir_all(&self.0));
     }
 }
 

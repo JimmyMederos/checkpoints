@@ -149,9 +149,9 @@ impl GitPlan {
     }
 }
 
-/// Quote for `/bin/sh`.
+/// Quote for the shell the advice is for.
 pub(crate) fn q(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
+    checkpoint_format::shell_quote(text)
 }
 
 fn short(id: &str) -> &str {

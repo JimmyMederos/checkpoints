@@ -163,7 +163,7 @@ fn a_program_that_passes_through_is_waited_for() {
     let out = w.paused(BEFORE_RENAME, &[], || {
         let program = Holder::new(Hold::Cwd, &w.at("notes"));
         *passing.borrow_mut() = Some(std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(900));
+            std::thread::sleep(Duration::from_millis(450));
             program.release();
         }));
     });
@@ -235,28 +235,101 @@ fn what_turns_up_in_a_stopped_tree_is_seen_before_the_delete() {
 }
 
 /// A program that asked to be told first and never answers, met by the delete
-/// itself: given up after the limit, named, resumable.
+/// itself, at a file or at the folder the tree is: given up after the limit,
+/// named (one that only reads is seen by the thorough look alone), resumable.
 #[test]
 fn a_program_that_never_answers_stops_the_delete_and_not_for_ever() {
-    let w = World::new("stopped-lease");
-    let before = everything(&w.tree);
+    for (lease, held) in [
+        (Lease::Batch, "build/out.bin"),
+        (Lease::ReadHandle, "build/out.bin"),
+        (Lease::ReadHandle, "notes/todo.md"),
+        (Lease::ReadHandle, ""),
+    ] {
+        let what = format!("{lease:?} on {held:?}");
+        let w = World::new("stopped-lease");
+        let before = everything(&w.tree);
+        let env = [
+            ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
+            ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "300"),
+        ];
+        let mut program = None;
+        let started = Instant::now();
+        let out = w.paused(BEFORE_DELETE, &env, || {
+            let hold = Hold::Lease(lease, Break::Ignored);
+            program = Some(Holder::new(hold, &w.trashed().join(held)));
+        });
+        let program = program.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(60), "{what}");
+        assert_eq!(out.code, 1, "{what}: {}{}", out.stdout, out.stderr);
+        let refusal = json(&out);
+        assert_eq!(text(&refusal, &["code"]), "ws/delete-failed", "{what}");
+        let row = holder_row(get(&refusal, &["details"]), program.pid);
+        let path = if held.is_empty() { "." } else { held };
+        assert_eq!(text(row, &["path"]), path, "{what}");
+        let message = text(&refusal, &["message"]);
+        assert!(
+            message.contains(&format!("(pid {})", program.pid)),
+            "{what}: {message}"
+        );
+        assert_eq!(w.state(), "reclaiming", "{what}");
+        assert!(w.trashed().join(held).exists(), "{what}");
+        w.rescue_holds(&before);
+        program.release();
+        w.finishes(&before);
+    }
+}
+
+/// A cloud placeholder that turns up after the last look, which shows no tag:
+/// what deletes refuses it on its own handle. It stays, the run stops there,
+/// the next one stops before anything more goes, and once it is an ordinary
+/// file again a run finishes.
+#[test]
+fn a_placeholder_that_comes_after_the_last_look_stays_and_stops_the_run() {
     let env = [
         ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
-        ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "300"),
+        ("CHECKPOINT_TEST_OFFLINE_IS_RECALLED", "1"),
     ];
-    let mut program = None;
-    let started = Instant::now();
-    let out = w.paused(BEFORE_DELETE, &env, || {
-        let hold = Hold::Lease(Lease::Batch, Break::Ignored);
-        program = Some(Holder::new(hold, &w.trashed().join("build/out.bin")));
-    });
-    assert!(started.elapsed() < Duration::from_secs(60));
-    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(w.state(), "reclaiming");
-    assert!(w.trashed().join("build/out.bin").exists());
-    w.rescue_holds(&before);
-    program.unwrap().release();
-    w.finishes(&before);
+    for late in [
+        "build/out.bin",
+        "notes/todo.md",
+        "build/sub",
+        "notes/deep",
+        "",
+    ] {
+        let w = World::new("stopped-recall");
+        let before = everything(&w.tree);
+        let place = || match late {
+            // Not `join("")`: attrib passes a path that ends in `\` by.
+            "" => w.trashed(),
+            late => w.trashed().join(late),
+        };
+        let out = w.paused(BEFORE_DELETE, &env, || {
+            run("attrib", &[&"+O", &place()]);
+        });
+        assert_eq!(out.code, 1, "{late}: {}{}", out.stdout, out.stderr);
+        let message = text(&json(&out), &["message"]).to_string();
+        assert!(
+            message.contains("content is not on this disk"),
+            "{late}: {message}"
+        );
+        assert_eq!(w.state(), "reclaiming", "{late}");
+        let stays = place();
+        assert!(stays.exists(), "{late}: it was deleted");
+        if !late.is_empty() && stays.is_dir() {
+            assert!(
+                std::fs::read_dir(&stays).unwrap().next().is_some(),
+                "{late}: it was emptied"
+            );
+        }
+        w.rescue_holds(&before);
+        let left = everything(&w.trashed());
+        let args = ["ws", "reclaim", "alpha", "--yes", "--json"];
+        let again = w.sb.ckpt_env(&env, &args);
+        assert_eq!(again.code, 1, "{late}: {}{}", again.stdout, again.stderr);
+        same(&everything(&w.trashed()), &left);
+        run("attrib", &[&"-O", &stays]);
+        w.finishes(&before);
+    }
 }
 
 /// A step of more than two seconds is named on standard error, for a person

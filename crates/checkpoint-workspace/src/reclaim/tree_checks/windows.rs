@@ -10,7 +10,7 @@ use checkpoint_fs::{
 };
 
 use super::super::{progress, Blocker, TRASH_DIR};
-use super::{Checks, Holding, InUse, NamedStreams, NoAnswer};
+use super::{Checks, Holding, InUse, LastLook, NamedStreams, NoAnswer};
 
 /// How long a step is tried again that another program's passing handle (a
 /// virus scanner's, an indexer's) can refuse.
@@ -75,10 +75,7 @@ pub(in crate::reclaim) fn plan_checks(
     };
     let survey = survey(&root, disposable);
     let refused = survey_blockers(&survey);
-    checks.streams = Some(NamedStreams {
-        entries: survey.streams.entries,
-        sample: survey.streams.sample,
-    });
+    checks.streams = Some(streams_of(survey));
     // A tree the survey refuses has entries the next look cannot ask.
     if refused.is_empty() {
         checks.blockers.extend(delete_blocker(&root));
@@ -101,15 +98,42 @@ pub(in crate::reclaim) fn still_free(tree: &Path) -> Option<Blocker> {
 pub(in crate::reclaim) fn last_look(
     tree: &Path,
     disposable: &(dyn Fn(&str) -> bool + Sync),
-) -> Option<Blocker> {
+) -> LastLook {
     let root = match PlatformRootedDir::open(tree) {
         Ok(root) => root,
-        Err(error) => return Some(unopened(tree, &error)),
+        Err(error) => {
+            return LastLook {
+                blocker: Some(unopened(tree, &error)),
+                streams: None,
+            }
+        }
     };
-    survey_blockers(&survey(&root, disposable))
-        .into_iter()
-        .next()
-        .or_else(|| delete_blocker(&root))
+    let survey = survey(&root, disposable);
+    LastLook {
+        blocker: as_one(survey_blockers(&survey)).or_else(|| delete_blocker(&root)),
+        streams: Some(streams_of(survey)),
+    }
+}
+
+/// One blocker that says what all of them say. A look that could not be made
+/// decides its code, as everywhere: it is the less certain answer.
+fn as_one(mut blockers: Vec<Blocker>) -> Option<Blocker> {
+    // Stable: the others keep their order.
+    blockers.sort_by_key(|blocker| !blocker.cannot_tell);
+    let mut blockers = blockers.into_iter();
+    let mut one = blockers.next()?;
+    for other in blockers {
+        one.message = format!("{}. Besides, {}", one.message, other.message);
+    }
+    Some(one)
+}
+
+fn streams_of(survey: TreeSurvey) -> NamedStreams {
+    NamedStreams {
+        entries: survey.streams.entries,
+        sample: survey.streams.sample,
+        seen: survey.streams_seen,
+    }
 }
 
 /// The rename was refused for as long as it was tried. `None`: no program
@@ -133,16 +157,21 @@ pub(in crate::reclaim) fn who_stopped_the_rename(tree: &Path) -> Option<Blocker>
     }
 }
 
-/// What to add to the message of a delete that stopped part way.
-pub(in crate::reclaim) fn who_stopped_the_delete(tree: &Path) -> Option<String> {
+/// Who stopped a delete part way, if a program did. The cheap look first; a
+/// program that only reads and has a lease, or uses a stream, is seen by the
+/// other one only.
+pub(in crate::reclaim) fn who_stopped_the_delete(tree: &Path) -> Option<Blocker> {
     let root = PlatformRootedDir::open(tree).ok()?;
     let options = HolderOptions {
         retry: Duration::ZERO,
         ..HolderOptions::default()
     };
-    match root.removal_blockers(options) {
-        RemovalCheck::Blocked { by, unanswered } => Some(held(by, unanswered).message),
-        RemovalCheck::NoBlockerSeen | RemovalCheck::CannotTell(_) => None,
+    if let RemovalCheck::Blocked { by, unanswered } = root.removal_blockers(options) {
+        return Some(held(by, unanswered));
+    }
+    match root.holders(options) {
+        HolderAnswer::Held { by, unanswered } => Some(held(by, unanswered)),
+        HolderAnswer::Free | HolderAnswer::CannotTell(_) => None,
     }
 }
 
@@ -387,7 +416,10 @@ fn not_told(why: Unanswered) -> Blocker {
 /// already.
 fn trash_blocker(tree: &Path) -> Option<Blocker> {
     let parent_path = tree.parent()?;
-    let parent = PlatformRootedDir::open(parent_path).ok()?;
+    let parent = match PlatformRootedDir::open(parent_path) {
+        Ok(parent) => parent,
+        Err(error) => return Some(unopened(parent_path, &error)),
+    };
     match parent.metadata(TRASH_DIR) {
         Ok(None) => None,
         Ok(Some(_)) => open_trash(&parent, parent_path, false)
@@ -460,8 +492,7 @@ pub(in crate::reclaim) fn open_trash(
 
 /// Remove the trash directory, if it is empty and still as ckpt made it.
 pub(in crate::reclaim) fn remove_trash(parent: &PlatformRootedDir) -> Result<(), CheckpointError> {
-    drop(parent.open_private_child_root(TRASH_DIR)?);
-    crate::staging::remove_emptied(parent, TRASH_DIR)
+    parent.remove_empty_private_child_dir(TRASH_DIR)
 }
 
 #[cfg(test)]
@@ -519,6 +550,32 @@ mod tests {
         ] {
             assert!(blocker.message.contains(part), "{}", blocker.message);
         }
+    }
+
+    #[test]
+    fn what_could_not_be_looked_at_outranks_a_verdict_and_both_are_told() {
+        let verdict = Blocker::verdict("fs/reparse-point-refused", "a tag");
+        let unread = Blocker::cannot_tell("ws/cannot-tell", "a locked folder");
+        let one = as_one(vec![verdict.clone(), unread]).unwrap();
+        assert!(one.cannot_tell && one.code == "ws/cannot-tell");
+        assert_eq!(one.message, "a locked folder. Besides, a tag");
+        let one = as_one(vec![verdict]).unwrap();
+        assert_eq!(
+            (one.code, &*one.message),
+            ("fs/reparse-point-refused", "a tag")
+        );
+        assert!(as_one(Vec::new()).is_none());
+    }
+
+    /// The trash is made in the folder the workspace is in, so one that
+    /// cannot be opened is known in the plan, before anything is saved.
+    #[test]
+    fn a_parent_folder_that_cannot_be_opened_is_a_blocker() {
+        let parent = std::env::temp_dir().join(format!("ckpt-no-parent-{}", std::process::id()));
+        let blocker = trash_blocker(&parent.join("alpha")).unwrap();
+        assert!(blocker.cannot_tell && blocker.code == "ws/cannot-tell");
+        let shown = parent.display().to_string();
+        assert!(blocker.message.contains(&shown), "{}", blocker.message);
     }
 
     #[test]

@@ -258,11 +258,29 @@ impl<D: DirHandle> RootedDir<D> {
         &self,
         rel: &str,
     ) -> Result<Option<crate::backend::ReplaceProbe>, CheckpointError> {
+        self.probed(rel, |dir, name| dir.probe_replace(name))
+    }
+
+    /// [`Self::probe_replace`] for the first look at many files: at once, and
+    /// `HeldOpen` is not final (see
+    /// [`DirHandle::ask_replace`](crate::backend::DirHandle::ask_replace)).
+    pub fn ask_replace(
+        &self,
+        rel: &str,
+    ) -> Result<Option<crate::backend::ReplaceProbe>, CheckpointError> {
+        self.probed(rel, |dir, name| dir.ask_replace(name))
+    }
+
+    fn probed(
+        &self,
+        rel: &str,
+        probe: impl Fn(&D, &OsStr) -> io::Result<Option<crate::backend::ReplaceProbe>>,
+    ) -> Result<Option<crate::backend::ReplaceProbe>, CheckpointError> {
         let components = validate_rel_path(rel)?;
         let Some((dir, last)) = self.walk_parent(&components, rel)? else {
             return Ok(None);
         };
-        match dir.probe_replace(OsStr::new(last)) {
+        match probe(&dir, OsStr::new(last)) {
             Ok(answer) => Ok(answer),
             Err(e) if is_absent(&e) => Ok(None),
             Err(e) => Err(io_err(e, "probe", rel)),

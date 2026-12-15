@@ -517,9 +517,13 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
         if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
             lines.push(format!(
                 "      ckpt's own lock is still on its worktree registration ({}): the run that \
-                 made it stopped before removing it; the next `ckpt ws run`, `ws release`, `ws \
-                 reclaim` or `ws new --recycle` of it removes it",
-                admin.display()
+                 made it stopped before removing it; the next {} of it removes it",
+                admin.display(),
+                if cfg!(windows) {
+                    "`ckpt ws release` or `ckpt ws reclaim`"
+                } else {
+                    "`ckpt ws run`, `ws release`, `ws reclaim` or `ws new --recycle`"
+                }
             ));
         }
         if let Some(session) = &row.record.session {

@@ -39,6 +39,7 @@ fn sample_record(state: &str, due_at: Option<&str>) -> Record {
             bytes_freed: Some(100),
             vcs_cleanup: None,
             note: None,
+            streams: None,
             due_at: Some(due.to_string()),
             git: None,
             rescue_checkpoints: vec!["a".repeat(64)],
@@ -64,6 +65,7 @@ fn sample_report(state: &str, due_at: Option<&str>) -> ReclaimReport {
         delta_rescues: 0,
         objects_verified: 1,
         bytes_verified: 10,
+        streams_deleted: 0,
     }
 }
 

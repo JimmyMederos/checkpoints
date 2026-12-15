@@ -189,6 +189,10 @@ pub enum ReplaceProbe {
     HeldOpen,
     /// The OS refuses for another reason (an ACL).
     Denied,
+    /// Another program has a lease on it, was asked to let go, and has not
+    /// yet. It may in a moment: ask again (Windows oplocks,
+    /// [`crate::wait_limit`]).
+    Asked,
 }
 
 /// Why the open that looks at a file before it is removed (read, with delete
@@ -298,6 +302,7 @@ pub(crate) fn entry_id_of_meta(meta: &EntryMeta) -> io::Result<FileId> {
 /// component are followed: a caller that must not follow them compares
 /// their identities itself.
 pub fn open_regular_nofollow(path: &std::path::Path, write: bool) -> io::Result<Option<File>> {
+    // waits: the open itself, below, is bounded.
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(write);
     #[cfg(unix)]
@@ -311,7 +316,7 @@ pub fn open_regular_nofollow(path: &std::path::Path, write: bool) -> io::Result<
         use std::os::windows::fs::OpenOptionsExt;
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let file = match options.open(path) {
+    let file = match crate::wait_limit::bounded(|| options.open(path)) {
         Ok(file) => file,
         Err(err) => {
             // A link in the last place (ELOOP on Linux, EMLINK or EFTYPE
@@ -343,6 +348,7 @@ pub fn open_directory_nofollow(path: &std::path::Path) -> io::Result<Option<File
     use std::os::unix::fs::OpenOptionsExt;
     let flags =
         rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    // waits: no, not Windows.
     match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(flags.bits() as i32)
@@ -561,6 +567,14 @@ pub trait DirHandle: Sized {
     /// reading its attributes; nothing is changed. `None` where the backend has
     /// nothing to say (every backend but Windows) or the entry is absent.
     fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+        let _ = name;
+        Ok(None)
+    }
+
+    /// [`Self::probe_replace`] for the first look at many files, which never
+    /// takes longer than its opens: a program that has a lease on the file is
+    /// asked to let go, and [`ReplaceProbe::HeldOpen`] may be such a lease.
+    fn ask_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
         let _ = name;
         Ok(None)
     }

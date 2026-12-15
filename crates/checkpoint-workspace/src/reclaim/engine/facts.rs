@@ -65,3 +65,24 @@ pub(super) fn cleanup_for(vcs: &VcsReclaim, root: &Path) -> Option<VcsCleanup> {
         detail: None,
     })
 }
+
+/// What the record says of named data streams that were really deleted.
+pub(super) fn streams_deleted(entries: u64) -> Option<String> {
+    (entries > 0).then(|| {
+        format!(
+            "{entries} entr{} deleted with named data streams, which no checkpoint holds",
+            if entries == 1 { "y was" } else { "ies were" }
+        )
+    })
+}
+
+/// `now` plus `after`, as the registry writes times.
+pub(super) fn iso_after(after: std::time::Duration) -> String {
+    let ms = std::time::SystemTime::now()
+        .checked_add(after)
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(i64::MAX, |d| {
+            i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+        });
+    checkpoint_store::iso_ms_utc(ms)
+}

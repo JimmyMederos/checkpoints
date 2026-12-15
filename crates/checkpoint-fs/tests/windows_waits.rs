@@ -7,11 +7,10 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use checkpoint_format::CheckpointError;
-use checkpoint_fs::wait_limit::{limit_waits, LimitedWaits};
+use checkpoint_fs::wait_limit::{bounded, is_held_up, next_wait, within, Limits, Patience};
 use checkpoint_fs::{ByteBudget, ChildName, PublishOptions, ReplaceProbe, WinRootedDir};
 
 #[path = "support/holder.rs"]
@@ -26,16 +25,34 @@ fn holder_child() {
     holder::child(|_| unreachable!());
 }
 
-/// The limit is this process's, so one test at a time.
-fn alone() -> MutexGuard<'static, ()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    ONE.lock().unwrap_or_else(PoisonError::into_inner)
-}
+const SECOND: Duration = Duration::from_secs(1);
+const SHORT: Limits = Limits {
+    one: Duration::from_millis(700),
+    all: Duration::from_millis(2100),
+};
+/// A step that has not ended by then hangs. Far more than any of them needs
+/// on a busy machine.
+const HANGS: Duration = Duration::from_secs(90);
 
-const SHORT: Duration = Duration::from_millis(700);
-
-fn short() -> LimitedWaits {
-    limit_waits(SHORT, SHORT)
+/// Run `work` on a thread of its own, so that a hang is a failure here: then
+/// `holders` let go, which ends the wait, and the test says `what`. They come
+/// back for the rest of the test. The limits of `work` are its own thread's.
+fn ends<T: Send>(
+    what: &str,
+    holders: Vec<Holder>,
+    work: impl FnOnce() -> T + Send,
+) -> (T, Vec<Holder>) {
+    std::thread::scope(|scope| {
+        let (tell, told) = std::sync::mpsc::channel();
+        scope.spawn(move || tell.send(work()));
+        match told.recv_timeout(HANGS) {
+            Ok(answer) => (answer, holders),
+            Err(_) => {
+                drop(holders);
+                panic!("{what}: hangs, or failed");
+            }
+        }
+    })
 }
 
 /// `up/tree/sub/file.txt` and `up/tree/empty`.
@@ -188,121 +205,352 @@ fn listing(up: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     out
 }
 
+/// Leases that an open meets as a sharing violation, because their program
+/// does not let others write or delete: the limit must see through that.
+fn holds(lease: Lease, at_break: Break) -> Vec<Hold> {
+    let mut holds = vec![Hold::Lease(lease, at_break)];
+    if matches!(lease, Lease::Batch | Lease::ReadWriteHandle) {
+        holds.push(Hold::ReadersLease(lease, at_break));
+    }
+    holds
+}
+
 #[test]
 fn a_program_that_never_answers_gets_a_refusal_and_nothing_is_done() {
-    let _alone = alone();
     for (name, step, leased, leases) in STEPS {
-        for lease in *leases {
-            let what = format!("{name}, {lease:?}");
+        for hold in leases
+            .iter()
+            .flat_map(|lease| holds(*lease, Break::Ignored))
+        {
+            let what = format!("{name}, {hold:?}");
             let tree = Tree::new("waits-never");
             let before = listing(&tree.up);
-            let limited = short();
-            let holder = Holder::new(Hold::Lease(*lease, Break::Ignored), &tree.at(leased));
-            let started = Instant::now();
-            // On a thread of its own, so that a hang is a failure here.
-            let error = std::thread::scope(|scope| {
-                let (tell, told) = std::sync::mpsc::channel();
-                let tree = &tree;
-                scope.spawn(move || tell.send(step(tree)));
-                let answer = told.recv_timeout(Duration::from_secs(30));
-                let waited = started.elapsed();
-                // Ends the lease, and with it a step that waits for it.
-                holder.release();
-                let error = answer
-                    .unwrap_or_else(|_| panic!("{what}: hangs"))
-                    .expect_err(&what);
-                assert!(waited >= SHORT, "{what}: gave up after {waited:?}");
-                error
+            let holder = Holder::new(hold, &tree.at(leased));
+            let ((answer, waited), holders) = ends(&what, vec![holder], || {
+                let started = Instant::now();
+                (within(SHORT, || step(&tree)), started.elapsed())
             });
+            drop(holders);
+            let error = answer.expect_err(&what);
+            assert!(waited >= SHORT.one, "{what}: gave up after {waited:?}");
             assert_eq!(error.code, "fs/held-open", "{what}: {error:?}");
-            let why = error.detail.get("why").and_then(|why| why.as_str());
-            assert_eq!(why, Some("no-answer"), "{what}: {error:?}");
+            let detail = |key| error.detail.get(key);
+            assert_eq!(
+                detail("why").and_then(|why| why.as_str()),
+                Some("no-answer"),
+                "{what}: {error:?}"
+            );
+            // It says how long the system took.
+            let said = detail("waited_ms").and_then(|ms| ms.as_int()).unwrap();
+            assert!(
+                said >= 650 && said <= i64::try_from(waited.as_millis()).unwrap(),
+                "{what}: {error:?}"
+            );
             assert_eq!(listing(&tree.up), before, "{what}");
-            drop(limited);
             // And nothing was left behind that stops the step later.
             step(&tree).unwrap_or_else(|e| panic!("{what}: {e:?}"));
         }
     }
 }
 
-/// With the limit every verb has (40 seconds), as before there was one.
+/// The message names another program only where Windows said that it had asked
+/// one. A delete or a rename that did not end says no more than that.
+#[test]
+fn the_message_says_what_is_known() {
+    let tree = Tree::new("waits-said");
+    let message = |step: Step, leased: &str, lease: Lease| {
+        let holder = Holder::new(Hold::Lease(lease, Break::Ignored), &tree.at(leased));
+        let (answer, _) = ends(leased, vec![holder], || within(SHORT, || step(&tree)));
+        answer.unwrap_err().message
+    };
+    let open = message(read, "tree/sub/file.txt", Lease::Batch);
+    assert!(
+        open.contains("another program has it open, and had not let go of it 0."),
+        "{open}"
+    );
+    let rename = message(rename_of_the_tree, "tree/sub", Lease::ReadHandle);
+    assert!(
+        rename.contains("Windows had not finished after 0.") && rename.contains("most often"),
+        "{rename}"
+    );
+}
+
+/// With the limits every command has, as before there was one: the program
+/// takes a while to answer, and the step waits for it and goes on.
 #[test]
 fn a_program_that_answers_is_not_noticed() {
-    let _alone = alone();
     for (name, step, leased, leases) in STEPS {
-        for lease in *leases {
+        for hold in leases
+            .iter()
+            .flat_map(|lease| holds(*lease, Break::Closes(900)))
+        {
+            let what = format!("{name}, {hold:?}");
             let tree = Tree::new("waits-polite");
-            let holder = Holder::new(Hold::Lease(*lease, Break::Closes(900)), &tree.at(leased));
-            let started = Instant::now();
-            step(&tree).unwrap_or_else(|e| panic!("{name}, {lease:?}: {e:?}"));
-            let waited = started.elapsed();
+            let holder = Holder::new(hold, &tree.at(leased));
+            let ((answer, limit, waited), holders) = ends(&what, vec![holder], || {
+                let (limit, started) = (next_wait(), Instant::now());
+                (step(&tree), limit, started.elapsed())
+            });
+            drop(holders);
+            assert_eq!(limit, 40 * SECOND, "{what}: not the limit of a command");
+            answer.unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert!(
                 waited > Duration::from_millis(800),
-                "{name}, {lease:?}: it did not wait for the holder ({waited:?})"
+                "{what}: it did not wait for the holder ({waited:?})"
             );
-            holder.release();
         }
     }
 }
 
-/// The preflight of a restore asks before anything changes.
+/// One wait that ran out does not make a later and ordinary one, longer than
+/// what is left of nothing, refuse.
 #[test]
-fn the_replace_probe_calls_a_program_that_never_answers_a_holder() {
-    let _alone = alone();
-    let tree = Tree::new("waits-probe");
+fn a_slow_answer_after_one_that_never_came_is_still_waited_for() {
+    let tree = Tree::new("waits-after");
+    std::fs::write(tree.at("tree/sub/other.txt"), b"other").unwrap();
+    let never = Holder::new(
+        Hold::Lease(Lease::Batch, Break::Ignored),
+        &tree.at("tree/sub/file.txt"),
+    );
+    // In proportion to the limits of a command: 10 seconds of 40.
+    let limits = Limits {
+        one: 4 * SECOND,
+        all: 12 * SECOND,
+    };
+    let slow = Holder::new(
+        Hold::Lease(Lease::Batch, Break::Closes(1000)),
+        &tree.at("tree/sub/other.txt"),
+    );
     let root = tree.open("tree");
-    for lease in [Lease::Batch, Lease::Filter, Lease::ReadWriteHandle] {
-        let limited = short();
-        let holder = Holder::new(
-            Hold::Lease(lease, Break::Ignored),
-            &tree.at("tree/sub/file.txt"),
-        );
-        assert_eq!(
-            root.probe_replace("sub/file.txt").unwrap(),
-            Some(ReplaceProbe::HeldOpen),
-            "{lease:?}"
-        );
-        holder.release();
-        drop(limited);
-        assert_eq!(
-            root.probe_replace("sub/file.txt").unwrap(),
-            Some(ReplaceProbe::Free),
-            "{lease:?}"
-        );
+    let ((stuck, waited, slow_one), _) = ends("after", vec![never, slow], || {
+        within(limits, || {
+            let stuck = root.read_file_bounded("sub/file.txt", ByteBudget::RECORD);
+            let started = Instant::now();
+            let slow_one = root.read_file_bounded("sub/other.txt", ByteBudget::RECORD);
+            (stuck, started.elapsed(), slow_one)
+        })
+    });
+    assert_eq!(stuck.unwrap_err().code, "fs/held-open");
+    assert_eq!(slow_one.unwrap().unwrap(), b"other");
+    assert!(waited > Duration::from_millis(900), "{waited:?}");
+}
+
+/// A wait that was answered costs the command nothing, however long it was.
+#[test]
+fn an_answered_wait_is_not_charged() {
+    let limits = Limits {
+        one: 20 * SECOND,
+        all: 20 * SECOND,
+    };
+    for (name, step, leased, leases) in STEPS {
+        let tree = Tree::new("waits-free");
+        let hold = Hold::Lease(leases[0], Break::Closes(300));
+        let holder = Holder::new(hold, &tree.at(leased));
+        let ((answer, left), _) = ends(name, vec![holder], || {
+            within(limits, || (step(&tree), next_wait()))
+        });
+        answer.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(left, limits.one, "{name}");
     }
 }
 
-/// After one wait has run out, the next ones are short: a program may hold
-/// thousands of files. Two threads waiting at once are both let go.
+/// Hundreds of files of one stuck program, one after another: all of them
+/// together take what [`Limits::all`] says. The last ones are refused without
+/// a wait, an open by its answer and a rename by not being made; and a file
+/// nobody holds is still read.
 #[test]
-fn later_waits_are_shorter_and_every_thread_is_watched() {
-    let _alone = alone();
-    let tree = Tree::new("waits-later");
+fn many_files_of_one_stuck_program_cost_a_fixed_time() {
+    const FILES: usize = 200;
+    let tree = Tree::new("waits-many");
+    let names: Vec<String> = (0..FILES).map(|n| format!("sub/f{n}")).collect();
+    for name in &names {
+        std::fs::write(tree.at("tree").join(name), b"held").unwrap();
+    }
+    let paths: Vec<PathBuf> = names.iter().map(|n| tree.at("tree").join(n)).collect();
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let holder = Holder::of_all(Hold::Lease(Lease::Batch, Break::Ignored), &paths);
+    let root = tree.open("tree");
+    let ((answers, waited, after), _) = ends("many", vec![holder], || {
+        within(SHORT, || {
+            let started = Instant::now();
+            let answers: Vec<_> = names
+                .iter()
+                .map(|name| root.read_file_bounded(name, ByteBudget::RECORD))
+                .collect();
+            let waited = started.elapsed();
+            let after = (
+                next_wait(),
+                root.read_file_bounded("sub/file.txt", ByteBudget::RECORD),
+                rename_of_the_tree(&tree),
+            );
+            (answers, waited, after)
+        })
+    });
+    for (name, answer) in names.iter().zip(&answers) {
+        let error = answer.as_ref().expect_err(name);
+        assert_eq!(error.code, "fs/held-open", "{name}: {error:?}");
+    }
+    assert!(waited >= SHORT.all, "{waited:?}");
+    // 200 short waits alone would be 140 seconds.
+    assert!(waited < SHORT.all + 20 * SECOND, "{waited:?}");
+    let last = answers.last().unwrap().as_ref().unwrap_err();
+    assert!(
+        last.message
+            .contains("did not let go at once, and this command has already waited"),
+        "{}",
+        last.message
+    );
+    let (left, free, rename) = after;
+    assert_eq!(left, Duration::ZERO);
+    assert_eq!(free.unwrap().unwrap(), b"content");
+    let rename = rename.unwrap_err();
+    assert!(rename.message.contains("it was not tried"), "{rename:?}");
+    assert!(tree.at("tree").exists());
+}
+
+/// Nothing of one scope is seen by the one around it, by the one after it, or
+/// by another thread that is in its own at the same time; not after a panic
+/// either.
+#[test]
+fn no_scope_sees_anothers_limits_or_waits() {
+    let tree = Tree::new("waits-scopes");
     std::fs::write(tree.at("tree/sub/other.txt"), b"other").unwrap();
     let files = [tree.at("tree/sub/file.txt"), tree.at("tree/sub/other.txt")];
     let holder = Holder::of_all(
         Hold::Lease(Lease::Batch, Break::Ignored),
         &[&files[0], &files[1]],
     );
+    let tiny = Limits {
+        one: Duration::from_millis(200),
+        all: Duration::from_millis(200),
+    };
     let root = tree.open("tree");
-    {
-        let _limited = short();
+    let stuck = |rel: &str| {
+        let error = root.read_file_bounded(rel, ByteBudget::RECORD).unwrap_err();
+        assert_eq!(error.code, "fs/held-open", "{error:?}");
+    };
+    ends("scopes", vec![holder], || {
+        within(SHORT, || {
+            within(tiny, || {
+                stuck("sub/file.txt");
+                assert_eq!(next_wait(), Duration::ZERO, "all of it is used up");
+            });
+            assert_eq!(next_wait(), SHORT.one, "the outer one lost something");
+            let unwound = std::panic::catch_unwind(|| within(tiny, || panic!("on purpose")));
+            assert!(unwound.is_err());
+            assert_eq!(next_wait(), SHORT.one, "after a panic");
+            // Both wait at once, one of them much less.
+            std::thread::scope(|scope| {
+                let brief = scope.spawn(|| {
+                    within(tiny, || stuck("sub/other.txt"));
+                    next_wait()
+                });
+                let started = Instant::now();
+                stuck("sub/file.txt");
+                let waited = started.elapsed();
+                assert!(waited >= SHORT.one, "ended with the other one: {waited:?}");
+                assert_eq!(brief.join().unwrap(), 40 * SECOND, "the process's own");
+            });
+        });
+        assert_eq!(next_wait(), 40 * SECOND);
+    });
+}
+
+/// Many threads in one wait each: every one of them is let go.
+#[test]
+fn every_thread_that_waits_is_watched() {
+    let tree = Tree::new("waits-threads");
+    let holder = Holder::new(
+        Hold::Lease(Lease::Batch, Break::Ignored),
+        &tree.at("tree/sub/file.txt"),
+    );
+    let root = tree.open("tree");
+    ends("threads", vec![holder], || {
         std::thread::scope(|scope| {
-            for rel in ["sub/file.txt", "sub/other.txt"] {
+            for n in 0..16u64 {
                 let root = &root;
                 scope.spawn(move || {
-                    let error = root.read_file_bounded(rel, ByteBudget::RECORD).unwrap_err();
-                    assert_eq!(error.code, "fs/held-open", "{error:?}");
+                    let mine = Limits {
+                        one: Duration::from_millis(100 + 50 * n),
+                        ..SHORT
+                    };
+                    within(mine, || {
+                        let started = Instant::now();
+                        root.read_file_bounded("sub/file.txt", ByteBudget::RECORD)
+                            .unwrap_err();
+                        let waited = started.elapsed();
+                        assert!(waited >= mine.one, "{waited:?} of {mine:?}");
+                    });
                 });
             }
         });
+    });
+}
+
+/// The preflight of a restore asks before anything changes, and does not call
+/// a file blocked while its program may still answer.
+#[test]
+fn the_replace_probe_tells_a_program_that_was_asked_from_a_holder() {
+    for lease in [Lease::Batch, Lease::Filter, Lease::ReadWriteHandle] {
+        for hold in holds(lease, Break::Ignored) {
+            let what = format!("{hold:?}");
+            let tree = Tree::new("waits-probe");
+            let root = tree.open("tree");
+            let holder = Holder::new(hold, &tree.at("tree/sub/file.txt"));
+            let ((first, then, took), holders) = ends(&what, vec![holder], || {
+                let first = root.ask_replace("sub/file.txt").unwrap();
+                let started = Instant::now();
+                let then = root.probe_replace("sub/file.txt").unwrap();
+                (first, then, started.elapsed())
+            });
+            // What shows as a sharing violation is told apart by the second.
+            match hold {
+                Hold::Lease(..) => assert_eq!(first, Some(ReplaceProbe::Asked), "{what}"),
+                _ => assert_eq!(first, Some(ReplaceProbe::HeldOpen), "{what}"),
+            }
+            assert_eq!(then, Some(ReplaceProbe::Asked), "{what}");
+            assert!(took < 20 * SECOND, "{what}: {took:?}");
+            drop(holders);
+            assert_eq!(
+                root.probe_replace("sub/file.txt").unwrap(),
+                Some(ReplaceProbe::Free),
+                "{what}"
+            );
+        }
     }
-    let _limited = limit_waits(Duration::from_secs(300), SHORT);
-    let started = Instant::now();
-    root.read_file_bounded("sub/file.txt", ByteBudget::RECORD)
-        .unwrap_err();
-    assert!(started.elapsed() < Duration::from_secs(60));
-    holder.release();
+    // One that only has it open stays what it was.
+    let tree = Tree::new("waits-probe");
+    let root = tree.open("tree");
+    let file = tree.at("tree/sub/file.txt");
+    let _holder = Holder::new(Hold::Open(holder::GENERIC_READ, 1), &file);
+    for look in [
+        root.ask_replace("sub/file.txt"),
+        root.probe_replace("sub/file.txt"),
+    ] {
+        assert_eq!(look.unwrap(), Some(ReplaceProbe::HeldOpen));
+    }
+}
+
+/// A folder is opened without a limit, because no lease on one makes that
+/// wait.
+#[test]
+fn a_leased_folder_is_opened_at_once() {
+    let tree = Tree::new("waits-folder");
+    for rel in ["tree", "tree/sub"] {
+        let holder = Holder::new(
+            Hold::Lease(Lease::ReadHandle, Break::Ignored),
+            &tree.at(rel),
+        );
+        let (took, _) = ends(rel, vec![holder], || {
+            let started = Instant::now();
+            WinRootedDir::open(&tree.at(rel))
+                .unwrap()
+                .root_entries()
+                .unwrap();
+            started.elapsed()
+        });
+        assert!(took < 20 * SECOND, "{rel}: {took:?}");
+    }
 }
 
 /// The limit ends the wait for a program, not work: a call that runs longer
@@ -310,23 +558,49 @@ fn later_waits_are_shorter_and_every_thread_is_watched() {
 /// after it on the thread is cancelled.
 #[test]
 fn a_call_that_is_merely_slow_is_left_alone() {
-    let _alone = alone();
-    let _limited = limit_waits(Duration::from_millis(100), Duration::from_millis(100));
     let tree = Tree::new("waits-slow");
     let file = tree.at("tree/sub/file.txt");
-    let read = checkpoint_fs::wait_limit::bounded(|| {
-        let until = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < until {
-            std::hint::spin_loop();
+    let brief = Limits {
+        one: Duration::from_millis(100),
+        all: SECOND,
+    };
+    within(brief, || {
+        let read = bounded(|| {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            std::fs::read(&file)
+        });
+        // A read that comes after the limit may be ended; it then says so.
+        match read {
+            Ok(content) => {
+                assert_eq!(content, b"content");
+                assert_eq!(next_wait(), brief.one, "nothing was given up");
+            }
+            Err(e) => assert!(is_held_up(&e), "{e:?}"),
         }
-        std::fs::read(&file)
+        for _ in 0..200 {
+            assert_eq!(std::fs::read(&file).unwrap(), b"content");
+        }
     });
-    // A read that comes after the limit may be ended; it then says so.
-    match read {
-        Ok(content) => assert_eq!(content, b"content"),
-        Err(e) => assert!(checkpoint_fs::wait_limit::is_held_up(&e), "{e:?}"),
-    }
-    for _ in 0..200 {
-        assert_eq!(std::fs::read(&file).unwrap(), b"content");
-    }
+}
+
+/// The wait that many files share is one wait, and is charged as one.
+#[test]
+fn a_shared_wait_is_charged_once_and_only_if_it_ran_out() {
+    let limits = Limits {
+        one: Duration::from_millis(200),
+        all: Duration::from_millis(300),
+    };
+    within(limits, || {
+        let _unused = Patience::begin();
+        assert_eq!(next_wait(), limits.one);
+        let patience = Patience::begin();
+        while !patience.is_over() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(patience.ran_out() >= limits.one);
+        assert!(next_wait() <= Duration::from_millis(100));
+    });
 }

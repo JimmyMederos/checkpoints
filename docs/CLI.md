@@ -214,7 +214,10 @@ Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 - **Named data streams are not saved.** The plan says how many files and
   folders carry one, and which first (`named_streams` in `--json`; the
   `Zone.Identifier` mark of a download is not counted), before `--yes` deletes
-  them.
+  them. Streams that were added or changed after the plan refuse
+  (`ws/streams-changed`, exit 1) with the tree moved back; run it again to
+  accept them. The result says how many files and folders with streams were
+  deleted (`named_streams_deleted`).
 - **`.ckpt-trash` is yours and the system's only.** One that is there already
   with another owner or access list is refused (`fs/private-dir-changed`) and
   left alone: look at it, then rename or remove it.
@@ -223,15 +226,25 @@ Under an ignored folder, names a checkpoint path cannot hold (`CON`,
   restore` does not run on Windows yet. It brings back the files, not the Git
   worktree: `git worktree add` makes that again from the branch, which stays.
 - A program that begins to run or load a file of the tree after the last look
-  can stop the delete part way. The rescue is complete by then; close the
-  program and run the same command again.
+  can stop the delete part way (`ws/delete-failed`, with the programs in
+  `details.holders`). The rescue is complete by then; close the program and run
+  the same command again.
 - A step that takes more than two seconds is named on stderr (not with
   `--json`).
 
-A program that asked Windows to be told before its file is opened, and never
-answers, is given up on: after 40 seconds, or 5 in `ws reclaim`, the command
-refuses instead of waiting for ever (`fs/held-open` with `details.why`
-`no-answer`, or the verb's own refusal).
+On Windows a program can ask to be told before its file is opened or deleted,
+and the command then waits until it lets go. One that does so within 40 seconds
+is not noticed. After that the command refuses instead of waiting for ever:
+`fs/held-open` with `details.why` `no-answer` and `details.waited_ms`, or the
+verb's own refusal. Waits that run out take at most 120 seconds of one command
+together, however many files it meets (160 when it works on several at once).
+After that it refuses such a file at once. On a network share the server
+decides, and takes about 35 seconds for each file.
+
+The commands that ckpt prints on Windows are for PowerShell, with paths in
+single quotes (an apostrophe is doubled: `'C:\Users\O''Brien\x'`). `cmd.exe`
+does not know single quotes: there such a command fails, or names a path that
+does not exist, and changes nothing. Use double quotes there.
 
 Every verb that takes the store lock waits for it: it retries with exponential
 backoff (10 ms doubling to 500 ms, jittered) until the timeout, then refuses
@@ -575,8 +588,12 @@ and `ckpt show`.
   or replaces so that nobody can write it while it is held, so the restore is
   refused before anything changes, `restore/files-blocked`, naming the file
   ("held open by another program (one that is writing to it, or that does not
-  allow it to be replaced): close that program"; HAZARDS.md W16, H76). A program
-  that only reads the file is not in the way. A program that opens the file for
+  allow it to be replaced): close that program"; HAZARDS.md W16, H76). With
+  `--json`, `details.files` has every such file with its `why`: `read-only`,
+  `held-open`, `denied`, or `no-answer` for a program that Windows asked to let
+  go of the file and that had not after 40 seconds, which is one wait for all
+  the files together (W41). A program that only reads the file is not in the
+  way. A program that opens the file for
   writing after that check makes the restore stop part way with `fs/held-open`,
   which says which kind of open it is: a program that can WRITE to the file
   (`why: writer`), one that is not writing but does not allow the file to be

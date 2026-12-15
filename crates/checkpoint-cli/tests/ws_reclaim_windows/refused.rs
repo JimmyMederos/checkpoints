@@ -147,6 +147,45 @@ fn a_trash_folder_that_is_not_private_is_refused_and_left_alone() {
     w.finishes(&everything(&w.tree));
 }
 
+/// A record of a state that only ckpt on Linux makes, in a store that came
+/// from there: said so, and no verb advised that this build refuses.
+#[test]
+fn a_record_that_only_linux_can_go_on_with_says_so() {
+    let w = World::new("refused-elsewhere");
+    let before = everything(&w.tree);
+    let path = w.sb.store().join("workspaces");
+    let path = path.join(format!("{}.json", w.id));
+    let ready = std::fs::read_to_string(&path).unwrap();
+    for (state, code) in [
+        ("quarantined", "ws/quarantined"),
+        ("held", "ws/stale-held"),
+        ("recycling", "ws/recycling"),
+        ("recycled", "ws/recycled"),
+        ("restoring", "ws/restoring"),
+    ] {
+        let record = ready.replace(r#""state":"ready""#, &format!(r#""state":"{state}""#));
+        assert_ne!(record, ready);
+        std::fs::write(&path, record).unwrap();
+        let listed = w.sb.ckpt(&["ws", "list", "--all"]);
+        assert_eq!(
+            listed.code, 0,
+            "{state}: {}{}",
+            listed.stdout, listed.stderr
+        );
+        let refused = w.reclaim(&["--yes"]);
+        assert_eq!(refused.code, 1, "{state}: {}", refused.stdout);
+        assert!(refused.stderr.contains(code), "{state}: {}", refused.stderr);
+        for said in [&listed.stdout, &refused.stderr] {
+            assert!(said.contains("only ckpt on Linux"), "{state}: {said}");
+            for verb in ["--move-back", "ws restore", "--stale", "--abandon"] {
+                assert!(!said.contains(verb), "{state}: {said}");
+            }
+        }
+    }
+    std::fs::write(&path, ready).unwrap();
+    w.untouched(&before);
+}
+
 /// What Windows does not do yet is refused as that, before anything is read,
 /// and changes nothing.
 #[test]

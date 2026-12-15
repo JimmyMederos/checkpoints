@@ -234,8 +234,9 @@ impl Drop for Sandbox {
     }
 }
 
-/// `dir` as ckpt reports it. Windows may hand out TEMP in its 8.3 spelling;
-/// `ws_reclaim_windows.rs` covers that spelling, these suites compare paths.
+/// `dir` as ckpt reports it. Windows may hand out TEMP in its 8.3 spelling,
+/// and these suites compare paths; the suites that keep TEMP as it is run on
+/// that spelling in CI.
 fn long_path(dir: &Path) -> PathBuf {
     if cfg!(windows) {
         let full = fs::canonicalize(dir).unwrap();
@@ -253,6 +254,13 @@ pub fn path_with(bin: &Path) -> std::ffi::OsString {
         .unwrap()
 }
 
+/// `path` as `cmd` takes it: it reads the `/b` of `a/b` as a switch, unless
+/// the argument is quoted, which Rust does only when a space asks for it.
+#[cfg(windows)]
+fn for_cmd(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Make `path` a directory link to `target`: a symlink, or on Windows a
 /// junction, which needs no privilege.
 pub fn link_dir(target: &Path, path: &Path) {
@@ -262,8 +270,8 @@ pub fn link_dir(target: &Path, path: &Path) {
     {
         let out = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(path)
-            .arg(target)
+            .arg(for_cmd(path))
+            .arg(for_cmd(target))
             .output()
             .expect("run mklink");
         assert!(out.status.success(), "mklink /J: {out:?}");

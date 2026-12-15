@@ -235,7 +235,8 @@ fn scan_as(
     options: HolderOptions,
     hook: &Hook,
 ) -> Outcome {
-    // First: on a volume that fails this, an empty answer means nothing.
+    // First, and it has this process shown placeholders: on a volume that
+    // fails this, an empty answer means nothing.
     if let Err(error) = workspace::check_root(root) {
         return Outcome::CannotTell(unanswered(Failures::whole_tree(error)));
     }

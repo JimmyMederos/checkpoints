@@ -10,7 +10,7 @@ use std::io;
 
 use checkpoint_format::CheckpointError;
 
-use super::{is_absent, RootedDir};
+use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
     scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions, NtfsFacts,
     RemovalCheck, TreeSurvey, WinDir,
@@ -70,6 +70,16 @@ impl RootedDir<WinDir> {
         workers: usize,
     ) -> TreeSurvey {
         survey(&self.root, disposable, workers)
+    }
+
+    /// [`Self::remove_empty_workspace_child_dir`] for the direct child `name`
+    /// that [`Self::create_private_child_root`] made: it goes only if it is
+    /// still private, which the handle that deletes it is asked.
+    pub fn remove_empty_private_child_dir(&self, name: &str) -> Result<(), CheckpointError> {
+        let os = ChildName::Checked(name).name()?;
+        self.root
+            .remove_private_dir(os)
+            .map_err(|e| io_err(e, "rmdir", name))
     }
 
     fn entry_answer<T>(

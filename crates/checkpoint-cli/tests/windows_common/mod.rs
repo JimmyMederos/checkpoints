@@ -37,10 +37,11 @@ impl Scratch {
 
     /// `mklink /J link target`: a real junction (no privilege needed).
     pub fn junction(&self, link: &Path, target: &Path) {
+        // Backslashes only: `cmd` reads the `/b` of `a/b` as a switch.
         let status = Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
+            .arg(link.components().collect::<PathBuf>())
+            .arg(target.components().collect::<PathBuf>())
             .output()
             .expect("run mklink");
         assert!(

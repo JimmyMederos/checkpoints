@@ -268,15 +268,17 @@ impl StoreRescue {
         // OWNERSHIP LAW: project_id/root_id are the
         // store's CONFIGURED identity, not descriptive labels — the rescue
         // record must carry the same ownership as every other checkpoint.
+        let config_path = self.store_root.join(checkpoint_format::config::STORE_FILE);
         let config_text =
-            std::fs::read_to_string(self.store_root.join(checkpoint_format::config::STORE_FILE))
-                .map_err(|e| {
+            checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&config_path)).map_err(
+                |e| {
                     fmt_refusal(
                         "restore/rescue-store-config",
                         e.to_string(),
                         checkpoint_format::JsonObject::new(),
                     )
-                })?;
+                },
+            )?;
         let config =
             checkpoint_format::decode_config(&config_text, &self.store_root.to_string_lossy())?;
         let rescued = checkpoint_store::save::checkpoint_with_source_reader(

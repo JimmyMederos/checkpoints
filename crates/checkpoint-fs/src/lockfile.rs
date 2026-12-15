@@ -47,6 +47,7 @@ fn refused(path: &Path, what: &str) -> io::Error {
 /// anything but a regular file is [`io::ErrorKind::InvalidInput`], whatever the
 /// mode (a link is never created through and never opened).
 pub fn open_lock_file(path: &Path, how: LockFileOpen) -> io::Result<File> {
+    // waits: the open itself, below, is bounded.
     let mut options = OpenOptions::new();
     match how {
         LockFileOpen::Read => options.read(true),
@@ -54,7 +55,7 @@ pub fn open_lock_file(path: &Path, how: LockFileOpen) -> io::Result<File> {
         LockFileOpen::Create => options.read(true).write(true).create_new(true),
     };
     no_follow(&mut options);
-    let file = match options.open(path) {
+    let file = match crate::wait_limit::bounded(|| options.open(path)) {
         Ok(file) => file,
         Err(e) if is_link_refusal(&e) => return Err(refused(path, "a symbolic link")),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && how == LockFileOpen::Create => {

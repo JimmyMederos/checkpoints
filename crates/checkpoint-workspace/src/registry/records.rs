@@ -616,6 +616,9 @@ impl ReclaimInfo {
                 .map_or(JsonValue::Null, VcsCleanup::to_json),
         );
         o.set("note", opt(&self.note));
+        if self.streams.is_some() {
+            o.set("streams", opt(&self.streams));
+        }
         if self.due_at.is_some() {
             o.set("due_at", opt(&self.due_at));
         }
@@ -677,6 +680,7 @@ impl ReclaimInfo {
                 Some(value) => Some(VcsCleanup::from_json(value)?),
             },
             note: maybe("note"),
+            streams: maybe("streams"),
             due_at: maybe("due_at"),
             git: match o.get("git") {
                 None | Some(JsonValue::Null) => None,

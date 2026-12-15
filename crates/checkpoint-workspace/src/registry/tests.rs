@@ -217,6 +217,7 @@ fn record_round_trips_through_json() {
             detail: None,
         }),
         note: None,
+        streams: None,
         due_at: Some("2026-10-22T00:00:00.000Z".into()),
         git: Some(GitRecord {
             layout: "linked_worktree".into(),

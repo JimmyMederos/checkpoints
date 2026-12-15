@@ -854,6 +854,9 @@ fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
 
 /// The state words `ws list` uses for a record that is not simply `ready`.
 pub(crate) fn state_note(record: &Record) -> Option<String> {
+    if let Some((_, why)) = reclaim::elsewhere_only(record) {
+        return Some(why);
+    }
     match record.state.as_str() {
         STATE_PRESERVED => Some("PRESERVED: recovery archives retained; physical remnants may remain; no further deletion is allowed".to_string()),
         STATE_RECLAIMING | STATE_RECLAIMED | STATE_CREATING | STATE_RESTORING

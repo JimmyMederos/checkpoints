@@ -8,7 +8,7 @@ use checkpoint_format::{CheckpointError, JsonObject};
 use checkpoint_fs::PlatformRootedDir;
 
 use super::super::{Blocker, TRASH_DIR};
-use super::Checks;
+use super::{Checks, LastLook};
 
 pub(in crate::reclaim) fn plan_checks(
     _tree: &Path,
@@ -24,8 +24,8 @@ pub(in crate::reclaim) fn still_free(_tree: &Path) -> Option<Blocker> {
 pub(in crate::reclaim) fn last_look(
     _tree: &Path,
     _disposable: &(dyn Fn(&str) -> bool + Sync),
-) -> Option<Blocker> {
-    None
+) -> LastLook {
+    LastLook::default()
 }
 
 pub(in crate::reclaim) fn rename(
@@ -40,7 +40,7 @@ pub(in crate::reclaim) fn who_stopped_the_rename(_tree: &Path) -> Option<Blocker
     None
 }
 
-pub(in crate::reclaim) fn who_stopped_the_delete(_tree: &Path) -> Option<String> {
+pub(in crate::reclaim) fn who_stopped_the_delete(_tree: &Path) -> Option<Blocker> {
     None
 }
 

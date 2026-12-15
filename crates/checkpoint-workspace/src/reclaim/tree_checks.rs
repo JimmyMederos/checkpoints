@@ -78,6 +78,8 @@ pub struct NamedStreams {
     pub entries: u64,
     /// The first few, with the names of their streams.
     pub sample: Vec<(String, Vec<String>)>,
+    /// All of them, to compare with another look ([`NamedStreams::told`]).
+    pub seen: [u64; 4],
 }
 
 /// What [`plan_checks`] found.
@@ -85,6 +87,15 @@ pub struct NamedStreams {
 pub(super) struct Checks {
     pub blockers: Vec<super::Blocker>,
     /// `None`: not looked at (every platform but Windows).
+    pub streams: Option<NamedStreams>,
+}
+
+/// What [`last_look`] found.
+#[derive(Debug, Default)]
+pub(super) struct LastLook {
+    /// `None`: nothing stops the delete.
+    pub blocker: Option<super::Blocker>,
+    /// The streams that would go; `None` where that is not looked at.
     pub streams: Option<NamedStreams>,
 }
 
@@ -139,6 +150,13 @@ impl InUse {
 }
 
 impl NamedStreams {
+    /// What the record keeps of them, so that a later look can be compared
+    /// with what the user was told.
+    pub(super) fn told(&self) -> String {
+        let [a, b, c, d] = self.seen;
+        format!("{}:{a:016x}{b:016x}{c:016x}{d:016x}", self.entries)
+    }
+
     pub fn to_json(&self) -> JsonValue {
         let sample = self.sample.iter().map(|(path, streams)| {
             let streams = streams.iter().map(|name| JsonValue::from(name.as_str()));

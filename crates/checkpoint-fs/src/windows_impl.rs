@@ -79,34 +79,30 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::mem::{size_of, zeroed};
+use std::mem::zeroed;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FileFullDirectoryInformation, FileIdFullDirectoryInformation, NtCreateFile,
-    NtQueryDirectoryFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileFullDirectoryInformation, FileIdFullDirectoryInformation, NtQueryDirectoryFile,
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_SYNCHRONOUS_IO_NONALERT,
 };
 use windows_sys::Win32::Foundation::{
     DuplicateHandle, RtlNtStatusToDosError, DUPLICATE_SAME_ACCESS,
     ERROR_CANT_RESOLVE_FILENAME as WIN_ERROR_CANT_RESOLVE_FILENAME,
-    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, ERROR_FILENAME_EXCED_RANGE, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, NTSTATUS, STATUS_OPLOCK_BREAK_IN_PROGRESS,
-    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
+    ERROR_DIRECTORY as WIN_ERROR_DIRECTORY, GENERIC_READ, GENERIC_WRITE, HANDLE, NTSTATUS,
+    STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_STOPPED_ON_SYMLINK,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE,
     FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-    FILE_WRITE_ATTRIBUTES, READ_CONTROL, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE,
 };
-use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -162,7 +158,7 @@ pub use process::{
 pub(crate) use survey::survey;
 pub use survey::TreeSurvey;
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
-pub(crate) use wait_limit::{bounded, set_wait_limits};
+pub(crate) use wait_limit::{bounded, charge_wait, next_wait, within_limits};
 
 fn file_information(handle: HANDLE) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // Safety: all fields allow zero, even for partial results, and the caller holds the handle.
@@ -479,89 +475,9 @@ fn nt_open_unchecked(
     )
 }
 
-/// [`nt_open_unchecked`] that gives a created entry the security descriptor
-/// `descriptor` (null: inherited from the parent). Private directories only.
-#[allow(clippy::too_many_arguments)]
-fn nt_open_unchecked_with(
-    root: HANDLE,
-    name: &OsStr,
-    access: FILE_ACCESS_RIGHTS,
-    disposition: u32,
-    options: u32,
-    reparse: Reparse,
-    share: FILE_SHARE_MODE,
-    descriptor: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR,
-) -> io::Result<File> {
-    // Counted UTF-16 WITHOUT trailing NUL: UNICODE_STRING is length-bound.
-    let name_wide: Vec<u16> = name.encode_wide().collect();
-    // `Length` is a u16 count of BYTES: a longer name would wrap, and the
-    // kernel would be asked for a prefix of it (a different file).
-    let byte_len = u16::try_from(name_wide.len() * 2)
-        .map_err(|_| io::Error::from_raw_os_error(ERROR_FILENAME_EXCED_RANGE as i32))?;
-    let mut object_name = UNICODE_STRING {
-        Length: byte_len,
-        MaximumLength: byte_len,
-        Buffer: name_wide.as_ptr() as *mut u16,
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: root,
-        ObjectName: &mut object_name,
-        Attributes: match reparse {
-            Reparse::NoFollow => (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) as u32,
-            Reparse::OpenTheLink => OBJ_CASE_INSENSITIVE as u32,
-        },
-        SecurityDescriptor: descriptor.cast_const(),
-        SecurityQualityOfService: ptr::null(),
-    };
-    // Safety: every pointer references live stack/heap storage for the
-    // duration of the call; `iosb` and `handle` are out-params written by
-    // the callee; sizes follow the NT API contract.
-    let mut iosb: IO_STATUS_BLOCK = unsafe { zeroed() };
-    let mut handle: HANDLE = ptr::null_mut();
-    let mut open = || unsafe {
-        NtCreateFile(
-            &mut handle,
-            access,
-            &attributes,
-            &mut iosb,
-            ptr::null(), // no allocation size
-            FILE_ATTRIBUTE_NORMAL,
-            share, // full sharing, like other tools do, unless the caller needs writers kept out
-            disposition,
-            match reparse {
-                Reparse::NoFollow => options,
-                Reparse::OpenTheLink => options | FILE_OPEN_REPARSE_POINT,
-            },
-            ptr::null(),
-            0,
-        )
-    };
-    // An open for anything but attributes breaks another program's oplock,
-    // and waits for that program (measured): bound the wait.
-    const WAITS_FOR_NOBODY: FILE_ACCESS_RIGHTS =
-        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
-    let mut answered = || match open() {
-        status if status < 0 => Err(nt_err(status)),
-        status => Ok(status),
-    };
-    let status = if access & !WAITS_FOR_NOBODY == 0 {
-        answered()?
-    } else {
-        bounded(answered)?
-    };
-    // Safety: success means `handle` is a valid open handle whose ownership
-    // transfers to the File.
-    let file = unsafe { File::from_raw_handle(handle) };
-    if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
-        // Only with FILE_COMPLETE_IF_OPLOCKED: another program has not let go
-        // of the file yet. The plain open would still wait for it, so this is
-        // not the open that was asked for (ERROR_OPLOCK_BREAK_IN_PROGRESS).
-        return Err(nt_err(status));
-    }
-    Ok(file)
-}
-
+#[path = "windows_impl/open.rs"]
+mod open;
+use open::nt_open_unchecked_with;
 #[path = "windows_impl/handle_path.rs"]
 mod handle_path;
 #[path = "windows_impl/replace.rs"]
@@ -708,7 +624,11 @@ impl DirHandle for WinDir {
     }
 
     fn probe_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
-        probe::probe_replace(self, name)
+        probe::probe_replace(self, name, true)
+    }
+
+    fn ask_replace(&self, name: &OsStr) -> io::Result<Option<ReplaceProbe>> {
+        probe::probe_replace(self, name, false)
     }
 
     fn entries(&self) -> io::Result<Vec<DirEntryInfo>> {

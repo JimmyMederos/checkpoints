@@ -43,6 +43,7 @@
 //!    (`...:vcs-cleaned-record-unfinished`).
 //! 10. Record `state: reclaimed` with the bytes freed.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -70,8 +71,9 @@ use crate::saved::{load_manifest, Saved};
 use crate::status::workspace_status_under;
 
 mod facts;
+mod last_checks;
 mod phase;
-use facts::{cleanup_for, git_record_for};
+use facts::{cleanup_for, git_record_for, iso_after};
 pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
 
@@ -98,6 +100,9 @@ pub struct ReclaimReport {
     pub objects_verified: u64,
     pub bytes_verified: u64,
     pub bytes_freed: u64,
+    /// Entries this run deleted that carried named data streams, which no
+    /// checkpoint holds (Windows; 0 elsewhere).
+    pub streams_deleted: u64,
 }
 
 fn count(value: u64) -> JsonValue {
@@ -122,6 +127,9 @@ impl ReclaimReport {
         o.set("objects_verified", count(self.objects_verified));
         o.set("bytes_verified", count(self.bytes_verified));
         o.set("bytes_freed", count(self.bytes_freed));
+        if cfg!(windows) {
+            o.set("named_streams_deleted", count(self.streams_deleted));
+        }
         o.set("resumed", JsonValue::Bool(self.resumed));
         o.set("already_reclaimed", JsonValue::Bool(self.already_reclaimed));
         o.set(
@@ -162,7 +170,6 @@ pub fn execute(
     ident: &StoreIdentity,
     plan: Plan,
 ) -> Result<ReclaimReport, CheckpointError> {
-    let _waits = super::limit_waits();
     let record = match &plan {
         Plan::AlreadyReclaimed(record) => record.as_ref(),
         Plan::Fresh(plan) => &plan.record,
@@ -216,6 +223,7 @@ fn already(record: Record) -> ReclaimReport {
         delta_rescues: 0,
         objects_verified: 0,
         bytes_verified: 0,
+        streams_deleted: 0,
     }
 }
 
@@ -281,6 +289,9 @@ struct Trash {
     root: PlatformRootedDir,
     op: String,
     path: PathBuf,
+    /// The moved tree, held while it is checked and deleted; let go before it
+    /// is moved back.
+    tree: RefCell<Option<PlatformRootedDir>>,
 }
 
 impl Trash {
@@ -534,6 +545,7 @@ impl<'a> Run<'a> {
             bytes_freed: None,
             vcs_cleanup: cleanup_for(&plan.vcs, &canonical),
             note: plan.named_streams.as_ref().and_then(|s| s.sentence()),
+            streams: plan.named_streams.as_ref().map(|s| s.told()),
             // Recorded BEFORE the tree moves, so a run that resumes this
             // reclaim after a crash quarantines it and never deletes early.
             due_at: self.stale.as_ref().map(|stale| iso_after(stale.grace)),
@@ -821,6 +833,7 @@ impl<'a> Run<'a> {
             name,
             root,
             op: self.op.clone(),
+            tree: RefCell::default(),
         };
         if trash.root.metadata(&trash.op)?.is_some() {
             return Err(refusal(
@@ -845,6 +858,7 @@ impl<'a> Run<'a> {
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let resumed_deleting = phase == PHASE_DELETING;
+        trash.tree.replace(Some(tree));
         // The record as it stands now, not as the plan saw it: it must still
         // be this run's operation at the phase the run planned with. Anything
         // else is another run's doing, and this one stops with the tree where
@@ -869,7 +883,7 @@ impl<'a> Run<'a> {
                 return Err(quarantine_pending(&self.record));
             }
             self.check_trash_restore(&trash)?;
-            return self.quarantine(trash, tree, recorded_tip);
+            return self.quarantine(trash, recorded_tip);
         }
         // The history checks the plan made were made BEFORE the tree moved
         // and BEFORE the rescue was written; a commit or an edit can have
@@ -884,10 +898,7 @@ impl<'a> Run<'a> {
         let (tip, known) = (settled.tip, settled.known);
         // Windows: what would stop the delete part way stops it here, with
         // the tree whole (moved back, when nothing was deleted before).
-        if let Some(b) = tree_checks::last_look(&trash.path, &|rel| known.ignores(rel)) {
-            let stopped = self.give_up_as(&trash, resumed_deleting, &b.message, b.code);
-            return Err(b.attach_to(stopped));
-        }
+        self.look_before_delete(&trash, resumed_deleting, &known)?;
         if !resumed_deleting {
             crash_point("ws-reclaim:trash-verified-rescue-unstamped");
         }
@@ -987,7 +998,7 @@ impl<'a> Run<'a> {
             snapshot
         };
 
-        let removed = self.delete(&trash, tree, &known, snapshot)?;
+        let removed = self.delete(&trash, &known, snapshot)?;
         crash_point("ws-reclaim:tree-gone-record-unfinished");
 
         // A resumed deletion only saw what was left; the figure measured
@@ -997,7 +1008,7 @@ impl<'a> Run<'a> {
         } else {
             removed.bytes
         };
-        self.finish(measured)
+        self.finish(measured, removed.with_streams)
     }
 
     /// The live workspace `tree` lies inside, if any (`ws adopt` allows
@@ -1258,6 +1269,7 @@ impl<'a> Run<'a> {
         if let Err(err) = self.check_trash_restore(trash) {
             return err;
         }
+        drop(trash.tree.take());
         let back = tree_checks::rename(&trash.parent, &trash.rel(), &trash.name);
         match back {
             Ok(()) => match self.rollback_intent() {
@@ -1683,7 +1695,6 @@ impl<'a> Run<'a> {
     fn delete(
         &self,
         trash: &Trash,
-        tree: PlatformRootedDir,
         known: &Known,
         snapshot: Option<String>,
     ) -> Result<Removed, CheckpointError> {
@@ -1691,6 +1702,7 @@ impl<'a> Run<'a> {
             pause_point("ws-reclaim:contents-deleted-git-standing");
             self.git_gate(&trash.path, snapshot.as_deref())
         };
+        let tree = trash.take_tree()?;
         let deleting = progress::step("deleting the tree");
         let mut removed = remove_known_gated(
             &tree,
@@ -1727,12 +1739,7 @@ impl<'a> Run<'a> {
             if err.code == "ws/delete-failed" && !mounts.mounts.is_empty() {
                 return self.stopped_by_mount(&err.message, &mounts.mounts, "ws/delete-failed");
             }
-            let who = tree_checks::who_stopped_the_delete(&trash.path)
-                .map_or(String::new(), |who| format!(" ({who})"));
-            self.stopped(
-                format!("deleting the tree failed: {}{who}", err.message),
-                "ws/delete-failed",
-            )
+            self.delete_failed(trash, &format!("deleting the tree failed: {}", err.message))
         })?;
         drop(deleting);
         crash_point("ws-reclaim:contents-deleted-root-standing");
@@ -1741,10 +1748,8 @@ impl<'a> Run<'a> {
         // root first: absence is the goal either way.
         if let Err(err) = removed.remove_root(&trash.root, &trash.op) {
             if trash.root.metadata(&trash.op)?.is_some() {
-                return Err(self.stopped(
-                    format!("removing the emptied tree failed: {}", err.message),
-                    "ws/delete-failed",
-                ));
+                let why = format!("removing the emptied tree failed: {}", err.message);
+                return Err(self.delete_failed(trash, &why));
             }
         }
         if trash.root.metadata(&trash.op)?.is_some() {
@@ -1757,7 +1762,7 @@ impl<'a> Run<'a> {
     }
 
     /// Steps 9 and 10: the VCS bookkeeping and the final record.
-    fn finish(self, measured_freed: u64) -> Result<ReclaimReport, CheckpointError> {
+    fn finish(self, measured_freed: u64, streams: u64) -> Result<ReclaimReport, CheckpointError> {
         // The stamp is idempotent; a run resumed after the tree is gone
         // still owes it.
         self.stamp()?;
@@ -1779,6 +1784,9 @@ impl<'a> Run<'a> {
                         info.reclaimed_at = Some(now.clone());
                         info.bytes_freed = Some(freed);
                         info.vcs_cleanup = cleanup.clone();
+                        if let Some(note) = facts::streams_deleted(streams) {
+                            info.add_note(&note);
+                        }
                         r.state = STATE_RECLAIMED.to_string();
                         r.last_seen_at = now.clone();
                         Ok(())
@@ -1798,6 +1806,7 @@ impl<'a> Run<'a> {
             rescue_head: self.head.clone(),
             rescue_checkpoint: info.as_ref().and_then(|i| i.rescue_checkpoint.clone()),
             bytes_freed: freed,
+            streams_deleted: streams,
             record,
             already_reclaimed: false,
             resumed: false,
@@ -1831,7 +1840,7 @@ impl<'a> Run<'a> {
                 // hand: the rescue must be whole before this is `reclaimed`.)
                 self.require_rescue_whole(&info)?;
                 let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
-                let mut report = self.finish(measured)?;
+                let mut report = self.finish(measured, 0)?;
                 report.resumed = true;
                 return Ok(report);
             }
@@ -1896,7 +1905,7 @@ impl<'a> Run<'a> {
             // only a rescue that reads back whole earns `reclaimed`.
             self.require_rescue_whole(&info)?;
             let measured = info.saved_bytes.saturating_add(info.ignored_bytes);
-            self.finish(measured)?
+            self.finish(measured, 0)?
         };
         report.resumed = true;
         Ok(report)
@@ -1911,7 +1920,6 @@ impl<'a> Run<'a> {
     fn quarantine(
         mut self,
         trash: Trash,
-        tree: PlatformRootedDir,
         recorded_tip: String,
     ) -> Result<ReclaimReport, CheckpointError> {
         let stale = self.stale.clone().unwrap_or(StaleOptions {
@@ -1938,6 +1946,7 @@ impl<'a> Run<'a> {
             return Err(b.attach(self.undo_rename_as(&trash, &b.why, b.code)));
         }
         // Step 4: free only what `.ckptignore` designates disposable.
+        let tree = trash.take_tree()?;
         let freed =
             match super::delete::remove_known(&tree, &settled.known.ignored_only(), &mut |_| {}) {
                 Ok(removed) => removed,
@@ -1979,6 +1988,7 @@ impl<'a> Run<'a> {
             rescue_head: self.head.clone(),
             rescue_checkpoint: Some(tip),
             bytes_freed: freed.bytes,
+            streams_deleted: freed.with_streams,
             record,
             already_reclaimed: false,
             resumed: false,
@@ -2068,19 +2078,9 @@ impl<'a> Run<'a> {
             root,
             op: info.op.clone(),
             path,
+            tree: RefCell::default(),
         })
     }
-}
-
-/// `now` plus `after`, as the registry writes times.
-fn iso_after(after: std::time::Duration) -> String {
-    let ms = std::time::SystemTime::now()
-        .checked_add(after)
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(i64::MAX, |d| {
-            i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
-        });
-    checkpoint_store::iso_ms_utc(ms)
 }
 
 /// Run a stale reclaim: quarantine a fresh candidate, or finish the

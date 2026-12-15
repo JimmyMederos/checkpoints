@@ -2,6 +2,7 @@
 //! attributes and the manifest a checkout would write.
 
 use super::*;
+use crate::reclaim::advice;
 
 /// Plan `ws new`, using a temporary Git index to check checkout attributes.
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
@@ -697,7 +698,7 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
                 }
             });
     }
-    let q = |p: &Path| crate::restore::git::q(&p.to_string_lossy());
+    let shown = path.to_string_lossy();
     let whose = format!(
         "no live record of this project names it (another project's ckpt could, if one of its \
          `{verb}` runs used this directory: look before you remove it)"
@@ -731,9 +732,9 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     }
     if children.is_empty() {
         return Some(format!(
-            "{} is an empty `ws new` staging directory; {whose}: `rmdir -- {}`",
+            "{} is an empty `ws new` staging directory; {whose}: `{}`",
             path.display(),
-            q(&path)
+            advice::remove_empty_folder(&shown)
         ));
     }
     if std::fs::symlink_metadata(path.join(crate::register::evidence::SENTINEL)).is_ok() {
@@ -744,9 +745,9 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     }
     Some(format!(
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
-         `rm -rf -- {}`",
+         `{}`",
         path.display(),
-        q(&path)
+        advice::remove_folder(&shown)
     ))
 }
 

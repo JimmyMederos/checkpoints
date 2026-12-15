@@ -22,7 +22,11 @@
 //! On Linux (and any backend with nothing to say) every probe answers `None`
 //! and this module does nothing.
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use checkpoint_format::{CheckpointError, ErrorKind, JsonObject, JsonValue};
+use checkpoint_fs::wait_limit::Patience;
 use checkpoint_fs::ReplaceProbe;
 
 use super::refuse;
@@ -65,18 +69,74 @@ pub(crate) fn blocked_files(
     authority: &LiveTreeAuthority,
     announcement: &Announcement,
 ) -> Result<Vec<BlockedFile>, CheckpointError> {
-    let paths = preflight_candidate_paths(announcement);
-    let mut blocked = Vec::new();
+    let root = authority.rooted();
+    blocked_among(
+        &preflight_candidate_paths(announcement),
+        |path| root.ask_replace(path),
+        |path| root.probe_replace(path),
+        Patience::begin,
+    )
+}
+
+/// Every one of `paths` that is blocked, in their order.
+///
+/// A program that has a lease on a file (Windows) is asked to let go of it,
+/// and may take a moment. So every file is asked about once first (`ask`,
+/// which never waits), and then those that were not free are looked at again
+/// (`look`) until each has an answer or the one wait they share is over: the
+/// time does not grow with their number, every program has all of it, and a
+/// slow answer blocks nothing. What is left then is blocked too, and every
+/// file that can be listed is.
+fn blocked_among<'a>(
+    paths: &[&'a str],
+    ask: impl Fn(&str) -> Result<Option<ReplaceProbe>, CheckpointError>,
+    look: impl Fn(&str) -> Result<Option<ReplaceProbe>, CheckpointError>,
+    patience: impl FnOnce() -> Patience,
+) -> Result<Vec<BlockedFile>, CheckpointError> {
+    const PAUSE: Duration = Duration::from_millis(50);
+    let mut blocked: BTreeMap<&'a str, ReplaceProbe> = BTreeMap::new();
+    let mut open: Vec<&'a str> = Vec::new();
     for path in paths {
-        match authority.rooted().probe_replace(path)? {
+        match ask(path)? {
             None | Some(ReplaceProbe::Free) => {}
-            Some(why) => blocked.push(BlockedFile {
-                path: path.to_string(),
-                why,
-            }),
+            Some(ReplaceProbe::HeldOpen | ReplaceProbe::Asked) => open.push(path),
+            Some(why) => drop(blocked.insert(path, why)),
         }
     }
-    Ok(blocked)
+    if !open.is_empty() {
+        let patience = patience();
+        let mut given_up = false;
+        while !open.is_empty() {
+            let mut later = Vec::new();
+            for path in open {
+                // Once the wait is over: what the file is now, without the
+                // closer look, which can take a moment for each.
+                let over = patience.is_over();
+                match if over { ask(path)? } else { look(path)? } {
+                    None | Some(ReplaceProbe::Free) => {}
+                    Some(ReplaceProbe::Asked) if !over => later.push(path),
+                    Some(why) => {
+                        given_up |= over;
+                        blocked.insert(path, why);
+                    }
+                }
+            }
+            open = later;
+            if !open.is_empty() {
+                std::thread::sleep(PAUSE);
+            }
+        }
+        if given_up {
+            patience.ran_out();
+        }
+    }
+    Ok(blocked
+        .into_iter()
+        .map(|(path, why)| BlockedFile {
+            path: path.to_string(),
+            why,
+        })
+        .collect())
 }
 
 /// One thing the announcement already says the restore will refuse.
@@ -320,6 +380,9 @@ fn why_text(why: ReplaceProbe) -> &'static str {
         ReplaceProbe::HeldOpen => {
             "held open by another program (one that is writing to it, or that does not allow it to be replaced): close that program"
         }
+        ReplaceProbe::Asked => {
+            "held open by another program, which Windows asked to let go of it and which has not: close that program"
+        }
         ReplaceProbe::Denied => {
             "this account is denied delete or write access to it (check its permissions); ckpt asks for both before it replaces a file"
         }
@@ -331,6 +394,7 @@ fn why_code(why: ReplaceProbe) -> &'static str {
     match why {
         ReplaceProbe::ReadOnly => "read-only",
         ReplaceProbe::HeldOpen => "held-open",
+        ReplaceProbe::Asked => "no-answer",
         ReplaceProbe::Denied => "denied",
         ReplaceProbe::Free => "free",
     }
@@ -431,6 +495,135 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap();
         assert_eq!(rows.len(), 25);
+    }
+
+    // ---- one wait for all of them ----
+
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+
+    /// What each file's program does: `After`: lets go after so many
+    /// milliseconds.
+    #[derive(Clone, Copy)]
+    enum Program {
+        None,
+        Holds,
+        After(u64),
+        /// The same, but the first look takes it for one that holds.
+        HiddenAfter(u64),
+        Never,
+    }
+
+    /// [`blocked_among`] for these, with a wait of `limit` milliseconds: the
+    /// files that are blocked, how often each was looked at closely, and the
+    /// time it took.
+    fn among(files: &[(&str, Program)], limit: u64) -> (Vec<BlockedFile>, u32, Duration) {
+        let began = Instant::now();
+        let is = |path: &str, close: bool| {
+            let (_, program) = files.iter().find(|(name, _)| *name == path).unwrap();
+            Ok(Some(match program {
+                Program::None => ReplaceProbe::Free,
+                Program::Holds => ReplaceProbe::HeldOpen,
+                Program::After(ms) if began.elapsed() >= Duration::from_millis(*ms) => {
+                    ReplaceProbe::Free
+                }
+                Program::HiddenAfter(ms) if began.elapsed() >= Duration::from_millis(*ms) => {
+                    ReplaceProbe::Free
+                }
+                Program::HiddenAfter(_) if !close => ReplaceProbe::HeldOpen,
+                Program::HiddenAfter(_) | Program::After(_) | Program::Never => ReplaceProbe::Asked,
+            }))
+        };
+        let order = RefCell::new(Vec::new());
+        let close = Cell::new(0);
+        let paths: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+        let blocked = blocked_among(
+            &paths,
+            |path| {
+                order.borrow_mut().push(path.to_string());
+                is(path, false)
+            },
+            |path| {
+                // By now everybody has been asked.
+                assert!(order.borrow().len() >= paths.len());
+                close.set(close.get() + 1);
+                is(path, true)
+            },
+            || Patience::lasting(Duration::from_millis(limit)),
+        )
+        .unwrap();
+        (blocked, close.get(), began.elapsed())
+    }
+
+    fn named(blocked: &[BlockedFile]) -> Vec<(&str, ReplaceProbe)> {
+        blocked.iter().map(|f| (f.path.as_str(), f.why)).collect()
+    }
+
+    #[test]
+    fn a_slow_answer_is_not_a_blocked_file_and_every_other_one_is_listed() {
+        let files = [
+            ("a", Program::Never),
+            ("b", Program::None),
+            ("c", Program::After(250)),
+            ("d", Program::Holds),
+            ("e", Program::Never),
+            ("f", Program::HiddenAfter(250)),
+        ];
+        let (blocked, _, took) = among(&files, 900);
+        assert_eq!(
+            named(&blocked),
+            [
+                ("a", ReplaceProbe::Asked),
+                ("d", ReplaceProbe::HeldOpen),
+                ("e", ReplaceProbe::Asked),
+            ]
+        );
+        assert!(took >= Duration::from_millis(900), "{took:?}");
+    }
+
+    #[test]
+    fn the_wait_does_not_grow_with_the_files() {
+        let names: Vec<String> = (0..1000).map(|n| format!("f{n:04}")).collect();
+        let files: Vec<(&str, Program)> =
+            names.iter().map(|n| (n.as_str(), Program::Never)).collect();
+        let (blocked, _, took) = among(&files, 300);
+        assert_eq!(blocked.len(), 1000);
+        // A short wait for each of them alone would be minutes.
+        assert!(took < Duration::from_secs(30), "{took:?}");
+    }
+
+    #[test]
+    fn nobody_waits_where_nobody_was_asked() {
+        let free = [("a", Program::None), ("b", Program::None)];
+        let (blocked, close, _) = among(&free, 60_000);
+        assert_eq!((blocked.len(), close), (0, 0));
+        // A plain holder is looked at once more, and that is all.
+        let held = [("a", Program::Holds)];
+        let (blocked, close, took) = among(&held, 60_000);
+        assert_eq!((blocked.len(), close), (1, 1));
+        assert!(took < Duration::from_secs(30), "{took:?}");
+        // And a wait ends with its last answer.
+        let (blocked, _, took) = among(&[("a", Program::After(100))], 60_000);
+        assert_eq!(blocked.len(), 0);
+        assert!(took < Duration::from_secs(30), "{took:?}");
+    }
+
+    #[test]
+    fn one_that_did_not_answer_is_told_from_one_that_holds() {
+        let error = blocked_refusal(&[BlockedFile {
+            path: "a".into(),
+            why: ReplaceProbe::Asked,
+        }]);
+        assert!(
+            error
+                .message
+                .contains("asked to let go of it and which has not"),
+            "{}",
+            error.message
+        );
+        let files = error.detail.get("files").and_then(JsonValue::as_array);
+        let why = files.unwrap()[0].as_object().unwrap().get("why");
+        assert_eq!(why.and_then(JsonValue::as_str), Some("no-answer"));
     }
 
     // ---- known refusals (docs/HAZARDS.md H73) ----

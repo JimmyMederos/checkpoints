@@ -48,7 +48,7 @@ pub enum ChildName<'a> {
 
 impl<'a> ChildName<'a> {
     /// The name to hand the backend, once it is known to be one component.
-    fn name(self) -> Result<&'a OsStr, CheckpointError> {
+    pub(crate) fn name(self) -> Result<&'a OsStr, CheckpointError> {
         match self {
             ChildName::Checked(name) => {
                 if validate_rel_path(name)?.len() != 1 {

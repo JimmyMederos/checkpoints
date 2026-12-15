@@ -200,9 +200,9 @@ pub fn name_crossing_unknown(path: &str, why: &str) -> CheckpointError {
     )
 }
 
-/// `fs/held-open`, `why` "no-answer": the system asked a program that uses
-/// the entry to let go of it, and the program did not answer in time, so the
-/// call was ended and did nothing.
+/// `fs/held-open`, `why` "no-answer": a call that waited for another program
+/// to let go of the entry was given up, and did nothing. The message says no
+/// more than is known (see [`crate::backend::HeldUp`]).
 fn held_up_error(held_up: crate::backend::HeldUp, op: &'static str, path: &str) -> CheckpointError {
     refusal(
         "fs/held-open",
@@ -216,7 +216,7 @@ fn held_up_error(held_up: crate::backend::HeldUp, op: &'static str, path: &str) 
             ("why", JsonValue::from("no-answer")),
             (
                 "waited_ms",
-                JsonValue::from(i64::try_from(held_up.waited.as_millis()).unwrap_or(i64::MAX)),
+                JsonValue::from(i64::try_from(held_up.waited().as_millis()).unwrap_or(i64::MAX)),
             ),
         ]),
     )

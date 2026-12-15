@@ -4,13 +4,14 @@
 
 use std::path::Path;
 
+use crate::registry::{
+    Record, STATE_HELD, STATE_QUARANTINED, STATE_RECLAIMING, STATE_RECYCLED, STATE_RECYCLING,
+    STATE_RESTORING,
+};
+
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
-    if cfg!(windows) {
-        format!("'{}'", text.replace('\'', "''"))
-    } else {
-        crate::restore::git::q(text)
-    }
+    checkpoint_format::shell_quote(text)
 }
 
 /// `text` as [`move_back`] takes it where it has always been quoted: for a
@@ -37,7 +38,7 @@ pub(super) fn move_back(from: &str, to: &str) -> String {
 }
 
 /// Remove the folder `path` with everything in it.
-pub(super) fn remove_folder(path: &str) -> String {
+pub(crate) fn remove_folder(path: &str) -> String {
     if cfg!(windows) {
         format!("Remove-Item -Recurse -Force -LiteralPath {}", quoted(path))
     } else {
@@ -95,6 +96,42 @@ pub(super) fn unfinished_new(name: &str) -> String {
     }
 }
 
+/// A state only ckpt on Linux brings a workspace into, and only ckpt there can
+/// go on from: no command to give here. `None` on the other platforms.
+/// The refusal's code, and what to say.
+pub fn elsewhere_only(record: &Record) -> Option<(&'static str, String)> {
+    let stale = || {
+        let info = record.reclaim.as_ref();
+        info.is_some_and(|info| info.due_at.is_some())
+    };
+    let (code, what) = match record.state.as_str() {
+        STATE_QUARANTINED => ("ws/quarantined", "waits in the trash area for its purge"),
+        STATE_HELD => ("ws/stale-held", "is held in the trash area"),
+        STATE_RECLAIMING if stale() => ("ws/quarantined", "is part way through a stale reclaim"),
+        STATE_RECYCLING => ("ws/recycling", "is being recycled into another workspace"),
+        STATE_RECYCLED => (
+            "ws/recycled",
+            "was recycled into another workspace, which has its tree",
+        ),
+        STATE_RESTORING => ("ws/restoring", "is being restored"),
+        _ => return None,
+    };
+    cfg!(windows).then(|| {
+        let name = &record.name;
+        let why = format!("{name} {what}; only ckpt on Linux, where that began, can go on with it");
+        (code, why)
+    })
+}
+
+/// Remove the empty folder `path`.
+pub(crate) fn remove_empty_folder(path: &str) -> String {
+    if cfg!(windows) {
+        format!("Remove-Item -LiteralPath {}", quoted(path))
+    } else {
+        format!("rmdir -- {}", quoted(path))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +143,7 @@ mod tests {
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),
+            remove_empty_folder(r"C:\a b"),
             tree_moved(r"C:\a"),
             path_resolves_elsewhere(r"C:\a", Path::new(r"C:\b")),
             marker_missing(r"C:\a"),
@@ -118,6 +156,7 @@ mod tests {
                 "`ckpt ws restore",
                 "mv ",
                 "rm ",
+                "rmdir",
             ] {
                 assert!(!text.contains(refused), "{text}");
             }
@@ -129,6 +168,7 @@ mod tests {
     fn the_other_platforms_keep_their_words() {
         assert_eq!(move_back("/t/x", "/w"), "mv /t/x /w");
         assert_eq!(remove_folder("/a b"), "rm -rf -- '/a b'");
+        assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");
         assert_eq!(
             path_resolves_elsewhere("/a", Path::new("/b")),
             "/a now resolves to /b, not the registered /a; `ckpt ws adopt` the new location first"

@@ -130,6 +130,30 @@ fn a_changed_private_directory_is_refused_on_reopen() {
     }
 }
 
+/// The trash folder goes only while it is what ckpt made, which the handle
+/// that deletes it is asked, and only when it is empty.
+#[test]
+fn a_private_directory_is_removed_only_while_it_is_private_and_empty() {
+    let tmp = TempDir::new("private-remove");
+    let root = WinRootedDir::open(tmp.path()).unwrap();
+    let name = ".stage-1";
+    let path = tmp.path().join(name);
+    drop(root.create_private_child_root(name).unwrap());
+    std::fs::write(path.join("f"), "x").unwrap();
+    let refused = root.remove_empty_private_child_dir(name).unwrap_err();
+    assert_eq!(refused.code, "ENOTEMPTY", "{refused:?}");
+    std::fs::remove_file(path.join("f")).unwrap();
+    icacls(&path, &["/grant", "*S-1-1-0:(OI)(CI)(RX)"]);
+    let refused = root.remove_empty_private_child_dir(name).unwrap_err();
+    assert_eq!(refused.code, "fs/private-dir-changed", "{refused:?}");
+    assert!(path.is_dir());
+    icacls(&path, &["/remove:g", "*S-1-1-0"]);
+    root.remove_empty_private_child_dir(name).unwrap();
+    assert!(!path.exists());
+    let gone = root.remove_empty_private_child_dir(name).unwrap_err();
+    assert_eq!(gone.code, "ENOENT", "{gone:?}");
+}
+
 /// B9: a directory is flushed on NTFS, read-only attribute or not (it used
 /// to answer `false` for every directory).
 #[test]

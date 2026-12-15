@@ -784,6 +784,7 @@ fn pause_at_registered_point(name: &str) {
         } else {
             format!("{{\"event\":\"pause-point-engaged\",\"point\":\"{name}\"}}\n")
         };
+        // waits: no, the test that asked for the pause reads it.
         std::fs::write(&signal, row).unwrap_or_else(|err| {
             panic!("pause point {name}: cannot write engagement signal {signal}: {err}")
         });
@@ -939,6 +940,28 @@ pub fn forced_win32_error(op: &str) -> Option<i32> {
         let _ = op;
         None
     }
+}
+
+/// Test-only stand-in for a cloud placeholder that shows no reparse tag,
+/// which only a file system filter can make: with
+/// `CHECKPOINT_TEST_OFFLINE_IS_RECALLED=1`, gated behind
+/// `CHECKPOINT_ALLOW_TEST_HOOKS=1`, an entry with FILE_ATTRIBUTE_OFFLINE
+/// (which any program can set) reads as FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.
+/// It can only make a removal refuse. Compiled only under `test-seams`.
+pub fn recalled_for_test(attributes: u32) -> u32 {
+    #[cfg(feature = "test-seams")]
+    {
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        let on = |name| std::env::var_os(name).is_some_and(|value| value == "1");
+        if attributes & OFFLINE != 0
+            && on("CHECKPOINT_ALLOW_TEST_HOOKS")
+            && on("CHECKPOINT_TEST_OFFLINE_IS_RECALLED")
+        {
+            return attributes | RECALL_ON_DATA_ACCESS;
+        }
+    }
+    attributes
 }
 
 /// Test-only account-database override (`CHECKPOINT_RS_PASSWD_FILE`, gated

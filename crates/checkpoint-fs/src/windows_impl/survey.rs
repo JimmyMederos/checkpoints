@@ -13,7 +13,6 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use checkpoint_format::CheckpointError;
-use windows_sys::Wdk::Storage::FileSystem::RtlSetProcessPlaceholderCompatibilityMode;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
 use super::pool::{drain, lock};
@@ -22,13 +21,8 @@ use super::{nt_open_reparse, Reparse, WinDir, FILE_OPEN};
 use crate::backend::{DirHandle, NameCrossing, WorkspaceRefusal};
 use crate::path::validate_rel_path;
 
-/// PHCM_EXPOSE_PLACEHOLDERS (ntifs.h).
-const EXPOSE_PLACEHOLDERS: i8 = 2;
 /// The most entries of a kind that are kept by name.
 const SAMPLES: usize = 5;
-/// FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: the
-/// content is not on this disk. Only a filter sets them.
-const RECALL: u32 = 0x0004_0000 | 0x0040_0000;
 
 /// Some of a tree's entries: how many, and the first few by path.
 #[derive(Debug)]
@@ -72,6 +66,9 @@ pub struct TreeSurvey {
     /// Entries that carry named data streams besides `Zone.Identifier`, which
     /// no checkpoint holds, and the streams of each.
     pub streams: Sampled<Vec<String>>,
+    /// Two surveys that saw the same streams on the same paths have the same
+    /// one, in whatever order they went: the sum of one digest for each.
+    pub streams_seen: [u64; 4],
 }
 
 struct Node {
@@ -100,12 +97,12 @@ pub(crate) fn survey(
     disposable: &(dyn Fn(&str) -> bool + Sync),
     workers: usize,
 ) -> TreeSurvey {
-    see_placeholders();
     let survey = Survey {
         disposable,
         found: Mutex::default(),
     };
     let top = root.try_clone().and_then(|dir| {
+        // This has the process shown placeholders, before any entry is opened.
         workspace::check_root(&dir)?;
         let streams = workspace::named_streams(&dir.file)?;
         Ok((dir, streams))
@@ -126,14 +123,6 @@ pub(crate) fn survey(
         }
     }
     survey.found.into_inner().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Windows can hide from a program that a file is a cloud placeholder (it then
-/// looks like any other), depending on what it takes the program for. From
-/// here on this process is shown them, in the removal that follows too.
-fn see_placeholders() {
-    // Safety: takes a value and changes only this process's own setting.
-    unsafe { RtlSetProcessPlaceholderCompatibilityMode(EXPOSE_PLACEHOLDERS) };
 }
 
 impl Survey<'_> {
@@ -168,18 +157,18 @@ impl Survey<'_> {
             above => format!("{above}/{shown}"),
         };
         let disposable = parent.disposable || (self.disposable)(&path);
-        match name.to_str() {
+        let bad_name = match name.to_str() {
             None => {
                 let why = "the name is not valid Unicode, so ckpt cannot remove it";
-                let error = crate::error::path_invalid(&path, why);
-                lock(&self.found).refused.add(&path, error);
+                Some(crate::error::path_invalid(&path, why))
             }
-            Some(name) if !disposable => {
-                if let Err(error) = validate_rel_path(name) {
-                    lock(&self.found).refused.add(&path, error);
-                }
-            }
-            Some(_) => {}
+            Some(name) if !disposable => validate_rel_path(name).err(),
+            Some(_) => None,
+        };
+        if let Some(error) = bad_name {
+            // Refused once, whatever else it is, with all that is in it.
+            lock(&self.found).refused.add(&path, error);
+            return Vec::new();
         }
         match look(&parent.dir, name) {
             Ok(None) => Vec::new(),
@@ -207,10 +196,21 @@ impl Survey<'_> {
             // `:name:$DATA`, as the kernel spells it.
             let plain = |name: String| {
                 let name = name.strip_prefix(':').unwrap_or(&name);
-                name.strip_suffix(":$DATA").unwrap_or(name).to_string()
+                // The type; Windows does not fix its case.
+                name.rsplit_once(':')
+                    .map_or(name, |(name, _)| name)
+                    .to_string()
             };
-            let streams = streams.into_iter().map(plain).collect();
-            lock(&self.found).streams.add(path, streams);
+            let streams: Vec<String> = streams.into_iter().map(plain).collect();
+            let mut found = lock(&self.found);
+            for stream in &streams {
+                // No path and no stream name holds a `:`.
+                let digest = checkpoint_format::Sha256::digest(format!("{path}:{stream}"));
+                for (sum, word) in found.streams_seen.iter_mut().zip(digest.as_chunks::<8>().0) {
+                    *sum = sum.wrapping_add(u64::from_le_bytes(*word));
+                }
+            }
+            found.streams.add(path, streams);
         }
     }
 
@@ -232,16 +232,6 @@ impl Survey<'_> {
     }
 }
 
-/// What the entry is; a refusal for one whose content is elsewhere, whether or
-/// not its filter shows the tag.
-fn kind_on_this_disk(attributes: u32, tag: u32) -> io::Result<Kind> {
-    let kind = workspace::kind_from(attributes, tag)?;
-    if kind != Kind::Link && attributes & RECALL != 0 {
-        return Err(WorkspaceRefusal::ReparseTag(tag).into_io());
-    }
-    Ok(kind)
-}
-
 /// The entry's streams, and the folder to go on in; none for a link.
 fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<WinDir>)>> {
     let file = nt_open_reparse(
@@ -253,7 +243,7 @@ fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<Wi
         Reparse::OpenTheLink,
     )?;
     let (attributes, tag) = workspace::attribute_tag(&file)?;
-    let kind = kind_on_this_disk(attributes, tag)?;
+    let kind = workspace::kind_from(attributes, tag)?;
     if kind == Kind::Link {
         return Ok(None);
     }
@@ -264,41 +254,4 @@ fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<Wi
     let folder = dir.open_subdir_read(name)?;
     workspace::check_dir(&folder)?;
     Ok(Some((streams, Some(folder))))
-}
-
-#[cfg(test)]
-mod tests {
-    use windows_sys::Wdk::Storage::FileSystem::RtlQueryProcessPlaceholderCompatibilityMode;
-
-    use super::*;
-
-    #[test]
-    fn a_survey_is_shown_placeholders() {
-        // Safety: takes a value and changes only this process's own setting
-        // (PHCM_DISGUISE_PLACEHOLDER: what Windows gives a program it does not
-        // know).
-        unsafe { RtlSetProcessPlaceholderCompatibilityMode(1) };
-        let dir = std::env::temp_dir().join(format!("ckpt-survey-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        survey(&WinDir::open_root(&dir).unwrap(), &|_| false, 1);
-        std::fs::remove_dir(&dir).unwrap();
-        // Safety: reads this process's own setting.
-        let mode = unsafe { RtlQueryProcessPlaceholderCompatibilityMode() };
-        assert_eq!(mode, EXPOSE_PLACEHOLDERS);
-    }
-
-    /// Only a filter can set these attributes, so no test file has them.
-    #[test]
-    fn an_entry_whose_content_is_elsewhere_is_refused_without_a_tag_too() {
-        const ORDINARY: u32 = 0x80;
-        const FOLDER: u32 = 0x10;
-        for recall in [0x0004_0000, 0x0040_0000] {
-            for attributes in [ORDINARY, FOLDER] {
-                assert!(kind_on_this_disk(attributes, 0).is_ok());
-                let refused = kind_on_this_disk(attributes | recall, 0).err().unwrap();
-                let refused = refused.get_ref().unwrap();
-                assert!(refused.downcast_ref::<WorkspaceRefusal>().is_some());
-            }
-        }
-    }
 }

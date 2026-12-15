@@ -66,6 +66,8 @@ pub enum Hold {
     Run,
     /// Opens it, shares everything, and has a lease on it.
     Lease(Lease, Break),
+    /// The same, but it allows others only to read.
+    ReadersLease(Lease, Break),
     /// Scans the tree there and says what it found.
     Scan,
 }
@@ -103,7 +105,11 @@ impl Hold {
             Hold::View { writable } => format!("view:{writable}"),
             Hold::Load => "load".into(),
             Hold::Run => "run".into(),
-            Hold::Lease(lease, at_break) => {
+            Hold::Lease(lease, at_break) | Hold::ReadersLease(lease, at_break) => {
+                let kind = match self {
+                    Hold::Lease(..) => "lease",
+                    _ => "readers",
+                };
                 let lease = match lease {
                     Lease::Batch => 0,
                     Lease::Filter => 1,
@@ -111,8 +117,8 @@ impl Hold {
                     Lease::ReadWriteHandle => 3,
                 };
                 match at_break {
-                    Break::Ignored => format!("lease:{lease}:0:0"),
-                    Break::Closes(after) => format!("lease:{lease}:1:{after}"),
+                    Break::Ignored => format!("{kind}:{lease}:0:0"),
+                    Break::Closes(after) => format!("{kind}:{lease}:1:{after}"),
                 }
             }
             Hold::Scan => "scan".into(),
@@ -133,18 +139,22 @@ impl Hold {
             },
             "load" => Hold::Load,
             "run" => Hold::Run,
-            "lease" => Hold::Lease(
-                [
+            "lease" | "readers" => {
+                let lease = [
                     Lease::Batch,
                     Lease::Filter,
                     Lease::ReadHandle,
                     Lease::ReadWriteHandle,
-                ][number() as usize],
-                match (number(), number()) {
+                ][number() as usize];
+                let at_break = match (number(), number()) {
                     (0, _) => Break::Ignored,
                     (_, after) => Break::Closes(after),
-                },
-            ),
+                };
+                match kind {
+                    "lease" => Hold::Lease(lease, at_break),
+                    _ => Hold::ReadersLease(lease, at_break),
+                }
+            }
             "scan" => Hold::Scan,
             _ => panic!("{text}"),
         }
@@ -335,7 +345,10 @@ pub fn child(scan: impl Fn(&Path) -> String) {
             Hold::View { writable } => map(path, writable),
             Hold::Load => load(path),
             Hold::Run => {}
-            Hold::Lease(lease, at_break) => held.extend(take_lease(path, lease, at_break)),
+            Hold::Lease(lease, at_break) => held.extend(take_lease(path, 7, lease, at_break)),
+            Hold::ReadersLease(lease, at_break) => {
+                held.extend(take_lease(path, 1, lease, at_break))
+            }
             Hold::Scan => said = scan(path),
         }
     }
@@ -416,7 +429,7 @@ fn watch(path: &Path) -> File {
 
 /// A granted lease on `path`: the file to keep open, or none when a thread
 /// waits for the break and closes it then.
-fn take_lease(path: &Path, lease: Lease, at_break: Break) -> Option<File> {
+fn take_lease(path: &Path, share: u32, lease: Lease, at_break: Break) -> Option<File> {
     const FSCTL_REQUEST_BATCH_OPLOCK: u32 = 0x0009_0008;
     const FSCTL_REQUEST_FILTER_OPLOCK: u32 = 0x0009_005c;
     const FSCTL_REQUEST_OPLOCK: u32 = 0x0009_0240;
@@ -434,7 +447,7 @@ fn take_lease(path: &Path, lease: Lease, at_break: Break) -> Option<File> {
         Lease::ReadHandle => (GENERIC_READ, FSCTL_REQUEST_OPLOCK, input(1 | 2)),
         Lease::ReadWriteHandle => (READ_WRITE, FSCTL_REQUEST_OPLOCK, input(1 | 2 | 4)),
     };
-    let file = open(path, access, 7, FILE_FLAG_OVERLAPPED | BACKUP_SEMANTICS);
+    let file = open(path, access, share, FILE_FLAG_OVERLAPPED | BACKUP_SEMANTICS);
     // Written when the lease breaks: it lives as long as the child.
     // SAFETY: plain data, for which zero is valid.
     let overlapped: &'static mut OVERLAPPED = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
@@ -502,7 +515,8 @@ fn foreign_reparse_point(path: &Path, set: bool) {
     control(&file, code, &point, null_mut()).unwrap();
 }
 
-/// `overlapped`: null, or live until the request completes.
+/// `overlapped`: null, or live until the request completes; the count of
+/// bytes is then the system's to write there and not asked for here.
 fn control(
     file: &File,
     code: u32,
@@ -530,7 +544,11 @@ fn control(
             input.len() as u32,
             output.as_mut_ptr().cast(),
             room,
-            &mut returned,
+            if overlapped.is_null() {
+                &mut returned
+            } else {
+                null_mut()
+            },
             overlapped,
         )
     };

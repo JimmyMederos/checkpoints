@@ -16,6 +16,8 @@
 
 #[path = "../../checkpoint-fs/tests/support/bindlink.rs"]
 mod bindlink;
+#[path = "windows_common/finish.rs"]
+mod finish;
 #[path = "../../checkpoint-fs/tests/support/holder.rs"]
 mod holder;
 #[path = "cli/ws_sandbox.rs"]
@@ -46,6 +48,8 @@ fn holder_child() {
     holder::child(|_| unreachable!());
 }
 
+/// No run here takes near as long; one that does hangs.
+pub const ENDS: Duration = Duration::from_secs(120);
 pub const READ_WRITE_SHARE: u32 = 3;
 pub const SHARE_ALL: u32 = 7;
 
@@ -172,8 +176,7 @@ impl World {
         self.paused_with(&["--yes", "--json"], seam, env, during)
     }
 
-    /// [`World::paused`] with these flags. A run that does not end is ended
-    /// after two minutes and fails the test.
+    /// [`World::paused`] with these flags.
     pub fn paused_with(
         &self,
         flags: &[&str],
@@ -185,7 +188,7 @@ impl World {
         let release = self.sb.0.join("pause.release");
         let _ = std::fs::remove_file(&signal);
         let _ = std::fs::remove_file(&release);
-        let mut child = Command::new(ws_sandbox::BIN)
+        let child = Command::new(ws_sandbox::BIN)
             .current_dir(self.sb.project())
             .args(["ws", "reclaim", "alpha"])
             .args(flags)
@@ -205,16 +208,7 @@ impl World {
         }
         during();
         std::fs::write(&release, b"go\n").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                let output = child.wait_with_output().unwrap();
-                panic!("{seam}: it did not end: {output:?}");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
+        let output = finish::finish(child, ENDS, seam);
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

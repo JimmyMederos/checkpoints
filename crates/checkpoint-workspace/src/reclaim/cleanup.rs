@@ -77,7 +77,7 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
         Ok(_) => return Err("the registration is not a directory".to_string()),
         Err(err) => return Err(format!("the registration cannot be inspected: {err}")),
     }
-    let said = std::fs::read_to_string(admin.join("gitdir"))
+    let said = checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(admin.join("gitdir")))
         .map_err(|err| format!("its gitdir file cannot be read: {err}"))?;
     if !checkpoint_fs::ntfs::same_path(
         &normalized(said.trim()),
@@ -103,6 +103,7 @@ pub(crate) fn quarantine_lock(
 ) -> Result<(), String> {
     let admin = proven_entry(cleanup)?;
     let reason = lock_reason(workspace_id, op);
+    // waits: no, nobody has a lease on a file that is not there yet.
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -115,7 +116,9 @@ pub(crate) fn quarantine_lock(
                 .map_err(|err| format!("the lock could not be written: {err}"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            match std::fs::read_to_string(admin.join("locked")) {
+            match checkpoint_fs::wait_limit::bounded(|| {
+                std::fs::read_to_string(admin.join("locked"))
+            }) {
                 Ok(text) if text == reason => Ok(()),
                 _ => {
                     Err("the worktree is locked by someone else (`git worktree lock`)".to_string())
@@ -133,8 +136,10 @@ pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &s
         return;
     };
     let lock = admin.join("locked");
-    if std::fs::read_to_string(&lock).is_ok_and(|text| text == lock_reason(workspace_id, op)) {
-        let _ = std::fs::remove_file(&lock);
+    if checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock))
+        .is_ok_and(|text| text == lock_reason(workspace_id, op))
+    {
+        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock));
     }
 }
 

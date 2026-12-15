@@ -21,10 +21,12 @@ fn powershell(dir: &Path, script: &str) -> Out {
 
 /// The whole way round: reclaim, then get the files back with the very
 /// command the output gives, in a new folder, and compare every byte. (`ws
-/// restore` does not run on Windows yet, so nothing may advise it.)
+/// restore` does not run on Windows yet, so nothing may advise it.) The store
+/// and the folder have an apostrophe and a space in their paths, as under
+/// `C:\Users\O'Brien`.
 #[test]
 fn the_files_come_back_with_the_command_the_output_gives() {
-    let w = World::new("complete-round");
+    let w = World::new("O'Brien x");
     // Bytes that are no text, a read-only file, a name with a space, an
     // empty file, and a path longer than 260 characters.
     let bytes: Vec<u8> = (0..70_000_u32).map(|n| (n * 7 % 251) as u8).collect();
@@ -62,13 +64,34 @@ fn the_files_come_back_with_the_command_the_output_gives() {
         .split('`')
         .find(|part| part.starts_with("ckpt restore-files "))
         .unwrap_or_else(|| panic!("no way back in:\n{}", out.stdout));
+    assert!(command.contains("O''Brien x"), "{command}");
     let target = w.sb.0.join("came back");
     std::fs::create_dir(&target).unwrap();
+    // As the person fills it in, between the quotes that are there.
+    let filled = target.to_str().unwrap().replace('\'', "''");
+    assert!(command.contains("'<empty dir>'"), "{command}");
+    // In cmd.exe, which knows no single quotes, it fails and changes nothing
+    // (docs/CLI.md says so).
+    let in_cmd = {
+        use std::os::windows::process::CommandExt;
+        let line = command
+            .replacen("ckpt", &format!("\"{}\"", ws_sandbox::BIN), 1)
+            .replace("<empty dir>", &filled)
+            .replace("--dry-run", "--yes");
+        Command::new("cmd")
+            .raw_arg(format!("/d /s /c \"{line}\""))
+            .current_dir(&w.sb.0)
+            .env_remove("CHECKPOINT_ENV_KEY")
+            .output()
+            .unwrap()
+    };
+    assert!(!in_cmd.status.success(), "{in_cmd:?}");
+    assert!(everything(&target).is_empty(), "cmd wrote something");
     let pasted = |command: &str| {
-        let ckpt = format!("& '{}'", ws_sandbox::BIN);
+        let ckpt = format!("& '{}'", ws_sandbox::BIN.replace('\'', "''"));
         let command = command
             .replacen("ckpt", &ckpt, 1)
-            .replace("<empty dir>", target.to_str().unwrap());
+            .replace("<empty dir>", &filled);
         // From another folder than the project's: the command names the store.
         powershell(&w.sb.0, &format!("{command}; exit $LASTEXITCODE"))
     };
@@ -183,6 +206,106 @@ fn named_streams_are_counted_before_they_go() {
     );
     let listed = w.reclaim(&["--yes"]);
     assert_eq!(listed.code, 0);
+}
+
+const STREAMS_CHANGED: &str = "ws/streams-changed";
+
+fn add_stream(to: &Path) {
+    std::fs::write(format!("{}:late", to.display()), "written since\n").unwrap();
+}
+
+/// No checkpoint holds a stream, so one that was added after the plan told
+/// what goes is not deleted without a word: the tree is back in its place, and
+/// a run whose plan tells it goes on.
+#[test]
+fn a_stream_added_after_the_plan_brings_the_tree_back() {
+    // Nothing told; something told that is no longer all; and as many as were
+    // told, but not the same.
+    for (told, stays) in [(false, false), (true, true), (true, false)] {
+        let w = World::new("complete-late-stream");
+        let old = w.at("build/sub/lib.o:old");
+        if told {
+            std::fs::write(&old, "mine\n").unwrap();
+        }
+        let out = w.paused("ws-reclaim:intent-recorded-before-rename", &[], || {
+            if told && !stays {
+                std::fs::remove_file(&old).unwrap();
+            }
+            add_stream(&w.at("build/out.bin"));
+        });
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        let refusal = json(&out);
+        assert_eq!(text(&refusal, &["code"]), STREAMS_CHANGED);
+        let message = text(&refusal, &["message"]);
+        assert!(message.contains("build/out.bin (late)"), "{message}");
+        let before = everything(&w.tree);
+        w.untouched(&before);
+        let late = std::fs::read_to_string(w.at("build/out.bin:late")).unwrap();
+        assert_eq!(late, "written since\n");
+        let plan = w.reclaim(&["--dry-run"]);
+        assert!(plan.stdout.contains("build/out.bin (late)"));
+        w.finishes(&before);
+    }
+}
+
+/// One that comes after the last look goes with its file, and the output, the
+/// JSON and the record all say how many really did.
+#[test]
+fn the_report_counts_the_streams_that_were_really_deleted() {
+    for flags in [&["--yes"][..], &["--yes", "--json"]] {
+        let w = World::new("complete-counted");
+        std::fs::write(w.at("notes/todo.md:summary"), "mine\n").unwrap();
+        let seam = "ws-reclaim:deleting-recorded-before-delete";
+        let out = w.paused_with(flags, seam, &[], || {
+            add_stream(&w.trashed().join("build/out.bin"));
+        });
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let said = "2 entries were deleted with named data streams";
+        if flags.contains(&"--json") {
+            let count = ws_sandbox::int(&json(&out), &["named_streams_deleted"]);
+            assert_eq!(count, 2, "{}", out.stdout);
+        } else {
+            assert!(out.stdout.contains(said), "{}", out.stdout);
+        }
+        let record = w.sb.record(&w.id);
+        let note = text(&record, &["reclaim", "note"]);
+        assert!(note.contains(said), "{note}");
+    }
+}
+
+/// A run that was stopped goes on only with the streams that were told.
+#[test]
+fn a_stream_added_to_a_stopped_reclaim_is_told_before_it_goes_on() {
+    let w = World::new("complete-stopped-stream");
+    let before = everything(&w.tree);
+    w.killed("ws-reclaim:deleting-recorded-nothing-deleted");
+    add_stream(&w.trashed().join("build/out.bin"));
+    let out = w.reclaim(&["--yes", "--json"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let refusal = json(&out);
+    assert_eq!(text(&refusal, &["code"]), STREAMS_CHANGED);
+    let message = text(&refusal, &["message"]);
+    assert!(message.contains("build/out.bin (late)"), "{message}");
+    if !w.tree.exists() {
+        // It stays in the trash, whole, and the next run takes it as told.
+        let trashed = w.trashed();
+        assert!(message.contains(trashed.to_str().unwrap()), "{message}");
+        assert!(trashed.join("build/out.bin:late").exists());
+    }
+    w.finishes(&before);
+
+    // With the streams it was told of, one that had begun just goes on.
+    let w = World::new("complete-stopped-told");
+    // Whichever file went first, it had one.
+    for (path, entry) in everything(&w.tree) {
+        if entry.0 == "file" {
+            std::fs::write(w.at(&format!("{path}:old")), "mine\n").unwrap();
+        }
+    }
+    let before = everything(&w.tree);
+    w.killed("ws-reclaim:mid-delete");
+    assert!(everything(&w.trashed()).len() < before.len());
+    w.finishes(&before);
 }
 
 /// Who may use `path`, as SIDs.

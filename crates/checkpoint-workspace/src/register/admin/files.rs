@@ -16,6 +16,7 @@ pub(super) fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
 /// the open file, for [`sync_all_of`].
 pub(super) fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::File, String> {
     use std::io::Write as _;
+    // waits: no, nobody has a lease on a file that is not there yet.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

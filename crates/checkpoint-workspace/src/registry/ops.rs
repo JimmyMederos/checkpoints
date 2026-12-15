@@ -351,11 +351,7 @@ impl Registry {
             )
         };
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(".stale-run.lock"))
+        let file = super::reclaim_lock::open_lock(&dir.join(".stale-run.lock"))
             .map_err(|err| busy(err.to_string()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
@@ -403,11 +399,7 @@ impl Registry {
             return Err(busy("not a workspace id".to_string()));
         }
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".new-{workspace_id}.lock")))
+        let file = super::reclaim_lock::open_lock(&dir.join(format!(".new-{workspace_id}.lock")))
             .map_err(|err| busy(err.to_string()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
@@ -436,12 +428,9 @@ impl Registry {
             return Err(busy("not a workspace id".to_string()));
         }
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".recycle-{workspace_id}.lock")))
-            .map_err(|err| busy(err.to_string()))?;
+        let file =
+            super::reclaim_lock::open_lock(&dir.join(format!(".recycle-{workspace_id}.lock")))
+                .map_err(|err| busy(err.to_string()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
@@ -470,12 +459,9 @@ impl Registry {
             return Err(busy("not a workspace id".to_string()));
         }
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".restore-{workspace_id}.lock")))
-            .map_err(|err| busy(err.to_string()))?;
+        let file =
+            super::reclaim_lock::open_lock(&dir.join(format!(".restore-{workspace_id}.lock")))
+                .map_err(|err| busy(err.to_string()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
@@ -491,7 +477,7 @@ impl Registry {
             .store
             .join(REGISTRY_DIR)
             .join(format!(".restore-{workspace_id}.lock"));
-        let Ok(file) = std::fs::File::open(&path) else {
+        let Ok(file) = checkpoint_fs::wait_limit::bounded(|| std::fs::File::open(&path)) else {
             return Ok(());
         };
         match file.try_lock_shared() {

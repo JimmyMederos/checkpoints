@@ -220,19 +220,23 @@ fn a_program_that_never_answers_is_a_refusal_not_a_hang() {
             let hold = Hold::Lease(lease, Break::Ignored);
             let program = Holder::new(hold, &w.at(path));
             let started = Instant::now();
-            let out = w.sb.ckpt_env(
-                &[
-                    ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
-                    ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "300"),
-                    // `git` waits for `.git` too, and is ended.
-                    ("CKPT_GIT_TIMEOUT_SECS", "2"),
-                ],
-                &["ws", "reclaim", "alpha", "--yes", "--json"],
-            );
+            let child = Command::new(ws_sandbox::BIN)
+                .current_dir(w.sb.project())
+                .args(["ws", "reclaim", "alpha", "--yes", "--json"])
+                .env("CHECKPOINT_ALLOW_TEST_HOOKS", "1")
+                .env("CHECKPOINT_TEST_WAIT_LIMIT_MS", "300")
+                // `git` waits for `.git` too, and is ended.
+                .env("CKPT_GIT_TIMEOUT_SECS", "2")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let out = finish::finish(child, ENDS, path);
             let took = started.elapsed();
-            eprintln!("{lease:?} {path}: exit {} after {took:?}", out.code);
+            eprintln!("{lease:?} {path}: {} after {took:?}", out.status);
             assert!(took < Duration::from_secs(60), "{lease:?} {path}: {took:?}");
-            assert_ne!(out.code, 0, "{lease:?} {path}: {}", out.stdout);
+            let refused = matches!(out.status.code(), Some(1..=3));
+            assert!(refused, "{lease:?} {path}: {out:?}");
             program.release();
             w.untouched(&before);
         }

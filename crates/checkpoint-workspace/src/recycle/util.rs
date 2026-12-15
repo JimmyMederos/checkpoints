@@ -35,6 +35,7 @@ pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &s
                 .map(|n| format!("; {n}"))
                 .unwrap_or_default()
         )),
+        streams: None,
         due_at: None,
         git: info.git.clone(),
         rescue_checkpoints: info.rescue_checkpoints.clone(),

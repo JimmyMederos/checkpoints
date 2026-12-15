@@ -121,7 +121,11 @@ pub(super) fn create(dir: &WinDir, name: &OsStr) -> io::Result<()> {
 
 /// Is the directory `dir` holds still exactly what [`create`] made?
 pub(super) fn check(dir: &WinDir) -> io::Result<()> {
-    let file = nt_open_self(dir.raw(), READ_CONTROL, 0)?;
+    check_opened(&nt_open_self(dir.raw(), READ_CONTROL, 0)?)
+}
+
+/// [`check`], asked of the handle `file`, which has READ_CONTROL.
+pub(super) fn check_opened(file: &std::fs::File) -> io::Result<()> {
     let me = current_user()?;
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();

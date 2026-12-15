@@ -23,11 +23,7 @@ impl Registry {
             return Err(busy("not a workspace id".to_string()));
         }
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join(format!(".reclaim-{workspace_id}.lock")))
+        let file = open_lock(&dir.join(format!(".reclaim-{workspace_id}.lock")))
             .map_err(|err| busy(err.to_string()))?;
         match file.try_lock() {
             Ok(()) => Ok(file),
@@ -35,6 +31,17 @@ impl Registry {
             Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
         }
     }
+}
+
+/// Open the lock file at `path`, made when it is not there.
+pub(super) fn open_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    checkpoint_fs::wait_limit::bounded(|| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+    })
 }
 
 /// `ws/busy` for a reclaim of `workspace_id` that another run holds.

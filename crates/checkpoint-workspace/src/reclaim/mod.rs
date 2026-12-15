@@ -37,7 +37,7 @@
 //! own refuses before anything is written), so the rename is atomic and the
 //! original path is free the moment it lands.
 
-mod advice;
+pub(crate) mod advice;
 pub mod cleanup;
 pub mod delete;
 mod engine;
@@ -56,6 +56,7 @@ use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
+pub use advice::elsewhere_only;
 pub use engine::{
     execute, move_back, purge, purge_not_begun, quarantine, ReclaimReport, StaleOptions,
 };
@@ -193,13 +194,6 @@ pub enum Plan {
     AlreadyReclaimed(Box<Record>),
 }
 
-/// On Windows a file system call can wait for a program that never answers;
-/// a reclaim refuses then, and need not wait as long as other commands do.
-fn limit_waits() -> checkpoint_fs::wait_limit::LimitedWaits {
-    use std::time::Duration;
-    checkpoint_fs::wait_limit::limit_waits(Duration::from_secs(5), Duration::from_secs(1))
-}
-
 fn new_op() -> Result<String, CheckpointError> {
     let bytes = random_bytes_from(&GetrandomSource, 8)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -294,8 +288,11 @@ pub fn plan(
             JsonObject::new(),
         ));
     }
-    // No step of a reclaim waits long for another program (Windows).
-    let _waits = limit_waits();
+    if let Some((code, why)) = elsewhere_only(&record) {
+        let id = JsonValue::from(record.workspace_id.as_str());
+        let detail = JsonObject::from([("workspace_id", id)]);
+        return Err(refusal(code, why, detail));
+    }
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
         STATE_DAMAGED => {

@@ -590,9 +590,9 @@ fn a_nested_repository_that_appears_late_in_an_ignored_root_stops_the_delete() {
 
 /// A shared, writable memory mapping of a file, held by the test process
 /// ("a program that keeps a database open"). A store into a page that is
-/// already dirty makes no system call and moves neither time. Windows does
-/// not rename a tree that a program has a file of mapped, so the reclaim
-/// refuses before this can happen (`ws_reclaim_windows.rs`).
+/// already dirty makes no system call and moves neither time. Windows would
+/// rename a tree with such a file in it, so there the reclaim asks what a
+/// delete asks first, and refuses (`ws_reclaim_windows.rs`).
 #[cfg(unix)]
 mod mapped {
     use std::os::fd::AsRawFd;
