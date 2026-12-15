@@ -411,7 +411,9 @@ cross-check against the crate (the "legacy" implementations in the test names).
 installation GUID for lock-owner locality), `Win32_System_SystemInformation`
 (uptime, to date this boot for lock-owner liveness), and
 `Win32_System_RemoteDesktop` and `Win32_System_WindowsProgramming` (the account,
-name and session of a process that holds a workspace tree).
+name and session of a process that holds a workspace tree). The same version is
+a Windows dev-dependency of `checkpoint-cli`, only for the test children it
+shares with `checkpoint-fs` (`tests/support/holder.rs`).
 Transitives: `windows-targets` and the per-architecture
 target crates. Microsoft-owned and continuously published. Removal boundary:
 delete `windows_impl.rs` and the `cfg(windows)` dependency block; the
