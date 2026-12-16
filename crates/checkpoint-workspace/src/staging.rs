@@ -46,9 +46,9 @@ pub(crate) fn private_tree(
 }
 
 /// Why what is at `path`, where ckpt made a container, is not ckpt's to use or
-/// remove: a link or a file took its place, or (on Windows) somebody changed
-/// who may use it or its tree, or that cannot be read. `None` while it is
-/// ckpt's, and when nothing is there.
+/// remove: a link or a file took its place, it cannot be read, or (on Windows)
+/// somebody changed who may use it or its tree. `None` while it is ckpt's, and
+/// when nothing is there.
 pub(crate) fn lost(path: &Path) -> Option<String> {
     let shown = path.display();
     let kept = "so nothing in it was used, moved or removed";
@@ -75,17 +75,47 @@ pub(crate) fn lost(path: &Path) -> Option<String> {
             } else {
                 format!("cannot be read ({})", err.message)
             };
-            return Some(format!(
-                "{shown} {why}, {kept}. What is in its folder `tree` can be your files: move \
-                 what you need out of it"
-            ));
+            return Some(format!("{shown} {why}, {kept}. {MOVE_OUT}"));
         }
+    }
+    #[cfg(not(windows))]
+    if let Err(err) = looked_into(path) {
+        return Some(format!(
+            "{shown} cannot be read ({err}), {kept}. {MOVE_OUT}"
+        ));
     }
     None
 }
 
+const MOVE_OUT: &str =
+    "What is in its folder `tree` can be your files: move what you need out of it";
+
+/// The folder `path` can be listed, and what ckpt puts in it can be looked at.
+#[cfg(not(windows))]
+fn looked_into(path: &Path) -> std::io::Result<()> {
+    std::fs::read_dir(path)?;
+    for name in ["tree", SENTINEL] {
+        there(&path.join(name))?;
+    }
+    Ok(())
+}
+
+/// Is anything at `path`? A look that fails is an error, never "no".
+pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if is_gone(&err) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Nothing is at `path`. One that cannot be looked at is not gone.
+pub(crate) fn gone(path: &Path) -> bool {
+    matches!(there(path), Ok(false))
+}
+
 /// Nothing is there, or the folder above it is gone.
-fn is_gone(err: &std::io::Error) -> bool {
+pub(crate) fn is_gone(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     matches!(err.kind(), NotFound | NotADirectory)
 }
@@ -101,27 +131,93 @@ pub(crate) enum Left {
 }
 
 /// Judge the container at `path`. Every text that names a container to its
-/// owner asks this. `once_public`: the operation had begun to place its tree.
+/// owner asks this: only `Removable` is told with a command that deletes, so it
+/// is what can be seen to be as ckpt made it, and to hold nothing else.
+/// `once_public`: the operation had begun to place its tree.
 pub(crate) fn look(path: &Path, once_public: bool) -> Left {
-    if std::fs::symlink_metadata(path).is_err_and(|err| is_gone(&err)) {
+    if gone(path) {
         return Left::Gone;
     }
     if let Some(why) = lost(path) {
         return Left::Kept(why);
     }
-    let holds = |name: &str| std::fs::symlink_metadata(path.join(name)).is_ok();
-    if holds("tree") && (once_public || holds(SENTINEL)) {
+    let shown = path.display();
+    let holds = match inside(path) {
+        Ok(holds) => holds,
+        Err(err) => {
+            return Left::Kept(format!(
+                "{shown} cannot be read ({err}), so ckpt cannot say what is in it and does not \
+                 remove it. {MOVE_OUT}"
+            ))
+        }
+    };
+    if let Some(name) = &holds.other {
+        return Left::Kept(format!(
+            "{shown} holds `{name}`, which is not what ckpt keeps there: ckpt does not remove it; \
+             look before you do"
+        ));
+    }
+    if holds.tree && (once_public || holds.sentinel) {
         return Left::Kept(format!(
             "{} may hold the tree this restore placed (or one that was public): ckpt does not \
              remove it; look before you do",
             path.join("tree").display()
         ));
     }
+    #[cfg(unix)]
+    if let Some(why) = not_as_made(path) {
+        return Left::Kept(format!(
+            "{shown} {why}, so ckpt does not remove it. {MOVE_OUT}"
+        ));
+    }
     Left::Removable
 }
 
+/// What a container holds.
+#[derive(Default)]
+struct Inside {
+    /// The folder `tree`.
+    tree: bool,
+    sentinel: bool,
+    /// Anything that ckpt does not put in a container.
+    other: Option<String>,
+}
+
+fn inside(path: &Path) -> std::io::Result<Inside> {
+    let mut holds = Inside::default();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let (name, kind) = (entry.file_name(), entry.file_type()?);
+        if name == "tree" && kind.is_dir() {
+            // That it can be listed is asked, too.
+            std::fs::read_dir(entry.path())?;
+            holds.tree = true;
+        } else if name == SENTINEL && kind.is_file() {
+            holds.sentinel = true;
+        } else {
+            holds.other = Some(name.to_string_lossy().into_owned());
+        }
+    }
+    Ok(holds)
+}
+
+/// Why the folder at `path` is not as private as ckpt makes a container: it is
+/// another account's, or its mode is not 0700.
+#[cfg(unix)]
+fn not_as_made(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return Some(format!("cannot be looked at ({err})")),
+    };
+    if Some(meta.uid()) != checkpoint_fs::account::effective_uid() {
+        return Some("belongs to another account".to_string());
+    }
+    let mode = meta.mode() & 0o777;
+    (mode != 0o700).then(|| format!("is not private to you (its mode is {mode:03o})"))
+}
+
 /// [`reopen`]: the container is not ckpt's alone any more.
-#[cfg(windows)]
 pub(crate) const CHANGED: &str = "fs/private-dir-changed";
 
 /// Say where the changed container is and how the run is finished. An older

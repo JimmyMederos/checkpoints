@@ -25,6 +25,11 @@ pub struct Parked {
 
 impl Parked {
     pub fn new(tag: &str, with_git: bool) -> Parked {
+        Parked::holding(tag, with_git, &[])
+    }
+
+    /// With these files in its tree, too.
+    pub fn holding(tag: &str, with_git: bool, more: &[(&str, &str)]) -> Parked {
         let sb = Sandbox::new(tag);
         let tree = sb.ws_dir().join("home").join("alpha");
         let mut main = None;
@@ -40,7 +45,34 @@ impl Parked {
         write(&tree, ".ckptignore", "target/\n");
         write(&tree, "owner.txt", "the owner's edit\n");
         write(&tree, "deep/er/more.md", "and the bread\n");
+        for (path, body) in more {
+            write(&tree, path, body);
+        }
         let id = sb.adopt(&tree);
+        Parked::reclaimed(sb, tree, id, main)
+    }
+
+    /// One that `ws new` made, from the project itself.
+    pub fn made_by_ws_new(tag: &str) -> Parked {
+        let sb = Sandbox::new(tag);
+        let project = sb.project();
+        write(&project, ".gitignore", ".checkpoints/\n.ckptignore\n");
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["add", "-A"]);
+        git(&project, &["commit", "-q", "-m", "one"]);
+        with_origin(&sb, &project, "project");
+        let tree = sb.ws_dir().join("home").join("alpha");
+        std::fs::create_dir(tree.parent().unwrap()).unwrap();
+        let path = tree.to_str().unwrap();
+        let out = sb.ckpt(&["ws", "new", "alpha", "--path", path, "--json"]);
+        assert_eq!(out.code, 0, "{}", said(&out));
+        let doc = super::ws_sandbox::json(&out);
+        let id = text(&doc, &["workspace", "workspace_id"]).to_string();
+        write(&tree, "owner.txt", "the owner's edit\n");
+        Parked::reclaimed(sb, tree, id, Some(project))
+    }
+
+    fn reclaimed(sb: Sandbox, tree: PathBuf, id: String, repo: Option<PathBuf>) -> Parked {
         let work = project_snapshot(&tree, &[]);
         let out = sb.ckpt(&["ws", "reclaim", &id, "--yes"]);
         assert_eq!(out.code, 0, "{}", said(&out));
@@ -49,7 +81,7 @@ impl Parked {
             sb,
             tree,
             id,
-            repo: main,
+            repo,
             work,
         }
     }

@@ -27,6 +27,29 @@
 - **A branch that moves while `ws restore`, or `ws new` with an existing branch, is
   at work stops it** (`ws/restore-branch-moved`, `ws/new-branch-moved`; H193, every
   system). The worktree was attached to the commit that the branch had left.
+- **`ws restore` into an empty folder does what its plan says** (HAZARDS H194,
+  Linux). With a Git worktree it stopped after it had registered the worktree
+  (`ws/restore-placing-blocked`). The tree now takes the folder's place in one
+  step, only if it is still empty; one that was filled or made meanwhile stays.
+- **A restore begun again with another `--to`, and stopped again, is no longer
+  stuck** (H195, Linux). Both `--yes` and `--abandon` refused it. While a Git
+  registration is under way, another `--to` is refused before the record changes
+  (`ws/restore-path-differs`).
+- **`ws restore` brings an untracked `.git.ckpt-new` back** (H196, Linux). ckpt used
+  that name itself, and the file was silently missing.
+- **`rm -rf` is printed only for a container that ckpt can see is its own and holds
+  nothing else** (H197), by `ws restore` and by `ws new`. It was printed for one that
+  could not be read, that had been opened to others, or that somebody had put files
+  in. Such a one is kept and named, and no longer keeps `--abandon` from letting go.
+- **A killed `ws restore --files-only` is finished without asking Git**, which could
+  refuse it.
+- **The plan of a refused restore says what is at the target** (every system): "does
+  not exist: it will be created" stood above the refusal. `target_state` has two new
+  words, `taken` and `unknown`.
+- **`ws list` no longer calls a restored workspace POSSIBLY TORN** for what `ws new`
+  had not flushed (every system): the restore wrote the tree anew and flushed it.
+- **Windows: commands that name a workspace with a `"` in its name, or a path with a
+  backtick, can be pasted** in more places (`ws reclaim`, `ws adopt`, `ws new`).
 - **Windows: `ckpt ws adopt` and `ckpt ws save` run** (HAZARDS W47-W50). `ws
   adopt` makes a folder that ckpt did not make (a `git worktree add`, a clone, a
   plain folder) a workspace. A reclaim may delete that folder later, so it first

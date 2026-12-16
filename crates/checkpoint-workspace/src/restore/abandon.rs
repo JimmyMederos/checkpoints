@@ -23,12 +23,19 @@ pub(crate) fn history_state(record: &Record) -> &'static str {
 
 /// A kept container that may hold a tree that was public keeps that history in
 /// itself before the phase that said so is overwritten (finding 3). One that
-/// cannot be given the mark, because it is not ckpt's any more, is no longer
-/// named by the record: no later run takes it for a container to remove.
-pub(super) fn mark_public(staging: &mut Vec<String>) -> Result<(), CheckpointError> {
+/// cannot be given the mark, because it is not ckpt's any more or may not be
+/// written in, is no longer named by the record: no later run takes it for a
+/// container to remove. `target`: where the operation's tree went. A container
+/// of an attempt that went somewhere else never held it, and is left alone.
+pub(super) fn mark_public(staging: &mut Vec<String>, target: &str) -> Result<(), CheckpointError> {
     let mut marked = Vec::new();
     for path in staging.drain(..) {
-        if keep_public_mark(Path::new(&path))? {
+        let keep = !attach::is_for(&path, target)
+            || match keep_public_mark(Path::new(&path)) {
+                Err(err) if cfg!(unix) && ["EACCES", "EPERM"].contains(&err.code) => false,
+                answer => answer?,
+            };
+        if keep {
             marked.push(path);
         }
     }
@@ -40,13 +47,14 @@ pub(super) fn mark_public(staging: &mut Vec<String>) -> Result<(), CheckpointErr
 /// operation `op`, when one is named) with its rescue stamped again FIRST:
 /// a crash between the two leaves a `restoring` record with a stamped
 /// rescue, which ages like any rescue and which the next run handles, never
-/// a reclaimed one whose rescue silently stopped ageing (review F10).
+/// a reclaimed one whose rescue silently stopped ageing (review F10). The
+/// record as it is then; `None`: there is none any more.
 pub(super) fn let_go(
     registry: &Registry,
     id: &str,
     op: Option<&str>,
     note: &str,
-) -> Result<(), CheckpointError> {
+) -> Result<Option<Record>, CheckpointError> {
     let now = || let_go_now(registry, id, op, note);
     with_reserve(|| registry.with_store_lock("ws-restore", now))
 }
@@ -56,15 +64,15 @@ fn let_go_now(
     id: &str,
     op: Option<&str>,
     note: &str,
-) -> Result<(), CheckpointError> {
+) -> Result<Option<Record>, CheckpointError> {
     let mut records = registry.list()?.records.into_iter();
     let Some(mut record) = records.find(|r| r.workspace_id == id) else {
-        return Ok(());
+        return Ok(None);
     };
     if record.state != STATE_RESTORING
         || op.is_some_and(|op| record.restore.as_ref().is_none_or(|r| r.op != op))
     {
-        return Ok(());
+        return Ok(Some(record));
     }
     if let Some(head) = &record.rescue_head {
         let publisher = Publisher::open(registry.store())?;
@@ -75,16 +83,16 @@ fn let_go_now(
     }
     if let Some(info) = record.restore.as_mut() {
         if may_have_been_public(&info.phase, false) {
-            mark_public(&mut info.staging)?;
+            mark_public(&mut info.staging, &info.target)?;
         }
         info.phase = RESTORE_ABANDONED.to_string();
-        info.staging
-            .retain(|p| std::fs::symlink_metadata(p).is_ok());
+        info.staging.retain(|p| !crate::staging::gone(Path::new(p)));
         info.note = Some(note.to_string());
     }
     record.state = history_state(&record).to_string();
     record.last_seen_at = now_iso();
-    registry.write_locked(&record)
+    registry.write_locked(&record)?;
+    Ok(Some(record))
 }
 
 /// What [`abandon`] did, and what it left.
@@ -148,7 +156,18 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
     let (mut leftovers, mut kept) = (Vec::new(), Vec::new());
     if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {
         attach::check_staging_paths(record, op)?;
-        if op.register.is_none() && is_placed(Path::new(&op.target), &record.workspace_id, op)? {
+        let placed = match is_placed(Path::new(&op.target), &record.workspace_id, op) {
+            // It can be let go of all the same: nothing at the target is
+            // touched (with a registration, `abandon_attached` says it).
+            Err(err) if cfg!(not(windows)) => {
+                if op.register.is_none() {
+                    notes.push(attach::unread_target(&err));
+                }
+                false
+            }
+            answer => answer?,
+        };
+        if op.register.is_none() && placed {
             return Err(fail(
                 "ws/restore-placed",
                 format!(
@@ -165,7 +184,7 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
         // stops the command while everything is as it was.
         let once_public = may_have_been_public(&op.phase, false);
         if once_public {
-            mark_public(&mut op.staging.clone())?;
+            mark_public(&mut op.staging.clone(), &op.target)?;
         }
         if op.register.is_some() {
             // A registration this restore was publishing: the state table
@@ -174,7 +193,8 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
             notes = attach::abandon_attached(registry.store(), record, op)?;
         }
         for path in &op.staging {
-            match look(Path::new(path), once_public) {
+            let this_one = attach::is_for(path, &op.target);
+            match look(Path::new(path), once_public && this_one) {
                 Left::Gone => {}
                 Left::Kept(why) => kept.push((path.clone(), why)),
                 Left::Removable => leftovers.push(path.clone()),
@@ -185,14 +205,16 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
         .into_iter()
         .chain(notes.iter().cloned())
         .chain(kept.iter().map(|(_, why)| why.clone()));
-    let_go(
-        registry,
-        &record.workspace_id,
-        None,
-        &said.collect::<Vec<_>>().join("; "),
-    )?;
+    let note = said.collect::<Vec<_>>().join("; ");
+    let record = let_go(registry, &record.workspace_id, None, &note)?.ok_or_else(|| {
+        fail(
+            "ws/no-such-workspace",
+            format!("{} is no longer registered", record.name),
+            record,
+        )
+    })?;
     Ok(Abandoned {
-        record: registry.resolve(&record.workspace_id)?,
+        record,
         notes,
         leftovers,
         kept,

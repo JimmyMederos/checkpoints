@@ -53,8 +53,9 @@
 //! 5. *Place*: one `renameat2(RENAME_NOREPLACE)` of `tree` from the held
 //!    container into the held parent. Whatever appeared at the target wins:
 //!    the rename fails, nothing is replaced, the restore is abandoned. An
-//!    empty target directory is removed with `rmdir` (which cannot remove
-//!    content) just before; on Windows it refuses, as any other entry does.
+//!    empty directory that the plan saw there is replaced by that one rename,
+//!    which fails when it is not empty by then (H194); on Windows it refuses,
+//!    as any other entry does.
 //! 6. *Git* (see [`git`]): a linked worktree is registered again when its
 //!    branch is still at the recorded commit and free; otherwise files only,
 //!    with the commands that re-attach printed.
@@ -148,6 +149,10 @@ pub enum TargetState {
     EmptyDir,
     /// The tree an earlier run of this operation placed.
     Placed,
+    /// Something a restore does not replace: the plan's blockers say what.
+    Taken,
+    /// It cannot be looked at: the plan's blockers say why.
+    Unknown,
 }
 
 impl TargetState {
@@ -156,6 +161,8 @@ impl TargetState {
             TargetState::Absent => "absent",
             TargetState::EmptyDir => "empty_dir",
             TargetState::Placed => "placed",
+            TargetState::Taken => "taken",
+            TargetState::Unknown => "unknown",
         }
     }
 }
@@ -256,7 +263,7 @@ impl RestorePlan {
     ///   "workspace": { <registry record without marker_nonce> },
     ///   "operation": "<op>", "resumed": bool, "name": "<name>",
     ///   "head": "<head>", "checkpoint": "<id>", "target": "<path>",
-    ///   "target_state": "absent" | "empty_dir" | "placed",
+    ///   "target_state": "absent" | "empty_dir" | "placed" | "taken" | "unknown",
     ///   "staging_parent": "<dir>", "files": n, "bytes": n,
     ///   "objects_verified": n, "bytes_verified": n,
     ///   "git": { "kind": "none" | "attach" | "files_only", "layout", .. },
@@ -359,8 +366,8 @@ pub(crate) fn identity_of(parent: &PlatformRootedDir, name: &str) -> Option<Stri
 }
 
 /// Is the tree at `target` the one `op` placed? Its identity is the recorded
-/// one and its marker names this workspace with the operation's nonce.
-#[cfg(not(windows))]
+/// one and its marker names this workspace with the operation's nonce. One that
+/// cannot be read (a mode, a program that has it open) is an error, not "no".
 fn is_placed(target: &Path, workspace_id: &str, op: &RestoreInfo) -> Result<bool, CheckpointError> {
     let Some(want) = &op.tree_identity else {
         return Ok(false);
@@ -369,21 +376,35 @@ fn is_placed(target: &Path, workspace_id: &str, op: &RestoreInfo) -> Result<bool
     else {
         return Ok(false);
     };
-    let Ok(parent) = PlatformRootedDir::open(parent) else {
-        return Ok(false);
+    let unread = |err: CheckpointError| CheckpointError {
+        message: format!(
+            "whether {} is the tree this restore placed cannot be told: {}",
+            target.display(),
+            err.message
+        ),
+        ..err
     };
+    // Reads attributes only, so it waits for nobody.
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if crate::staging::is_gone(&err) => return Ok(false),
+        Err(err) => {
+            return Err(unread(CheckpointError::io(
+                err,
+                "look at",
+                JsonObject::new(),
+            )))
+        }
+    }
+    let parent = PlatformRootedDir::open(parent).map_err(unread)?;
+    let tree = parent.open_child_root(name).map_err(unread)?;
     if identity_of(&parent, name).as_deref() != Some(want.as_str()) {
         return Ok(false);
     }
-    let Ok(tree) = parent.open_child_root(name) else {
-        return Ok(false);
-    };
-    Ok(matches!(read_marker_at(&tree), Ok(Some(m))
-        if m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce))
+    let marker = read_marker_at(&tree).map_err(unread)?;
+    Ok(marker.is_some_and(|m| m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce))
 }
-
-#[cfg(windows)]
-use windows::is_placed;
 
 /// The quarantine refusal: the tree still exists, in the trash area.
 fn quarantined(store: &Path, record: &Record) -> CheckpointError {
@@ -825,13 +846,8 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
             JsonObject::new(),
         ));
     }
-    #[cfg(windows)]
-    {
-        let id = plan.record.workspace_id.clone();
-        run_plan(registry, plan).map_err(|err| windows::with_the_way_on(registry, &id, err))
-    }
-    #[cfg(not(windows))]
-    run_plan(registry, plan)
+    let id = plan.record.workspace_id.clone();
+    run_plan(registry, plan).map_err(|err| run::with_the_way_on(registry, &id, err))
 }
 
 fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, CheckpointError> {

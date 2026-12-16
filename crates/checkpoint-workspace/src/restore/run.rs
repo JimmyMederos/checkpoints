@@ -175,7 +175,7 @@ impl Run<'_> {
                     earlier.phase.clone()
                 } else {
                     if crate::register::evidence::may_have_been_public(&earlier.phase, false) {
-                        abandon::mark_public(&mut op.staging)?;
+                        abandon::mark_public(&mut op.staging, &earlier.target)?;
                     }
                     RESTORE_INTENT.to_string()
                 };
@@ -188,13 +188,13 @@ impl Run<'_> {
                 op.staging = abandoned
                     .staging
                     .iter()
-                    .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                    .filter(|p| !crate::staging::gone(Path::new(p)))
                     .cloned()
                     .collect();
             }
-            // Every container of an operation is beside its target, which the
-            // next run insists on. One that an attempt somewhere else left is
-            // named by this run's plan and report.
+            // On Windows every container of an operation is beside its target.
+            // One that an attempt somewhere else left is named by this run's
+            // plan and report.
             #[cfg(windows)]
             op.staging.retain(|path| {
                 let beside = |path: &Path| path.parent().map(Path::to_path_buf);
@@ -260,7 +260,6 @@ impl Run<'_> {
         let parent_path = self.parent_path()?;
         self.target_name()?;
         let parent = self.open_parent()?;
-        #[cfg(windows)]
         self.still_there(&parent)?;
         let sname = format!("{STAGING_PREFIX}{}-{}", self.id(), new_hex(4)?);
         let spath = parent_path.join(&sname);
@@ -344,9 +343,9 @@ impl Run<'_> {
         }
         crash_point("ws-restore:files-written-unverified");
 
-        // Windows has no barrier for a whole volume. Every file was flushed as
+        // Only Linux has a barrier for a whole volume. Every file was flushed as
         // it was written; here are the folders that hold their names.
-        #[cfg(windows)]
+        #[cfg(not(target_os = "linux"))]
         match fresh.sync_directories() {
             Ok(true) => {}
             answer => {
@@ -414,9 +413,7 @@ impl Run<'_> {
     fn open_parent(&self) -> Result<PlatformRootedDir, CheckpointError> {
         let path = self.parent_path()?;
         PlatformRootedDir::open(&path).map_err(|err| match std::fs::symlink_metadata(&path) {
-            Err(gone) if cfg!(windows) && gone.kind() == std::io::ErrorKind::NotFound => {
-                self.parent_moved()
-            }
+            Err(gone) if crate::staging::is_gone(&gone) => self.parent_moved(),
             _ => err,
         })
     }
@@ -464,8 +461,17 @@ impl Run<'_> {
         )
     }
 
-    /// Step 5 of a restore that attaches no git: the staged tree renamed,
-    /// no-replace, to the target.
+    /// What to say of a target that is taken by now.
+    pub(super) fn what_appeared(&self) -> &'static str {
+        if self.plan.target_state == TargetState::EmptyDir {
+            "was an empty folder and is not any more: something was put there"
+        } else {
+            "appeared"
+        }
+    }
+
+    /// Step 5 of a restore that attaches no git: the staged tree renamed to
+    /// the target, where nothing is replaced but the empty folder of the plan.
     pub(super) fn place_plain(&mut self) -> Result<(), CheckpointError> {
         let target_name = self.target_name()?;
         let (parent, container, sname, spath, identity) = match (&self.parent, &self.staging) {
@@ -500,37 +506,36 @@ impl Run<'_> {
             ));
         }
         self.still_there(&parent)?;
-        let appeared = |what: &str| self.appeared(what);
+        let over_empty = self.plan.target_state == TargetState::EmptyDir;
         match target_state(
             &self.store,
             &self.plan.target,
             &self.plan.record.workspace_id,
         ) {
             Ok(TargetState::Absent) => {}
-            Ok(TargetState::EmptyDir) => parent
-                .remove_empty_dir(&target_name)
-                .map_err(|_| appeared("now holds something"))?,
-            Ok(TargetState::Placed) | Err(_) => return Err(appeared("appeared")),
+            Ok(TargetState::EmptyDir) if over_empty => {}
+            _ => return Err(self.appeared(self.what_appeared())),
         }
         // The placement is recorded in the container before it happens, as
         // the registered path records it (R3.1): a tree found in a container
         // holding the sentinel may have been public, and is never named for
         // removal.
         container.durable_write(SENTINEL, b"placing\n", PublishOptions::DURABLE)?;
-        if let Err(err) = container.rename_noreplace_into("tree", &parent, &target_name) {
-            return Err(match std::fs::symlink_metadata(&self.plan.target) {
-                Ok(_) => appeared("appeared"),
-                Err(_) => refusal(
-                    "ws/restore-place-failed",
-                    format!(
-                        "could not rename the restored tree to {}: {}{}",
-                        self.plan.target.display(),
-                        err.message,
-                        crate::staging::HELD_OPEN
-                    ),
-                    JsonObject::new(),
+        use crate::register::engine::{rename_tree, taken};
+        if let Err(err) = rename_tree(&container, &parent, &target_name, over_empty) {
+            if taken(&parent, &target_name, over_empty).unwrap_or(true) {
+                return Err(self.appeared(self.what_appeared()));
+            }
+            return Err(refusal(
+                "ws/restore-place-failed",
+                format!(
+                    "could not rename the restored tree to {}: {}{}",
+                    self.plan.target.display(),
+                    err.message,
+                    crate::staging::HELD_OPEN
                 ),
-            });
+                JsonObject::new(),
+            ));
         }
         // Placed: from here nothing is abandoned.
         self.staging = None;
@@ -660,6 +665,12 @@ impl Run<'_> {
             record.reclaim = None;
             record.last_seen_at = now.clone();
             record.restore = Some(done);
+            // What `ws new` left unflushed is not what is there now: a restore
+            // writes the whole tree anew and places it only once it is flushed
+            // (step 3, [`Run::stage`]), also the one an earlier run placed.
+            if let Some(create) = &mut record.create {
+                create.tree_synced = create.tree_synced.map(|_| true);
+            }
             self.registry.write_locked(&record)?;
             Ok(record)
         })?;
@@ -695,12 +706,18 @@ impl Run<'_> {
             self.plan.resume.as_ref().is_some_and(|op| {
                 crate::register::evidence::may_have_been_public(&op.phase, false)
             });
+        let once_public = |path: &String| {
+            let target = self.plan.resume.as_ref().map(|op| op.target.as_str());
+            once_public
+                && earlier.contains(&path)
+                && target.is_some_and(|target| attach::is_for(path, target))
+        };
         // What another target's attempt left is not in this operation (Windows).
         let elsewhere = self.plan.leftovers.iter();
         let elsewhere = elsewhere.filter(|p| cfg!(windows) && !op.staging.contains(p));
         let mut leftovers: Vec<String> = Vec::new();
         for path in elsewhere.chain(&op.staging) {
-            match look(Path::new(path), once_public && earlier.contains(&path)) {
+            match look(Path::new(path), once_public(path)) {
                 Left::Gone => {}
                 Left::Removable => {
                     if !earlier.contains(&path) || self.plan.leftovers.contains(path) {
@@ -810,6 +827,37 @@ pub(super) fn leads_here(parent: &Path) -> Result<(), CheckpointError> {
     #[cfg(windows)]
     windows::admitted(parent)?;
     Ok(())
+}
+
+/// `err`, which stopped the restore of the workspace `id`, with how to go on
+/// when the restore is still under way and the error does not say.
+pub(super) fn with_the_way_on(
+    registry: &Registry,
+    id: &str,
+    mut err: CheckpointError,
+) -> CheckpointError {
+    let under_way = registry
+        .resolve_name_or_id(id)
+        .ok()
+        .filter(|record| record.state == STATE_RESTORING);
+    let Some(record) = under_way.filter(|_| !err.message.contains("ckpt ws restore")) else {
+        return err;
+    };
+    if err.code == crate::staging::CHANGED {
+        // Every further run meets the same folder.
+        err.message = format!(
+            "{}. The restore is not finished: {} lets go of it, and leaves that folder as it is",
+            err.message.trim_end_matches('.'),
+            advice::restore_command(registry.store(), &record, &["--abandon"])
+        );
+    } else {
+        err.message = format!(
+            "{}. The restore is not finished: {}",
+            err.message.trim_end_matches('.'),
+            advice::unfinished_restore(registry.store(), &record)
+        );
+    }
+    err
 }
 
 /// Remove the container at `path` if nothing but the sentinel of a placement

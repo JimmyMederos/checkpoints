@@ -36,6 +36,23 @@ fn linked_away(gone: &Parked) -> Option<PathBuf> {
     Some(away)
 }
 
+/// [`linked_away`] where no program of this suite has anything open: a scanner
+/// can have, for a moment (Windows).
+fn linked_away_soon(gone: &Parked) -> PathBuf {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(away) = linked_away(gone) {
+            return away;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "something keeps {} open",
+            gone.parent().display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 fn put_back(gone: &Parked) {
     unlink_dir(gone.parent());
     let away = gone.parent().with_file_name("away");
@@ -111,7 +128,7 @@ fn abandon_puts_no_tree_behind_a_link() {
     let gone = Parked::new("moved-abandon", true);
     gone.killed(&[], "placing-recorded");
     let container = gone.container();
-    let away = linked_away(&gone).expect("nothing has it open");
+    let away = linked_away_soon(&gone);
     let out = gone.restore(&["--abandon", "--json"]);
     assert_eq!(out.code, 0, "{}", said(&out));
     assert!(!away.join("alpha").exists());

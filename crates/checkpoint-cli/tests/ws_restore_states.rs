@@ -23,15 +23,32 @@ use ws_sandbox::{link_dir, unlink_dir, write};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container {
     AsItWas,
-    /// Everyone may write in it.
-    #[cfg(windows)]
+    /// Everyone may write in it (Windows), or look into it (elsewhere).
     Opened,
     /// Everyone may write in its tree.
     #[cfg(windows)]
     TreeOpened,
+    /// Nobody may look into it.
+    #[cfg(unix)]
+    Unreadable,
+    /// Nobody may look into its tree.
+    #[cfg(unix)]
+    TreeUnreadable,
+    /// Nobody may change what is in it.
+    #[cfg(unix)]
+    ReadOnly,
+    /// Somebody put a file beside its tree.
+    Extra,
     Link,
     File,
     Gone,
+}
+
+impl Container {
+    /// Its tree may still be moved out of it to the place it is for.
+    fn may_be_placed(self) -> bool {
+        self == Container::Extra || (cfg!(unix) && self == Container::Opened)
+    }
 }
 
 #[cfg(windows)]
@@ -39,6 +56,7 @@ const CONTAINERS: &[Container] = &[
     Container::AsItWas,
     Container::Opened,
     Container::TreeOpened,
+    Container::Extra,
     Container::Link,
     Container::File,
     Container::Gone,
@@ -46,10 +64,32 @@ const CONTAINERS: &[Container] = &[
 #[cfg(not(windows))]
 const CONTAINERS: &[Container] = &[
     Container::AsItWas,
+    Container::Opened,
+    Container::Unreadable,
+    Container::TreeUnreadable,
+    Container::ReadOnly,
+    Container::Extra,
     Container::Link,
     Container::File,
     Container::Gone,
 ];
+
+/// The mode of a folder, put back when the case is over or failed: the
+/// sandbox could not be removed.
+#[cfg(unix)]
+struct Mode(PathBuf);
+
+#[cfg(unix)]
+impl Drop for Mode {
+    fn drop(&mut self) {
+        // It, or its tree, may be gone or somewhere else by then.
+        for at in [self.0.clone(), self.0.join("tree")] {
+            if std::fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_dir()) {
+                ws_sandbox::set_mode(&at, 0o700);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 fn open_to_all(folder: &Path) {
@@ -61,8 +101,17 @@ fn open_to_all(folder: &Path) {
     assert!(out.status.success(), "{out:?}");
 }
 
-/// Everything in `folder`, also what `project_snapshot` leaves out.
-fn all(folder: &Path) -> Vec<(String, Entry)> {
+/// Everything in `folder`, also what `project_snapshot` leaves out. Not its
+/// `tree` where that may be placed, nor what a run writes in it on the way.
+fn all(how: Container, folder: &Path) -> Vec<(String, Entry)> {
+    if how.may_be_placed() {
+        return snapshot_skipping(folder, &[], &["tree", "placing"]);
+    }
+    #[cfg(unix)]
+    if how == Container::ReadOnly {
+        // ckpt takes its own marker and `.git` back out of the tree.
+        return snapshot_skipping(folder, &[".checkpoint-workspace", ".git"], &[]);
+    }
     snapshot_skipping(folder, &[], &[])
 }
 
@@ -71,9 +120,34 @@ fn all(folder: &Path) -> Vec<(String, Entry)> {
 fn disturb(how: Container, at: &Path, aside: &Path) -> Option<PathBuf> {
     match how {
         Container::AsItWas => None,
-        #[cfg(windows)]
         Container::Opened => {
+            #[cfg(windows)]
             open_to_all(at);
+            #[cfg(unix)]
+            ws_sandbox::set_mode(at, 0o755);
+            Some(at.to_path_buf())
+        }
+        #[cfg(unix)]
+        Container::Unreadable => {
+            ws_sandbox::set_mode(at, 0o000);
+            Some(at.to_path_buf())
+        }
+        #[cfg(unix)]
+        Container::TreeUnreadable => {
+            let tree = at.join("tree");
+            if !tree.exists() {
+                return None;
+            }
+            ws_sandbox::set_mode(&tree, 0o000);
+            Some(at.to_path_buf())
+        }
+        #[cfg(unix)]
+        Container::ReadOnly => {
+            ws_sandbox::set_mode(at, 0o500);
+            Some(at.to_path_buf())
+        }
+        Container::Extra => {
+            write(at, "mine.txt", "the owner's\n");
             Some(at.to_path_buf())
         }
         #[cfg(windows)]
@@ -105,6 +179,18 @@ fn disturb(how: Container, at: &Path, aside: &Path) -> Option<PathBuf> {
 /// One row of the table. `repo`: the repository is where it was.
 fn row(with_git: bool, seam: &str, how: Container, repo: bool, verb: &str) {
     let case = format!("git {with_git}, {seam}, {how:?}, repository there {repo}, {verb}");
+    #[cfg(unix)]
+    if [
+        Container::Unreadable,
+        Container::TreeUnreadable,
+        Container::ReadOnly,
+    ]
+    .contains(&how)
+        && checkpoint_fs::account::effective_uid() == Some(0)
+    {
+        eprintln!("SKIP: root may look into every folder: {case}");
+        return;
+    }
     let gone = Parked::new("states", with_git);
     gone.killed(&[], seam);
     let placed = gone.tree.exists();
@@ -113,8 +199,15 @@ fn row(with_git: bool, seam: &str, how: Container, repo: bool, verb: &str) {
         return; // It was removed by then.
     }
     let aside = gone.sb.0.join("aside");
+    let whole = how != Container::Link && how != Container::File;
+    let before = whole.then(|| all(how, &container));
     let theirs = disturb(how, &container, &aside);
-    let before = theirs.as_deref().map(all);
+    #[cfg(unix)]
+    let mode = whole.then(|| Mode(container.clone()));
+    let before = match (&theirs, before) {
+        (Some(_), Some(before)) if how != Container::Extra => Some(before),
+        (theirs, _) => theirs.as_deref().map(|at| all(how, at)),
+    };
     if !repo {
         let main = gone.repo.as_ref().unwrap();
         std::fs::rename(main, main.with_file_name("main-moved")).unwrap();
@@ -142,14 +235,21 @@ fn row(with_git: bool, seam: &str, how: Container, repo: bool, verb: &str) {
     if theirs.is_some() {
         assert!(!removes(&said(&out)), "{end}");
     }
-    let after = theirs.as_deref().map(all);
+    #[cfg(unix)]
+    drop(mode);
+    // One that everybody could look into is removed as ever once it is empty.
+    let emptied = cfg!(unix) && how == Container::Opened && !container.exists();
+    let after = match &theirs {
+        Some(_) if emptied => Some(Vec::new()),
+        theirs => theirs.as_deref().map(|at| all(how, at)),
+    };
     assert_eq!(after, before, "{end}");
     match how {
         Container::File => assert_eq!(std::fs::read(&container).unwrap(), b"the owner's\n"),
         Container::Link => assert!(std::fs::symlink_metadata(&container).unwrap().is_symlink()),
         _ => {}
     }
-    if theirs.is_some() {
+    if theirs.is_some() && !emptied {
         assert!(
             said(&out).contains(container.to_str().unwrap()),
             "where it is: {end}"

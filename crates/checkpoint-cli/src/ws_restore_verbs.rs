@@ -263,10 +263,15 @@ fn plan_lines(plan: &RestorePlan, go_ahead: &str) -> Vec<String> {
         format!(
             "{} ({})",
             plan.target.display(),
-            match plan.target_state {
-                TargetState::Absent => "does not exist: it will be created",
-                TargetState::EmptyDir => "an empty directory: it will be replaced",
-                TargetState::Placed => "already holds the tree an earlier run placed",
+            // What becomes of it is said only of a restore that would go ahead.
+            match (plan.target_state, plan.verdict()) {
+                (TargetState::Absent, "ok") => "does not exist: it will be created",
+                (TargetState::Absent, _) => "does not exist",
+                (TargetState::EmptyDir, "ok") => "an empty directory: it will be replaced",
+                (TargetState::EmptyDir, _) => "an empty directory",
+                (TargetState::Placed, _) => "already holds the tree an earlier run placed",
+                (TargetState::Taken, _) => "taken: it stays as it is, see below",
+                (TargetState::Unknown, _) => "it cannot be looked at, see below",
             }
         ),
     ));

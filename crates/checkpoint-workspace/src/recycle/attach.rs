@@ -488,7 +488,7 @@ impl Run<'_> {
             if let Some(branch) = &info.branch {
                 locks.push(common.join(format!("refs/heads/{branch}.lock")));
             }
-            if let Some(lock) = locks.iter().find(|l| std::fs::symlink_metadata(l).is_ok()) {
+            if let Some(lock) = locks.iter().find(|l| !staging::gone(l)) {
                 return Err(fail(
                     "ws/recycle-git-locked",
                     format!(

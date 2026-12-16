@@ -53,7 +53,7 @@ pub fn plan(
                         "the reclaim of {} has not finished; {} finishes or reports it, then it \
                          can be restored",
                         record.name,
-                        advice::named_command(registry.store(), &record.name, "--yes")
+                        advice::named_command(registry.store(), advice::selector(&record), "--yes")
                     ),
                     &record,
                 ))
@@ -171,11 +171,11 @@ pub fn plan(
         }
     }
     // A registration under way is for one path, and its container is beside it.
-    #[cfg(windows)]
-    if let Some(op) = resume
-        .as_ref()
-        .filter(|op| !placed && op.register.is_some())
-    {
+    // (Elsewhere than on Windows it is under way from when Git may know of it.)
+    if let Some(op) = resume.as_ref().filter(|op| {
+        let begun = cfg!(windows) || is_attaching(op);
+        !placed && op.register.is_some() && begun
+    }) {
         if !checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) {
             blockers.push(Blocker::verdict(
                 "ws/restore-path-differs",
@@ -245,11 +245,14 @@ pub fn plan(
         .iter()
         .chain(record.restore.iter())
         .flat_map(|op| op.staging.iter())
-        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .filter(|path| !crate::staging::gone(Path::new(path)))
         .collect::<std::collections::BTreeSet<&String>>()
     {
         let here = Path::new(path);
-        match look(here, placed_once) {
+        let this_one = resume
+            .as_ref()
+            .is_some_and(|op| attach::is_for(path, &op.target));
+        match look(here, placed_once && this_one) {
             Left::Kept(why) => {
                 notes.push(why);
                 continue;
@@ -257,10 +260,9 @@ pub fn plan(
             Left::Gone => continue,
             Left::Removable => {}
         }
-        let sentinel =
-            std::fs::symlink_metadata(here.join(crate::register::evidence::SENTINEL)).is_ok();
-        let tree = std::fs::symlink_metadata(here.join("tree")).is_ok();
-        if sentinel && !tree {
+        // (`Removable`: both can be looked at.)
+        let sentinel = !crate::staging::gone(&here.join(crate::register::evidence::SENTINEL));
+        if sentinel && crate::staging::gone(&here.join("tree")) {
             // The placement landed; the run that finishes clears it.
             continue;
         }
@@ -480,7 +482,11 @@ pub fn plan(
         match target_state(&store, &target, &record.workspace_id) {
             Ok(found) => state = found,
             Err(blocker) => {
-                state = TargetState::Absent;
+                state = if blocker.cannot_tell {
+                    TargetState::Unknown
+                } else {
+                    TargetState::Taken
+                };
                 blockers.push(blocker);
             }
         }
@@ -580,15 +586,7 @@ pub fn plan(
     // A restore that was publishing its registration is taken up as it
     // stands (its own registration may hold the branch now): the checks
     // of the plan would read it as "checked out elsewhere".
-    let attaching = resume.as_ref().is_some_and(|op| {
-        op.register.is_some()
-            && matches!(
-                op.phase.as_str(),
-                crate::registry::PHASE_REGISTERING
-                    | crate::registry::PHASE_PLACING
-                    | crate::registry::PHASE_PLACED
-            )
-    });
+    let attaching = resume.as_ref().is_some_and(is_attaching);
     // `--files-only` is a promise not to ask git anything; an operation
     // that already built a registration is let go of first, by the state
     // table's own rules (finding 6).
@@ -609,25 +607,27 @@ pub fn plan(
     let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
         Some(resumed) => resumed,
         None => {
-            let planned = git::plan(
+            // Its tree stands at the target, and no registration was begun: the
+            // run that placed it restored the files alone. It is finished as it
+            // began, with nothing asked of Git: also when Git could take it
+            // now, and when the repository cannot answer.
+            let alone = placed && resume.as_ref().is_some_and(|op| op.register.is_none());
+            let mut planned = git::plan(
                 recorded_git,
                 record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
                 &target,
-                options.files_only,
+                options.files_only || alone,
             )?;
-            match planned {
-                // Its tree stands at the target, and no registration was begun:
-                // the run that placed it restored the files alone. It is
-                // finished as it began, also when Git could take it now.
-                git::GitPlan::Attach(_) if placed => git::GitPlan::FilesOnly {
-                    layout: "linked_worktree",
-                    reason: "the run that placed the files restored them without git, and this \
-                             one finishes it"
-                        .to_string(),
-                    commands: Vec::new(),
-                },
-                planned => planned,
+            if let (true, false, git::GitPlan::FilesOnly { layout, reason, .. }) =
+                (alone, options.files_only, &mut planned)
+            {
+                if *layout == "linked_worktree" {
+                    *reason = "the run that placed the files restored them without git, and this \
+                               one finishes it; ckpt asked git nothing"
+                        .to_string();
+                }
             }
+            planned
         }
     };
     #[cfg(windows)]
@@ -665,6 +665,13 @@ pub fn plan(
         notes,
         blockers,
     })
+}
+
+/// Git may know of the registration that `op` was publishing.
+fn is_attaching(op: &RestoreInfo) -> bool {
+    use crate::registry::{PHASE_PLACED, PHASE_PLACING, PHASE_REGISTERING};
+    let phase = op.phase.as_str();
+    op.register.is_some() && [PHASE_REGISTERING, PHASE_PLACING, PHASE_PLACED].contains(&phase)
 }
 
 /// The one nesting allowed (review F6): a tree restored to its own recorded

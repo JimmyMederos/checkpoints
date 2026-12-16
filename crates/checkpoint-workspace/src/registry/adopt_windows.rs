@@ -177,8 +177,11 @@ fn not_a_link(given: &Path, tree: &Path, store: &Path) -> Result<(), CheckpointE
 fn only_mine_to_rename(parent: &Path) -> Result<(), CheckpointError> {
     let shown = parent.display();
     let look = format!(
-        "`icacls {}` lists who may change it",
-        advice::quoted(&parent.to_string_lossy())
+        "{} lists who may change it",
+        advice::code(&format!(
+            "icacls {}",
+            advice::quoted(&parent.to_string_lossy())
+        ))
     );
     match checkpoint_fs::windows_directory_shared_with(parent) {
         Ok(None) => Ok(()),

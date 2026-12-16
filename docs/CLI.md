@@ -1757,7 +1757,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   tree without a sync, nothing verified it since, and the machine has
   restarted since (Linux `boot_id`), or `"restart_unknown"` where a restart
   cannot be told (no boot id: Windows, macOS, a record without one). Otherwise
-  `torn_risk` is `null`. It never changes a verdict or an exit code.
+  `torn_risk` is `null`. A workspace that `ws restore` brought back is not
+  marked: the whole tree was written anew and flushed before it was placed. It never changes a verdict or an exit code.
 - **The check.** `ws verify` lists the tracked regular files with
   `git ls-files -s -v`. It leaves out the ones git was told not to watch
   (skip-worktree, assume-unchanged: `unwatched`; a local edit there is
@@ -2089,7 +2090,8 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   meant. A parent made again at the same real path (another directory than
   the reclaim recorded) is accepted, with a note, when it is yours; otherwise
   the same refusal. It must not
-  exist, or be an empty directory that is not a mount point
+  exist, or be an empty directory that is not a mount point, which the tree
+  then takes the place of in one step, only if it is still empty
   (`ws/restore-target-exists`; one holding a workspace marker refuses
   `ws/restore-target-adopted`, naming it). Its parent must exist
   (`ws/restore-no-parent`: nothing creates parents) and not be one another
@@ -2112,8 +2114,9 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   checkpoint exactly (nothing ignored, every file re-hashed, modes and links,
   nothing extra: `ws/restore-verify-failed`), made durable with one
   filesystem barrier, given a marker with a fresh nonce, and renamed into
-  place with a rename that replaces nothing, between held directories. A
-  target that appeared meanwhile wins (`ws/restore-target-appeared`). Then
+  place with a rename that replaces nothing but the empty directory of the
+  plan, between held directories. A target that appeared or was filled
+  meanwhile wins (`ws/restore-target-appeared`). Then
   the record is `ready` at the target with the same workspace id, the fresh
   nonce, no release and no session, and `restore` keeps what was done
   (`phase: done`).
@@ -2134,7 +2137,8 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   (`ws/restore-branch-moved`, nothing published);
   anything else (the owner's own worktree or `git init`, a moved HEAD, a
   tree moved or replaced) refuses `ws/restore-not-ours` and names only
-  `--abandon`; a tree still in the staging with the target taken refuses
+  `--abandon`; another `--to` than the one it began with refuses
+  `ws/restore-path-differs`; a tree still in the staging with the target taken refuses
   `ws/restore-placing-blocked`, both kept; another worktree that has the
   branch checked out refuses `ws/restore-branch-in-use`. Otherwise (`git.kind:
   files_only`: the branch moved on or is checked out elsewhere, the
@@ -2167,7 +2171,8 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   (`ws/restore-parent-moved`). A run killed after the rename left
   the whole verified tree; the next one recognises it by its identity
   (device, inode and birth time) and the operation's nonce, and finishes git
-  and the record. A tree placed with no git is placed behind the same
+  and the record. One that placed files without git is finished without git,
+  which is asked nothing. A tree placed with no git is placed behind the same
   `placing` sentinel: a container holding it, or holding a tree after the
   record says placed, is described, never named for removal. A failure
   that is not a crash removes this run's own
@@ -2195,9 +2200,13 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   Then it puts a `restoring` record (one that stopped, or one whose
   operation an older ckpt dropped: `ws/restore-record-damaged`) back to
   `reclaimed` and stamps its rescue again. It deletes nothing that may have
-  been public and names any staging left: a container that can hold a tree
-  which stood at its target, or whose place a link or a file took, without a
-  command that removes it. That the repository is gone does not stop it. It
+  been public and names any staging left, with the command that removes it
+  only when ckpt can see that the container is its own and holds nothing
+  else: not one that can hold a tree which stood at its target, that cannot
+  be read, that is not yours or not private any more (mode 0700), that holds
+  something beside the tree, or whose place a link or a file took. The plan
+  and the report of a restore keep to the same rule. That the repository is
+  gone, or the container cannot be read, does not stop it. It
   prints what it did and left; with `--json`, `notes` has the same words, `kept`
   the containers that can hold files of yours, and `leftovers` those that are
   ckpt's alone. A restore with no git is refused
@@ -2206,7 +2215,8 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 
 `--dry-run` prints the plan (the document is
 `checkpoint_workspace::restore::RestorePlan::to_json`: `verdict`, `target`,
-`target_state`, `checkpoint`, `git`, `blockers`, ...) and writes nothing;
+`target_state` (`absent`, `empty_dir`, `placed`, `taken`, `unknown`),
+`checkpoint`, `git`, `blockers`, ...) and writes nothing;
 without `--yes` the plan is printed and refused (`ws/restore-needs-yes`).
 `--yes --json` prints `RestoreReport::to_json` (`action: restored`, the
 ready `workspace`, `git: { kind, detail, commands }`, `leftovers`). Exit 0,

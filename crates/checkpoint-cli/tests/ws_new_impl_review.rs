@@ -231,6 +231,49 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
     assert!(staging.join("tree/owner.txt").is_file());
 }
 
+/// The staging of a run that no record names is offered for removal while it is
+/// as ckpt made it, and not once it holds something else, others can use it, or
+/// it cannot be read (H197).
+#[test]
+fn a_staging_directory_that_is_not_as_ckpt_made_it_is_never_offered_for_removal() {
+    let root = checkpoint_fs::account::effective_uid() == Some(0);
+    for (what, offered) in [
+        ("as it was", true),
+        ("a file beside the tree", false),
+        ("opened to others", false),
+        ("its tree unreadable", false),
+        ("unreadable", false),
+    ] {
+        if root && what.ends_with("unreadable") {
+            eprintln!("SKIP: root reads every folder: {what}");
+            continue;
+        }
+        let w = World::new("not-as-made");
+        kill(&w, "ws-new:staged-private", &[]);
+        let record = creating(&w);
+        let staging = PathBuf::from(text(&record, &["create", "staging"]));
+        let id = text(&record, &["workspace_id"]);
+        fs::remove_file(w.store().join("workspaces").join(format!("{id}.json"))).unwrap();
+        let mode =
+            |at: &PathBuf, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        match what {
+            "as it was" => {}
+            "a file beside the tree" => write(&staging, "mine.txt", "the owner's\n"),
+            "opened to others" => mode(&staging, 0o755),
+            "its tree unreadable" => mode(&staging.join("tree"), 0o000),
+            _ => mode(&staging, 0o000),
+        }
+        let out = w.ckpt(&["ws", "new", "again"]);
+        mode(&staging, 0o700);
+        mode(&staging.join("tree"), 0o755);
+        let case = format!("{what}: {}", said(&out));
+        assert_eq!(out.code, 0, "{case}");
+        assert!(said(&out).contains(staging.to_str().unwrap()), "{case}");
+        let removes = ["rm -rf", "rmdir"].iter().any(|c| said(&out).contains(c));
+        assert_eq!(removes, offered, "{case}");
+    }
+}
+
 /// How the commit goes unanswered on `--continue`.
 #[derive(Clone, Copy, Debug)]
 enum Unanswered {
