@@ -418,7 +418,13 @@ fn a_run_ends_while_git_refuses_the_repository() {
                         fs::write(&config, [&before[..], b"[broken\n"].concat()).unwrap();
                         vec![]
                     }
-                    _ => vec![("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1".to_string())],
+                    _ => {
+                        // The machine's own settings may trust every folder
+                        // (GitHub's runners do): an empty entry ends that.
+                        let home = s.w.base.join("home");
+                        fs::write(home.join(".gitconfig"), "[safe]\n\tdirectory =\n").unwrap();
+                        vec![("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1".to_string())]
+                    }
                 };
                 let record = s.w.records();
                 let out = s.w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
