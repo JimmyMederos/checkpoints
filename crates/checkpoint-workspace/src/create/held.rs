@@ -213,7 +213,8 @@ impl Untold {
     }
 }
 
-#[cfg(all(test, unix))]
+// Linux only: a name that is not UTF-8 cannot be made on APFS.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
