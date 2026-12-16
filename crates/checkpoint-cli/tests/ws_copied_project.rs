@@ -312,6 +312,16 @@ fn verbs(p: &Project, kind: Kind) -> Vec<Vec<String>> {
         vec!["ws", "restore", "agent", "--dry-run"],
         vec!["ws", "restore", "agent", "--yes"],
         vec!["ws", "restore", "agent", "--to", &to, "--yes"],
+        vec!["ws", "restore", "agent", "--name", "other", "--yes"],
+        vec![
+            "ws",
+            "restore",
+            "agent",
+            "--to",
+            &to,
+            "--files-only",
+            "--yes",
+        ],
         vec!["ws", "restore", "agent", "--abandon"],
         vec!["ws", "reclaim", "--stale", "--dry-run", "--idle", "0s"],
         vec!["ws", "reclaim", "--stale", "--yes", "--idle", "0s"],
@@ -401,8 +411,10 @@ fn in_the_copy(kind: Kind, states: &[State]) {
                 assert!(told, "{case}");
             }
         }
-        // The sweep and the listing say so too.
+        // The sweep and the listing say so too. (`--status` does not compare a
+        // tree that is the other project's.)
         let first = p.root.join(".checkpoints");
+        p.ok(&copy, &["ws", "list", "--status"]);
         let listed = p.ok(&copy, &["ws", "list", "--json"]).json();
         let rows = get(&listed, &["workspaces"]).as_array().unwrap();
         match rows.iter().find(|r| text(r, &["name"]) == "agent") {

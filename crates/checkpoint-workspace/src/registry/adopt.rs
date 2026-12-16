@@ -377,9 +377,10 @@ impl Registry {
             let moved = !same_place(&existing.path, tree_text);
             // The marker names the store the project had before it was moved:
             // who adopts the tree says that the workspace is this one's.
+            // So where it names none, and the record one that cannot be looked at.
             let named_here = named
                 .as_deref()
-                .is_none_or(|named| same_path(named, store_real));
+                .is_some_and(|named| same_path(named, store_real));
             if agrees && !moved && named_here {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
             }
@@ -419,7 +420,14 @@ impl Registry {
                         of: old.workspace_id.clone(),
                     };
                 } else {
+                    self.refuse_anothers(old)?;
                     does_not_hold_it(old, tree_text)?;
+                    if named
+                        .as_deref()
+                        .is_none_or(|named| !same_path(named, store_real))
+                    {
+                        tree.mark(&m.to_bytes(store_real)?)?;
+                    }
                     let from = old.path.clone();
                     let mut moved = old.clone();
                     moved.path = tree_text.to_owned();

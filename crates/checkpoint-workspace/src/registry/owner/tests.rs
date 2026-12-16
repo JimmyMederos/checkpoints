@@ -191,11 +191,11 @@ fn what_is_not_attached_is_not_gone() {
     // The last look does not make it this store's.
     copy.settle_owner(&mut record).unwrap();
     assert_eq!(record.store.as_deref(), Some(away));
-    // Nor does the record get it where only the marker names it.
+    // Nor does the record get what is not known.
     two.mark(&two.0.join("tree"), "ws-00ff", Path::new(away));
     record.store = None;
     copy.settle_owner(&mut record).unwrap();
-    assert_eq!(record.store.as_deref(), Some(away));
+    assert_eq!(record.store, None);
     // What was settled before that disk went stays so.
     copy.name_store(&mut record);
     assert_eq!(copy.owner(&record), Owner::Ours);
@@ -259,9 +259,55 @@ fn an_older_record_is_told_by_the_projects_of_its_repository() {
     fs::create_dir_all(&entry).unwrap();
     let dotgit = two.0.join("copy/.git");
     fs::write(entry.join("gitdir"), format!("{}\n", dotgit.display())).unwrap();
-    for project in ["first", "copy"] {
-        assert!(unknown(&two.at(project).owner(&record)), "{project}");
-    }
+    let nobody = || {
+        for project in ["first", "copy"] {
+            assert!(unknown(&two.at(project).owner(&record)), "{project}");
+        }
+    };
+    nobody();
+    // Git can write it relative to the entry (`worktree.useRelativePaths`).
+    fs::write(entry.join("gitdir"), "../../../../copy/.git\n").unwrap();
+    nobody();
+    // One of them cannot be looked at: that is no answer either.
+    fs::remove_file(two.store("copy").join("workspaces/ws-00ff.json")).unwrap();
+    assert_eq!(two.at("first").owner(&record), Owner::Ours);
+    let away = if cfg!(windows) {
+        r"\\ckpt-no-such-host.invalid\share\wt\.git"
+    } else {
+        "/run/media/nobody/ckpt-no-such-disk/wt/.git"
+    };
+    fs::write(entry.join("gitdir"), away).unwrap();
+    assert!(unknown(&two.at("first").owner(&record)));
+}
+
+/// A look that hangs ends, and is no answer.
+#[test]
+fn a_look_that_takes_too_long_is_given_up() {
+    assert_eq!(in_time(|| 1), Some(1));
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let hung = in_time_of(std::time::Duration::from_millis(20), move || held.recv());
+    assert!(hung.is_none());
+    drop(hold);
+}
+
+/// Two folders that are not UTF-8 can be written down as one path.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_that_is_not_utf_8_is_not_taken_for_another_one() {
+    use std::os::unix::ffi::OsStrExt;
+    let two = Two::new("not-utf-8");
+    let at = |byte: u8| two.0.join(std::ffi::OsStr::from_bytes(&[b'p', byte]));
+    fs::rename(two.0.join("first"), at(0x80)).unwrap();
+    let store = |byte| at(byte).join(".checkpoints");
+    let mut record = two.record();
+    record.store = Some(store(0x80).to_string_lossy().into_owned());
+    let mine = Registry::open(store(0x80));
+    // The only one there is: this one's, and another's for the copy.
+    assert_eq!(mine.owner(&record), Owner::Ours);
+    assert!(matches!(two.at("copy").owner(&record), Owner::Another(_)));
+    fs::rename(two.0.join("copy"), at(0x81)).unwrap();
+    assert!(unknown(&mine.owner(&record)));
+    assert!(unknown(&Registry::open(store(0x81)).owner(&record)));
 }
 
 /// A record gets the store with its next change, from a binary that knows it;

@@ -18,7 +18,12 @@
 
 use super::*;
 
+use std::io::Read as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use checkpoint_fs::ntfs::{real_path, same_path};
+use checkpoint_fs::Existing;
 
 /// Whose workspace a record of this store is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +37,43 @@ pub enum Owner {
     /// It was made for this store, or may have been, and whether that is there
     /// could not be found out.
     Unknown { store: Option<PathBuf>, why: String },
+}
+
+/// How long one look may take, and all those together that took longer.
+const ONE_LOOK: std::time::Duration = std::time::Duration::from_secs(10);
+const ALL_LOOKS: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run `look`, which follows paths that other disks and other computers are
+/// behind, for a limited time: such a call can hang for as long as they do not
+/// answer, and the store lock may be held. `None`: no answer. Its thread is then
+/// left to itself; it changes nothing.
+fn in_time<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let left = ALL_LOOKS.saturating_sub(std::time::Duration::from_millis(
+        SPENT.load(Ordering::SeqCst),
+    ));
+    let limit = ONE_LOOK
+        .min(left)
+        .max(std::time::Duration::from_millis(200));
+    in_time_of(limit, look)
+}
+
+static SPENT: AtomicU64 = AtomicU64::new(0);
+
+fn in_time_of<T: Send + 'static>(
+    limit: std::time::Duration,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tell.send(look());
+        })
+        .ok()?;
+    let answer = told.recv_timeout(limit).ok();
+    if answer.is_none() {
+        SPENT.fetch_add(limit.as_millis() as u64, Ordering::SeqCst);
+    }
+    answer
 }
 
 /// What one store that is named for a workspace is to the store that asks.
@@ -65,7 +107,8 @@ pub(crate) fn same_directory(a: &Path, b: &Path) -> Option<bool> {
     {
         let (a, b) = (real_path(a).ok()?, real_path(b).ok()?);
         // (A folder of ext4 can be one that folds case.)
-        if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+        let folded = |path: &Path| path.to_string_lossy().to_lowercase();
+        if folded(&a) == folded(&b) {
             return Some(true);
         }
         let mounts = (one.mount_id().ok()??, other.mount_id().ok()??);
@@ -81,6 +124,18 @@ pub(crate) fn same_directory(a: &Path, b: &Path) -> Option<bool> {
 fn one_place(table: &[u8], a: (u64, &Path), b: (u64, &Path)) -> Option<bool> {
     let place = |(mount, path)| checkpoint_fs::mounts::place_in(table, mount, path);
     Some(place(a)? == place(b)?)
+}
+
+/// `path` from the root, with the links on the way to it followed as far as it is
+/// there: as a record has the path of a folder that is gone.
+fn resolved_if_gone(path: &Path) -> PathBuf {
+    let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = whole.ancestors().find_map(|above| {
+        let mut real = real_path(above).ok()?;
+        real.extend(whole.strip_prefix(above).ok()?);
+        Some(real)
+    });
+    resolved.unwrap_or(whole)
 }
 
 fn absent(err: &std::io::Error) -> bool {
@@ -109,16 +164,18 @@ fn named_by_marker(tree: &Path, ids: &[&str]) -> Result<Option<PathBuf>, Checkpo
 pub(super) fn marker_store(
     dir: &PlatformRootedDir,
 ) -> Result<Option<(Marker, Option<PathBuf>)>, CheckpointError> {
-    let Some(bytes) = dir.read_file_bounded(MARKER_FILE, MARKER_BUDGET)? else {
-        return Ok(None);
-    };
+    let bytes = dir.read_file_bounded(MARKER_FILE, MARKER_BUDGET)?;
+    Ok(bytes.as_deref().and_then(parsed))
+}
+
+fn parsed(bytes: &[u8]) -> Option<(Marker, Option<PathBuf>)> {
     let store = || {
-        let value = parse_json_bytes(&bytes).ok()?;
+        let value = parse_json_bytes(bytes).ok()?;
         let store = PathBuf::from(value.as_object()?.get("store")?.as_str()?);
         // One of another system (WSL and Windows) says nothing here.
         store.is_absolute().then_some(store)
     };
-    Ok(Marker::parse(&bytes).map(|marker| (marker, store())))
+    Marker::parse(bytes).map(|marker| (marker, store()))
 }
 
 /// Every place where the tree of `record` can be.
@@ -166,19 +223,40 @@ fn stores_of_its_repository(record: &Record) -> Vec<PathBuf> {
         let worktrees = common.join("worktrees");
         let entries = crate::staging::listed(&worktrees).ok().flatten();
         for entry in entries.into_iter().flatten() {
-            let gitdir = worktrees.join(entry).join("gitdir");
+            let entry = worktrees.join(entry);
+            let gitdir = entry.join("gitdir");
             let read = checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&gitdir));
             let Ok(dotgit) = read else {
                 continue;
             };
-            projects.extend(Path::new(dotgit.trim_end()).parent().map(Path::to_path_buf));
+            // From the entry, where Git writes them relative.
+            let dotgit = entry.join(dotgit.trim_end());
+            projects.extend(dotgit.parent().map(Path::to_path_buf));
         }
     }
-    projects
-        .into_iter()
-        .map(|project| project.join(".checkpoints"))
-        .filter(|store| store.is_dir())
-        .collect()
+    let store = |project: PathBuf| project.join(".checkpoints");
+    projects.into_iter().map(store).collect()
+}
+
+/// The paths that can have been written down as `text`, where that has
+/// [`char::REPLACEMENT_CHARACTER`] for what was not UTF-8.
+fn written_as(text: &Path) -> Vec<PathBuf> {
+    let mut found = vec![PathBuf::new()];
+    for part in text.components() {
+        let name = part.as_os_str().to_string_lossy().into_owned();
+        found = if name.contains(char::REPLACEMENT_CHARACTER) {
+            let entries = |dir: &PathBuf| crate::staging::listed(dir).ok().flatten();
+            let fits = |dir: PathBuf| {
+                let names = entries(&dir).into_iter().flatten();
+                let names = names.filter(|entry| entry.to_string_lossy() == name);
+                names.map(|entry| dir.join(entry)).collect::<Vec<_>>()
+            };
+            found.into_iter().flat_map(fits).collect()
+        } else {
+            found.into_iter().map(|dir| dir.join(part)).collect()
+        };
+    }
+    found
 }
 
 impl Registry {
@@ -189,13 +267,40 @@ impl Registry {
 
     /// What the store `named`, which the workspace `id` was made for, is to
     /// this one.
-    fn named(&self, named: &Path, id: &str) -> Named {
+    fn named(&self, named: &Path, id: &str, mounts: &Mounts) -> Named {
+        let text = named.to_string_lossy();
+        if !text.contains(char::REPLACEMENT_CHARACTER) {
+            return self.named_at(named, id, mounts);
+        }
+        // A path that is not UTF-8 was written down as one that two folders can
+        // have. It is the one that fits, when only one does.
+        let mut fits: BTreeSet<PathBuf> = written_as(named).into_iter().collect();
+        let real = self.real();
+        if real.to_string_lossy() == text {
+            fits.insert(real);
+        }
+        let (mut here, mut other) = (false, false);
+        for store in fits {
+            match self.named_at(&store, id, mounts) {
+                Named::This => here = true,
+                Named::Another => other = true,
+                Named::Gone => {}
+                unknown => return unknown,
+            }
+        }
+        match (here, other) {
+            (true, false) => Named::This,
+            (false, true) => Named::Another,
+            _ => Named::Unknown(format!(
+                "its path is not UTF-8, and which folder was written down as {text} is not known"
+            )),
+        }
+    }
+
+    /// [`Self::named`] of a path that says what it is.
+    fn named_at(&self, named: &Path, id: &str, mounts: &Mounts) -> Named {
         let shown = named.display();
-        // As text first: a path that is not UTF-8 was written down lossily.
-        if same_path(
-            Path::new(&*self.real().to_string_lossy()),
-            Path::new(&*named.to_string_lossy()),
-        ) {
+        if same_path(&self.real(), named) {
             return Named::This;
         }
         match same_directory(named, &self.store) {
@@ -214,17 +319,8 @@ impl Registry {
             Err(err) if !absent(&err) => {
                 return Named::Unknown(format!("{shown} cannot be looked at ({err})"))
             }
-            Err(_)
-                if named
-                    .to_string_lossy()
-                    .contains(char::REPLACEMENT_CHARACTER) =>
-            {
-                return Named::Unknown(format!(
-                    "its path is not UTF-8 and was written down as {shown}"
-                ))
-            }
             Err(_) => {
-                return match not_attached(named) {
+                return match not_attached(named, mounts) {
                     Some(why) => Named::Unknown(why),
                     None => Named::Gone,
                 }
@@ -247,6 +343,33 @@ impl Registry {
     /// project was moved, so what is asked next decides, and with nothing left
     /// to ask the workspace is this project's.
     pub fn owner(&self, record: &Record) -> Owner {
+        self.owner_with(record, &Arc::default())
+    }
+
+    /// The stores of [`Self::other_store`] for each of `records`.
+    pub fn other_stores(&self, records: &[Record]) -> Vec<Option<PathBuf>> {
+        let mounts = Arc::default();
+        let other = |record| match self.owner_with(record, &mounts) {
+            Owner::Another(store) => Some(store),
+            Owner::Ours | Owner::Unknown { .. } => None,
+        };
+        records.iter().map(other).collect()
+    }
+
+    fn owner_with(&self, record: &Record, mounts: &Arc<Mounts>) -> Owner {
+        let asks = (self.clone(), record.clone(), Arc::clone(mounts));
+        in_time(move || asks.0.look_up(&asks.1, &asks.2)).unwrap_or_else(|| {
+            let store = record.store.as_ref().map(PathBuf::from);
+            let at = store.as_deref().unwrap_or(Path::new(&record.path));
+            let why = format!(
+                "the disk or the computer that has {} did not answer in time",
+                at.display()
+            );
+            Owner::Unknown { store, why }
+        })
+    }
+
+    fn look_up(&self, record: &Record, mounts: &Mounts) -> Owner {
         let mut ids = vec![record.workspace_id.as_str()];
         ids.extend(record.recycle.as_ref().map(|r| r.into_id.as_str()));
         let mut unknown: Option<(Option<PathBuf>, String)> = None;
@@ -265,7 +388,7 @@ impl Registry {
                 }
                 Ok(Some(store)) => {
                     named_at_all = true;
-                    match self.named(&store, &record.workspace_id) {
+                    match self.named(&store, &record.workspace_id, mounts) {
                         Named::This => return Owner::Ours,
                         Named::Another => another = another.or(Some(store)),
                         Named::Gone => {}
@@ -284,7 +407,7 @@ impl Registry {
                 continue;
             }
             named_at_all = true;
-            match self.named(&store, &record.workspace_id) {
+            match self.named(&store, &record.workspace_id, mounts) {
                 // Also where the marker names one that cannot be looked at: the
                 // record has this one's name from a time when that was settled,
                 // or from its owner ([`Self::claim`]).
@@ -300,21 +423,26 @@ impl Registry {
         if named_at_all {
             return Owner::Ours;
         }
-        self.by_its_repository(record)
+        self.by_its_repository(record, mounts)
     }
 
     /// [`Self::owner`] of a record that no store is named for.
-    fn by_its_repository(&self, record: &Record) -> Owner {
+    fn by_its_repository(&self, record: &Record, mounts: &Mounts) -> Owner {
         let (mut here, mut other) = (false, None);
+        let mut unknown = None;
         for store in stores_of_its_repository(record) {
-            match self.named(&store, &record.workspace_id) {
+            match self.named(&store, &record.workspace_id, mounts) {
                 Named::This => here = true,
                 Named::Another => other = other.or(Some(store)),
-                Named::Gone | Named::Unknown(_) => {}
+                Named::Gone => {}
+                Named::Unknown(why) => unknown = Some((store, why)),
             }
         }
         match other {
-            None => Owner::Ours,
+            None => unknown.map_or(Owner::Ours, |(store, why)| Owner::Unknown {
+                store: Some(store),
+                why,
+            }),
             Some(store) if !here => Owner::Another(store),
             Some(store) => {
                 let why = format!(
@@ -369,17 +497,26 @@ impl Registry {
         }
     }
 
-    /// `ws adopt` of `path`, where a workspace is that no folder can be adopted
-    /// for (it is being reclaimed, restored or recycled), and whose it is cannot be
-    /// told: the owner says that it is this project's. Its record says so from now
-    /// on, and nothing else is changed. `None`: there is no such workspace.
-    pub fn claim(&self, path: &Path) -> Result<Option<AdoptOutcome>, CheckpointError> {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    /// `ws adopt` of `given`, where whose a workspace is cannot be told, and no
+    /// folder can be adopted for it: it is being reclaimed, restored or recycled,
+    /// or its folder is gone. The owner says that it is this project's. Its record
+    /// says so from now on, and nothing else is changed. `given` is its path or,
+    /// also for one that is reclaimed, its id. `None`: there is no such workspace.
+    pub fn claim(&self, given: &Path) -> Result<Option<AdoptOutcome>, CheckpointError> {
+        let path = resolved_if_gone(given);
+        let is_there = std::fs::symlink_metadata(given).is_ok();
         let stopped = |record: &Record| {
-            record.state != STATE_READY
-                && !is_history(&record.state)
-                && (record.state != STATE_CREATING || record.recycled_from.is_some())
-                && same_path(Path::new(&record.path), &path)
+            let at = Path::new(&record.path);
+            let by_id = !is_there && given.as_os_str() == record.workspace_id.as_str();
+            let no_folder = || named_by_marker(at, &[]).is_err() || std::fs::metadata(at).is_err();
+            let claimable = || match record.state.as_str() {
+                STATE_READY => no_folder(),
+                STATE_CREATING => record.recycled_from.is_some(),
+                state => !is_history(state) || !is_there,
+            };
+            // The path first: nothing is asked of another workspace.
+            (by_id || same_path(at, given) || same_path(at, &path))
+                && claimable()
                 && matches!(self.owner(record), Owner::Unknown { .. })
         };
         let mut claimed = None;
@@ -408,7 +545,13 @@ impl Registry {
         named: &Path,
         tree: &str,
     ) -> Result<(), CheckpointError> {
-        let Named::Another = self.named(named, &marker.workspace_id) else {
+        let asks = (
+            self.clone(),
+            named.to_path_buf(),
+            marker.workspace_id.clone(),
+        );
+        let is = in_time(move || asks.0.named(&asks.1, &asks.2, &Mounts::default()));
+        let Some(Named::Another) = is else {
             return Ok(());
         };
         let theirs = Registry::open(named).list().ok().and_then(|listing| {
@@ -417,7 +560,8 @@ impl Registry {
         });
         let copied = |r: &Record| {
             is_history(&r.state)
-                || (!same_path(Path::new(&r.path), Path::new(tree)) && liveness(r).is_ok())
+                || (same_directory(Path::new(&r.path), Path::new(tree)) == Some(false)
+                    && liveness(r).is_ok())
         };
         if theirs.as_ref().is_some_and(copied) {
             return Ok(());
@@ -441,20 +585,91 @@ impl Registry {
         ))
     }
 
-    /// The last look, under the store lock and before the first change:
-    /// [`Self::refuse_anothers`], and the record names its store from here on.
-    /// One that cannot be told keeps the store that could not be looked at.
+    /// For every change of a record, under the store lock:
+    /// [`Self::refuse_anothers`], and one that is this store's says so from here
+    /// on. Nothing is written down of one that cannot be told.
     pub(crate) fn settle_owner(&self, record: &mut Record) -> Result<(), CheckpointError> {
         match self.owner(record) {
             Owner::Another(store) => return Err(self.anothers(record, &store)),
             Owner::Ours => self.name_store(record),
-            Owner::Unknown { store, .. } => {
-                if let Some(store) = store {
-                    record.store = Some(store.to_string_lossy().into_owned());
-                }
-            }
+            Owner::Unknown { .. } => {}
         }
         Ok(())
+    }
+
+    /// The first act of every verb that deletes or moves something of the
+    /// workspaces `ids`, also of one that goes on with what was stopped: whose
+    /// they are, asked under the store lock, before anything is made, unlocked,
+    /// renamed or deleted. The lock is not held over the work: a project that
+    /// comes back after this is not seen (HAZARDS H199).
+    pub(crate) fn gate(&self, ids: &[&str]) -> Result<(), CheckpointError> {
+        self.gate_with(ids, |record| self.refuse_unless_ours(record))
+    }
+
+    /// [`Self::gate`] of a `ws new` that goes on or is let go of.
+    pub(crate) fn gate_new(&self, id: &str) -> Result<(), CheckpointError> {
+        self.gate_with(&[id], |record| self.may_end_its_new(Some(record)))
+    }
+
+    fn gate_with(
+        &self,
+        ids: &[&str],
+        ask: impl Fn(&Record) -> Result<(), CheckpointError>,
+    ) -> Result<(), CheckpointError> {
+        checkpoint_format::seam::pause_point("ws-owner:before-gate");
+        self.with_store_lock("ws-owner", || {
+            let records = self.list()?.records;
+            let mut asked = records
+                .iter()
+                .filter(|record| ids.contains(&record.workspace_id.as_str()));
+            asked.try_for_each(&ask)
+        })
+    }
+
+    /// The marker in the tree of `record`, which is ready and this store's,
+    /// names the store that the project had before it was moved: from here on it
+    /// names this one, so that what is run inside the tree finds its project.
+    /// Best effort: without it every verb still works from the project.
+    pub(super) fn heal_marker(&self, record: &Record) {
+        let Ok(dir) = PlatformRootedDir::open(Path::new(&record.path)) else {
+            return;
+        };
+        let Ok(Some(found)) = dir.read_file_bounded(MARKER_FILE, MARKER_BUDGET) else {
+            return;
+        };
+        let Some((marker, Some(named))) = parsed(&found) else {
+            return;
+        };
+        let its_own = marker.workspace_id == record.workspace_id
+            && marker.marker_nonce == record.marker_nonce;
+        let real = self.real();
+        if !its_own || same_path(&named, &real) || self.owner(record) != Owner::Ours {
+            return;
+        }
+        // Not where it names this store by another path (a bind mount).
+        let asks = (self.clone(), record.workspace_id.clone());
+        let is = in_time(move || asks.0.named(&named, &asks.1, &Mounts::default()));
+        if !matches!(is, Some(Named::Gone | Named::Unknown(_))) {
+            return;
+        }
+        let still = |existing: Existing<'_>| {
+            let mut now = Vec::new();
+            let read = match existing {
+                Existing::File(file) => {
+                    std::io::Read::take(file, MARKER_BUDGET.bytes + 1).read_to_end(&mut now)
+                }
+                _ => return Err(refusal("ws/busy", "no file", JsonObject::new())),
+            };
+            if read.is_ok() && now == found {
+                Ok(())
+            } else {
+                Err(refusal("ws/busy", "changed", JsonObject::new()))
+            }
+        };
+        if let Ok(bytes) = marker.to_bytes(&real) {
+            let options = PublishOptions::DURABLE;
+            let _ = dir.durable_write_replacing(MARKER_FILE, &bytes, None, options, &still);
+        }
     }
 
     /// `record` is this store's, and says so.
@@ -506,22 +721,21 @@ impl Registry {
         why: &str,
     ) -> CheckpointError {
         use crate::reclaim::advice;
-        let way = if record.state != STATE_READY || store.is_some() {
-            format!(
-                " If this project is the one it was made in, moved here since, {} says so, and \
-                 this goes on",
-                advice::adopt_command(&self.store, &record.path)
-            )
+        // One that is reclaimed has no folder, and another can be at its path.
+        let named = if is_history(&record.state) {
+            &record.workspace_id
         } else {
-            String::new()
+            &record.path
         };
+        let adopt = advice::adopt_command(&self.store, named);
         refusal(
             "ws/cannot-tell",
             format!(
                 "whether {} is this project's workspace cannot be told: {why}. If this project is \
-                 a copy, it is the other one's, and to delete it here would take it from there. \
+                 a copy, it is the other one's, and this would change or delete it there. \
                  Nothing was changed. Make that readable (attach its disk, say) and run this \
-                 again.{way}",
+                 again. Or, if this project is the one it was made in, moved here since, {adopt} \
+                 says so, and this goes on",
                 record.name
             ),
             detail([
@@ -543,7 +757,7 @@ impl Registry {
 /// `path` is not there. Is that because the disk it was on is not attached?
 /// Then why that is thought.
 #[cfg(windows)]
-fn not_attached(path: &Path) -> Option<String> {
+fn not_attached(path: &Path, _mounts: &Mounts) -> Option<String> {
     let root = path.ancestors().last()?;
     std::fs::metadata(root).is_err().then(|| {
         format!(
@@ -557,10 +771,10 @@ fn not_attached(path: &Path) -> Option<String> {
 /// missing at the level of the disk says nothing about the folder; and a file
 /// system that `/etc/fstab` has may just not be mounted now.
 #[cfg(not(windows))]
-fn not_attached(path: &Path) -> Option<String> {
+fn not_attached(path: &Path, mounts: &Mounts) -> Option<String> {
     let there = path.ancestors().find(|at| std::fs::metadata(at).is_ok())?;
     let said = |what: String| Some(format!("{} is not there, and {what}", path.display()));
-    let mounted = mount_points();
+    let (mounted, fstab) = mounts.tables();
     let places = ["/mnt", "/media", "/run/media", "/Volumes"];
     if let Some(place) = places
         .map(Path::new)
@@ -573,9 +787,11 @@ fn not_attached(path: &Path) -> Option<String> {
             .any(|at| at != place && at.starts_with(place) && there.starts_with(at));
         let empty = || std::fs::read_dir(there).is_ok_and(|mut entries| entries.next().is_none());
         let a_users = |below: &Path| place.ends_with("media") && below.components().count() < 2;
-        let attached = cfg!(target_os = "macos") || on_a_disk;
+        // macOS has no such table here: an empty folder where a disk was.
+        let top = |below: &Path| !cfg!(target_os = "macos") || below.components().count() == 1;
         if below.is_none_or(|below| {
-            below.as_os_str().is_empty() || (!attached && (a_users(below) || empty()))
+            below.as_os_str().is_empty()
+                || (!on_a_disk && (a_users(below) || (top(below) && empty())))
         }) {
             return said(format!(
                 "the disk it was on is not at {} now",
@@ -583,9 +799,7 @@ fn not_attached(path: &Path) -> Option<String> {
             ));
         }
     }
-    // waits: no, there is no such file on Windows.
-    let table = std::fs::read("/etc/fstab").unwrap_or_default();
-    unmounted(&table, &mounted, path).and_then(|at| {
+    unmounted(fstab, mounted, path).and_then(|at| {
         said(format!(
             "the file system that /etc/fstab has for {} is not mounted",
             at.display()
@@ -593,15 +807,24 @@ fn not_attached(path: &Path) -> Option<String> {
     })
 }
 
-#[cfg(target_os = "linux")]
-fn mount_points() -> Vec<PathBuf> {
-    let table = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-    checkpoint_fs::mounts::parse_mountinfo(&table).unwrap_or_default()
-}
+/// What is mounted, and what `/etc/fstab` says could be: read when it is first
+/// asked, and once for a listing.
+#[derive(Default)]
+struct Mounts(#[cfg(not(windows))] std::sync::OnceLock<(Vec<PathBuf>, Vec<u8>)>);
 
-#[cfg(not(any(target_os = "linux", windows)))]
-fn mount_points() -> Vec<PathBuf> {
-    Vec::new()
+#[cfg(not(windows))]
+impl Mounts {
+    fn tables(&self) -> &(Vec<PathBuf>, Vec<u8>) {
+        self.0.get_or_init(|| {
+            let read = |path: &str| {
+                // waits: no, there are no such files on Windows.
+                let read = cfg!(target_os = "linux").then(|| std::fs::read(path));
+                read.and_then(Result::ok).unwrap_or_default()
+            };
+            let points = checkpoint_fs::mounts::parse_mountinfo(&read("/proc/self/mountinfo"));
+            (points.unwrap_or_default(), read("/etc/fstab"))
+        })
+    }
 }
 
 /// The mount point above `path` that `fstab` has and that is not `mounted`.
@@ -620,10 +843,12 @@ fn unmounted(fstab: &[u8], mounted: &[PathBuf], path: &Path) -> Option<PathBuf> 
     });
     points
         .filter(|point| point.is_absolute() && point.parent().is_some())
+        // Only those above it: what another one leads to can hang.
+        .filter(|point| path.starts_with(point))
         .find(|point| {
             // real-path: no, not on Windows, and the mount table has it like this.
             let real = std::fs::canonicalize(point).unwrap_or_else(|_| point.clone());
-            path.starts_with(point) && !mounted.contains(point) && !mounted.contains(&real)
+            !mounted.contains(point) && !mounted.contains(&real)
         })
 }
 

@@ -1253,17 +1253,29 @@ another name makes one of its own. What was saved before the copy was made is in
 both stores; the refusal of `ws restore` has the command that gets the files.
 
 **Moved.** When the store that the workspace names is gone, or is there without
-the workspace (a new clone in the old place), the project was moved. Every command
-goes on. After a move Git needs `git worktree repair <workspace>...` in the
-project, as always.
+the workspace (a new clone in the old place), the project was moved, and its
+commands go on. What is left to do by hand:
 
-**Cannot be told.** When that store cannot be read, or was on a disk or drive that
-is not attached, what deletes refuses `ws/cannot-tell` (exit 3) and says why:
-`ws reclaim`, `ws restore --abandon` and `ws new --recycle`. Attach the disk and
-run it again; or, when the project was moved from there, `ckpt ws adopt
-<workspace's folder>` in the project says that the workspace is this one's now. That
-also works while the workspace is being reclaimed, restored or recycled and has no
-folder there: then only its record changes (`"action": "claimed"` in `--json`).
+- `git worktree repair <workspace>...` in the project, as after every such move.
+- The marker in the tree names the old place until the next command that writes
+  the workspace's record (`ws save`, `ws release`, `ws run`, `ws adopt`).
+  Run that one from the project: until then `ckpt ws` inside the workspace does not
+  find the store.
+- A `ws new` that was interrupted before the move can only be let go of there
+  (`--abandon`) and begun again, and so can a `ws restore`; `ws reclaim` of one that
+  was interrupted puts the tree back, because Git cannot read it: repair it and
+  reclaim again.
+
+**Cannot be told.** When that store cannot be read, does not answer within ten
+seconds, or was on a disk or drive that is not attached, what deletes or moves
+something refuses `ws/cannot-tell` (exit 3) and says why: `ws reclaim`, also with
+`--move-back`, `ws restore` and `ws new --recycle`. So does the restore of a
+workspace that ckpt 0.1.0 reclaimed when two projects of one repository have its
+record. Attach the disk and run it again; or, when this is the project that it was
+made in, the `ckpt ws adopt` in the message says so. That works in every state. Where
+no folder is left to adopt only the record changes (`"action": "claimed"` in
+`--json`), and one that is reclaimed is named by its id, since another folder can be
+at its path. Do not run it in a copy: both would have the workspace then.
 
 **Both in use.** A workspace has one owner. When the first project was moved and a
 copy (a backup, say) put where it was, the workspaces go with the place that they

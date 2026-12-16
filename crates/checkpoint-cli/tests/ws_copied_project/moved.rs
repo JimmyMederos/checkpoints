@@ -69,6 +69,56 @@ fn a_moved_project_keeps_its_workspaces_in_every_state() {
     }
 }
 
+/// The marker in the tree names the store that the project had. The project
+/// knows the workspace all the same, and its next verb that writes lets the
+/// marker name the new one; then what is run inside the tree finds it too.
+#[test]
+fn a_moved_project_compares_its_workspaces_and_is_found_from_inside() {
+    let p = Project::with("moved-status", Kind::Repository, State::Ready);
+    let root = p.moved();
+    let tree = p.tree();
+    let marker = || fs::read_to_string(tree.join(".checkpoint-workspace")).unwrap();
+    let named = marker();
+    let store = format!("--store={}", root.join(".checkpoints").display());
+    let all = ["ws", "list", "--status"];
+    let compared = || {
+        p.ok(&root, &all);
+        p.run(
+            &root,
+            &[],
+            &["ws", "status", tree.to_str().unwrap(), &store],
+        )
+    };
+    let before = compared();
+    assert_eq!(before.code_word(), "", "{}", before.stderr);
+    assert_eq!(marker(), named, "a look writes nothing");
+
+    p.ok(&root, &["ws", "release", "agent"]);
+    assert_ne!(marker(), named);
+    assert_eq!(compared().code, before.code);
+    p.ok(&tree, &["ws", "list"]);
+    p.ok(&tree, &["ws", "save", "agent"]);
+    // Nor is a project that is made there later taken for its own.
+    p.finishes_at(&root, State::Ready);
+}
+
+/// The whole workspace was moved as well: `ws adopt` of where it is now.
+#[test]
+fn a_workspace_that_moved_with_its_project_is_adopted_where_it_is() {
+    let p = Project::with("moved-both", Kind::Repository, State::Ready);
+    let root = p.moved();
+    let now = p.w.base.join("ws/now");
+    fs::rename(p.tree(), &now).unwrap();
+    p.w.git(&root, &["worktree", "repair", now.to_str().unwrap()]);
+    let adopt = ["ws", "adopt", now.to_str().unwrap(), "--json"];
+    let adopted = p.ok(&root, &adopt).json();
+    assert_eq!(text(&adopted, &["action"]), "moved");
+    p.ok(&now, &["ws", "list"]);
+    p.ok(&root, &["ws", "list", "--status"]);
+    let reclaim = ["ws", "reclaim", "agent", "--yes", "--keep-branch"];
+    p.ok(&root, &reclaim);
+}
+
 #[test]
 fn a_project_made_anew_where_the_moved_one_was_changes_nothing_for_it() {
     let p = Project::with("moved-anew", Kind::Repository, State::Ready);

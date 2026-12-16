@@ -335,6 +335,8 @@ fn path_state_text(state: &PathState) -> &'static str {
 pub(crate) struct Row {
     record: Record,
     live: Liveness,
+    /// The store of the project it is of, when that is another one.
+    other_store: Option<std::path::PathBuf>,
     status: Option<Result<WorkspaceStatus, JsonObject>>,
 }
 
@@ -387,12 +389,15 @@ pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let listing = registry.list()?;
+    let others = registry.other_stores(&listing.records);
     let mut rows: Vec<Row> = listing
         .records
         .iter()
-        .map(|record| Row {
+        .zip(others)
+        .map(|(record, other_store)| Row {
             live: liveness(record),
             record: record.clone(),
+            other_store,
             status: None,
         })
         .collect();
@@ -430,8 +435,12 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
                 let Some(slot) = slots.get(index) else { break };
                 let Ok(mut row) = slot.lock() else { break };
                 // Only a live tree has a status: a reclaimed or reclaiming
-                // one is in the trash area or gone.
-                if row.live.path != PathState::Ok || row.record.state != STATE_READY {
+                // one is in the trash area or gone. Another project's is that
+                // one's to compare.
+                if row.live.path != PathState::Ok
+                    || row.record.state != STATE_READY
+                    || row.other_store.is_some()
+                {
                     continue;
                 }
                 let result = workspace_status(std::path::Path::new(&row.record.path), store)
@@ -480,10 +489,9 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
                 object.set("session_state", JsonValue::from("unknown"));
             }
             object.set("health", JsonValue::from(row_health(row)));
-            let other = Registry::open(store).other_store(&row.record);
             object.set(
                 "other_store",
-                other.map_or(JsonValue::Null, |other| {
+                row.other_store.as_ref().map_or(JsonValue::Null, |other| {
                     JsonValue::from(other.to_string_lossy().as_ref())
                 }),
             );
@@ -590,8 +598,8 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
             row.record.name, row.record.path
         );
         lines.push(line);
-        if let Some(other) = Registry::open(store).other_store(&row.record) {
-            lines.push(format!("      {}", another_projects(&other)));
+        if let Some(other) = &row.other_store {
+            lines.push(format!("      {}", another_projects(other)));
             continue;
         }
         if let Some(note) = crate::ws_reclaim_verbs::state_note(store, &row.record) {

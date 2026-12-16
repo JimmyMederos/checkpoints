@@ -28,6 +28,7 @@ fn row_with_state(state: &str, live: Liveness) -> Row {
             store: None,
         },
         live,
+        other_store: None,
         status: None,
     }
 }

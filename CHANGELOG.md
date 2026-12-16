@@ -12,6 +12,8 @@
   other project cannot be looked at, its disk not attached say, what deletes refuses
   `ws/cannot-tell`, until `ws adopt` of the workspace's folder says that it is this
   project's (also while it is being reclaimed or restored, `"action": "claimed"`).
+  `ws status` and `ws list --status` work in a project that was moved, and so does
+  `ckpt ws` inside its workspaces after the next command that writes their record.
   `ws list --json` has `other_store`, and records have an optional
   `store` that 0.1.0 ignores. With 0.1.0, do not run `ws reclaim` or `ws restore`
   in a copy of a project.

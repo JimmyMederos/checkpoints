@@ -194,7 +194,7 @@ impl World {
         self.proj().join(".checkpoints")
     }
 
-    fn env(&self, command: &mut Command) {
+    pub fn env(&self, command: &mut Command) {
         command
             .env("HOME", self.base.join("home"))
             .env("XDG_CONFIG_HOME", self.base.join("home/.config"))

@@ -3,7 +3,7 @@
 
 use super::*;
 
-const PAUSE: &str = "ws-reclaim:planned-before-intent";
+const PAUSE: &str = "ws-owner:before-gate";
 const RECLAIM: &[&str] = &["ws", "reclaim", "agent", "--yes", "--keep-branch"];
 
 impl Project {
@@ -183,42 +183,130 @@ fn markers(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The disk that the project was moved from does not come back. Where there is
-/// no tree to adopt, `ws adopt` of the workspace's folder is the owner's word all
-/// the same: no state is left that nothing ends.
+/// The `ckpt ws adopt` that `said` has between backticks, run in `dir` as a person
+/// pastes it.
+fn pasted(p: &Project, dir: &Path, said: &str) -> Out {
+    let at = said
+        .find("ckpt ws adopt ")
+        .unwrap_or_else(|| panic!("{said}"));
+    let before = &said[..at];
+    let fence = &before[before.trim_end_matches('`').len()..];
+    assert!(!fence.is_empty(), "{said}");
+    let command = &said[at + "ckpt ".len()..];
+    let command = &command[..command.find(fence).unwrap()];
+    let mut shell = if cfg!(windows) {
+        let ckpt = format!("& '{}' {command}; exit $LASTEXITCODE", support::BIN);
+        let mut shell = Command::new("powershell");
+        shell.args(["-NoProfile", "-NonInteractive", "-Command", &ckpt]);
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", &format!("'{}' {command}", support::BIN)]);
+        shell
+    };
+    p.w.env(&mut shell);
+    let out = shell.current_dir(dir).output().unwrap();
+    Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// The disk that the project was moved from does not come back. `ws adopt`, as
+/// the refusal has it, is the owner's word in every state, also where no tree is
+/// left to adopt; and then everything goes on.
 #[test]
 fn the_owner_can_say_it_in_every_state() {
-    let verb = |state| match state {
-        State::Restoring => ["ws", "restore", "agent", "--abandon"],
-        _ => ["ws", "reclaim", "agent", "--yes"],
-    };
-    for state in [State::Reclaiming, State::Quarantined, State::Restoring] {
-        let p = Project::with(&format!("whose-{state:?}"), Kind::Repository, state);
+    let reclaim = ["ws", "reclaim", "agent", "--yes", "--keep-branch"].as_slice();
+    let restore = ["ws", "restore", "agent", "--yes"].as_slice();
+    let move_back = ["ws", "reclaim", "agent", "--move-back"].as_slice();
+    let abandon = ["ws", "restore", "agent", "--abandon"].as_slice();
+    let cases = [
+        (State::Ready, reclaim),
+        (State::Released, reclaim),
+        (State::Reclaiming, reclaim),
+        (State::Quarantined, move_back),
+        (State::Reclaimed, restore),
+        (State::Restoring, restore),
+        (State::Restoring, abandon),
+    ];
+    for (state, verb) in cases {
+        // A path that a shell would take apart.
+        let tag = format!("whose it's $(id) {state:?}");
+        let p = Project::with(&tag, Kind::Repository, state);
         p.made_on(&on_no_disk());
         let before = p.bytes();
-        let out = p.run(&p.root, &[], &verb(state));
-        let case = format!("{state:?}: {}{}", out.stdout, out.stderr);
+        let out = p.run(&p.root, &[], verb);
+        let case = format!("{state:?} {verb:?}: {}{}", out.stdout, out.stderr);
         assert_eq!(out.code_word(), "ws/cannot-tell", "{case}");
-        let tree = p.tree();
-        assert!(
-            case.contains("ws adopt") && case.contains(tree.to_str().unwrap()),
-            "{case}"
-        );
-
-        let claimed = p.ok(&p.root, &["ws", "adopt", tree.to_str().unwrap(), "--json"]);
-        assert_eq!(text(&claimed.json(), &["action"]), "claimed");
-        let file = record_file(&p.root);
-        let others = |all: Vec<(String, Vec<u8>)>| {
-            let not_it =
-                |(path, _): &(String, Vec<u8>)| Path::new(path) != file && !path.ends_with(".lock");
-            all.into_iter().filter(not_it).collect::<Vec<_>>()
+        let unlocked = |all: Vec<(String, Vec<u8>)>| {
+            let kept = |(path, _): &(String, Vec<u8>)| !path.ends_with(".lock");
+            all.into_iter().filter(kept).collect::<Vec<_>>()
         };
-        assert!(others(p.bytes()) == others(before), "{state:?}");
-        if state == State::Quarantined {
-            p.ok(&p.root, &["ws", "reclaim", "agent", "--move-back"]);
+        assert!(unlocked(p.bytes()) == unlocked(before), "{case}");
+
+        // From anywhere: it names the store.
+        let adopted = pasted(&p, &p.w.base, &out.stderr);
+        let said = format!("{case}\n{}{}", adopted.stdout, adopted.stderr);
+        assert_eq!(adopted.code, 0, "{said}");
+        p.ok(&p.root, verb);
+    }
+}
+
+/// The states in which a tree is there, or was, and the marker does not help.
+#[test]
+fn the_owner_can_say_it_of_a_ready_workspace_without_a_marker_or_a_tree() {
+    let gone = on_no_disk();
+    // ckpt of another version wrote a marker that names no store.
+    let p = Project::with("whose-no-store", Kind::Repository, State::Ready);
+    edit_record(&p.root, |record| made_for(record, &gone));
+    let marker = p.tree().join(".checkpoint-workspace");
+    let read = checkpoint_format::parse_json(&fs::read_to_string(&marker).unwrap()).unwrap();
+    let mut without = read.as_object().unwrap().clone();
+    without.remove("store");
+    let bytes = checkpoint_format::canonical_bytes(&without.into()).unwrap();
+    fs::write(&marker, bytes).unwrap();
+    let out = p.run(&p.root, &[], RECLAIM);
+    assert_eq!(out.code_word(), "ws/cannot-tell", "{}", out.stderr);
+    assert_eq!(pasted(&p, &p.root, &out.stderr).code, 0);
+    p.ok(&p.root, RECLAIM);
+
+    // Somebody deleted the tree.
+    let p = Project::with("whose-no-tree", Kind::Repository, State::Ready);
+    p.made_on(&gone);
+    fs::rename(p.tree(), p.w.base.join("away")).unwrap();
+    let out = p.run(&p.root, &[], RECLAIM);
+    assert_eq!(out.code_word(), "ws/cannot-tell", "{}", out.stderr);
+    let adopted = pasted(&p, &p.root, &out.stderr);
+    assert_eq!(adopted.code, 0, "{}{}", adopted.stdout, adopted.stderr);
+    // As in a project whose workspace was always its own.
+    let own = Project::with("whose-own-no-tree", Kind::Repository, State::Ready);
+    fs::rename(own.tree(), own.w.base.join("away")).unwrap();
+    let want = own.run(&own.root, &[], RECLAIM);
+    let out = p.run(&p.root, &[], RECLAIM);
+    assert_ne!(want.code_word(), "ws/cannot-tell", "{}", want.stderr);
+    assert_eq!(out.code_word(), want.code_word(), "{}", out.stderr);
+}
+
+/// By any path that leads there, also where the folder itself is gone.
+#[test]
+fn the_owner_can_say_it_by_another_spelling() {
+    for spelling in ["dots", "link"] {
+        let p = Project::with("whose-spelling", Kind::Repository, State::Reclaiming);
+        p.made_on(&on_no_disk());
+        let ws = p.w.base.join("ws");
+        let given = if spelling == "dots" {
+            ws.join("../ws/agent")
         } else {
-            p.ok(&p.root, &verb(state));
-        }
+            let linked = p.w.base.join("linked-ws");
+            link(&ws, &linked);
+            linked.join("agent")
+        };
+        let given = given.to_str().unwrap();
+        let claimed = p.ok(&p.root, &["ws", "adopt", given, "--json"]).json();
+        assert_eq!(text(&claimed, &["action"]), "claimed", "{spelling}");
+        p.ok(&p.root, RECLAIM);
     }
 }
 
@@ -234,7 +322,8 @@ fn an_unfinished_new_that_cannot_be_told_can_be_ended() {
 }
 
 /// The record says nothing of a store, as ckpt 0.1.0 wrote it, and there is no
-/// tree to ask: then it is the project of its repository.
+/// tree to ask: then it is the project of its repository. Where two projects of
+/// one repository have the record nobody can say, and nothing is written down.
 #[test]
 fn an_older_record_without_a_tree_is_told_by_its_repository() {
     let restore = ["ws", "restore", "agent", "--yes"];
@@ -242,15 +331,38 @@ fn an_older_record_without_a_tree_is_told_by_its_repository() {
         let p = Project::with(&format!("whose-older-{kind:?}"), kind, State::Reclaimed);
         edit_record(&p.root, |record| {
             record.remove("store");
+            let mut create = get_object(record, "create");
+            create.remove("store");
+            record.set("create", create.into());
         });
         let copy = p.copy();
         let before = p.bytes();
+        let read = |root: &Path| fs::read(record_file(root)).unwrap();
+        let records = (read(&p.root), read(&copy));
+        let alone = kind == Kind::StoreAlone;
+        let word = if alone {
+            "ws/cannot-tell"
+        } else {
+            "ws/other-store"
+        };
         let out = p.run(&copy, &[], &restore);
         let case = format!("{kind:?}: {}{}", out.stdout, out.stderr);
-        assert_eq!(out.code_word(), "ws/other-store", "{case}");
+        assert_eq!(out.code_word(), word, "{case}");
         assert!(p.bytes() == before, "{case}");
+        if alone {
+            let out = p.run(&p.root, &[], &["ws", "restore", "agent", "--dry-run"]);
+            assert_eq!(out.code_word(), word, "a dry run says it too: {case}");
+            let out = p.run(&p.root, &[], &restore);
+            assert_eq!(out.code_word(), word, "{case}");
+            assert_eq!((read(&p.root), read(&copy)), records);
+            // The owner says it, and then the copy knows too.
+            assert_eq!(pasted(&p, &p.root, &out.stderr).code, 0, "{}", out.stderr);
+        }
         p.ok(&p.root, &restore);
+        p.ok(&p.root, &["ws", "save", "agent"]);
         assert!(recorded_store(&p.root).is_some());
+        let out = p.run(&copy, &[], &restore);
+        assert_eq!(out.code_word(), "ws/other-store", "{kind:?}");
     }
 }
 
@@ -286,43 +398,64 @@ fn the_folder_of_another_project_is_not_adopted() {
     p.ok(&p.root, &adopt);
 }
 
-/// The plan found the workspace to be this project's. Before anything is
-/// written it is asked again, under the store lock.
+/// The plan found the workspace to be this project's. Every verb that deletes or
+/// moves asks once more under the store lock, before it changes anything.
 #[test]
 fn a_project_that_comes_back_before_the_first_change_keeps_its_workspace() {
     // The pause register law: the first four are armed elsewhere.
     assert_eq!(checkpoint_format::seam::WS_PAUSE_POINTS[4..], [PAUSE]);
-    let p = Project::with("whose-late", Kind::Repository, State::Ready);
-    let aside = p.w.base.join("aside");
-    copy_all(&p.root, &aside);
-    let first = p.w.base.join("first");
-    p.name_store(first.join(".checkpoints").to_str().unwrap());
-    let before = p.tree_bytes();
-
-    let (signal, release) = (p.w.base.join("signal"), p.w.base.join("release"));
-    let mut command = p.w.ckpt_command(RECLAIM);
-    command
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", PAUSE)
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn().unwrap();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !signal.exists() {
-        if child.try_wait().unwrap().is_some() || std::time::Instant::now() > until {
-            let _ = child.kill();
-            panic!("never waited: {:?}", child.wait_with_output());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut cases = vec![
+        (State::Ready, RECLAIM),
+        (State::Reclaiming, RECLAIM),
+        (
+            State::Quarantined,
+            &["ws", "reclaim", "agent", "--move-back"],
+        ),
+        (State::Reclaimed, &["ws", "restore", "agent", "--yes"]),
+        (State::Restoring, &["ws", "restore", "agent", "--yes"]),
+        (State::Restoring, &["ws", "restore", "agent", "--abandon"]),
+    ];
+    if cfg!(unix) {
+        cases.push((State::Creating, &["ws", "new", "agent", "--continue"]));
+        cases.push((State::Creating, &["ws", "new", "agent", "--abandon"]));
     }
-    fs::rename(&aside, &first).unwrap();
-    fs::write(&release, "go").unwrap();
-    let out = child.wait_with_output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("ws/other-store"), "{said}");
-    assert!(p.tree_bytes() == before);
-    let record = fs::read_to_string(record_file(&p.root)).unwrap();
-    assert!(record.contains("\"ready\""), "{record}");
+    for (state, verb) in cases {
+        let p = Project::with(&format!("whose-late-{state:?}"), Kind::Repository, state);
+        let aside = p.w.base.join("aside");
+        copy_all(&p.root, &aside);
+        let first = p.w.base.join("first");
+        p.made_on(first.join(".checkpoints").to_str().unwrap());
+        let case = format!("{state:?} {verb:?}");
+        let before = p.bytes();
+
+        let (signal, release) = (p.w.base.join("signal"), p.w.base.join("release"));
+        let mut command = p.w.ckpt_command(verb);
+        command
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", PAUSE)
+            .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+            .env("CHECKPOINT_PAUSE_RELEASE", &release)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !signal.exists() {
+            if child.try_wait().unwrap().is_some() || std::time::Instant::now() > until {
+                let _ = child.kill();
+                panic!("{case} never waited: {:?}", child.wait_with_output());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        fs::rename(&aside, &first).unwrap();
+        fs::write(&release, "go").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("ws/other-store"), "{case}: {said}");
+        // Not even a lock of Git's, or a folder for the trash.
+        let (mut gone, mut new) = (before.clone(), p.bytes());
+        gone.retain(|entry| !new.contains(entry));
+        new.retain(|entry| !before.contains(entry) && !entry.0.ends_with(".lock"));
+        let names = |all: Vec<(String, Vec<u8>)>| all.into_iter().map(|e| e.0).collect::<Vec<_>>();
+        assert_eq!((names(gone), names(new)), (vec![], vec![]), "{case}");
+    }
 }

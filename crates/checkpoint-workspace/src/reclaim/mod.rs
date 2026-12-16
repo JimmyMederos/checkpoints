@@ -273,7 +273,6 @@ impl Registry {
         workspace_id: &str,
         mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
-        checkpoint_format::seam::pause_point("ws-reclaim:planned-before-intent");
         self.update_seeing("ws-reclaim", workspace_id, |r, listing| {
             self.refuse_unless_ours(r)?;
             if let Some(blocker) = contains_workspace(listing, r, Path::new(&r.path)) {

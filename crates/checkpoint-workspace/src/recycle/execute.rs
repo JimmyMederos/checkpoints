@@ -13,6 +13,7 @@ pub fn execute(
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
+    registry.gate(&[&plan.old.workspace_id])?;
     // A lock the old workspace's own run left (stopped between its ready
     // record and its unlock) goes before the recycle acts (review round 9).
     let _ = crate::restore::git::clear_own_ready_lock(&plan.old);

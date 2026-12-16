@@ -158,6 +158,9 @@ impl Registry {
                 }
                 None => self.write_record(&PlatformRootedDir::open(&self.store)?, &record)?,
             }
+            if record.state == STATE_READY {
+                self.heal_marker(&record);
+            }
             Ok((record, value))
         })
     }

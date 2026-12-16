@@ -1061,7 +1061,8 @@ vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
 last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?, store?}`.
 
 `store` is the real path of the store that the record belongs to: written with
-every new record, and with every change that this store's ckpt makes. The records
+every new record, and with the changes that this store's ckpt makes under the
+store lock once it is certain. The records
 in a copy of the project still name the first one's store, and are not changed
 there (HAZARDS.md H199). The marker in the tree names the store too, and is
 believed first, unless the store it names cannot be looked at and the record

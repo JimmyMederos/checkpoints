@@ -317,7 +317,7 @@ fn verb_pause_surfaces_are_exact() {
             "ws-reclaim:contents-deleted-git-standing",
             "ws-reclaim:intent-recorded-before-rename",
             "ws-reclaim:locked-before-plan",
-            "ws-reclaim:planned-before-intent"
+            "ws-owner:before-gate"
         ]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS

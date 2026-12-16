@@ -203,17 +203,14 @@ pub fn execute(
                     JsonObject::new(),
                 ));
             }
+            registry.gate(&[&plan.record.workspace_id])?;
             let _ = crate::restore::git::clear_own_ready_lock(&plan.record);
             Run::new(registry, ident, &plan.record, &plan.op).fresh(&plan)
         }
         Plan::Resume(plan) => {
-            let op = plan
-                .record
-                .reclaim
-                .as_ref()
-                .map(|i| i.op.clone())
-                .unwrap_or_default();
-            Run::new(registry, ident, &plan.record, &op).resume(&plan)
+            registry.gate(&[&plan.record.workspace_id])?;
+            let op = plan.record.reclaim.as_ref().map(|i| i.op.clone());
+            Run::new(registry, ident, &plan.record, &op.unwrap_or_default()).resume(&plan)
         }
     }
 }

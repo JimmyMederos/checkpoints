@@ -184,7 +184,17 @@ fn a_copied_project_does_not_release_the_workspace_of_the_first() {
 
     // Once the first store is gone, the project was moved.
     fs::rename(&store, scratch.0.join("aside")).unwrap();
+    let compared = ckpt(&copy.0, &["ws", "list", "--status", "--json"]);
+    assert!(
+        !compared.stdout.contains("ws/status-identity"),
+        "{}",
+        compared.stdout
+    );
     ok(&copy.0, &["ws", "release", "agent"]);
+    // The marker names the store that the project has now.
+    let now = copy.0.join(".checkpoints").canonicalize().unwrap();
+    let healed = fs::read_to_string(Path::new(&row.path).join(MARKER_FILE)).unwrap();
+    assert!(healed.contains(now.to_str().unwrap()), "{healed}");
 }
 
 #[test]

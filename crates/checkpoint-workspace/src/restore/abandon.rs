@@ -155,7 +155,7 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
             record,
         ));
     }
-    registry.refuse_unless_ours(record)?;
+    registry.gate(&[&record.workspace_id])?;
     let mut notes = Vec::new();
     let (mut leftovers, mut kept) = (Vec::new(), Vec::new());
     if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {

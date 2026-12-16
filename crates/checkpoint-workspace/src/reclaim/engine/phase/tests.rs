@@ -649,6 +649,7 @@ fn a_purge_asks_whose_the_tree_is() {
         "/run/media/nobody/ckpt-no-such-disk/proj/.checkpoints"
     };
     record.store = Some(away.into());
+    registry.write_locked(&record).unwrap();
     let stale = StaleOptions {
         idle: std::time::Duration::ZERO,
         grace: std::time::Duration::ZERO,

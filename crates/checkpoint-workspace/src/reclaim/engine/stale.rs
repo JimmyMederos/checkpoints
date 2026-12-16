@@ -321,6 +321,7 @@ pub fn quarantine(
             if let Some(blocker) = undisclosed_streams(registry.store(), &plan) {
                 return Err(blocker.refuse("Nothing was changed"));
             }
+            registry.gate(&[&plan.record.workspace_id])?;
             let mut run = Run::new(registry, ident, &plan.record, &plan.op);
             run.stale = Some(stale.clone());
             run.fresh(&plan)
@@ -332,6 +333,7 @@ pub fn quarantine(
                 .as_ref()
                 .is_some_and(|i| i.due_at.is_some() && i.phase == PHASE_INTENT) =>
         {
+            registry.gate(&[&resume.record.workspace_id])?;
             let op = resume
                 .record
                 .reclaim
@@ -376,6 +378,7 @@ pub fn finish_purge(
     let Plan::Resume(plan) = plan else {
         return execute(registry, ident, plan);
     };
+    registry.gate(&[&plan.record.workspace_id])?;
     let op = plan.record.reclaim.as_ref().map(|i| i.op.clone());
     let mut run = Run::new(registry, ident, &plan.record, &op.unwrap_or_default());
     run.unattended = true;
@@ -413,7 +416,7 @@ pub fn purge(
             JsonObject::new(),
         ));
     };
-    registry.refuse_unless_ours(&record)?;
+    registry.gate(&[&record.workspace_id])?;
     let due = info
         .due_at
         .as_deref()
@@ -630,7 +633,7 @@ fn back_at_its_path(
 /// Return a quarantined or held tree to its own path, as a ready workspace.
 /// Its ignored output, freed when it was quarantined, does not come back.
 pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, CheckpointError> {
-    registry.refuse_anothers(&record)?;
+    registry.gate(&[&record.workspace_id])?;
     let interrupted = record.state == STATE_RECLAIMING
         && record
             .reclaim

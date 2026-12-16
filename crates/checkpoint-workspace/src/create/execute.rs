@@ -49,6 +49,7 @@ fn execute_plan(
                     ),
                 )
             })?;
+        registry.gate_new(&stale.workspace_id)?;
         // A resume keeps the mode the run was recorded with, whatever its
         // own flags: the record's `tree_synced` must stay true of every
         // tree the run builds (a record from before the field keeps the
