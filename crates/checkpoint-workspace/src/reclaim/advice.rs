@@ -106,13 +106,40 @@ pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
     }
 }
 
-/// How an unfinished `ws new` of `name` is ended.
-pub(super) fn unfinished_new(name: &str) -> String {
+/// `ws new` of the workspace `name` with `flag`, as a command between
+/// backticks.
+pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
     if cfg!(windows) {
-        "Windows cannot finish or undo that yet (`--continue` and `--abandon` run on Linux \
-         only), so it cannot be reclaimed"
-            .to_string()
+        command(store, "ws new", Some(name), &[flag])
     } else {
+        format!("`ckpt ws new {name} {flag}`")
+    }
+}
+
+/// How the unfinished `ws new` of `record` is ended, on Windows. One that is a
+/// recycle began on Linux ([`elsewhere_only`]).
+pub fn unfinished_new(store: &Path, record: &Record) -> String {
+    if record.recycled_from.is_some() {
+        return RECYCLE_ELSEWHERE.to_string();
+    }
+    format!(
+        "{} finishes it, {} lets go of it",
+        new_command(store, &record.name, "--continue"),
+        new_command(store, &record.name, "--abandon")
+    )
+}
+
+/// What Windows says of a recycle that was stopped.
+pub const RECYCLE_ELSEWHERE: &str =
+    "it takes over the tree of another workspace, and only ckpt on Linux, where that began, can \
+     go on with it or undo it";
+
+/// How an unfinished `ws new` is ended before its workspace is reclaimed.
+pub(super) fn unfinished_new_first(store: &Path, record: &Record) -> String {
+    if cfg!(windows) {
+        unfinished_new(store, record)
+    } else {
+        let name = &record.name;
         format!(
             "finish it with `ckpt ws new {name} --continue` (or undo it with `--abandon`) before \
              reclaiming it"
@@ -369,6 +396,10 @@ mod tests {
             let said = format!(r"run `ckpt save --store='C:\p\{name}'`");
             assert_eq!(first_project_save(&store), said);
         }
+        assert_eq!(
+            new_command(store, "it's", "--continue"),
+            r"`ckpt ws new 'it''s' --store='C:\my store' --continue`"
+        );
         // More backticks around a command than a path in it has.
         assert_eq!(code("x 'C:\\a`b'"), "``x 'C:\\a`b'``");
         assert_eq!(
@@ -382,7 +413,6 @@ mod tests {
             tree_moved(r"C:\a"),
             path_resolves_elsewhere(store, r"C:\a", Path::new(r"C:\b")),
             marker_missing(store, r"C:\a"),
-            unfinished_new("w"),
         ];
         for text in all {
             for refused in [

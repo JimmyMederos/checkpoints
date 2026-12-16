@@ -376,7 +376,7 @@ pub struct CreateInfo {
     /// does not). `None`: a record from before this field, or a recycle's
     /// (whose own `no_sync` says how it placed its files): not second-guessed.
     pub tree_synced: Option<bool>,
-    /// The boot (Linux `boot_id`) the staged tree was last written in. With
+    /// The boot ([`current_boot_id`]) the staged tree was last written in. With
     /// `tree_synced: Some(false)`, a different boot now means a power loss
     /// may have torn the tree ([`CreateInfo::tree_possibly_torn`]).
     pub boot_id: Option<String>,
@@ -412,6 +412,9 @@ impl TornRisk {
     /// One line for the text views; `selector` names the workspace.
     pub fn line(self, selector: &str) -> String {
         let why = match self {
+            TornRisk::Restarted if cfg!(windows) => {
+                "the machine has restarted since (or its clock was set)"
+            }
             TornRisk::Restarted => "the machine has restarted since",
             TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
         };
@@ -461,7 +464,9 @@ impl CreateInfo {
     }
 }
 
-/// This boot's id (Linux `/proc/sys/kernel/random/boot_id`), or `None`.
+/// This boot's id (Linux `/proc/sys/kernel/random/boot_id`; on Windows the
+/// moment the kernel says it started, which a clock that is set moves too, so
+/// that counts as another boot: the safe side), or `None`.
 /// In `test-seams` builds with crash seams armed (`CHECKPOINT_ALLOW_CRASH_POINTS=1`),
 /// `CHECKPOINT_TEST_BOOT_ID` stands in for it, so a test can show a run
 /// what a restart looks like.
@@ -476,7 +481,11 @@ pub fn current_boot_id() -> Option<String> {
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        checkpoint_fs::windows_boot_time().map(|ticks| format!("windows-{ticks}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         None
     }
@@ -735,6 +744,17 @@ impl Marker {
             workspace_id: o.get("workspace_id")?.as_str()?.to_owned(),
             marker_nonce: o.get("marker_nonce")?.as_str()?.to_owned(),
         })
+    }
+
+    /// The bytes ckpt writes for this marker, with the store that `found` names:
+    /// the store of a project that was moved since is not at that path now.
+    #[cfg(windows)]
+    pub(crate) fn rewritten(&self, found: &[u8]) -> Option<Vec<u8>> {
+        let value = parse_json_bytes(found).ok()?;
+        let store = value.as_object()?.get("store")?.as_str()?.to_owned();
+        (Marker::parse(found).as_ref() == Some(self))
+            .then(|| self.to_bytes(Path::new(&store)).ok())
+            .flatten()
     }
 }
 

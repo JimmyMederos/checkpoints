@@ -7,7 +7,7 @@ use crate::register::admin::{self, HeadSpec};
 use crate::register::engine::{self, Journal, Seams, Spec};
 use crate::register::evidence::{self, Planned, Target};
 use crate::register::resume::{self, Next, Stop};
-use crate::registry::{RegisterInfo, PHASE_PLACING};
+use crate::registry::{RegisterInfo, PHASE_PLACED, PHASE_PLACING};
 
 /// The seams of `ws new` (docs/HAZARDS.md H148: every one is killed in a
 /// real process by `ws_new_crash.rs` and the matrix).
@@ -56,6 +56,28 @@ impl Journal for Run<'_> {
             private: auth.private.as_ref()?,
         })
     }
+    #[cfg(windows)]
+    fn check_place(&self) -> Result<(), CheckpointError> {
+        windows::check_place(self)
+    }
+
+    #[cfg(windows)]
+    fn not_flushed(&mut self, folder: &Path) -> Result<(), CheckpointError> {
+        let what = format!(
+            "Windows did not flush the folder {} to the disk (this account may not add files to \
+             it), so a power loss soon after can take the workspace out of it again",
+            folder.display()
+        );
+        if self.plan.request.durability == Durability::Durable {
+            return Err(fail(
+                "ws/new-placed-not-durable",
+                format!("the tree was placed, but --sync cannot be kept: {what}"),
+            ));
+        }
+        self.notes.push(what);
+        Ok(())
+    }
+
     fn phase(&self) -> String {
         self.create().phase.clone()
     }
@@ -87,22 +109,30 @@ impl Journal for Run<'_> {
         // decision is the same. The record is written under the run's own
         // workspace lock, not the store lock (`update_own_creating`).
         let barrier = phase != PHASE_PLACING;
-        let (updated, ()) = self.registry.update_own_creating(
-            &self.store_authority()?,
-            &self.record.workspace_id,
-            &op,
-            barrier,
-            |r| {
-                if let Some(c) = r.create.as_mut() {
-                    c.phase = phase.to_string();
-                    c.boot_id = boot.clone();
-                    if let Some(info) = &register {
-                        c.register = Some(info.clone());
+        let write = || {
+            self.registry.update_own_creating(
+                &self.store_authority()?,
+                &self.record.workspace_id,
+                &op,
+                barrier,
+                |r| {
+                    if let Some(c) = r.create.as_mut() {
+                        c.phase = phase.to_string();
+                        c.boot_id = boot.clone();
+                        if let Some(info) = &register {
+                            c.register = Some(info.clone());
+                        }
                     }
-                }
-                Ok(())
-            },
-        )?;
+                    Ok(())
+                },
+            )
+        };
+        // The tree is in its place: what says so gets the time kept back.
+        let (updated, ()) = if phase == PHASE_PLACED {
+            checkpoint_fs::wait_limit::with_reserve(write)?
+        } else {
+            write()?
+        };
         self.record = updated;
         Ok(())
     }
@@ -151,8 +181,14 @@ impl Run<'_> {
         }
     }
 
-    fn target_state(&self) -> Target {
-        if evidence::is_symlink(&self.plan.target) {
+    #[cfg(windows)]
+    fn target_state(&self) -> Result<Target, CheckpointError> {
+        windows::target_state(self)
+    }
+
+    #[cfg(not(windows))]
+    fn target_state(&self) -> Result<Target, CheckpointError> {
+        Ok(if evidence::is_symlink(&self.plan.target) {
             Target::Other
         } else if self.placed() {
             Target::Ours
@@ -160,12 +196,12 @@ impl Run<'_> {
             Target::Other
         } else {
             Target::Absent
-        }
+        })
     }
 }
 
 /// The evidence and what it decides, for this run as recorded.
-fn judge(run: &Run<'_>) -> (evidence::Evidence, RegisterInfo) {
+pub(super) fn judge(run: &Run<'_>) -> Result<(evidence::Evidence, RegisterInfo), CheckpointError> {
     let info = run.register_info();
     let staging = run.staging_path();
     let lock = run.lock();
@@ -180,14 +216,14 @@ fn judge(run: &Run<'_>) -> (evidence::Evidence, RegisterInfo) {
         new_branch: run.plan.new_branch,
         register: &info,
     };
-    let mut ev = evidence::gather(&planned, &run.create().phase, run.target_state());
+    let mut ev = evidence::gather(&planned, &run.create().phase, run.target_state()?);
     // H168: a staged tree that was never synced, from another boot, may be
     // torn; the decider builds it again while nothing was public.
     ev.staged_torn = run.create().tree_possibly_torn();
-    (ev, info)
+    Ok((ev, info))
 }
 
-fn planned<'a>(
+pub(super) fn planned<'a>(
     run: &'a Run<'_>,
     staging: &'a Path,
     lock: &'a str,
@@ -227,7 +263,8 @@ fn stopped(run: &Run<'_>, stop: Stop) -> CheckpointError {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let name = &run.record.name;
+        let way = |flag| crate::reclaim::new_command(run.registry.store(), &run.record.name, flag);
+        let (go_on, let_go) = (way("--continue"), way("--abandon"));
         match stop {
             Stop::Unanswered(why) => engine::unanswered(engine::Verb::New, &why),
             Stop::BranchLocked(lock) => fail(
@@ -236,7 +273,7 @@ fn stopped(run: &Run<'_>, stop: Stop) -> CheckpointError {
                     "a git lock on the branch this run was creating is in the way ({}): a `git \
                  update-ref` that stopped part way leaves one, and so does a git working there \
                  now, and nothing proves whose it is (H166). Nothing was changed; once it is \
-                 gone, `ckpt ws new {name} --continue` goes on; `ckpt ws new {name} --abandon` \
+                 gone, {go_on} goes on; {let_go} \
                  lets go of this run",
                     lock.display()
                 ),
@@ -245,7 +282,7 @@ fn stopped(run: &Run<'_>, stop: Stop) -> CheckpointError {
                 "ws/new-branch-in-use",
                 format!(
                     "branch {} is checked out in another worktree ({}); git keeps a branch to one \
-                 worktree. Nothing was changed: `ckpt ws new {name} --abandon` lets go of this \
+                 worktree. Nothing was changed: {let_go} lets go of this \
                  run and keeps the branch",
                     run.plan.branch.as_deref().unwrap_or(""),
                     other.display()
@@ -278,9 +315,9 @@ fn not_ours(run: &Run<'_>, why: &str) -> CheckpointError {
     fail(
         "ws/new-not-ours",
         format!(
-            "{why}; nothing was touched, and `--continue` cannot finish it: `ckpt ws new {} \
-             --abandon` lets go of this run and keeps what is there as it is",
-            run.record.name
+            "{why}; nothing was touched, and `--continue` cannot finish it: {} lets go of this \
+             run and keeps what is there as it is",
+            crate::reclaim::new_command(run.registry.store(), &run.record.name, "--abandon")
         ),
     )
 }
@@ -453,11 +490,17 @@ fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
 /// Ask the decider ([`resume::next`]) about the run as it is now; its
 /// stops and not-ours answers are refusals.
 fn decide(run: &Run<'_>) -> Result<(Next, evidence::Evidence, RegisterInfo), CheckpointError> {
-    let (ev, info) = judge(run);
-    match resume::next(&ev, &planned(run, &run.staging_path(), &run.lock(), &info)) {
+    let (ev, info) = judge(run)?;
+    Ok((decide_on(run, &ev)?, ev, info))
+}
+
+/// [`decide`], of this evidence.
+pub(super) fn decide_on(run: &Run<'_>, ev: &evidence::Evidence) -> Result<Next, CheckpointError> {
+    let info = run.register_info();
+    match resume::next(ev, &planned(run, &run.staging_path(), &run.lock(), &info)) {
         Next::Stop(stop) => Err(stopped(run, stop)),
         Next::NotOurs(why) => Err(not_ours(run, &why)),
-        next => Ok((next, ev, info)),
+        next => Ok(next),
     }
 }
 
@@ -471,8 +514,19 @@ pub(super) fn run_new(
     let mut built: Option<FastBuilt> = None;
     let mut next = if resumed {
         let (next, ev, info) = decide(run)?;
+        #[cfg(windows)]
+        let (next, ev) = {
+            let mut ev = ev;
+            (windows::go_on(run, next, &mut ev)?, ev)
+        };
         if next == Next::Restart {
             restart(run, &ev, &info)?;
+        } else {
+            // What was put in the tree meanwhile goes with it.
+            #[cfg(windows)]
+            if !ev.may_have_been_public() && run.plan.request.durability == Durability::Durable {
+                windows::sync_tree(run)?;
+            }
         }
         next
     } else {
@@ -500,6 +554,8 @@ pub(super) fn run_new(
             }
         }
         crash_point("ws-new:staged-private");
+        #[cfg(windows)]
+        checkpoint_format::seam::pause_point("ws-new:staged-before-publication");
         #[cfg(target_os = "macos")]
         {
             checkpoint_format::seam::pause_point("ws-new:darwin-staged-before-publication");
@@ -584,7 +640,17 @@ pub(super) fn run_new(
     // Steps 9 and 10: ready, then the lock, last.
     let t = Instant::now();
     let checkpoint = run.create().checkpoint.clone();
+    #[cfg(windows)]
+    let durable = run.plan.request.durability == Durability::Durable;
+    #[cfg(windows)]
+    if durable {
+        windows::settle(run)?;
+    }
     let record = ready(run, if fast { checkpoint.clone() } else { None })?;
+    #[cfg(windows)]
+    if durable {
+        windows::workspaces_flushed(run)?;
+    }
     run.timings.push(("record", t.elapsed().as_millis() as u64));
     crash_point("ws-new:ready-lock-unremoved");
     #[cfg(not(target_os = "macos"))]
@@ -609,7 +675,12 @@ pub(super) fn run_new(
         files: built.as_ref().map_or(0, |b| b.files),
         links: built.as_ref().map_or(0, |b| b.links),
         bytes: built.as_ref().map_or(0, |b| b.bytes),
-        synced: built.as_ref().is_some_and(|b| b.synced),
+        // Git's checkout, and a tree that an earlier run synced, went through
+        // the barrier of `--sync` too, or this run had refused.
+        synced: match &built {
+            Some(b) => b.synced,
+            None => run.plan.request.durability == Durability::Durable,
+        },
         resumed,
         index_prepared: built.is_some(),
         git: GitOutcome {
@@ -626,6 +697,8 @@ pub(super) fn run_new(
         },
         timings: run.timings.clone(),
         notes: run.notes.clone(),
+        #[cfg(windows)]
+        access: Some(windows::access(&run.plan.target)),
     })
 }
 
@@ -638,6 +711,7 @@ pub(super) fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool
 
 /// What to do with a tree ws new let go of. No checkpoint holds what was
 /// changed or added in it, so removing it is said to be for good.
+#[cfg(not(windows))]
 pub(super) const UNSAVED_TREE: &str =
     "No checkpoint holds it as it is now (anything changed or added in \
      it is nowhere else), so removing it cannot be undone: copy out what you want, or `ckpt ws \
@@ -647,9 +721,11 @@ pub(super) const UNSAVED_TREE: &str =
 /// public, everything private and a pristine published admin directory go;
 /// after, nothing is deleted: the staged tree is placed if the target is
 /// free, ckpt's own lock and marker are removed, the rest is described.
-/// A branch this run made is kept and named. The record goes last.
+/// A branch this run made is kept and named. The record goes last. (Windows:
+/// [`windows::abandon_run`].)
+#[cfg(not(windows))]
 pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
-    let (ev, info) = judge(run);
+    let (ev, info) = judge(run)?;
     let staging = run.staging_path();
     let lock = run.lock();
     let p = planned(run, &staging, &lock, &info);
@@ -749,6 +825,7 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
         ));
     }
     notes.extend(plan.describe);
+    notes.extend(plan.branch);
     if removed {
         notes.push("removed the staging directory the interrupted run left".to_string());
     }

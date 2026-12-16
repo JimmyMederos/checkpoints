@@ -702,6 +702,13 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // `ws new --abandon`'s on Windows are proven by checkpoint-cli's
+    // ws_new_windows.rs through the compiled binary.
+    all.extend(
+        checkpoint_store::seam::WS_NEW_ABANDON_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // `ws new --recycle` windows are proven by checkpoint-cli's
     // ws_recycle_crash.rs through the compiled binary.
     all.extend(

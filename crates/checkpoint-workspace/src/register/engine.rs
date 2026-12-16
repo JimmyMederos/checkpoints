@@ -41,6 +41,12 @@ pub(crate) trait Journal {
     fn check_place(&self) -> Result<(), CheckpointError> {
         Ok(())
     }
+    /// The tree is in its place, but the folder at the path given could not be
+    /// flushed to the disk (Windows: no right to add files to it). Told, or an
+    /// error where the operation promised to be durable.
+    fn not_flushed(&mut self, _folder: &Path) -> Result<(), CheckpointError> {
+        Ok(())
+    }
     /// Record `phase` (and `register`, when given) in one durable write.
     fn record(
         &mut self,
@@ -178,16 +184,20 @@ pub(crate) fn make_branch(
     let full = format!("refs/heads/{branch}");
     #[cfg(target_os = "macos")]
     let args = ["update-ref", "--no-deref", &full, spec.commit, ""];
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let args = ["update-ref", &full, spec.commit, ""];
+    // The branch's own log says which run made it (`--abandon` asks it).
+    #[cfg(windows)]
+    let made = admin::branch_made_by(Path::new(&journal.register().private));
+    #[cfg(windows)]
+    let args = ["update-ref", "-m", &made, &full, spec.commit, ""];
     if let Err(why) = gitio::write(spec.common, &[], None, &args) {
         // What git said is reported; the record stays (a resume looks at
         // the branch again: made, absent, or held by a ref lock, H166).
         let advice = if cfg!(target_os = "macos") {
             "workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name"
         } else if cfg!(windows) {
-            "Windows cannot resume or undo it yet (`--continue` and `--abandon` run on Linux \
-             only)"
+            "what Git said is usually gone when the command runs again"
         } else {
             "run the command again with `--continue`, or `--abandon`"
         };
@@ -392,8 +402,9 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
-        if spec.verb == Verb::Restore {
-            pause_point("ws-restore:placing-before-rename");
+        match spec.verb {
+            Verb::Restore => pause_point("ws-restore:placing-before-rename"),
+            Verb::New => pause_point("ws-new:placing-before-rename"),
         }
         journal.check_place()?;
         if parent.metadata(&tname)?.is_some() {
@@ -429,7 +440,7 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         }
         #[cfg(target_os = "macos")]
         container.sync_directory("")?;
-        parent.sync_directory("").map_err(|err| {
+        let flushed = parent.sync_directory("").map_err(|err| {
             fail(
                 spec.verb.code("placed-not-durable"),
                 format!(
@@ -439,6 +450,9 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
                 ),
             )
         })?;
+        if !flushed {
+            journal.not_flushed(parent_path)?;
+        }
         crash_point(spec.seams.renamed);
     }
     journal.record(PHASE_PLACED, None)?;

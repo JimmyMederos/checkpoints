@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws new --continue`, `--abandon` and `--sync` run** (HAZARDS
+  W54-W57). A `ws new` that stopped is finished as the same workspace, or let go of,
+  at every step it can stop at. Before anything in the hidden folder of the run is
+  removed or built again it is compared with the commit: files that somebody put or
+  changed there are kept and named. `--abandon` also removes the branch that the run
+  made, when nobody moved or used it. `--sync` flushes every file, folder, ref and
+  record, and refuses where Windows cannot flush one.
+- **Windows: a plain `ws new` says which folder Windows did not flush** to the disk
+  after the tree was placed (it needs the right to add files to it). That was
+  dropped.
+- **`ws new --sync` says `synced` also when Git did the checkout** (every system).
+  The tree was synced, but the output and `synced` in `--json` said no.
 - **Windows: `ckpt ws restore` runs** (HAZARDS W51-W53). It brings a reclaimed
   workspace back, with its Git branch and registration, or finishes (`--yes`) or
   lets go of (`--abandon`) a restore that stopped. Nothing at the target is

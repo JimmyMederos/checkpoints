@@ -21,6 +21,7 @@ fn ckpt_locks(w: &World) -> Vec<String> {
 /// it) leaves: attach moved the `.git` into the tree and removed the
 /// scratch BEFORE `repair`, so the registration's `gitdir` still names
 /// `<scratch>/<name>/.git`, whose parent is gone.
+#[cfg(unix)]
 fn repair_not_run(w: &World) -> std::path::PathBuf {
     kill(w, "ws-new:published", &[]);
     let ws = w.ws("agent");

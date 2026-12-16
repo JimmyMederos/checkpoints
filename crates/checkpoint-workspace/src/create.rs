@@ -105,6 +105,8 @@ mod flow;
 mod plan;
 mod slow;
 mod target;
+#[cfg(windows)]
+mod windows;
 
 const INTERRUPTED_ON_MACOS: &str =
     "Workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name.";
@@ -119,6 +121,8 @@ pub use plan::{plan, preview};
 pub(crate) use target::admit_parent;
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
+#[cfg(windows)]
+pub use windows::Access;
 use {execute::*, fast::*, flow::*, slow::*, target::*};
 
 /// Every staging container and git scratch `ws new` makes starts with this.
@@ -202,6 +206,9 @@ pub struct NewPlan {
     pub(crate) repo: Option<GitRepo>,
     /// An interrupted `ws new` of this name being resumed.
     pub resume: Option<Record>,
+    /// Of a resume: where its repository is now.
+    #[cfg(windows)]
+    pub(crate) reach: windows::Reach,
     pub notes: Vec<String>,
     /// Milliseconds spent planning (revision, tree, attributes, cache).
     pub plan_ms: u64,
@@ -277,6 +284,9 @@ pub struct NewReport {
     /// Milliseconds: plan, import, write (stage + place), git, record, total.
     pub timings: Vec<(&'static str, u64)>,
     pub notes: Vec<String>,
+    /// Who may use the workspace's folder; `None` when there is no workspace.
+    #[cfg(windows)]
+    pub access: Option<Access>,
 }
 
 impl NewReport {
@@ -334,6 +344,14 @@ impl NewReport {
                     ("grant", JsonValue::from(grant.as_str())),
                 ])),
             );
+        } else if let Some(why) = self.access_changed() {
+            o.set(
+                "access",
+                JsonValue::Object(JsonObject::from([
+                    ("private", JsonValue::Bool(false)),
+                    ("reason", JsonValue::from(why)),
+                ])),
+            );
         }
         JsonValue::Object(o)
     }
@@ -341,21 +359,28 @@ impl NewReport {
     /// On Windows `ws new` makes the workspace's folder private to the user
     /// and the system, which the folder beside it need not be: the command
     /// that lets another account, named in `ACCOUNT`'s place, read it. `None`
-    /// elsewhere, and for a workspace that this run did not make whole: its
-    /// access list would have to be read.
+    /// elsewhere, and when the folder is not private (any more): see
+    /// [`Self::access_changed`].
     pub fn opened_with(&self) -> Option<String> {
-        made_private(&self.record.state, self.resumed).then(|| {
-            format!(
+        #[cfg(windows)]
+        if self.access == Some(Access::Private) {
+            return Some(format!(
                 "icacls {} /grant 'ACCOUNT:(OI)(CI)(RX)'",
                 checkpoint_format::shell_quote(&self.record.path)
-            )
-        })
+            ));
+        }
+        None
     }
-}
 
-/// Did this run make the folder of a workspace in `state`, private?
-fn made_private(state: &str, resumed: bool) -> bool {
-    cfg!(windows) && state == crate::registry::STATE_READY && !resumed
+    /// Why the workspace's folder is not private to the user, as `ws new` makes
+    /// it on Windows: somebody changed that while the run was stopped.
+    pub fn access_changed(&self) -> Option<&str> {
+        #[cfg(windows)]
+        if let Some(Access::Changed(why)) = &self.access {
+            return Some(why);
+        }
+        None
+    }
 }
 
 fn fail(code: &'static str, message: impl Into<String>) -> CheckpointError {
@@ -395,6 +420,9 @@ struct Run<'r> {
     notes: Vec<String>,
     #[cfg(target_os = "macos")]
     darwin: Option<darwin::Creation>,
+    /// The folder the workspace goes into, held since the run began or made it.
+    #[cfg(windows)]
+    parent: Option<PlatformRootedDir>,
 }
 
 impl Run<'_> {
@@ -439,6 +467,7 @@ impl Run<'_> {
     }
 
     /// Whether the tree at the target is the one this operation placed.
+    #[cfg(not(windows))]
     fn placed(&self) -> bool {
         let Ok(tree) = PlatformRootedDir::open(&self.plan.target) else {
             return false;
@@ -488,24 +517,5 @@ impl Run<'_> {
         drop(container);
         staging::remove_emptied(&parent, &name)?;
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The access list is only known of a folder that this run made.
-    #[test]
-    fn only_a_workspace_made_by_this_run_is_said_to_be_private() {
-        use crate::registry::STATE_RECLAIMED;
-        for (state, resumed, said) in [
-            (STATE_READY, false, cfg!(windows)),
-            (STATE_READY, true, false),
-            (STATE_CREATING, false, false),
-            (STATE_RECLAIMED, false, false),
-        ] {
-            assert_eq!(made_private(state, resumed), said, "{state} {resumed}");
-        }
     }
 }

@@ -1,11 +1,11 @@
 //! The `ckpt ws ...` verbs that replace trees or run programs in them, and the
-//! `ws new` flags that recycle, resume, undo or `--sync`, refuse on Windows,
+//! `ws new` flags that recycle, refuse on Windows,
 //! early and without touching anything.
 //!
 //! Those verbs' safeguards are proven on Linux only (see
-//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). What runs there (a plain
-//! `ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`,
-//! `reclaim`) is in the `ws_*_windows.rs` suites. These run the real binary and
+//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). What runs there (`ws
+//! new` without recycling, `adopt`, `list`, `status`, `path`, `save`, `release`,
+//! `verify`, `restore`, `reclaim`) is in the `ws_*_windows.rs` suites. These run the real binary and
 //! prove, for every refused subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
@@ -97,14 +97,14 @@ const WS_COMMANDS: &[&[&str]] = &[
     &["ws", "new", "agent", "--recycle-from", "some-dir", "--json"],
     &["ws", "new", "agent", "--sudo-scan"],
     &["ws", "new", "agent", "--no-fallback"],
-    &["ws", "new", "agent", "--continue"],
-    &["ws", "new", "agent", "--abandon", "--json"],
-    &["ws", "new", "agent", "--sync"],
     &["ws", "run", "agent", "--", "cmd"],
 ];
 
 const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "new", "agent", "--dry-run"],
+    &["ws", "new", "agent", "--continue"],
+    &["ws", "new", "agent", "--abandon", "--json"],
+    &["ws", "new", "agent", "--sync"],
     &["ws", "adopt", "some-dir"],
     &["ws", "adopt", "some-dir", "--name", "agent", "--json"],
     &["ws", "save", "agent"],

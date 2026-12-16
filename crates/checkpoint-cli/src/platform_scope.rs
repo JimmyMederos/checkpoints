@@ -11,9 +11,10 @@
 //!
 //! What runs on Windows:
 //!
-//! - the set that never deletes anything it did not make itself in the same
-//!   run: a plain `ws new` (it removes only the staging it just made, a tree
-//!   never placed), `ws list`, `ws status`, `ws path`, `ws release` (a
+//! - the set that deletes nothing but what ckpt made itself: `ws new`, with
+//!   `--continue` and `--abandon` (they remove the private staging of a tree
+//!   that was never placed, only while its access list is what ckpt gave it and
+//!   nobody else's work is in it) and `--sync`; `ws list`, `ws status`, `ws path`, `ws release` (a
 //!   registry flag) and `ws verify` (it reads the tree and syncs files; it
 //!   never changes one);
 //! - `ws reclaim`: the one that deletes a tree, after it is saved
@@ -32,11 +33,7 @@
 //!
 //! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`,
 //! `ws save` or `ws restore` added later is refused on Windows until it is listed here. So
-//! are the `ws new` flags that recycle a tree, that resume or undo an
-//! interrupted run (`--continue`, `--abandon`: they remove staging found by
-//! name, and on Windows a directory's ACL is inherited, so the private
-//! staging's mode does not keep another process from planting one there),
-//! and `--sync` (Windows has no filesystem barrier to give it).
+//! are the `ws new` flags that recycle a tree.
 //!
 //! On macOS the descriptor backend is new, and the gate allows
 //! `init`, `save`, `load`, `restore-files`, the history verbs (`undo`, `redo`,
@@ -195,20 +192,6 @@ const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
     ),
     ("sudo-scan", "it goes with --recycle"),
     ("no-fallback", "it goes with --recycle"),
-    (
-        "continue",
-        "resuming an interrupted run removes staging it finds by name, and those checks \
-         are proven on Linux only",
-    ),
-    (
-        "abandon",
-        "undoing an interrupted run removes staging it finds by name, and those checks \
-         are proven on Linux only",
-    ),
-    (
-        "sync",
-        "Windows has no filesystem barrier, so the tree cannot be made durable",
-    ),
 ];
 
 /// `Err` when `parsed` is a verb this platform does not run.
@@ -343,8 +326,7 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on Windows, `ckpt ws new` (without --recycle, --continue, --abandon or \
-                     --sync), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
+                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
                      `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
                      run the other workspace verbs on Linux",
                 ),
@@ -503,6 +485,9 @@ mod tests {
             &["ws", "new", "agent-1", "--branch", "b", "--path", "p"],
             &["ws", "new", "agent-1", "--dry-run", "--json"],
             &["ws", "new", "agent-1", "--threads", "4"],
+            &["ws", "new", "agent-1", "--sync"],
+            &["ws", "new", "agent-1", "--continue"],
+            &["ws", "new", "agent-1", "--abandon"],
             &["ws", "list"],
             &["ws", "list", "--json"],
             &["ws", "status"],

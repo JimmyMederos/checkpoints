@@ -10,7 +10,6 @@ use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::{ChildName, PlatformRootedDir};
 
 use crate::register::evidence::SENTINEL;
-use crate::restore::STAGING_PREFIX;
 
 /// Reopen the private container `name` in `parent` (the directory at
 /// `parent_path`). One whose owner or access list is not what ckpt gave it,
@@ -137,18 +136,11 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
         .unwrap_or("its owner or access list changed")
         .to_string();
     // `--abandon` only: `--continue` cannot go on once the tree was about to
-    // be placed and is gone, and `ws restore` has none.
-    let restoring = path.components().rev().take(2).any(|name| {
-        name.as_os_str()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
-    });
+    // be placed and is gone, and `ws restore` has none. On Windows the verb
+    // adds its own command.
     let path = path.display().to_string();
-    let finish = if cfg!(windows) && restoring {
+    let finish = if cfg!(windows) {
         "What is in it can be your files"
-    } else if cfg!(windows) {
-        "Look at it, then remove it yourself. Windows cannot resume or undo the command yet \
-         (`--continue` and `--abandon` run on Linux only), so the workspace name stays taken"
     } else {
         "Look at it, remove it yourself, then run the command again with `--abandon`"
     };
@@ -200,7 +192,12 @@ mod tests {
         assert_eq!(said.code, "fs/private-dir-changed");
         assert!(said.message.contains(&full), "{}", said.message);
         assert!(said.message.contains("S-1-5-32-544"), "{}", said.message);
-        assert!(said.message.contains("--abandon"), "{}", said.message);
+        let way = if cfg!(windows) {
+            "can be your files"
+        } else {
+            "--abandon"
+        };
+        assert!(said.message.contains(way), "{}", said.message);
         assert_eq!(
             said.detail.get("path").and_then(JsonValue::as_str),
             Some(full.as_str())

@@ -169,6 +169,11 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:placed-recorded",
     "ws-new:staging-cleared",
     "ws-new:ready-lock-unremoved",
+    // ... and in `ws new --abandon` on Windows (WS_NEW_ABANDON_CRASH_POINTS).
+    "ws-new:abandon-placed",
+    "ws-new:abandon-unregistered",
+    "ws-new:abandon-cleared",
+    "ws-new:abandon-unrecorded",
     // `ckpt ws new --recycle`: a released tree turned into a new workspace in
     // place. Proven in checkpoint-cli's `ws_recycle_crash.rs` (see
     // WS_RECYCLE_CRASH_POINTS).
@@ -255,6 +260,15 @@ pub const WS_NEW_CRASH_POINTS: &[&str] = &[
     "ws-new:placed-recorded",
     "ws-new:staging-cleared",
     "ws-new:ready-lock-unremoved",
+];
+
+/// The steps of `ws new --abandon` on Windows, each killed there by
+/// checkpoint-cli's `ws_new_windows.rs`.
+pub const WS_NEW_ABANDON_CRASH_POINTS: &[&str] = &[
+    "ws-new:abandon-placed",
+    "ws-new:abandon-unregistered",
+    "ws-new:abandon-cleared",
+    "ws-new:abandon-unrecorded",
 ];
 
 /// The `ws new --recycle` slice of [`CRASH_POINTS`]: proven in exactly one
@@ -495,6 +509,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-new:darwin-private-made",
     "ws-new:darwin-before-checkout",
     "ws-new:darwin-staged-before-publication",
+    // `ws new` on Windows (see WS_NEW_PAUSE_POINTS).
+    "ws-new:staged-before-publication",
+    "ws-new:placing-before-rename",
     // `ws adopt` on Windows: the folder was looked at, the store's lock is
     // next; nobody claims it, the marker is next; and the marker is written,
     // the record is next (see WS_ADOPT_PAUSE_POINTS).
@@ -649,6 +666,14 @@ pub const DARWIN_WS_NEW_PAUSE_POINTS: &[&str] = &[
     "ws-new:darwin-private-made",
     "ws-new:darwin-before-checkout",
     "ws-new:darwin-staged-before-publication",
+];
+
+/// `ws new` on Windows: the tree is whole and Git has not heard of it; the
+/// record says `placing` and the tree is about to be renamed to the target.
+/// Proven in `checkpoint-cli/tests/ws_new_windows.rs`.
+pub const WS_NEW_PAUSE_POINTS: &[&str] = &[
+    "ws-new:staged-before-publication",
+    "ws-new:placing-before-rename",
 ];
 
 /// The Windows filesystem backend's slice of [`PAUSE_POINTS`], proven by two

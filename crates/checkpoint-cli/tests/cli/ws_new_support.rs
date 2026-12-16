@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -85,19 +86,29 @@ impl World {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("proj")).unwrap();
         fs::create_dir_all(base.join("home")).unwrap();
-        let world = World { base };
+        let world = World {
+            base: long_path(&base),
+        };
         let proj = world.proj();
         world.git(&proj, &["init", "-q", "-b", "main"]);
         write(&proj, "README.md", "the project\n");
         write(&proj, "src/main.rs", "fn main() {}\n");
         write(&proj, "src/deep/a/b/c.txt", "deep\n");
         write(&proj, "bin/run.sh", "#!/bin/sh\necho run\n");
+        #[cfg(unix)]
         fs::set_permissions(proj.join("bin/run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
         write(&proj, "empty.txt", "");
         write(&proj, "unicode/naïve café.txt", "accents\n");
         write(&proj, "data/blob.bin", &"\u{1}\u{2}binary\n".repeat(1000));
-        std::os::unix::fs::symlink("src/main.rs", proj.join("main-link")).unwrap();
-        std::os::unix::fs::symlink("../nowhere", proj.join("data/dangling")).unwrap();
+        // Git writes a link of the repository as a file that says where it
+        // leads, unless `core.symlinks` is on, which Windows leaves off.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("src/main.rs", proj.join("main-link")).unwrap();
+            std::os::unix::fs::symlink("../nowhere", proj.join("data/dangling")).unwrap();
+        }
+        #[cfg(windows)]
+        world.commit_links(&proj);
         write(
             &proj,
             ".gitattributes",
@@ -124,6 +135,26 @@ impl World {
         text.push_str("/.checkpoints/\n/.ckptignore\n");
         fs::write(exclude, text).unwrap();
         world
+    }
+
+    /// The links of the project, in the index alone.
+    #[cfg(windows)]
+    fn commit_links(&self, proj: &Path) {
+        for (path, leads_to) in [
+            ("main-link", "src/main.rs"),
+            ("data/dangling", "../nowhere"),
+        ] {
+            let holds = proj.join(".git/link");
+            fs::write(&holds, leads_to).unwrap();
+            let blob = self.git(
+                proj,
+                &["hash-object", "-w", "--no-filters", holds.to_str().unwrap()],
+            );
+            let entry = format!("120000,{},{path}", blob.trim());
+            self.git(proj, &["update-index", "--add", "--cacheinfo", &entry]);
+            fs::remove_file(holds).unwrap();
+            fs::write(proj.join(path), leads_to).unwrap();
+        }
     }
 
     pub fn proj(&self) -> PathBuf {
@@ -359,6 +390,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
+        #[cfg(unix)]
         let _ = Command::new("chmod")
             .args(["-R", "u+rwx"])
             .arg(&self.base)
@@ -367,10 +399,67 @@ impl Drop for World {
     }
 }
 
+/// `dir` as ckpt reports it: Windows may hand out TEMP in its 8.3 spelling.
+fn long_path(dir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let full = fs::canonicalize(dir).unwrap();
+        let full = full.to_str().unwrap();
+        PathBuf::from(full.strip_prefix(r"\\?\").unwrap_or(full))
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+/// The permission bits; Windows has only the read-only attribute.
+pub fn mode_of(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return meta.mode() & 0o7777;
+    #[cfg(not(unix))]
+    u32::from(meta.permissions().readonly())
+}
+
 pub fn write(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
+}
+
+/// The file at a path, which no other program can read until this is dropped.
+pub struct Unreadable {
+    #[cfg(unix)]
+    path: PathBuf,
+    /// Open, and shared with nobody.
+    #[cfg(windows)]
+    _held: fs::File,
+}
+
+impl Unreadable {
+    pub fn new(path: &Path) -> Unreadable {
+        #[cfg(unix)]
+        {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            Unreadable {
+                path: path.to_path_buf(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap();
+            Unreadable { _held: held }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o444));
+    }
 }
 
 pub fn names(dir: &Path) -> Vec<String> {
@@ -405,12 +494,12 @@ pub fn snapshot(dir: &Path) -> Vec<(String, Entry)> {
                 .strip_prefix(root)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned();
+                .replace(std::path::MAIN_SEPARATOR, "/");
             if rel == ".git" || rel == ".checkpoint-workspace" {
                 continue;
             }
             let meta = fs::symlink_metadata(&path).unwrap();
-            let mode = meta.mode() & 0o7777;
+            let mode = mode_of(&meta);
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).unwrap();
                 out.push((rel, Entry::Link(target.to_string_lossy().into_owned())));

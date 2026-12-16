@@ -141,7 +141,8 @@ fn claims(
                 tree,
                 format!(
                     "{shown} belongs to the workspace {name}, which a `ws new` that was stopped \
-                     is creating, and Windows cannot finish or undo that yet"
+                     is creating: {}",
+                    advice::unfinished_new(store, record)
                 ),
             )),
             STATE_RESTORING => Err(being_restored(store, record, tree)),

@@ -10,7 +10,7 @@ index, hooks or local configuration.
 The workflow here is Linux `init` / project `save`, then workspace `adopt`,
 `status`, `save`, and independent recovery into fresh directories. Windows NTFS
 supports ordinary project save and restore commands and, as experimental,
-`ws new` without `--recycle`, `--continue`, `--abandon` or `--sync`, `ws adopt`,
+`ws new` without `--recycle` or `--recycle-from`, `ws adopt`,
 `ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`,
 `ws reclaim` and `ws restore`; every other `ckpt ws ...` command refuses with
 `cli/unsupported-on-windows`. Windows also refuses trees

@@ -73,6 +73,7 @@ fn review_r9_slow_continue_after_the_tree_went_leaks_the_runs_lock() {
 /// workspace (`clear_ready_lock`) with a plain `read_to_string`, with no
 /// check that it is a regular file. A `.git` that is a FIFO hangs every
 /// ckpt command of the store.
+#[cfg(unix)]
 #[test]
 fn review_r9_list_hangs_on_a_dotgit_that_is_a_fifo() {
     let w = World::new("rv9-fifo");
@@ -106,7 +107,10 @@ fn review_r9_list_hangs_on_a_dotgit_that_is_a_fifo() {
 #[test]
 fn review_r9_release_names_rm_of_a_worktrees_dotgit_under_a_dot_ckpt_parent() {
     let w = World::new("rv9-dot-ckpt");
-    let root = w.base.join(".ckpt-mine");
+    // No workspace goes under such a folder on Windows.
+    let root = w
+        .base
+        .join(if cfg!(windows) { "mine" } else { ".ckpt-mine" });
     std::fs::create_dir_all(&root).unwrap();
     let ws = root.join("agent");
     kill(

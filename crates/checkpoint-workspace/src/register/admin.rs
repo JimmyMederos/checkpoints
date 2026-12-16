@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
+#[cfg(windows)]
+pub(crate) use branch::{branch_made_by, take_branch_back};
 use files::{sync_all_of, sync_dir, write_file, write_file_unsynced};
 use lock::entry_is_dir;
 #[cfg(all(test, unix))]
@@ -17,6 +19,8 @@ pub(crate) use lock::find_by_lock;
 pub(crate) use lock::is_lock;
 pub(crate) use lock::{find_own, release_lock, release_lock_command};
 
+#[cfg(windows)]
+mod branch;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod files;

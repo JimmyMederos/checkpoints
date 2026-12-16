@@ -318,6 +318,8 @@ pub(crate) struct Abandon {
     pub release: Vec<PathBuf>,
     /// The staged tree renamed to the free target (it may have been public).
     pub place_staged: bool,
+    /// A branch at the planned commit that is kept, in words.
+    pub branch: Option<String>,
     /// Words for what is left.
     pub describe: Vec<String>,
 }
@@ -401,7 +403,7 @@ pub(crate) fn abandon(ev: &Evidence, p: &Planned<'_>) -> Abandon {
     }
     if let (Some(branch), Some(Answer::Yes(tip))) = (p.branch, ev.branch.as_ref()) {
         if p.new_branch && ev.phase != CREATE_INTENT && tip == p.commit {
-            out.describe.push(format!(
+            out.branch = Some(format!(
                 "branch {branch}, at {}, was made by this run and is kept",
                 short(tip)
             ));

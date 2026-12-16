@@ -23,6 +23,11 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
             }
         }
         admit_parent(&parent)?;
+        #[cfg(windows)]
+        {
+            run.plan.make_parent = false;
+            windows::hold_parent(run);
+        }
     }
     let parent_path = run.parent_path();
     #[cfg(not(target_os = "macos"))]
@@ -94,10 +99,8 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
             } else if cfg!(windows) {
                 format!(
                     "git's checkout of {} into this run's private staging failed ({why}); \
-                     nothing was published. Windows cannot resume or undo it yet (`--continue` \
-                     and `--abandon` run on Linux only); the name {} stays taken",
-                    short(&run.plan.commit),
-                    run.record.name
+                     nothing was published",
+                    short(&run.plan.commit)
                 )
             } else {
                 format!(
@@ -115,6 +118,13 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
     // `--sync`: one barrier before anything is published from the tree, as
     // on the fast path. Without it the record says the tree was never
     // synced, and a resume in another boot builds it again (H168).
+    #[cfg(windows)]
+    if run.plan.request.durability == Durability::Durable {
+        // Every file by itself: no call flushes a volume for a plain account.
+        drop((tree, container, parent));
+        windows::sync_tree(run)?;
+    }
+    #[cfg(not(windows))]
     if run.plan.request.durability == Durability::Durable {
         let synced = tree.sync_filesystem().map_err(|err| {
             fail(
