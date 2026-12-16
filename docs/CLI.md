@@ -1819,7 +1819,9 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   public (a container holding the sentinel refuses `ws/new-staging-refused`)
   and its own marker in a tree it lets go of. A staging directory no record
   names (a crash in the moment before the record was durable) is named by
-  the next `ws new` there with its `rm -rf` (HAZARDS.md H148).
+  the next `ws new` there, and so is one that `--abandon` kept. No command that
+  deletes its files is printed: what ckpt can prove to be its own it removes itself,
+  so whether the rest goes is yours to decide (HAZARDS.md H148, H197).
 - **Output.** Text: the path, the branch and commit, how the files came
   (store or git, imported or not, synced), the time of each step, and notes.
   `synced` is true for a checkout by git with `--sync` too.

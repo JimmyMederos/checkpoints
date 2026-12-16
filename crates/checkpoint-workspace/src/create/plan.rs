@@ -702,10 +702,11 @@ pub(crate) fn manifest_for_checkout(
 }
 
 /// What to say of `<parent>/<name>` when it is a `ws new` or `ws restore`
-/// staging directory: what it holds, whose it may be, and, only for a `ws
-/// new` container of files no live record of this project names, how to
-/// remove it. A git scratch (`-git`) holds a registration's `.git`: it is
-/// described, never given a command (review round 9).
+/// staging directory: what it holds, and whose it may be. No command that
+/// deletes files is ever told with it, because what ckpt can prove to be its own
+/// it has removed itself; only an empty one gets a `rmdir`. A git scratch
+/// (`-git`) holds a registration's `.git`: it is described, never given a command
+/// (review round 9).
 fn staging_note(
     store: &Path,
     parent: &Path,
@@ -812,24 +813,14 @@ fn staging_note(
             path.display()
         ));
     }
-    // Only what is as ckpt made it, and holds nothing else, is told with the
-    // command that deletes it.
     if let crate::staging::Left::Kept(why) = crate::staging::look(&path, false) {
         return kept(why);
     }
-    // Nothing compares it with the commit any more, so no command is told.
-    if cfg!(windows) {
-        return Some(format!(
-            "{} holds a tree an interrupted `ws new` wrote and never placed, and perhaps files \
-             that were put in it since; {whose}",
-            path.display()
-        ));
-    }
     Some(format!(
-        "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
-         {}",
-        path.display(),
-        crate::staging::look_then(&advice::code(&advice::remove_folder(&shown)))
+        "{} holds a tree that an interrupted `ws new` wrote and never placed, and perhaps files \
+         that somebody put or changed in it since; {whose}. Nothing compares it with its commit \
+         any more, so ckpt keeps it: whether it goes is yours to decide",
+        path.display()
     ))
 }
 

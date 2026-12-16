@@ -27,6 +27,9 @@
   `--continue` refuses `ws/new-staging-changed` when it would have to build the tree
   again, and `--abandon` leaves the folder whole. Nothing is placed from a folder
   that others can write in by then.
+- **`ws new` prints no `rm -rf` for a hidden folder any more** (Linux, H197), as on
+  Windows. `--abandon` removes what it can prove to be ckpt's, so what is left can be
+  somebody's: it is named, with the reason, and whether it goes is yours to decide.
 - **`ws new --continue --sync` refuses a run that began without `--sync`** (Linux:
   `ws/new-sync-not-begun`). It went on without.
 - **`ws new --abandon` prints the command that removes the branch it keeps**, and is
@@ -77,7 +80,7 @@
 - **`ws restore` brings an untracked `.git.ckpt-new` back** (H196, Linux). ckpt used
   that name itself, and the file was silently missing.
 - **`rm -rf` is printed only for a container that ckpt can see is its own and holds
-  nothing else** (H197), by `ws restore` and by `ws new`. It was printed for one that
+  nothing else** (H197), by `ws restore`. It was printed for one that
   could not be read, that had been opened to others, or that somebody had put files
   in. Such a one is kept and named, and no longer keeps `--abandon` from letting go.
   The command is told with "look first" for every container that is left. On Linux

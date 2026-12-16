@@ -243,47 +243,78 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
     assert!(staging.join("tree/owner.txt").is_file());
 }
 
-/// The staging of a run that no record names is offered for removal while it is
-/// as ckpt made it, and not once it holds something else, others can use it, or
-/// it cannot be read (H197). (On Windows it never is: W54.)
-#[cfg(unix)]
+/// The staging of a run that no record names, and one that `--abandon` left
+/// because somebody's files are in it, are named, and no command that deletes
+/// them is printed, whatever is in them and whoever can use them (H197).
 #[test]
-fn a_staging_directory_that_is_not_as_ckpt_made_it_is_never_offered_for_removal() {
-    let root = checkpoint_fs::account::effective_uid() == Some(0);
-    for (what, offered) in [
-        ("as it was", true),
-        ("a file beside the tree", false),
-        ("opened to others", false),
-        ("its tree unreadable", false),
-        ("unreadable", false),
+fn no_staging_directory_is_ever_offered_for_removal() {
+    for what in [
+        "as it was",
+        "a file beside the tree",
+        "let go of with somebody's file in it",
+        "opened to others",
+        "its tree unreadable",
+        "unreadable",
     ] {
-        if root && what.ends_with("unreadable") {
+        // Windows: what others can use there is W54's, `ws_new_windows.rs`.
+        if cfg!(windows) && (what.ends_with("unreadable") || what == "opened to others") {
+            continue;
+        }
+        if what.ends_with("unreadable") && root_reads_anything() {
             eprintln!("SKIP: root reads every folder: {what}");
             continue;
         }
-        let w = World::new("not-as-made");
+        let w = World::new("never-offered");
         kill(&w, "ws-new:staged-private", &[]);
         let record = creating(&w);
         let staging = PathBuf::from(text(&record, &["create", "staging"]));
-        let id = text(&record, &["workspace_id"]);
-        fs::remove_file(w.store().join("workspaces").join(format!("{id}.json"))).unwrap();
-        let mode =
-            |at: &PathBuf, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
-        match what {
-            "as it was" => {}
-            "a file beside the tree" => write(&staging, "mine.txt", "the owner's\n"),
-            "opened to others" => mode(&staging, 0o755),
-            "its tree unreadable" => mode(&staging.join("tree"), 0o000),
-            _ => mode(&staging, 0o000),
+        let mut all = Vec::new();
+        if what.starts_with("let go of") {
+            write(&staging, "tree/mine.txt", "the owner's\n");
+            let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
+            assert_eq!(out.code, 0, "{what}: {}", said(&out));
+            all.push(out);
+        } else {
+            let id = text(&record, &["workspace_id"]);
+            fs::remove_file(w.store().join("workspaces").join(format!("{id}.json"))).unwrap();
         }
-        let out = w.ckpt(&["ws", "new", "again"]);
-        mode(&staging, 0o700);
-        mode(&staging.join("tree"), 0o755);
-        let case = format!("{what}: {}", said(&out));
-        assert_eq!(out.code, 0, "{case}");
-        assert!(said(&out).contains(staging.to_str().unwrap()), "{case}");
-        let removes = ["rm -rf", "rmdir"].iter().any(|c| said(&out).contains(c));
-        assert_eq!(removes, offered, "{case}");
+        #[cfg(unix)]
+        let mode = |at: &PathBuf, mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        match what {
+            "a file beside the tree" => write(&staging, "mine.txt", "the owner's\n"),
+            #[cfg(unix)]
+            "opened to others" => mode(&staging, 0o755),
+            #[cfg(unix)]
+            "its tree unreadable" => mode(&staging.join("tree"), 0o000),
+            #[cfg(unix)]
+            "unreadable" => mode(&staging, 0o000),
+            _ => {}
+        }
+        for args in [
+            &["ws", "new", "again", "--dry-run", "--json"][..],
+            &["ws", "new", "again", "--json"],
+            &["ws", "new", "once-more"],
+        ] {
+            all.push(w.ckpt(args));
+        }
+        #[cfg(unix)]
+        {
+            mode(&staging, 0o700);
+            mode(&staging.join("tree"), 0o755);
+        }
+        let name = staging.file_name().unwrap().to_str().unwrap();
+        for out in &all {
+            let case = format!("{what}: {}", said(out));
+            assert_eq!(out.code, 0, "{case}");
+            assert!(said(out).contains(name), "{case}");
+            for deletes in ["rm -", "rmdir", "Remove-Item", "Delete("] {
+                assert!(!said(out).contains(deletes), "{case}");
+            }
+        }
+        assert!(staging.join("tree/README.md").is_file(), "{what}");
     }
 }
 
