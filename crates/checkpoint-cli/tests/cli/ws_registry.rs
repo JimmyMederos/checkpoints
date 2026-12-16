@@ -415,6 +415,46 @@ fn a_workspace_is_not_widened_to_the_folder_that_holds_it() {
     assert!(path(&moved).ends_with("outer"), "{}", path(&moved));
 }
 
+/// A folder above a workspace was moved, and a link left in its place: the old
+/// path still leads to the tree. Adopted by its new path it is the workspace
+/// that it was, also when its marker is gone, and not a second one.
+#[cfg(unix)]
+#[test]
+fn a_workspace_whose_old_path_still_leads_to_it_is_followed_not_made_twice() {
+    for marked in [true, false] {
+        let sb = Sandbox::new("left-link");
+        let (old, new) = (sb.0.join("old"), sb.0.join("new"));
+        let tree = sb.tree("old/w");
+        let id = |doc: &JsonValue| text(doc, &["workspace", "workspace_id"]).to_string();
+        let first = id(&sb.adopt(&tree));
+        fs::rename(&old, &new).unwrap();
+        std::os::unix::fs::symlink(&new, &old).unwrap();
+        let now = new.join("w");
+        if !marked {
+            fs::remove_file(now.join(".checkpoint-workspace")).unwrap();
+        }
+        let moved = sb.adopt(&now);
+        assert_eq!(text(&moved, &["action"]), "moved", "{marked}");
+        assert_eq!(id(&moved), first);
+        assert_eq!(
+            text(&moved, &["workspace", "path"]),
+            fs::canonicalize(&now).unwrap().to_str().unwrap()
+        );
+        let records = fs::read_dir(sb.project().join(".checkpoints/workspaces")).unwrap();
+        let records = records.filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().ends_with(".json")
+        });
+        assert_eq!(records.count(), 1);
+        // A copy that stands beside it is another workspace, as before.
+        let copy = sb.0.join("copy");
+        fs::create_dir(&copy).unwrap();
+        let marker = now.join(".checkpoint-workspace");
+        fs::copy(marker, copy.join(".checkpoint-workspace")).unwrap();
+        assert_eq!(text(&sb.adopt(&copy), &["action"]), "copied");
+    }
+}
+
 #[test]
 fn a_lost_marker_is_reported_and_repaired_by_adopting_again() {
     let sb = Sandbox::new("marker");

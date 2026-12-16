@@ -33,7 +33,6 @@ mod mark;
 mod place;
 mod project;
 
-pub(super) use claims::registered_by_another_path;
 pub(super) use mark::{mark, record, Held};
 
 use place::{a_place_for_a_workspace, not_a_volume, system_folders};

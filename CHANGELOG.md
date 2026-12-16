@@ -27,6 +27,16 @@
   the workspace itself, adopting the outer folder made all of it the workspace,
   and a reclaim would have deleted all of it. It now refuses
   `ws/contains-workspace` and says how to go on.
+- **`ws adopt` does not make two workspaces of one folder** (HAZARDS H192, Linux
+  and macOS; Windows did not). When a folder above a workspace had been moved and
+  a symbolic link left in its place, adopting the workspace by its new path
+  registered it a second time and took the marker from the first. It is now the
+  same workspace, with its new path.
+- **`ws adopt` of a tree that a stale reclaim began to take** names the commands
+  that go on with that (`ws reclaim --stale --yes`, `--move-back`). On Linux it
+  named `ws reclaim <name> --yes`, which refuses.
+- **Windows: the project is found whatever the letter case of `.checkpoints`** in
+  `--store`, by `ws new` and `ws adopt` too.
 - **Windows: `ckpt ws new` says that the new workspace is private** to you and
   the system, with the command that lets another account read it (`access` in
   `--json`).

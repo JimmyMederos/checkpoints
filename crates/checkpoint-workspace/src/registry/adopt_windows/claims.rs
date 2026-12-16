@@ -1,7 +1,7 @@
 //! Who else has a claim to the folder, asked under the store's lock.
 
+use super::super::adopt::leads_to;
 use super::*;
-use crate::reclaim::purge_not_begun;
 
 impl Admitted {
     /// Under the store's lock: the folder is the one that was looked at, its
@@ -81,20 +81,6 @@ fn names(record: &Record, marker: &Marker) -> bool {
         || restoring.is_some_and(|op| is(id, &op.marker_nonce))
         || recycling.is_some_and(|op| is(&op.into_id, &op.marker_nonce))
         || (record.state == STATE_CREATING && marker.workspace_id == *id)
-}
-
-/// The ready workspace whose registered path leads to the folder `tree` holds,
-/// but is not its own path.
-pub(in crate::registry) fn registered_by_another_path<'a>(
-    listing: &'a Listing,
-    tree: &PlatformRootedDir,
-) -> Option<&'a Record> {
-    let mut ready = listing.records.iter().filter(|r| r.state == STATE_READY);
-    ready.find(|record| leads_to(Path::new(&record.path), tree.identity()))
-}
-
-fn leads_to(path: &Path, folder: HandleIdentity) -> bool {
-    PlatformRootedDir::open(path).is_ok_and(|dir| dir.identity() == folder)
 }
 
 /// Where `path` leads now, through every link and short name on the way to it,
@@ -220,30 +206,15 @@ fn claims(
     Ok(())
 }
 
-/// `ws reclaim <name> --yes` goes on with an ordinary reclaim, and with the
-/// delete of a purge that was already sure. A stale one that stopped earlier
-/// is continued as one (`ws/quarantined` otherwise).
 fn reclaiming(store: &Path, record: &Record, tree: &Path, is: &str) -> CheckpointError {
-    let deletes = |info: &ReclaimInfo| {
-        info.due_at.is_none() || (info.phase == PHASE_DELETING && !purge_not_begun(info))
-    };
-    let finish = if record.reclaim.as_ref().is_none_or(deletes) {
-        let finishes = advice::named_command(store, &record.name, "--yes");
-        format!("{finishes} finishes that")
-    } else {
-        format!(
-            "{} continues that, every check repeated, and {} returns the workspace to ready",
-            advice::sweep_command(store),
-            advice::move_back_command(store, &record.name)
-        )
-    };
     no(
         "ws/reclaiming",
         tree,
         format!(
-            "{} {is} the workspace {}, which is being reclaimed; {finish}",
+            "{} {is} the workspace {}, which is being reclaimed; {}",
             tree.display(),
-            record.name
+            record.name,
+            super::super::adopt::goes_on(store, record)
         ),
     )
 }

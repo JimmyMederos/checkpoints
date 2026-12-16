@@ -36,7 +36,7 @@ use checkpoint_workspace::registry::Registry;
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
-use crate::store::{resolve_store, CliError};
+use crate::store::{has_default_name, resolve_store, CliError};
 use crate::ws_sudo_scan::Need;
 use crate::ws_verbs::short;
 
@@ -134,7 +134,7 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     let project_dir = opened
         .root
         .parent()
-        .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"));
+        .filter(|_| has_default_name(&opened.root));
     if let Some(dir) = project_dir {
         if let Err(err) = checkpoint_fs::ntfs::canonicalize_plain(dir) {
             if err.kind() == std::io::ErrorKind::InvalidInput {
