@@ -2,6 +2,6 @@
 # their size then. Sizes may only go down. See scripts/check-file-size.sh.
 # Format: <lines> <path>
 1135 crates/checkpoint-cli/src/help.rs
-2272 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
-1411 crates/checkpoint-cli/tests/ws_restore.rs
-1930 crates/checkpoint-workspace/src/reclaim/engine.rs
+2270 crates/checkpoint-cli/tests/ws_reclaim_safety.rs
+1410 crates/checkpoint-cli/tests/ws_restore.rs
+1929 crates/checkpoint-workspace/src/reclaim/engine.rs

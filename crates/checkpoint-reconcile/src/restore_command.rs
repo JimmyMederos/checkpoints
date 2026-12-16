@@ -115,10 +115,7 @@ impl RestoreCommand {
 
     /// Delimit a command without treating a backtick inside a path as its end.
     pub fn code(&self) -> Option<String> {
-        let shell = self.copyable()?;
-        let longest = shell.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-        let fence = "`".repeat(longest + 1);
-        Some(format!("{fence}{shell}{fence}"))
+        self.copyable().map(fenced)
     }
 
     /// Write a sentence around a copyable command, or return guidance alone.
@@ -134,6 +131,13 @@ impl RestoreCommand {
             Suggestion::Guidance(message) => message.clone(),
         }
     }
+}
+
+/// `shell` between more backticks than it has in a row itself.
+pub fn fenced(shell: &str) -> String {
+    let longest = shell.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    format!("{fence}{shell}{fence}")
 }
 
 /// The shared builder for load, restore-files, and their recovery commands.

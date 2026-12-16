@@ -132,7 +132,7 @@ fn claims(
                 format!(
                     "{shown} belongs to the workspace {name}, whose tree a stale reclaim holds; \
                      {} returns it",
-                    advice::move_back_command(store, name)
+                    advice::move_back_command(store, advice::selector(record))
                 ),
             )),
             STATE_RECLAIMING => Err(reclaiming(store, record, tree, "is the tree of")),
@@ -147,7 +147,7 @@ fn claims(
             STATE_RESTORING => Err(being_restored(store, record, tree)),
             STATE_PRESERVED => Err(super::adopt::preserved(record)),
             state => {
-                let (code, why) = advice::elsewhere_only(record).unwrap_or_else(|| {
+                let (code, why) = advice::elsewhere_only(store, record).unwrap_or_else(|| {
                     ("ws/not-ready", format!("the workspace {name} is {state}"))
                 });
                 Err(no(code, tree, format!("{shown}: {why}")))
@@ -265,9 +265,10 @@ pub(super) fn of_another_store(
     });
     let shown = tree.display();
     let remove = format!(
-        "`Remove-Item -Force -LiteralPath {}`",
+        "[IO.File]::Delete({})",
         advice::quoted(&tree.join(MARKER_FILE).to_string_lossy())
     );
+    let remove = advice::code(&remove);
     let gone = |why: String| {
         no(
             "ws/other-store",
@@ -294,11 +295,10 @@ pub(super) fn of_another_store(
             err.message
         ))
     })?;
-    let record = listing.records.iter().find(|r| {
-        !is_history(&r.state)
-            && r.workspace_id == marker.workspace_id
-            && r.marker_nonce == marker.marker_nonce
-    });
+    // Also one that an unfinished restore there gave its tree.
+    let mut live = listing.records.iter().filter(|r| !is_history(&r.state));
+    let record = live.find(|r| names(r, marker));
+    let its_own = |r: &Record| r.marker_nonce == marker.marker_nonce;
     match record {
         None if listing.damaged.is_empty() => Ok(()),
         None => Err(gone(format!(
@@ -306,16 +306,28 @@ pub(super) fn of_another_store(
             real.display()
         ))),
         // The folder is a copy of it, which the workspace does not need.
-        Some(record) if liveness(record).is_ok() && !same_path(Path::new(&record.path), tree) => {
+        Some(record)
+            if its_own(record)
+                && liveness(record).is_ok()
+                && !same_path(Path::new(&record.path), tree) =>
+        {
             Ok(())
         }
         Some(record) => Err(no(
             "ws/other-store",
             tree,
             format!(
-                "{shown} is the workspace {} of another store, {}",
+                "{shown} is the workspace {} of another store, {}{}",
                 record.name,
-                real.display()
+                real.display(),
+                if record.state == STATE_RESTORING {
+                    format!(
+                        ", where it is being restored: {}",
+                        advice::unfinished_restore(&real, record)
+                    )
+                } else {
+                    String::new()
+                }
             ),
         )),
     }

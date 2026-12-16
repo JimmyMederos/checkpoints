@@ -850,6 +850,16 @@ pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
             detail([("name", JsonValue::from(name))]),
         ));
     }
+    if cfg!(windows) && name.contains('"') {
+        return Err(refusal(
+            "ws/bad-name",
+            format!(
+                "Windows PowerShell 5.1 passes no double quote on to a program, so no command \
+                 could name the workspace {name}; choose a name without one"
+            ),
+            detail([("name", JsonValue::from(name))]),
+        ));
+    }
     if reads_as_a_flag(name) {
         return Err(refusal(
             "ws/bad-name",

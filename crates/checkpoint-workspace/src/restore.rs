@@ -85,6 +85,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_capture::{Boundary, IgnoreSet};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::wait_limit::with_reserve;
 use checkpoint_fs::{lexical_resolve, ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::{fresh_plan, write_fresh_tree, FreshOptions};
@@ -101,15 +102,21 @@ use crate::registry::{
     STATE_RESTORING,
 };
 use crate::saved;
+use crate::staging::{look, Left};
 use git::{GitOutcome, GitPlan};
 
+mod abandon;
 mod attach;
 mod plan;
 mod run;
 #[cfg(windows)]
 mod windows;
 
+pub use abandon::{abandon, Abandoned};
 pub use plan::plan;
+
+pub(crate) use abandon::history_state;
+use abandon::let_go;
 
 /// The name every staging container starts with: `.ckpt-restore-<ws>-<rand>`.
 /// `ws reclaim` and `ws status` treat any entry so named as private (H136,
@@ -191,17 +198,10 @@ fn strings(items: &[String]) -> JsonValue {
     JsonValue::Array(items.iter().map(|s| JsonValue::from(s.as_str())).collect())
 }
 
-/// The exact command that removes a staging container a run left.
+/// The exact command that removes a staging container a run left, between
+/// backticks.
 pub fn leftover_command(path: &str) -> String {
-    advice::remove_folder(path)
-}
-
-/// Can the container at `path` hold a tree that stood at its target? Its mark
-/// says so ([`crate::register::engine::keep_public_mark`]).
-#[cfg(windows)]
-pub fn may_hold_yours(path: &str) -> bool {
-    let holds = |name: &str| std::fs::symlink_metadata(Path::new(path).join(name)).is_ok();
-    holds("tree") && holds(crate::register::evidence::SENTINEL)
+    advice::code(&advice::remove_folder(path))
 }
 
 impl RestorePlan {
@@ -398,7 +398,7 @@ fn quarantined(store: &Path, record: &Record) -> CheckpointError {
              restoring. {} returns it to {} as it is",
             record.name,
             record.state,
-            advice::move_back_command(store, &record.name),
+            advice::move_back_command(store, advice::selector(record)),
             record.path
         ),
         record,
@@ -678,8 +678,11 @@ fn parent_blocker(parent: &Path) -> Option<Blocker> {
 /// with the way out (review F7: a ckpt that predates `ws restore` can adopt
 /// a tree an interrupted restore placed).
 fn target_state(store: &Path, target: &Path, workspace_id: &str) -> Result<TargetState, Blocker> {
+    // A link is told as one, wherever it leads.
+    let link = cfg!(windows) && crate::register::evidence::is_symlink(target);
     if let Some(marker) = PlatformRootedDir::open(target)
         .ok()
+        .filter(|_| !link)
         .and_then(|dir| read_marker_at(&dir).ok().flatten())
     {
         return Err(Blocker::verdict(
@@ -862,6 +865,7 @@ fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, Che
         parent: None,
         staging: None,
     };
+    run.drop_unused_registration();
     run.claim(placed)?;
     crash_point("ws-restore:intent-recorded-nothing-staged");
     pause_point("ws-restore:intent-recorded-before-staging");
@@ -875,119 +879,4 @@ fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, Che
         }
     }
     run.finish()
-}
-
-/// The history state a restore of `record` came from, and goes back to when
-/// it is let go of: `recycled` when the rescue it restores is the one a
-/// recycle recorded (its `reclaim.op` is the recycle's), else `reclaimed`.
-fn history_state(record: &Record) -> &'static str {
-    match (&record.recycle, &record.reclaim) {
-        (Some(recycle), Some(info))
-            if (recycle.phase == crate::registry::RECYCLE_DONE
-                || recycle.phase == crate::registry::RECYCLE_ABANDONED)
-                && recycle.op == info.op =>
-        {
-            crate::registry::STATE_RECYCLED
-        }
-        _ => STATE_RECLAIMED,
-    }
-}
-
-/// Put a `restoring` record back to `reclaimed` (only while it is still the
-/// operation `op`, when one is named) with its rescue stamped again FIRST:
-/// a crash between the two leaves a `restoring` record with a stamped
-/// rescue, which ages like any rescue and which the next run handles, never
-/// a reclaimed one whose rescue silently stopped ageing (review F10).
-fn let_go(
-    registry: &Registry,
-    id: &str,
-    op: Option<&str>,
-    note: &str,
-) -> Result<(), CheckpointError> {
-    registry.with_store_lock("ws-restore", || {
-        let Some(mut record) = registry
-            .list()?
-            .records
-            .into_iter()
-            .find(|r| r.workspace_id == id)
-        else {
-            return Ok(());
-        };
-        if record.state != STATE_RESTORING
-            || op.is_some_and(|op| record.restore.as_ref().is_none_or(|r| r.op != op))
-        {
-            return Ok(());
-        }
-        if let Some(head) = &record.rescue_head {
-            let publisher = Publisher::open(registry.store())?;
-            let heads = HeadStore::new(&publisher);
-            if heads.exists(head)? {
-                heads.stamp_workspace_rescue(head, id)?;
-            }
-        }
-        if let Some(info) = record.restore.as_mut() {
-            // A kept container that may hold a tree that was public keeps
-            // that history in itself before the phase that said so is
-            // overwritten (finding 3).
-            if crate::register::evidence::may_have_been_public(&info.phase, false) {
-                for path in &info.staging {
-                    crate::register::engine::keep_public_mark(Path::new(path))?;
-                }
-            }
-            info.phase = RESTORE_ABANDONED.to_string();
-            info.staging
-                .retain(|p| std::fs::symlink_metadata(p).is_ok());
-            info.note = Some(note.to_string());
-        }
-        record.state = history_state(&record).to_string();
-        record.last_seen_at = now_iso();
-        registry.write_locked(&record)?;
-        Ok(())
-    })
-}
-
-/// `ckpt ws restore <ws> --abandon`: let go of a restore that stopped and
-/// will not be finished, or of a `restoring` record that lost its operation
-/// (an older ckpt rewrote it). Deletes nothing: the record goes back to
-/// `reclaimed` and its rescue is stamped again (retention ages it from now);
-/// staging an attempt left is named for the owner to remove. Refused while
-/// the tree an earlier run placed stands at the target: that restore is
-/// finished with `--yes` instead. The caller holds the restore lock.
-pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, CheckpointError> {
-    if record.state != STATE_RESTORING {
-        return Err(fail(
-            "ws/not-restoring",
-            format!(
-                "{} is {}, not being restored; there is nothing to abandon",
-                record.name, record.state
-            ),
-            record,
-        ));
-    }
-    let mut note = "abandoned with `ws restore --abandon`".to_string();
-    if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {
-        attach::check_staging_paths(record, op)?;
-        if op.register.is_some() {
-            // A registration this restore was publishing: the state table
-            // (design section 4, R3.1), never deleting a tree that may have
-            // been public.
-            for line in attach::abandon_attached(registry.store(), record, op)? {
-                note.push_str(&format!("; {line}"));
-            }
-        } else if is_placed(Path::new(&op.target), &record.workspace_id, op)? {
-            return Err(fail(
-                "ws/restore-placed",
-                format!(
-                    "the restored tree of {} already stands at {}; finish the restore with {} \
-                     instead",
-                    record.name,
-                    op.target,
-                    advice::restore_command(registry.store(), record, &["--yes"])
-                ),
-                record,
-            ));
-        }
-    }
-    let_go(registry, &record.workspace_id, None, &note)?;
-    registry.resolve(&record.workspace_id)
 }

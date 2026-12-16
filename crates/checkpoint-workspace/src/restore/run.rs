@@ -26,6 +26,38 @@ impl Run<'_> {
             .ok_or_else(|| git::no_parent(&self.plan.target))
     }
 
+    /// An earlier run had begun to register the tree, and this one restores the
+    /// files alone: the private registration goes (nothing of it was public, or
+    /// the plan would finish it), before the record forgets it.
+    pub(super) fn drop_unused_registration(&mut self) {
+        let register = self
+            .plan
+            .resume
+            .as_ref()
+            .and_then(|op| op.register.as_ref());
+        let git = self
+            .plan
+            .record
+            .reclaim
+            .as_ref()
+            .and_then(|i| i.git.as_ref());
+        let common = git.and_then(|git| git.common_dir.as_deref());
+        let (Some(info), Some(common)) = (register, common) else {
+            return;
+        };
+        if matches!(self.plan.git, GitPlan::Attach(_)) {
+            return;
+        }
+        let (common, private) = (Path::new(common), Path::new(&info.private));
+        if let Err(why) = crate::register::admin::remove_private(common, private) {
+            self.plan.notes.push(format!(
+                "{} in the repository, which the earlier run made, could not be removed ({why}); \
+                 git never reads it",
+                info.private
+            ));
+        }
+    }
+
     /// Step 1, under the store lock: the record is still what the plan saw;
     /// nothing else claims the target or the name; the head's rescue stamp
     /// comes off; the record says `restoring`.
@@ -123,7 +155,10 @@ impl Run<'_> {
                 op.started_at = earlier.started_at.clone();
                 op.tree_identity = earlier.tree_identity.clone();
                 op.git_temp = earlier.git_temp.clone();
-                op.register = earlier.register.clone();
+                // Files alone now (the branch moved on, say): the registration
+                // that was begun is none of this attempt's.
+                let attaches = matches!(self.plan.git, GitPlan::Attach(_));
+                op.register = earlier.register.clone().filter(|_| attaches);
                 // An attach the earlier run recorded is not run again (the
                 // owner may have staged since); the one rule still checks
                 // it by its lock, which stays on until the record is ready.
@@ -136,13 +171,11 @@ impl Run<'_> {
                 // A plain restore whose tree is not at the target starts a
                 // new attempt; a container of the earlier one that may hold
                 // a tree that was public keeps that in itself first.
-                op.phase = if placed || earlier.register.is_some() {
+                op.phase = if placed || op.register.is_some() {
                     earlier.phase.clone()
                 } else {
                     if crate::register::evidence::may_have_been_public(&earlier.phase, false) {
-                        for path in &earlier.staging {
-                            crate::register::engine::keep_public_mark(Path::new(path))?;
-                        }
+                        abandon::mark_public(&mut op.staging)?;
                     }
                     RESTORE_INTENT.to_string()
                 };
@@ -226,16 +259,7 @@ impl Run<'_> {
     pub(super) fn stage(&mut self) -> Result<(), CheckpointError> {
         let parent_path = self.parent_path()?;
         self.target_name()?;
-        #[cfg(not(windows))]
-        let parent = PlatformRootedDir::open(&parent_path)?;
-        #[cfg(windows)]
-        let parent =
-            PlatformRootedDir::open(&parent_path).map_err(
-                |err| match std::fs::symlink_metadata(&parent_path) {
-                    Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => self.parent_moved(),
-                    _ => err,
-                },
-            )?;
+        let parent = self.open_parent()?;
         #[cfg(windows)]
         self.still_there(&parent)?;
         let sname = format!("{STAGING_PREFIX}{}-{}", self.id(), new_hex(4)?);
@@ -387,34 +411,45 @@ impl Run<'_> {
         Ok(())
     }
 
+    fn open_parent(&self) -> Result<PlatformRootedDir, CheckpointError> {
+        let path = self.parent_path()?;
+        PlatformRootedDir::open(&path).map_err(|err| match std::fs::symlink_metadata(&path) {
+            Err(gone) if cfg!(windows) && gone.kind() == std::io::ErrorKind::NotFound => {
+                self.parent_moved()
+            }
+            _ => err,
+        })
+    }
+
+    /// [`Run::still_there`] of the folder that this run holds, or from here on
+    /// holds when an earlier run staged the tree.
+    pub(super) fn same_place(&mut self) -> Result<(), CheckpointError> {
+        let parent = match self.parent.take() {
+            Some(parent) => parent,
+            None => self.open_parent()?,
+        };
+        let answer = self.still_there(&parent);
+        self.parent = Some(parent);
+        answer
+    }
+
     /// The parent path still leads, with no link on the way, to the directory
     /// held since the start: the record will name this path. On Windows it may
     /// still hold a workspace, too.
     pub(super) fn still_there(&self, parent: &PlatformRootedDir) -> Result<(), CheckpointError> {
         let parent_path = self.parent_path()?;
-        let still = checkpoint_fs::ntfs::real_path(&parent_path)
-            .is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, &parent_path))
-            && PlatformRootedDir::open(&parent_path)
-                .map(|p| p.identity() == parent.identity())
-                .unwrap_or(false);
-        if !still {
-            return Err(self.parent_moved());
+        let same = PlatformRootedDir::open(&parent_path)
+            .is_ok_and(|now| now.identity() == parent.identity());
+        match leads_here(&parent_path) {
+            Err(err) if err.code != MOVED => Err(err),
+            Ok(()) if same => Ok(()),
+            _ => Err(self.parent_moved()),
         }
-        #[cfg(windows)]
-        windows::admitted(&parent_path)?;
-        Ok(())
     }
 
     fn parent_moved(&self) -> CheckpointError {
         let parent = self.plan.target.parent().unwrap_or(&self.plan.target);
-        refusal(
-            "ws/restore-parent-moved",
-            format!(
-                "{} is no longer the directory the restore began in; nothing was placed",
-                parent.display()
-            ),
-            JsonObject::new(),
-        )
+        moved(parent)
     }
 
     pub(super) fn appeared(&self, what: &str) -> CheckpointError {
@@ -504,12 +539,14 @@ impl Run<'_> {
         // The sentinel goes only once `placed` is durably recorded
         // (finding 3): a failed record write keeps it, and the error.
         self.op.phase = RESTORE_PLACED.to_string();
-        self.record_op()?;
+        with_reserve(|| self.record_op())?;
         // The container holds only the sentinel now; `rmdir` removes
-        // nothing else.
-        let _ = container.remove_entry(SENTINEL);
-        drop(container);
-        let _ = crate::staging::remove_emptied(&parent, &sname);
+        // nothing else. One that is not ckpt's alone any more is left.
+        if crate::staging::lost(&spath).is_none() {
+            let _ = container.remove_entry(SENTINEL);
+            drop(container);
+            let _ = crate::staging::remove_emptied(&parent, &sname);
+        }
         // Placed and recorded, the sentinel and S gone, not yet ready.
         crash_point("ws-restore:staging-cleared");
         Ok(())
@@ -519,7 +556,7 @@ impl Run<'_> {
     /// be this restore's, then the ready record. Git is as the plan said:
     /// none, or the files alone, said in words.
     pub(super) fn finish(mut self) -> Result<RestoreReport, CheckpointError> {
-        self.check_placed()?;
+        with_reserve(|| self.check_placed())?;
         let git = GitOutcome::from_plan(&self.plan.git.clone());
         self.write_ready(git, Vec::new())
     }
@@ -560,8 +597,17 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The ready record, then what the report says.
+    /// The ready record, then what the report says. The tree is in its place:
+    /// the record gets what is kept back of the time to wait.
     pub(super) fn write_ready(
+        self,
+        git: GitOutcome,
+        git_notes: Vec<String>,
+    ) -> Result<RestoreReport, CheckpointError> {
+        with_reserve(|| self.write_ready_now(git, git_notes))
+    }
+
+    fn write_ready_now(
         self,
         git: GitOutcome,
         mut git_notes: Vec<String>,
@@ -625,6 +671,7 @@ impl Run<'_> {
             if let GitPlan::Attach(attach) = &self.plan.git {
                 git_notes.extend(crate::register::engine::unlock(
                     &attach.common_dir,
+                    op.register.as_ref().map_or("", |info| info.wid.as_str()),
                     &format!("ckpt {}", op.marker_nonce),
                 ));
             }
@@ -635,50 +682,42 @@ impl Run<'_> {
         // One that holds only the sentinel of a placement that landed (the
         // tree at the target is this restore's) loses the sentinel first.
         for path in &op.staging {
-            let here = Path::new(path);
-            #[cfg(windows)]
-            let _ = windows::clear(here);
-            #[cfg(unix)]
-            {
-                if std::fs::symlink_metadata(here.join("tree")).is_err() {
-                    // waits: no, not Windows.
-                    let _ = std::fs::remove_file(here.join(SENTINEL));
-                }
-                // waits: no, not Windows.
-                let _ = std::fs::remove_dir(path);
-            }
+            clear(Path::new(path));
         }
-        // An earlier attempt's container is named only as the plan named it
-        // (one that may hold a once-placed tree is described there instead).
-        let earlier: Vec<&String> = self.plan.resume.iter().flat_map(|r| &r.staging).collect();
-        let leftovers: Vec<String> = op
-            .staging
-            .iter()
-            .filter(|p| std::fs::symlink_metadata(p).is_ok())
-            .filter(|p| !earlier.contains(p) || self.plan.leftovers.contains(p))
-            // One holding the sentinel may hold what was public: never named
-            // for removal (the plan describes it).
-            .filter(|p| std::fs::symlink_metadata(Path::new(p).join(SENTINEL)).is_err())
-            .cloned()
-            .collect();
-        #[cfg(windows)]
-        let leftovers: Vec<String> = {
-            // What another target's attempt left is not in this operation.
-            let elsewhere = self
-                .plan
-                .leftovers
-                .iter()
-                .filter(|p| !op.staging.contains(p));
-            elsewhere.cloned().chain(leftovers).collect()
-        };
         let mut notes = self.plan.notes.clone();
         notes.extend(git_notes);
         #[cfg(windows)]
         notes.push(windows::private_note(&self.plan.target));
+        // An earlier attempt's container is named only as the plan named it
+        // (one that may hold a once-placed tree is described there instead).
+        let earlier: Vec<&String> = self.plan.resume.iter().flat_map(|r| &r.staging).collect();
+        let once_public =
+            self.plan.resume.as_ref().is_some_and(|op| {
+                crate::register::evidence::may_have_been_public(&op.phase, false)
+            });
+        // What another target's attempt left is not in this operation (Windows).
+        let elsewhere = self.plan.leftovers.iter();
+        let elsewhere = elsewhere.filter(|p| cfg!(windows) && !op.staging.contains(p));
+        let mut leftovers: Vec<String> = Vec::new();
+        for path in elsewhere.chain(&op.staging) {
+            match look(Path::new(path), once_public && earlier.contains(&path)) {
+                Left::Gone => {}
+                Left::Removable => {
+                    if !earlier.contains(&path) || self.plan.leftovers.contains(path) {
+                        leftovers.push(path.clone());
+                    }
+                }
+                Left::Kept(why) => {
+                    if !notes.contains(&why) {
+                        notes.push(why);
+                    }
+                }
+            }
+        }
         if !leftovers.is_empty() {
             notes.push(format!(
                 "staging left by an earlier attempt is still there: {}; nothing removes it for \
-                 you: look, then `{}`",
+                 you: look, then {}",
                 leftovers.join(", "),
                 leftover_command(&leftovers[0])
             ));
@@ -702,7 +741,8 @@ impl Run<'_> {
     /// back to `reclaimed` and the rescue stamp back on. Returns `err`, with
     /// what could not be undone added.
     pub(super) fn abandon(&mut self, err: CheckpointError) -> CheckpointError {
-        let mut left: Vec<String> = Vec::new();
+        let mut left = Left::Gone;
+        let mut at = String::new();
         if let (Some(staging), Some(parent)) = (self.staging.take(), self.parent.as_ref()) {
             #[cfg(windows)]
             let private = windows::unchanged(parent, &staging.path, &staging.container);
@@ -717,17 +757,21 @@ impl Run<'_> {
                     crate::staging::remove_emptied(parent, &staging.name)
                 });
             if removed.is_err() {
-                left.push(staging.path.to_string_lossy().into_owned());
+                at = staging.path.to_string_lossy().into_owned();
+                left = look(&staging.path, false);
             }
         }
         let rolled = let_go(self.registry, self.id(), Some(&self.op.op), &err.message);
         let mut message = err.message.clone();
-        if !left.is_empty() {
-            message.push_str(&format!(
-                ". The staging directory {} could not be removed: look, then `{}`",
-                left.join(", "),
-                leftover_command(&left[0])
-            ));
+        match left {
+            Left::Gone => {}
+            Left::Removable => message.push_str(&format!(
+                ". The staging directory {at} could not be removed: look, then {}",
+                leftover_command(&at)
+            )),
+            // The error says it already when it is why the run stopped.
+            Left::Kept(_) if message.contains(&at) => {}
+            Left::Kept(why) => message.push_str(&format!(". {why}")),
         }
         if rolled.is_err() {
             let retry = if cfg!(windows) {
@@ -740,6 +784,50 @@ impl Run<'_> {
             ));
         }
         CheckpointError { message, ..err }
+    }
+}
+
+const MOVED: &str = "ws/restore-parent-moved";
+
+fn moved(parent: &Path) -> CheckpointError {
+    refusal(
+        MOVED,
+        format!(
+            "{} is no longer the directory the restore began in; nothing was placed",
+            parent.display()
+        ),
+        JsonObject::new(),
+    )
+}
+
+/// The folder `parent`, into which a tree is about to go, is where its path
+/// says, with no link on the way, and (on Windows) may still hold a workspace.
+pub(super) fn leads_here(parent: &Path) -> Result<(), CheckpointError> {
+    let real = checkpoint_fs::ntfs::real_path(parent);
+    if !real.is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, parent)) {
+        return Err(moved(parent));
+    }
+    #[cfg(windows)]
+    windows::admitted(parent)?;
+    Ok(())
+}
+
+/// Remove the container at `path` if nothing but the sentinel of a placement
+/// that is done is left in it, and it is ckpt's alone.
+pub(super) fn clear(path: &Path) {
+    let (Some(above), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    if crate::staging::lost(path).is_some() {
+        return;
+    }
+    let Ok(parent) = PlatformRootedDir::open(above) else {
+        return;
+    };
+    if matches!(parent.metadata(&format!("{name}/tree")), Ok(None)) {
+        let _ = parent.remove_entry(&format!("{name}/{SENTINEL}"));
+        let _ = crate::staging::remove_emptied(&parent, name);
     }
 }
 

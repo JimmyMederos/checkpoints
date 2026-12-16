@@ -134,13 +134,13 @@ pub(super) fn goes_on(store: &Path, record: &Record) -> String {
         info.due_at.is_none() || (info.phase == PHASE_DELETING && !purge_not_begun(info))
     };
     if record.reclaim.as_ref().is_none_or(deletes) {
-        let finishes = advice::named_command(store, &record.name, "--yes");
+        let finishes = advice::named_command(store, advice::selector(record), "--yes");
         format!("{finishes} finishes that")
     } else {
         format!(
             "{} continues that, every check repeated, and {} returns the workspace to ready",
             advice::sweep_command(store),
-            advice::move_back_command(store, &record.name)
+            advice::move_back_command(store, advice::selector(record))
         )
     }
 }

@@ -201,13 +201,12 @@ fn an_abandoned_plain_restore_keeps_a_once_public_tree_unremovable() {
     fs::rename(&tree, staging.join("tree")).unwrap();
     let out = sb.ckpt(&["ws", "restore", "alpha", "--abandon"]);
     assert_eq!(out.code, 0, "{}", said(&out));
-    assert!(staging.join("placing").is_file(), "the history stays in S");
+    // On Windows the folder they made is not ckpt's: nothing is written in it.
+    let marked = staging.join("placing").is_file();
+    assert_eq!(marked, cfg!(unix), "the history stays in S");
     let out = sb.ckpt(&["ws", "restore", "alpha", "--yes"]);
     assert_eq!(out.code, 0, "{}", said(&out));
     let text = said(&out);
-    assert!(
-        !text.contains(&format!("rm -rf -- '{}'", staging.display())),
-        "{text}"
-    );
+    assert!(!text.contains(support::REMOVES_A_FOLDER), "{text}");
     assert!(staging.join("tree/owner-after.txt").is_file());
 }

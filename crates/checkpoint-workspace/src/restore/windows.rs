@@ -9,8 +9,9 @@
 //!   watches it, and Windows cannot exchange it for the tree in one step.
 //! - **What the checkpoint holds** ([`contents`]): a tree that Windows cannot
 //!   hold byte for byte, name for name, is refused before anything is written.
-//! - **What is private** ([`opened`]): the container a run made is read and
-//!   emptied only while its owner and access list are what ckpt gave it.
+//! - **What is private** ([`unchanged`], [`crate::staging`]): the container a run
+//!   made, and the tree in it, are used and emptied only while their owner and
+//!   access list are what ckpt gave them.
 
 use super::*;
 use checkpoint_fs::ntfs;
@@ -18,10 +19,7 @@ use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_reconcile::TreeManifest;
 
 use crate::reclaim::advice;
-use crate::register::evidence::SENTINEL;
-
-/// [`crate::staging::reopen`]: the container is not ckpt's alone any more.
-const CHANGED: &str = "fs/private-dir-changed";
+use crate::staging::CHANGED;
 
 /// A refusal of `ws new` or `ws adopt` as one of a restore.
 fn for_restore(mut err: CheckpointError) -> CheckpointError {
@@ -102,11 +100,20 @@ pub(super) fn taken(target: &Path, meta: &std::fs::Metadata) -> Blocker {
     }
     match PlatformRootedDir::open(target).and_then(|dir| dir.root_entries()) {
         Ok(entries) if entries.is_empty() => exists(
-            "is an empty folder",
+            if meta.permissions().readonly() {
+                "is an empty folder, and read-only"
+            } else {
+                "is an empty folder"
+            },
             format!(
                 "Windows cannot put the tree in its place in one step, so it is left as it is: \
-                 remove it with `{}`, or restore somewhere else with --to",
-                advice::remove_empty_folder(&target.to_string_lossy())
+                 {}remove it with {}, or restore somewhere else with --to",
+                if meta.permissions().readonly() {
+                    "take that attribute off and "
+                } else {
+                    ""
+                },
+                advice::code(&advice::remove_empty_folder(&target.to_string_lossy()))
             ),
         ),
         Ok(_) => exists("exists and is not empty", elsewhere()),
@@ -139,18 +146,64 @@ fn some(paths: &[&str]) -> String {
 /// the zero at its end).
 const LONGEST_FOR_ALL: usize = 259;
 
+/// The paths that a refusal of the names in a plan is about.
+fn refused_paths(err: &CheckpointError) -> Vec<String> {
+    let list = |key: &str| err.detail.get(key).and_then(JsonValue::as_array);
+    let (named, collide) = (list("paths"), list("collisions"));
+    let text = |value: &JsonValue| value.as_str().map(str::to_string);
+    let named = named.into_iter().flatten();
+    let named = named.filter_map(|row| text(row.as_object()?.get("path")?));
+    let collide = collide.into_iter().flatten();
+    let collide = collide.filter_map(|row| row.as_object()?.get("paths")?.as_array());
+    named.chain(collide.flatten().filter_map(text)).collect()
+}
+
+/// The command that takes everything but `bad` out of the rescue, by the names
+/// at its top; `None` where each of them holds something of `bad`.
+fn take_the_others(
+    store: &Path,
+    head: &str,
+    manifest: &TreeManifest,
+    bad: &[String],
+) -> Option<String> {
+    use checkpoint_reconcile::restore_command::{render, with_recovery_store, Destination, Root};
+    let top = |path: &str| path.split('/').next().unwrap_or_default().to_string();
+    let bad: std::collections::BTreeSet<String> = bad.iter().map(|path| top(path)).collect();
+    let all: std::collections::BTreeSet<String> =
+        manifest.entries().iter().map(|e| top(e.path())).collect();
+    let mut rest: Vec<String> = all.difference(&bad).map(|name| git::q(name)).collect();
+    if rest.is_empty() {
+        return None;
+    }
+    // A command line has an end: the owner names the others in their place.
+    if rest.len() > 40 {
+        rest = vec!["'<path>'".to_string()];
+    }
+    let mut flags = vec!["--yes", "--"];
+    flags.extend(rest.iter().map(String::as_str));
+    let to = Destination {
+        root: Some(Root::Template("<empty dir>")),
+        accept_different_root: true,
+        ..Destination::default()
+    };
+    let command = with_recovery_store(store, || render("take", Some(head), None, &flags, to));
+    let code = command.code()?;
+    Some(format!(
+        "the others come out of the rescue with {code}, with the absolute path of an empty folder \
+         as the value of --root"
+    ))
+}
+
 /// Can Windows hold the tree `manifest` at `target` as it was saved? What it
 /// cannot refuses; what it leaves out of every file is told in `notes`.
-/// `has_git`: ckpt writes a `.git` into the tree.
+/// `rescue`: the store and the head it is in, for the command that takes the
+/// rest of it.
 pub(super) fn contents(
     manifest: &TreeManifest,
     target: &Path,
-    has_git: bool,
+    rescue: (&Path, &str),
     notes: &mut Vec<String>,
 ) -> Vec<Blocker> {
-    let mut blockers = Vec::new();
-    let elsewhere = "Nothing was written. Restore it with ckpt on the system that saved it, or \
-                     take the other files out of the rescue with `ckpt take`";
     let of_kind = |wanted: &dyn Fn(&ManifestEntry) -> bool| -> Vec<&str> {
         manifest
             .entries()
@@ -159,13 +212,16 @@ pub(super) fn contents(
             .map(ManifestEntry::path)
             .collect()
     };
+    let mut found: Vec<(&'static str, String)> = Vec::new();
+    let mut bad: Vec<String> = Vec::new();
     let links = of_kind(&|entry| matches!(entry, ManifestEntry::Link { .. }));
     if !links.is_empty() {
-        blockers.push(Blocker::verdict(
+        bad.extend(links.iter().map(|path| path.to_string()));
+        found.push((
             "ws/restore-links",
             format!(
                 "the rescue holds {} symbolic link(s) ({}), and ckpt neither makes nor saves \
-                 links on Windows. {elsewhere}",
+                 links on Windows",
                 links.len(),
                 some(&links)
             ),
@@ -176,47 +232,62 @@ pub(super) fn contents(
         .map_or(checkpoint_fs::NameSemantics::STRICTEST, |parent| {
             checkpoint_fs::name_semantics_at(parent)
         });
-    match fresh_plan(manifest, names) {
+    // ckpt's marker is refused at any depth: what carries one is a workspace.
+    let mut kept = of_kind(&|entry| {
+        let mut parts = entry.path().split('/');
+        parts.any(|part| ntfs::same_name_any_case(part, MARKER_FILE))
+    });
+    let plan = fresh_plan(manifest, names);
+    if let Ok(plan) = &plan {
         // What ckpt or Git keeps for itself is not written by any restore.
-        Ok(plan) if !plan.conflicts.is_empty() => {
-            let kept: Vec<&str> = plan.conflicts.iter().map(|c| c.path()).collect();
-            blockers.push(Blocker::verdict(
-                "ws/restore-names-protected",
-                format!(
-                    "the rescue holds {} path(s) with a name that Git or ckpt keeps for itself \
-                     on Windows ({}). {elsewhere}",
-                    kept.len(),
-                    some(&kept)
-                ),
-            ));
-        }
-        Ok(_) => {}
-        Err(err) => {
-            // Without the way on that the other verbs name after the list.
-            let what = err.message.split("to go on,").next().unwrap_or_default();
-            let what: Vec<&str> = what.lines().map(str::trim).collect();
-            blockers.push(Blocker::verdict(
-                err.code,
-                format!("{}. {elsewhere}", listed(what.join(" ").trim_end())),
-            ));
-        }
+        kept.extend(plan.conflicts.iter().map(|c| c.path()));
     }
-    if has_git {
-        let temporary = crate::register::admin::GITFILE_TEMP;
-        let held = of_kind(&|entry| {
-            let top = entry.path().split('/').next().unwrap_or_default();
-            ntfs::same_name_any_case(top, temporary)
-        });
-        if !held.is_empty() {
-            blockers.push(Blocker::verdict(
-                "ws/restore-names-protected",
-                format!(
-                    "the rescue holds {temporary}, the name ckpt writes the tree's .git under \
-                     first. Nothing was written. `--files-only` restores the files without Git"
-                ),
-            ));
-        }
+    kept.sort_unstable();
+    kept.dedup();
+    if !kept.is_empty() {
+        bad.extend(kept.iter().map(|path| path.to_string()));
+        found.push((
+            "ws/restore-names-protected",
+            format!(
+                "the rescue holds {} path(s) with a name that Git or ckpt keeps for itself on \
+                 Windows ({})",
+                kept.len(),
+                some(&kept)
+            ),
+        ));
     }
+    if let Err(err) = plan {
+        bad.extend(refused_paths(&err));
+        // Without the way on that the other verbs name on the last lines.
+        let lines = err.message.lines().map(str::trim);
+        let what: Vec<&str> = lines
+            .take_while(|line| !line.starts_with("to go on,"))
+            .collect();
+        found.push((err.code, listed(what.join(" ").trim_end())));
+    }
+    let others = take_the_others(rescue.0, rescue.1, manifest, &bad);
+    // Only other systems save modes and links.
+    let from_elsewhere = !links.is_empty()
+        || manifest
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry, ManifestEntry::File { mode: Some(_), .. }));
+    let way = match (from_elsewhere, others) {
+        (true, Some(others)) => {
+            format!("Restore it with ckpt on the system that saved it; here {others}")
+        }
+        (true, None) => "Restore it with ckpt on the system that saved it".to_string(),
+        (false, others) => format!(
+            "Such names can be saved on Windows, but ckpt does not write them there{}. Files with \
+             such a name come back with ckpt on Linux, from a copy of the store",
+            others.map_or(String::new(), |others| format!("; {others}"))
+        ),
+    };
+    let blocker = |(code, what)| {
+        let message = format!("{what}. Nothing was written. {way}");
+        Blocker::verdict(code, message)
+    };
+    let blockers = found.into_iter().map(blocker).collect();
     let modes = |wanted: fn(u32) -> bool| {
         of_kind(
             &|entry| matches!(entry, ManifestEntry::File { mode: Some(mode), .. } if wanted(*mode)),
@@ -251,13 +322,8 @@ pub(super) fn contents(
 /// `what` keeps the rescue from being restored whole: how its parts come back
 /// one by one.
 pub(super) fn by_hand(store: &Path, head: &str, what: &str) -> String {
-    use checkpoint_reconcile::restore_command::{
-        preview_in_store_empty_dir, render, with_recovery_store,
-    };
-    let log = with_recovery_store(store, || {
-        let log = render("log", Some(head), None, &[], Default::default());
-        log.code().unwrap_or_else(|| log.plain())
-    });
+    use checkpoint_reconcile::restore_command::preview_in_store_empty_dir;
+    let log = advice::log_command(store, head);
     format!(
         "{what}. Nothing was written. {log} lists every checkpoint of the head. Restore each by \
          hand into an empty folder of its own, with its id in the place of the head's: {}",
@@ -340,42 +406,6 @@ pub(super) fn is_placed(
     Ok(marker.is_some_and(|m| m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce))
 }
 
-/// The container `name` in `parent` (at `parent_path`), only while it is as private as ckpt made
-/// it. `None`: it is gone.
-fn opened(
-    parent: &PlatformRootedDir,
-    parent_path: &Path,
-    name: &str,
-) -> Result<Option<PlatformRootedDir>, CheckpointError> {
-    if parent.metadata(name)?.is_none() {
-        return Ok(None);
-    }
-    crate::staging::reopen(parent, parent_path, name).map(Some)
-}
-
-/// Why an `--abandon` leaves the container at `path` as it is, when somebody
-/// changed who may use it or made it again: the files in it can be the owner's.
-pub(super) fn left_whole(
-    parent_path: &Path,
-    path: &Path,
-) -> Result<Option<String>, CheckpointError> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let gone = std::fs::symlink_metadata(path);
-    if gone.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(None);
-    }
-    let parent = PlatformRootedDir::open(parent_path)?;
-    match opened(&parent, parent_path, name) {
-        Ok(_) => Ok(None),
-        Err(err) if err.code == CHANGED => Ok(Some(format!(
-            "{} is not as private as ckpt made it, so nothing in it was used, moved or removed. \
-             What is in its folder `tree` can be your files: move what you need out of it",
-            path.display()
-        ))),
-        Err(err) => Err(err),
-    }
-}
-
 /// The container this run holds is still the one at `path`, as private as ckpt
 /// made it.
 pub(super) fn unchanged(
@@ -396,34 +426,15 @@ pub(super) fn unchanged(
     ))
 }
 
-/// Remove the container at `path` if nothing but the sentinel of a placement
-/// that is done is left in it.
-pub(super) fn clear(path: &Path) -> Result<(), CheckpointError> {
-    let (Some(parent_path), Some(name)) =
-        (path.parent(), path.file_name().and_then(|n| n.to_str()))
-    else {
-        return Ok(());
-    };
-    let parent = PlatformRootedDir::open(parent_path)?;
-    let Some(container) = opened(&parent, parent_path, name)? else {
-        return Ok(());
-    };
-    if container.metadata("tree")?.is_some() {
-        return Ok(());
-    }
-    if container.metadata(SENTINEL)?.is_some() {
-        container.remove_entry(SENTINEL)?;
-    }
-    drop(container);
-    crate::staging::remove_emptied(&parent, name)
-}
-
 /// The note that the folder is private, which the one beside it need not be.
 pub(super) fn private_note(target: &Path) -> String {
     format!(
-        "the folder is private to you and the system, as `ws new` makes one; `icacls {} /grant \
-         'ACCOUNT:(OI)(CI)(RX)'` lets another account, named in ACCOUNT's place, read it",
-        git::q(&target.to_string_lossy())
+        "the folder is private to you and the system, as `ws new` makes one; {} lets another \
+         account, named in ACCOUNT's place, read it",
+        advice::code(&format!(
+            "icacls {} /grant 'ACCOUNT:(OI)(CI)(RX)'",
+            git::q(&target.to_string_lossy())
+        ))
     )
 }
 

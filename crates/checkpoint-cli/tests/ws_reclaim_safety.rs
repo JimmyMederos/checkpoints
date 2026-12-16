@@ -2060,14 +2060,12 @@ fn a_repository_that_cannot_be_read_and_compared_is_never_deleted_whatever_the_r
         // The way forward is spelled out, with what is at risk.
         let git_dir = trash.join(".git");
         let remove = if cfg!(windows) {
-            format!(
-                "Remove-Item -Recurse -Force -LiteralPath '{}'",
-                git_dir.display()
-            )
+            format!("delete the folder {} yourself", git_dir.display())
         } else {
             format!("rm -rf -- '{}'", git_dir.display())
         };
         assert!(message.contains(&remove), "{case}: {message}");
+        assert!(!message.contains("Remove-Item"), "{case}: {message}");
         assert!(
             message.contains(&format!(
                 "git --git-dir '{}' log --all --oneline",

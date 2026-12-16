@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject};
 use checkpoint_fs::{PlatformRootedDir, PublishOptions};
-use checkpoint_store::seam::crash_point;
+use checkpoint_store::seam::{crash_point, pause_point};
 
 use super::admin::{self, HeadSpec};
 use super::evidence::SENTINEL;
@@ -34,6 +34,12 @@ pub(crate) trait Journal {
     #[cfg(target_os = "macos")]
     fn fresh_authorities(&self) -> Option<FreshAuthorities<'_>> {
         None
+    }
+    /// The folder the tree goes into is still the one the operation began in.
+    /// Asked right before Git hears of the place and right before the tree is
+    /// renamed to it.
+    fn check_place(&self) -> Result<(), CheckpointError> {
+        Ok(())
     }
     /// Record `phase` (and `register`, when given) in one durable write.
     fn record(
@@ -96,11 +102,13 @@ impl Verb {
             (Verb::New, "git-failed") => "ws/new-git-failed",
             (Verb::New, "register-failed") => "ws/new-register-failed",
             (Verb::New, "branch-in-use") => "ws/new-branch-in-use",
+            (Verb::New, "branch-moved") => "ws/new-branch-moved",
             (Verb::New, "placing-blocked") => "ws/new-placing-blocked",
             (Verb::New, "place-failed") => "ws/new-place-failed",
             (Verb::New, "placed-not-durable") => "ws/new-placed-not-durable",
             (Verb::Restore, "git-unanswered") => "ws/restore-git-unanswered",
             (Verb::Restore, "branch-in-use") => "ws/restore-branch-in-use",
+            (Verb::Restore, "branch-moved") => "ws/restore-branch-moved",
             (Verb::Restore, "placing-blocked") => "ws/restore-placing-blocked",
             (Verb::Restore, "place-failed") => "ws/restore-place-failed",
             (Verb::Restore, "placed-not-durable") => "ws/restore-placed-not-durable",
@@ -205,7 +213,7 @@ pub(crate) fn publish(
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
     #[cfg(windows)]
-    still_private(spec)?;
+    drop(private_tree(spec)?);
     let branch = match &spec.head {
         HeadSpec::Branch(b) => Some(b.as_str()),
         HeadSpec::Detached(_) => None,
@@ -215,6 +223,26 @@ pub(crate) fn publish(
             Answer::Yes(Some(other)) => return Err(in_use(spec.verb, branch, &other)),
             Answer::Unknown(why) => return Err(unanswered(spec.verb, &why)),
             _ => {}
+        }
+        // The index that was built is of this commit: a branch that moved
+        // since would show what it gained as edits.
+        if spec.new_branch.is_none() {
+            let now = match gitio::branch_tip(spec.common, branch) {
+                Answer::Yes(tip) if tip == spec.commit => None,
+                Answer::Yes(tip) => Some(format!("is at {} now", tip.get(..12).unwrap_or(&tip))),
+                Answer::No => Some("is gone".to_string()),
+                Answer::Unknown(why) => return Err(unanswered(spec.verb, &why)),
+            };
+            if let Some(now) = now {
+                return Err(fail(
+                    spec.verb.code("branch-moved"),
+                    format!(
+                        "branch {branch} {now}, not at {}, where it was when this run began; \
+                         nothing was registered with Git",
+                        spec.commit.get(..12).unwrap_or(spec.commit)
+                    ),
+                ));
+            }
         }
     }
     let mut info = journal.register();
@@ -227,20 +255,24 @@ pub(crate) fn publish(
         None => admin::manifest(&private),
     };
     info.manifest = manifest.map_err(|why| fail(spec.verb.code("register-failed"), why))?;
+    #[cfg(not(windows))]
     let tree = spec.staging.join("tree");
     loop {
         journal.record(PHASE_REGISTERING, Some(info.clone()))?;
         #[cfg(target_os = "macos")]
         journal.check_authorities(false)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let gitfile = admin::write_gitfile(&tree, spec.common, &info.wid);
+        #[cfg(windows)]
+        let gitfile = admin::write_gitfile_in(&private_tree(spec)?, spec.common, &info.wid);
         #[cfg(target_os = "macos")]
         let gitfile = match journal.fresh_authorities() {
-            Some(auth) => admin::write_gitfile_on_apfs(auth.tree, spec.common, &info.wid),
+            Some(auth) => admin::write_gitfile_in(auth.tree, spec.common, &info.wid),
             None => admin::write_gitfile(&tree, spec.common, &info.wid),
         };
         gitfile.map_err(|why| fail(spec.verb.code("register-failed"), why))?;
         crash_point(spec.seams.registering);
+        journal.check_place()?;
         #[cfg(target_os = "macos")]
         journal.check_authorities(false)?;
         let by_path = || {
@@ -263,14 +295,20 @@ pub(crate) fn publish(
     Ok(spec.common.join("worktrees").join(&info.wid))
 }
 
-/// The container that is about to be written in is as private as ckpt made it
-/// (B5), before Git hears of the tree in it. `place` asks again.
+/// The tree that is about to be written in, held open: it and its container
+/// are as private as ckpt made them (B5). `place` asks again.
 #[cfg(windows)]
-fn still_private(spec: &Spec<'_>) -> Result<(), CheckpointError> {
+fn private_tree(spec: &Spec<'_>) -> Result<PlatformRootedDir, CheckpointError> {
     let parent_path = spec.target.parent().unwrap_or(spec.target);
     let name = spec.staging.file_name().unwrap_or_default();
     let parent = PlatformRootedDir::open(parent_path)?;
-    staging::reopen(&parent, parent_path, &name.to_string_lossy()).map(drop)
+    let container = staging::reopen(&parent, parent_path, &name.to_string_lossy())?;
+    staging::private_tree(&container, spec.staging)?.ok_or_else(|| {
+        fail(
+            spec.verb.code("register-failed"),
+            format!("{} is gone", spec.staging.join("tree").display()),
+        )
+    })
 }
 
 /// The refusal when another worktree has the branch checked out (R2.3).
@@ -293,7 +331,7 @@ pub(crate) fn adopt(
     admin_dir: &Path,
 ) -> Result<(), CheckpointError> {
     #[cfg(windows)]
-    still_private(spec)?;
+    let tree = private_tree(spec)?;
     let wid = admin_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -304,14 +342,18 @@ pub(crate) fn adopt(
         let phase = journal.phase();
         journal.record(&phase, Some(info))?;
     }
-    admin::write_gitfile(&spec.staging.join("tree"), spec.common, &wid)
-        .map_err(|why| fail(spec.verb.code("register-failed"), why))
+    #[cfg(windows)]
+    let written = admin::write_gitfile_in(&tree, spec.common, &wid);
+    #[cfg(not(windows))]
+    let written = admin::write_gitfile(&spec.staging.join("tree"), spec.common, &wid);
+    written.map_err(|why| fail(spec.verb.code("register-failed"), why))
 }
 
 /// Steps 6 to 8 (R2.7): the sentinel, durably; phase `placing`; the tree
 /// renamed, no-replace, to the target and the parent synced; phase
 /// `placed`; the sentinel and S removed. Nothing in the tree is rewritten.
 pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), CheckpointError> {
+    journal.check_place()?;
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
     let parent_path = spec.target.parent().unwrap_or(spec.target);
@@ -350,6 +392,10 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
+        if spec.verb == Verb::Restore {
+            pause_point("ws-restore:placing-before-rename");
+        }
+        journal.check_place()?;
         if parent.metadata(&tname)?.is_some() {
             return Err(blocked(spec));
         }
@@ -441,39 +487,43 @@ pub(crate) fn remove_own_marker(tree: &PlatformRootedDir, id: &str, nonce: &str)
         && !matches!(tree.metadata(marker), Ok(Some(_)))
 }
 
-/// The folder at `path` itself: on Windows a link put in its place is not
-/// followed, so nothing is written in a folder that is not ckpt's.
-fn opened_here(path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
-    #[cfg(windows)]
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        return PlatformRootedDir::open(parent)?.open_child_root(name);
-    }
-    PlatformRootedDir::open(path)
-}
-
 /// A retained staging container that may hold a tree that was public keeps
 /// that history in itself (finding 3): the `placing` sentinel, written
 /// durably when it is missing (create-only: nothing there is replaced).
 /// Every scan that names staging for removal skips a container holding it.
-/// A container that is gone, or holds no tree, needs no mark.
-pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
-    let container = match opened_here(staging) {
-        Ok(container) => container,
-        Err(_) if matches!(std::fs::symlink_metadata(staging), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
-            return Ok(())
+/// A container that is gone, or holds no tree, needs no mark. `Ok(false)`:
+/// what is there is not ckpt's any more ([`staging::lost`]), so nothing is
+/// written in it; the caller no longer names it.
+pub(crate) fn keep_public_mark(container: &Path) -> Result<bool, CheckpointError> {
+    if staging::lost(container).is_some() {
+        return Ok(false);
+    }
+    let (Some(above), Some(name)) = (
+        container.parent(),
+        container.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(true);
+    };
+    let opened =
+        PlatformRootedDir::open(above).and_then(|parent| staging::reopen(&parent, above, name));
+    let held = match opened {
+        Ok(held) => held,
+        Err(_) if matches!(std::fs::symlink_metadata(container), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
+            return Ok(true)
         }
         Err(e) => return Err(e),
     };
-    if container.metadata("tree")?.is_none() || container.metadata(SENTINEL)?.is_some() {
-        return Ok(());
+    if held.metadata("tree")?.is_none() || held.metadata(SENTINEL)?.is_some() {
+        return Ok(true);
     }
     // No-replace: an entry that appeared at the name since the look is kept
     // (whatever it is, it marks the container: the scans test the name).
     let written =
-        container.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE);
+        held.durable_write_noreplace(SENTINEL, b"placing\n", None, PublishOptions::DURABLE);
     sentinel_settled(written.map(drop), || {
-        container.metadata(SENTINEL).map(|m| m.is_some())
+        held.metadata(SENTINEL).map(|m| m.is_some())
     })
+    .map(|()| true)
 }
 
 /// The write's outcome, settled: EEXIST is success only when the sentinel
@@ -493,8 +543,13 @@ fn sentinel_settled(
     }
 }
 
-/// After placement: the sentinel goes, then S (empty but for it).
+/// After placement: the sentinel goes, then S (empty but for it). What is not
+/// ckpt's any more ([`staging::lost`]) stays, and keeps no tree that is placed
+/// from being ready: the report says that it is left.
 pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
+    if staging::lost(spec.staging).is_some() {
+        return Ok(());
+    }
     let parent_path = spec.target.parent().unwrap_or(spec.target);
     let parent = PlatformRootedDir::open(parent_path)?;
     let sname = spec
@@ -506,10 +561,6 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
         return Ok(());
     }
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {
-        // Its own handle, only while it is ckpt's alone (B5).
-        #[cfg(windows)]
-        staging::reopen(&parent, parent_path, &sname)?.remove_entry(SENTINEL)?;
-        #[cfg(not(windows))]
         parent.remove_entry(&format!("{sname}/{SENTINEL}"))?;
     }
     let _ = staging::remove_emptied(&parent, &sname);
@@ -541,8 +592,10 @@ fn blocked(spec: &Spec<'_>) -> CheckpointError {
 /// Step 10 (and every release): this operation's lock removed from every
 /// admin directory carrying it, by exact content. What could not be
 /// removed, with the one command that removes it by hand.
-pub(crate) fn unlock(common: &Path, lock: &str) -> Vec<String> {
-    let found = match admin::find_by_lock(common, lock) {
+///
+/// `wid`: the one this operation published ([`admin::find_own`]).
+pub(crate) fn unlock(common: &Path, wid: &str, lock: &str) -> Vec<String> {
+    let found = match admin::find_own(common, wid, lock).0 {
         Answer::Yes(found) => found,
         Answer::No => Vec::new(),
         Answer::Unknown(why) => {
@@ -556,9 +609,9 @@ pub(crate) fn unlock(common: &Path, lock: &str) -> Vec<String> {
     for dir in found {
         if let Err(why) = admin::release_lock(&dir, lock) {
             left.push(format!(
-                "ckpt could not remove its own lock from {} ({why}): `{}` removes it",
+                "ckpt could not remove its own lock from {} ({why}): {} removes it",
                 dir.display(),
-                admin::release_lock_command(&dir)
+                crate::reclaim::advice::code(&admin::release_lock_command(&dir))
             ));
         }
     }

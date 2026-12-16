@@ -58,19 +58,29 @@ fn spellings(sb: &Sandbox, tree: &Path, drives: &[&Subst; 2]) -> Vec<(&'static s
 }
 
 /// Set the 8.3 name of `folder`, which no volume need make by itself. Only an
-/// elevated process may.
-fn short_name(folder: &Path, short: &str) {
-    run("fsutil", &[&"file", &"setshortname", &folder, &short]);
+/// elevated process may: `false` (and said) when this one is not.
+fn short_name(folder: &Path, short: &str) -> bool {
+    let set = std::process::Command::new("fsutil")
+        .args(["file", "setshortname"])
+        .args([folder.as_os_str(), short.as_ref()])
+        .output()
+        .unwrap();
+    if !set.status.success() {
+        let why = String::from_utf8_lossy(&set.stdout).trim().to_string();
+        eprintln!("SKIP-LOUD: no right to give a short name ({why}); that leg did not run");
+    }
+    set.status.success()
 }
 
 #[test]
 fn every_way_to_write_a_path_is_one_workspace() {
     let sb = Sandbox::new("paths-spelled");
     let tree = sb.tree("alpha long name");
-    short_name(&tree, "ALPHAL~1");
+    let short = short_name(&tree, "ALPHAL~1");
     ws_sandbox::link_dir(&sb.ws_dir(), &sb.0.join("junction"));
     let drives = [&Subst::of(&sb.ws_dir()), &Subst::of(&tree)];
-    let ways = spellings(&sb, &tree, &drives);
+    let mut ways = spellings(&sb, &tree, &drives);
+    ways.retain(|(what, _)| short || *what != "a short name");
     // Each registers it first once: the record has the folder's own path.
     for (what, given) in &ways {
         let made = adopts(&sb, given);

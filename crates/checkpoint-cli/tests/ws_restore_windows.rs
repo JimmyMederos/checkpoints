@@ -42,7 +42,7 @@ mod target;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{JsonObject, JsonValue};
 use world::{blocker, everything, run, same, World};
 use ws_sandbox::{get, git, json, text, write, Out, Sandbox};
 
@@ -182,12 +182,22 @@ impl Gone {
 
     /// `--yes` with `more`, paused at `seam` while `during` runs.
     fn paused(&self, more: &[&str], seam: &str, during: impl FnOnce()) -> Out {
+        self.paused_with(more, seam, &[], during)
+    }
+
+    fn paused_with(
+        &self,
+        more: &[&str],
+        seam: &str,
+        env: &[(&str, &str)],
+        during: impl FnOnce(),
+    ) -> Out {
         let args = [
             &["ws", "restore", self.w.id.as_str(), "--json", "--yes"],
             more,
         ]
         .concat();
-        self.w.paused_command(&args, seam, &[], during)
+        self.w.paused_command(&args, seam, env, during)
     }
 
     /// `--yes`, killed at `seam`.
@@ -214,6 +224,12 @@ fn refusal(out: &Out) -> (String, String) {
     let of = |key: &str| text(&doc, &[key]).to_string();
     (of("code"), of("message"))
 }
+
+/// One wait for another program lasts a second, and all of them three.
+const SHORT_WAITS: [(&str, &str); 2] = [
+    ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
+    ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "1000"),
+];
 
 /// The private containers of restores in `folder`.
 fn containers(folder: &Path) -> Vec<PathBuf> {

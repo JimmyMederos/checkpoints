@@ -739,11 +739,18 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
             path.display()
         ));
     }
+    // Nothing is proven of one that others can use by now (B5).
+    #[cfg(windows)]
+    if let Some(why) = crate::staging::lost(&path) {
+        return Some(format!(
+            "{why}. It was a `ws new` staging directory; {whose}"
+        ));
+    }
     if children.is_empty() {
         return Some(format!(
-            "{} is an empty `ws new` staging directory; {whose}: `{}`",
+            "{} is an empty `ws new` staging directory; {whose}: {}",
             path.display(),
-            advice::remove_empty_folder(&shown)
+            advice::code(&advice::remove_empty_folder(&shown))
         ));
     }
     if std::fs::symlink_metadata(path.join(crate::register::evidence::SENTINEL)).is_ok() {
@@ -754,9 +761,9 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     }
     Some(format!(
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
-         `{}`",
+         {}",
         path.display(),
-        advice::remove_folder(&shown)
+        advice::code(&advice::remove_folder(&shown))
     ))
 }
 

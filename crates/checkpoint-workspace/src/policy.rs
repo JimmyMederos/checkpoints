@@ -269,10 +269,11 @@ fn fix_dir(tree: &Path, store: &Path) -> PathBuf {
     }
 }
 
-/// `<project>` for a store at `<project>/.checkpoints`.
+/// `<project>` for a store at `<project>/.checkpoints` (on Windows in any
+/// letter case: it is the same folder).
 fn store_project_dir(store: &Path) -> Option<PathBuf> {
     let store = lexical_resolve(store);
-    if store.file_name().and_then(|n| n.to_str()) != Some(STORE_DIR) {
+    if !checkpoint_fs::ntfs::same_path(Path::new(store.file_name()?), Path::new(STORE_DIR)) {
         return None;
     }
     store.parent().map(Path::to_path_buf)
@@ -389,6 +390,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Windows finds the folder by a name in any letter case.
+    #[test]
+    fn the_projects_store_in_other_letter_case() {
+        let at = |name: &str| store_project_dir(&Path::new("/p").join(name)).is_some();
+        assert!(at(".checkpoints"));
+        assert_eq!(at(".CHECKPOINTS"), cfg!(windows));
+        assert!(!at("checkpoints"));
     }
 
     #[test]

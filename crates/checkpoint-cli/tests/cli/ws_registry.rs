@@ -455,6 +455,75 @@ fn a_workspace_whose_old_path_still_leads_to_it_is_followed_not_made_twice() {
     }
 }
 
+/// The same where the folder has the marker of another workspace that stands:
+/// whose files they are is not for ckpt to say. Both workspaces stay as they are.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_followed_with_the_marker_of_another_workspace() {
+    const MARKER: &str = ".checkpoint-workspace";
+    let sb = Sandbox::new("left-link-marked");
+    let (old, new) = (sb.0.join("old"), sb.0.join("new"));
+    let tree = sb.tree("old/w");
+    sb.adopt(&tree);
+    let other = sb.tree("other");
+    sb.adopt(&other);
+    let theirs = fs::read(other.join(MARKER)).unwrap();
+    fs::rename(&old, &new).unwrap();
+    std::os::unix::fs::symlink(&new, &old).unwrap();
+    let now = new.join("w");
+    fs::write(now.join(MARKER), &theirs).unwrap();
+    let records = || {
+        let all = fs::read_dir(sb.project().join(".checkpoints/workspaces")).unwrap();
+        let mut all: Vec<_> = all.map(|e| e.unwrap().path()).collect();
+        all.retain(|path| path.extension().is_some_and(|ext| ext == "json"));
+        all.sort();
+        let read = |path: PathBuf| (fs::read(&path).unwrap(), path);
+        all.into_iter().map(read).collect::<Vec<_>>()
+    };
+    let before = records();
+    assert_eq!(before.len(), 2);
+    let out = sb.ckpt(&["ws", "adopt", now.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/marker-of-another"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(records(), before);
+    for folder in [&other, &now] {
+        assert_eq!(fs::read(folder.join(MARKER)).unwrap(), theirs);
+    }
+}
+
+/// Whether the path of a ready workspace leads to the folder cannot be asked:
+/// that is no "yes". The folder is another workspace, and the record stays.
+#[cfg(unix)]
+#[test]
+fn a_ready_workspace_whose_path_cannot_be_read_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("left-unread");
+    let hidden = sb.tree("hidden/w");
+    let id = |doc: &JsonValue| text(doc, &["workspace", "workspace_id"]).to_string();
+    let first = id(&sb.adopt(&hidden));
+    let above = hidden.parent().unwrap().to_path_buf();
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&above).is_ok() {
+        eprintln!("SKIP-LOUD: this user reads every folder; nothing to ask");
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let tree = sb.tree("plain");
+    let out = sb.ckpt(&["ws", "adopt", tree.to_str().unwrap(), "--json"]);
+    fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let made = json(&out);
+    assert_eq!(text(&made, &["action"]), "registered");
+    assert_ne!(id(&made), first);
+    let again = sb.adopt(&hidden);
+    assert_eq!(text(&again, &["action"]), "already_registered");
+    assert_eq!(id(&again), first);
+}
+
 #[test]
 fn a_lost_marker_is_reported_and_repaired_by_adopting_again() {
     let sb = Sandbox::new("marker");

@@ -224,6 +224,13 @@ impl Paused {
         paused
     }
 
+    /// End it where it waits, as a crash there would.
+    pub fn kill(mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     pub fn release(mut self) -> Out {
         fs::write(&self.release, b"go\n").unwrap();
         let output = self.child.take().unwrap().wait_with_output().unwrap();

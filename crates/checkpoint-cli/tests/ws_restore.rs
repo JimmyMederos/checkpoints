@@ -1112,12 +1112,11 @@ fn a_damaged_rescue_is_refused_before_anything_is_written() {
 /// declared `ws restore` pause slice.
 #[test]
 fn the_ws_restore_pause_slice_is_what_this_suite_arms() {
-    assert_eq!(
-        checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS,
-        &[PAUSE_INTENT, PAUSE_STAGED]
-    );
-    for point in [PAUSE_INTENT, PAUSE_STAGED] {
-        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&point));
+    // `ws_restore_moved.rs` arms the others.
+    let mine = &checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS[..2];
+    assert_eq!(mine, &[PAUSE_INTENT, PAUSE_STAGED]);
+    for point in mine {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(point));
     }
 }
 

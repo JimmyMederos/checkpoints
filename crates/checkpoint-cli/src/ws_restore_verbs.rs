@@ -62,7 +62,7 @@ pub(crate) fn cmd_ws_restore(
     let abandon = parsed.flag_bool("abandon");
     if abandon && (dry_run || parsed.flag("to").is_some() || parsed.flag("name").is_some()) {
         return Err(usage(
-            "--abandon takes no other option: it lets go of an unfinished restore",
+            "--abandon takes no --to, --name or --dry-run: it lets go of an unfinished restore",
             String::new(),
         ));
     }
@@ -85,57 +85,23 @@ pub(crate) fn cmd_ws_restore(
     // The record as it is now that no other restore can be changing it.
     let record = registry.resolve(&record.workspace_id)?;
     if abandon {
-        let record = restore::abandon(&registry, &record)?;
-        let mut doc = JsonObject::new();
-        doc.set("schema", JsonValue::Int(restore::RESTORE_SCHEMA));
-        doc.set("action", JsonValue::from("abandoned"));
-        doc.set(
-            "workspace",
-            JsonValue::Object(checkpoint_workspace::reclaim::public_record(&record)),
-        );
-        let left: Vec<String> = record
-            .restore
-            .iter()
-            .flat_map(|op| op.staging.iter())
-            .cloned()
-            .collect();
-        // One that can hold the owner's files is told, with no command that
-        // removes it.
-        #[cfg(windows)]
-        let (kept, left): (Vec<String>, Vec<String>) =
-            left.into_iter().partition(|p| restore::may_hold_yours(p));
-        #[cfg(windows)]
-        doc.set(
-            "kept",
-            JsonValue::Array(kept.iter().map(|p| JsonValue::from(p.as_str())).collect()),
-        );
-        doc.set(
-            "leftovers",
-            JsonValue::Array(left.iter().map(|p| JsonValue::from(p.as_str())).collect()),
-        );
+        let done = restore::abandon(&registry, &record)?;
         let mut lines = vec![format!(
             "let go of the restore of {}: it is reclaimed again and its rescue is a rescue \
              again ({} shows how it comes back)",
-            record.name,
-            restore_command(registry.store(), &record, &["--dry-run"])
+            done.record.name,
+            restore_command(registry.store(), &done.record, &["--dry-run"])
         )];
-        for path in &left {
+        lines.extend(done.notes.iter().map(|note| row("note", note.clone())));
+        // With no command that removes it.
+        lines.extend(done.kept.iter().map(|(_, why)| row("kept", why.clone())));
+        for path in &done.leftovers {
             lines.push(row(
                 "leftover",
-                format!("{path} (`{}`)", leftover_command(path)),
+                format!("{path} ({})", leftover_command(path)),
             ));
         }
-        #[cfg(windows)]
-        for path in &kept {
-            lines.push(row(
-                "kept",
-                format!(
-                    "{path} (its folder `tree` can hold files of yours: look, and move what you \
-                     need out of it)"
-                ),
-            ));
-        }
-        emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+        emit(parsed, &done.to_json(), &lines, stdout)?;
         return Ok(0);
     }
     #[cfg(not(windows))]
@@ -322,7 +288,7 @@ fn plan_lines(plan: &RestorePlan, go_ahead: &str) -> Vec<String> {
     for path in &plan.leftovers {
         lines.push(row(
             "leftover",
-            format!("{path} (`{}`)", leftover_command(path)),
+            format!("{path} ({})", leftover_command(path)),
         ));
     }
     for note in &plan.notes {

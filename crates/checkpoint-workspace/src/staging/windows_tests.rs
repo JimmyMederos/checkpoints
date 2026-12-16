@@ -107,8 +107,9 @@ fn a_container_whose_access_list_changed_is_not_placed_from() {
         let target = scratch.0.join("w1");
         let staging = scratch.0.join(".ckpt-wsnew-1");
         let parent = PlatformRootedDir::open(&scratch.0).unwrap();
-        drop(parent.create_private_child_root(".ckpt-wsnew-1").unwrap());
-        std::fs::create_dir(staging.join("tree")).unwrap();
+        let container = parent.create_private_child_root(".ckpt-wsnew-1").unwrap();
+        drop(container.create_fresh_workspace_tree("tree").unwrap());
+        drop(container);
         std::fs::write(staging.join("tree").join("a.txt"), b"a").unwrap();
         if sentinel_there {
             std::fs::write(staging.join(SENTINEL), b"placing\n").unwrap();

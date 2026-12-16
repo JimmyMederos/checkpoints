@@ -3,7 +3,7 @@
 //! rescues here hold what only ckpt on Linux saves.
 
 use super::*;
-use checkpoint_format::{compute_id, compute_integrity, sha256_hex, JsonObject, RecordId};
+use checkpoint_format::{compute_id, compute_integrity, sha256_hex, RecordId};
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::{write_manifest, LaneSpec, Publisher};
@@ -126,6 +126,8 @@ fn what_windows_cannot_hold_is_refused_whole() {
         ".GIT/config",
         "sub/.git/config",
         "git~1/config",
+        ".CHECKPOINT-WORKSPACE/foo",
+        "sub/.checkpoint-workspace",
     ] {
         let gone = plain("contents-names");
         also_holds(&gone, one(&gone, path));
@@ -164,17 +166,88 @@ fn symbolic_links_are_refused_and_named() {
         said.contains("4 symbolic link(s) (a-link, b-link, c-link, and 1 more)"),
         "{said}"
     );
+    assert_eq!(taken(&gone, &said), gone.work);
 }
 
-/// ckpt writes a tree's `.git` under this name first.
+/// The command in `said` that takes the other files out of the rescue, run with
+/// an empty folder: what is in that then.
+fn taken(gone: &Gone, said: &str) -> BTreeMap<String, Vec<u8>> {
+    let commands = shell::advised(said, "ckpt take ");
+    assert_eq!(commands.len(), 1, "{said}");
+    let back = gone.sb().0.join("taken by hand");
+    let _ = std::fs::remove_dir_all(&back);
+    std::fs::create_dir(&back).unwrap();
+    let root = format!("'{}'", back.display().to_string().replace('\'', "''"));
+    let command = commands[0].replace("'<empty dir>'", &root);
+    assert_ne!(command, commands[0], "{said}");
+    let done = shell::pasted(&gone.sb().0, &command);
+    assert_eq!(done.code, 0, "{command}: {}{}", done.stdout, done.stderr);
+    work_in(&back)
+}
+
+/// A name like the short ones Windows makes can be saved on Windows. It is not
+/// written there, and nobody is sent to another system for the rest.
 #[test]
-fn a_file_that_has_the_name_of_ckpts_own_is_not_written_over() {
+fn a_name_like_a_short_one_that_windows_itself_saved() {
+    let sb = Sandbox::new("contents-it's-short");
+    let tree = sb.ws_dir().join("home").join("alpha");
+    write(&tree, "keep me.txt", "kept\n");
+    write(&tree, "src/lib.rs", "pub fn a() {}\n");
+    write(&tree, "PROGRA~1/tool.txt", "a tool\n");
+    let id = sb.adopt(&tree);
+    let gone = reclaimed(World { sb, tree, id });
+    let said = gone.refused("files/short-name-alias");
+    assert!(said.contains("PROGRA~1/tool.txt"), "{said}");
+    assert!(!said.contains("the system that saved it"), "{said}");
+    let mut expected = gone.work.clone();
+    expected.remove("PROGRA~1/tool.txt");
+    assert_eq!(taken(&gone, &said), expected);
+}
+
+/// Two names that differ in letter case alone, in letters outside ASCII.
+#[test]
+fn a_case_pair_outside_ascii_is_refused() {
+    let gone = plain("contents-case");
+    let names = ["\u{c9}t\u{e9}/a.txt", "\u{e9}t\u{e9}/b.txt"];
+    also_holds(
+        &gone,
+        names.map(|name| file(&gone, name, name, 0o644)).to_vec(),
+    );
+    let said = gone.refused("files/case-collision");
+    assert!(said.contains("the system that saved it"), "{said}");
+    assert_eq!(taken(&gone, &said), gone.work);
+}
+
+/// A file of more than a mebibyte, which is kept in a file of its own, and
+/// small ones that are in a pack.
+#[test]
+fn large_files_and_packed_ones_come_back() {
+    let sb = Sandbox::new("contents-packed");
+    let tree = sb.ws_dir().join("home").join("alpha");
+    let large: String = (0..200_000).map(|n| format!("{n:>7}\n")).collect();
+    write(&tree, "large.txt", &large);
+    for n in 0..40 {
+        write(&tree, &format!("small/{n}.txt"), &format!("number {n}\n"));
+    }
+    let id = sb.adopt(&tree);
+    let gone = reclaimed(World { sb, tree, id });
+    let out = gone.sb().ckpt(&["upgrade", "--repack"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let packs = everything(&gone.sb().store());
+    assert!(packs.keys().any(|path| path.contains("pack")), "no pack");
+    gone.comes_back();
+    assert_eq!(gone.work["large.txt"], large.as_bytes());
+}
+
+/// ckpt on Linux writes a tree's `.git` under this name first; here it needs
+/// none, and the file is the owner's like any other.
+#[test]
+fn a_file_with_the_name_that_ckpt_uses_elsewhere() {
     let gone = linked("contents-gitfile");
     also_holds(&gone, vec![file(&gone, ".git.ckpt-new", "mine\n", 0o644)]);
-    let said = gone.refused("ws/restore-names-protected");
-    assert!(said.contains("--files-only"), "{said}");
-    let out = gone.restore(&["--files-only", "--yes"]);
+    let out = gone.restore(&["--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&json(&out), &["git", "kind"]), "attached");
     let mine = std::fs::read_to_string(gone.w.tree.join(".git.ckpt-new")).unwrap();
     assert_eq!(mine, "mine\n");
 }

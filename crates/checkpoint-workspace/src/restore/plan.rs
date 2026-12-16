@@ -20,7 +20,7 @@ pub fn plan(
     // Only ckpt on Linux recycles a workspace, and the restore of one that was
     // is not shown to be right here yet.
     #[cfg(windows)]
-    if let Some((code, why)) = advice::elsewhere_only(&record) {
+    if let Some((code, why)) = advice::elsewhere_only(registry.store(), &record) {
         return Err(fail(code, why, &record));
     }
     let resume =
@@ -249,6 +249,14 @@ pub fn plan(
         .collect::<std::collections::BTreeSet<&String>>()
     {
         let here = Path::new(path);
+        match look(here, placed_once) {
+            Left::Kept(why) => {
+                notes.push(why);
+                continue;
+            }
+            Left::Gone => continue,
+            Left::Removable => {}
+        }
         let sentinel =
             std::fs::symlink_metadata(here.join(crate::register::evidence::SENTINEL)).is_ok();
         let tree = std::fs::symlink_metadata(here.join("tree")).is_ok();
@@ -256,15 +264,7 @@ pub fn plan(
             // The placement landed; the run that finishes clears it.
             continue;
         }
-        if tree && (sentinel || placed_once) {
-            notes.push(format!(
-                "{} may hold the tree this restore placed (or one that was public): ckpt does \
-                 not remove it; look before you do",
-                here.join("tree").display()
-            ));
-        } else {
-            leftovers.push(path.clone());
-        }
+        leftovers.push(path.clone());
     }
 
     let name = match (&options.name, &resume) {
@@ -445,7 +445,8 @@ pub fn plan(
                 notes.push(format!(
                     "{what}; the record predates the list of rescue parts, and a tree that \
                      changed between its rescue and its move explains that. Look at the plan \
-                     before --yes (`ckpt log {head}` lists the head's checkpoints)"
+                     before --yes ({} lists the head's checkpoints)",
+                    advice::log_command(&store, &head)
                 ));
             } else {
                 blockers.push(Blocker::verdict(
@@ -607,19 +608,39 @@ pub fn plan(
     }
     let git = match attaching.then(|| git::resume_plan(recorded_git)).flatten() {
         Some(resumed) => resumed,
-        None => git::plan(
-            recorded_git,
-            record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
-            &target,
-            options.files_only,
-        )?,
+        None => {
+            let planned = git::plan(
+                recorded_git,
+                record.reclaim.as_ref().and_then(|i| i.vcs_cleanup.as_ref()),
+                &target,
+                options.files_only,
+            )?;
+            match planned {
+                // Its tree stands at the target, and no registration was begun:
+                // the run that placed it restored the files alone. It is
+                // finished as it began, also when Git could take it now.
+                git::GitPlan::Attach(_) if placed => git::GitPlan::FilesOnly {
+                    layout: "linked_worktree",
+                    reason: "the run that placed the files restored them without git, and this \
+                             one finishes it"
+                        .to_string(),
+                    commands: Vec::new(),
+                },
+                planned => planned,
+            }
+        }
     };
     #[cfg(windows)]
     if admit {
         let was_here = checkpoint_fs::ntfs::same_path(&target, Path::new(&record.path));
         let has_git = matches!(git, git::GitPlan::Attach(_));
         blockers.extend(windows::place(&store, &target, was_here, has_git));
-        blockers.extend(windows::contents(&manifest, &target, has_git, &mut notes));
+        blockers.extend(windows::contents(
+            &manifest,
+            &target,
+            (&store, &head),
+            &mut notes,
+        ));
     }
     let op = match &resume {
         Some(op) => op.op.clone(),

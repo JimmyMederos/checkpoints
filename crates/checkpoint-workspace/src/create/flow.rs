@@ -568,6 +568,8 @@ pub(super) fn run_new(
         Next::Finish(_) => {
             #[cfg(not(target_os = "macos"))]
             engine::clear_staging(&spec)?;
+            #[cfg(windows)]
+            run.notes.extend(crate::staging::lost(&staging));
             // Placed and recorded, the sentinel and S gone, not yet ready.
             crash_point("ws-new:staging-cleared");
         }
@@ -586,7 +588,7 @@ pub(super) fn run_new(
     run.timings.push(("record", t.elapsed().as_millis() as u64));
     crash_point("ws-new:ready-lock-unremoved");
     #[cfg(not(target_os = "macos"))]
-    let left = engine::unlock(&run.plan.common_dir, &lock);
+    let left = engine::unlock(&run.plan.common_dir, &run.register_info().wid, &lock);
     #[cfg(target_os = "macos")]
     let left = match run.darwin().unlock(&lock, &run.plan.common_dir) {
         Ok(()) => Vec::new(),

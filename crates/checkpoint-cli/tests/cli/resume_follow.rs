@@ -9,7 +9,13 @@ use std::process::Command;
 use crate::matrix::{git_works, owner_kept, Git, Owner};
 
 const SHELL_HEADS: &[&str] = if cfg!(windows) {
-    &["Remove-Item", "Move-Item", "git"]
+    &[
+        "[IO.Directory]::Delete(",
+        "[IO.File]::Delete(",
+        "Remove-Item",
+        "Move-Item",
+        "git",
+    ]
 } else {
     &["rm", "rmdir", "mv", "git", "[", "cp"]
 };
@@ -49,7 +55,10 @@ pub fn printed_commands(text: &str) -> Vec<String> {
         rest = &after[close + 1..];
         let head = span.split_whitespace().next().unwrap_or("");
         let names_a_path = span.contains(std::path::MAIN_SEPARATOR);
-        if names_a_path && SHELL_HEADS.contains(&head) {
+        let shell = SHELL_HEADS
+            .iter()
+            .any(|known| head == *known || (known.ends_with('(') && head.starts_with(known)));
+        if names_a_path && shell {
             out.push(span.to_string());
         }
     }
@@ -136,11 +145,17 @@ pub fn follow(
     let worked = git_works(git, tree);
     let head = worked.then(|| git(tree, &["rev-parse", "HEAD"]).1);
     let index = worked.then(|| git(tree, &["ls-files", "-s"]).1);
+    let mut hung = Vec::new();
     for command in &commands {
         eprintln!("{cell}: following `{command}`");
-        let _ = shell(command).current_dir(proj).output();
+        let mut shell = shell(command);
+        shell.current_dir(proj);
+        if bounded(shell, FOLLOWED).0 == HUNG {
+            hung.push(format!("{cell}: R6 following `{command}` hung"));
+        }
     }
     let mut broken = owner_kept(git, proj, owner, cell);
+    broken.extend(hung);
     for b in &mut broken {
         b.push_str(&format!(" (after following {commands:?})"));
     }
@@ -162,10 +177,35 @@ pub fn follow(
     broken
 }
 
-/// Run `command` (a prepared ckpt), killed and failed after `limit` (R5:
-/// never hang).
+/// How long a command that was printed may take.
+const FOLLOWED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// [`bounded`]'s answer for a command that did not end.
+const HUNG: i32 = -9;
+
+/// End `child` and what it started: the shell that runs a printed command has
+/// one of its own, which would go on, and hold the pipes open.
+fn end_all(child: &mut std::process::Child) {
+    let id = child.id().to_string();
+    let _ = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &id])
+            .output()
+    } else {
+        Command::new("kill")
+            .args(["-9", "--", &format!("-{id}")])
+            .output()
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Run `command` (a prepared ckpt, or a shell with a printed command), ended
+/// with all it started, and failed, after `limit` (R5: never hang).
 pub fn bounded(mut command: Command, limit: std::time::Duration) -> (i32, String) {
     use std::io::Read;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     let mut child = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -189,9 +229,8 @@ pub fn bounded(mut command: Command, limit: std::time::Duration) -> (i32, String
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return (-9, format!("HUNG: killed after {limit:?}"));
+            end_all(&mut child);
+            return (HUNG, format!("HUNG: killed after {limit:?}"));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
@@ -216,13 +255,13 @@ pub fn follow_ckpt(
     let mut broken = Vec::new();
     for command in &commands {
         let (code, out) = if cfg!(windows) {
-            bounded(shell(command), std::time::Duration::from_secs(60))
+            bounded(shell(command), FOLLOWED)
         } else {
             let words: Vec<&str> = command.split_whitespace().skip(1).collect();
             run(&words)
         };
         eprintln!("{cell}: following `{command}`: {code}");
-        if code == -9 {
+        if code == HUNG {
             broken.push(format!("{cell}: R6+ following `{command}` hung"));
         } else if out.contains("[cli/") {
             broken.push(format!(

@@ -164,7 +164,7 @@ fn a_program_that_has_a_staged_file_open() {
         };
         let mut program = None;
         let started = Instant::now();
-        let out = gone.paused(&[], STAGED, || {
+        let out = gone.paused_with(&[], STAGED, &SHORT_WAITS, || {
             let tree = containers(gone.parent()).remove(0).join("tree");
             let held = tree.join(if with_git {
                 "src/main.rs"
@@ -177,7 +177,7 @@ fn a_program_that_has_a_staged_file_open() {
             ));
         });
         let took = started.elapsed();
-        assert!(took < Duration::from_secs(130), "{took:?}");
+        assert!(took < Duration::from_secs(40), "{took:?}");
         let (code, message) = refusal(&out);
         assert_eq!(code, "ws/restore-place-failed", "{message}");
         assert!(message.contains("close that program"), "{message}");
@@ -193,28 +193,89 @@ fn a_program_that_has_a_staged_file_open() {
     }
 }
 
-/// A program that Windows asks to let go of a file, and that never answers, is
-/// waited for no longer than one wait lasts.
+/// Programs that Windows asks to let go of a file, and that never answer, end
+/// the restore when the time to wait is over, for the rename and then for the
+/// removal. The record still goes back to `reclaimed`, also past a program that
+/// has it open and answers after a while.
 #[test]
-fn a_program_that_never_lets_go() {
+fn programs_that_never_let_go() {
     let gone = plain("stopped-lease");
-    let mut program = None;
+    let mut programs = Vec::new();
+    let record = format!("{}.json", gone.w.id);
+    let record = gone.sb().store().join("workspaces").join(record);
+    let mut container = None;
     let started = Instant::now();
-    let out = gone.paused(&[], STAGED, || {
-        let tree = containers(gone.parent()).remove(0).join("tree");
-        let hold = Hold::Lease(Lease::ReadHandle, Break::Ignored);
-        program = Some(Holder::new(hold, &tree.join("src/lib.rs")));
+    let out = gone.paused_with(&[], STAGED, &SHORT_WAITS, || {
+        let found = containers(gone.parent()).remove(0);
+        for file in ["src/lib.rs", "docs/notes.md", ".ckptignore"] {
+            let hold = Hold::Lease(Lease::ReadHandle, Break::Ignored);
+            programs.push(Holder::new(hold, &found.join("tree").join(file)));
+        }
+        programs.push(Holder::new(
+            Hold::Lease(Lease::Batch, Break::Closes(100)),
+            &record,
+        ));
+        container = Some(found);
     });
     let took = started.elapsed();
-    assert!(took < Duration::from_secs(130), "{took:?}");
-    program.unwrap().release();
-    if out.code != 0 {
-        assert!(!gone.w.tree.exists());
-        let out = gone.restore(&["--yes"]);
-        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let (code, message) = refusal(&out);
+    assert_eq!(code, "ws/restore-place-failed", "{message}");
+    assert!(took > Duration::from_secs(1), "nobody was waited for");
+    assert!(took < Duration::from_secs(40), "{took:?}");
+    assert!(!gone.w.tree.exists());
+    assert!(!message.contains("could not be put back"), "{message}");
+    assert_eq!(gone.w.state(), "reclaimed", "{message}");
+    for program in programs {
+        program.release();
     }
+    // What could not be removed is ckpt's own, and is told so.
+    let container = container.unwrap();
+    if container.exists() {
+        assert!(message.contains("Remove-Item -Recurse"), "{message}");
+    }
+    let out = gone.restore(&["--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(work_in(&gone.w.tree), gone.work);
     assert_eq!(gone.w.state(), "ready");
+}
+
+/// The registration of another worktree is none of this restore's: a program
+/// that never lets go of it takes none of the time to wait.
+#[test]
+fn a_program_that_holds_the_registration_of_another_worktree() {
+    for (seam, flag) in [
+        ("ws-restore:published", "--yes"),
+        ("ws-restore:placed-recorded", "--yes"),
+        ("ws-restore:registering-recorded", "--abandon"),
+        ("ws-restore:published", "--abandon"),
+        ("ws-restore:placing-recorded", "--abandon"),
+    ] {
+        let gone = linked("stopped-other-tree");
+        let project = gone.sb().project();
+        let other = gone.sb().ws_dir().join("other");
+        let there = other.to_str().unwrap();
+        git(&project, &["worktree", "add", "-q", "--detach", there]);
+        git(&project, &["worktree", "lock", there]);
+        gone.killed(&[], seam);
+        let locked = project.join(".git/worktrees/other/locked");
+        let program = Holder::new(Hold::Lease(Lease::Batch, Break::Ignored), &locked);
+        let started = Instant::now();
+        let args = ["ws", "restore", "alpha", "--json", flag];
+        let waits = [SHORT_WAITS[0], ("CHECKPOINT_TEST_WAIT_LIMIT_MS", "20000")];
+        let out = gone.sb().ckpt_env(&waits, &args);
+        let took = started.elapsed();
+        let case = format!("{seam}, {flag}, {took:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code, 0, "{case}");
+        assert!(took < Duration::from_secs(20), "it was waited for: {case}");
+        if flag == "--yes" {
+            assert_eq!(gone.w.state(), "ready", "{case}");
+        } else {
+            assert_eq!(gone.w.state(), "reclaimed", "{case}");
+            assert!(notes(&json(&out)).contains("could not be read"), "{case}");
+        }
+        program.release();
+        assert!(locked.exists(), "{case}");
+    }
 }
 
 /// One that only reads, and shares everything, stops nothing for good.
@@ -295,6 +356,93 @@ fn through_quarantine_and_purge_and_back() {
     assert_ne!(verdict("1h"), "candidate");
 }
 
+/// Only ckpt on Linux recycles, and goes on with a restore of what was
+/// recycled. Here both verbs say so, and how the files come back.
+#[test]
+fn a_recycled_workspace_is_told_how_its_files_come_back() {
+    for restoring in [false, true] {
+        let gone = plain("stopped-it's-recycled");
+        let sb = gone.sb();
+        if restoring {
+            gone.killed(&[], "ws-restore:staged-recorded-unplaced");
+        }
+        let mut record = sb.record(&gone.w.id).into_object().unwrap();
+        let op = text(&sb.record(&gone.w.id), &["reclaim", "op"]).to_string();
+        let mut recycle = JsonObject::new();
+        for key in [
+            "into_id",
+            "into_name",
+            "rev",
+            "commit",
+            "checkpoint",
+            "common_dir",
+            "staging",
+            "marker_nonce",
+            "ignore_digest",
+            "dir_identity",
+            "started_at",
+        ] {
+            recycle.set(key, JsonValue::from("x"));
+        }
+        recycle.set("op", JsonValue::from(op.as_str()));
+        recycle.set("phase", JsonValue::from("done"));
+        let rescue = get(&sb.record(&gone.w.id), &["reclaim", "rescue_checkpoints"]).clone();
+        recycle.set("rescue_checkpoints", rescue);
+        record.set("recycle", JsonValue::Object(recycle));
+        if !restoring {
+            record.set("state", JsonValue::from("recycled"));
+        }
+        let file = format!("{}.json", gone.w.id);
+        let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(record)).unwrap();
+        std::fs::write(sb.store().join("workspaces").join(file), bytes).unwrap();
+
+        let listed = sb.ckpt(&["ws", "list", "--all"]);
+        let mut said = vec![format!("{}{}", listed.stdout, listed.stderr)];
+        for flag in ["--yes", "--dry-run", "--abandon"] {
+            let (code, message) = refusal(&gone.restore(&[flag]));
+            if flag == "--abandon" && !restoring {
+                assert!(["ws/recycled", "ws/not-restoring"].contains(&code.as_str()));
+            } else {
+                assert_eq!(code, "ws/recycled", "{flag}: {message}");
+            }
+            said.push(message);
+        }
+        let back = sb.0.join(format!("files-{restoring}"));
+        std::fs::create_dir(&back).unwrap();
+        let commands = shell::advised(&said[1], "restore-files");
+        assert_eq!(commands.len(), 1, "{}", said[1]);
+        assert!(said[0].contains(commands[0]), "{}", said[0]);
+        let root = format!("'{}'", back.display().to_string().replace('\'', "''"));
+        let command = commands[0]
+            .replace("'<empty dir>'", &root)
+            .replace("--dry-run", "--yes");
+        let done = shell::pasted(&sb.0, &command);
+        assert_eq!(done.code, 0, "{command}: {}{}", done.stdout, done.stderr);
+        assert_eq!(work_in(&back), gone.work);
+    }
+}
+
+/// A name with a double quote, which an older ckpt gave: no command could pass
+/// it on, so the workspace is named by its id.
+#[test]
+fn a_name_that_powershell_does_not_pass_on() {
+    let gone = plain("stopped-quoted");
+    let sb = gone.sb();
+    let mut record = sb.record(&gone.w.id).into_object().unwrap();
+    record.set("name", JsonValue::from("al\"pha"));
+    let file = format!("{}.json", gone.w.id);
+    let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(record)).unwrap();
+    std::fs::write(sb.store().join("workspaces").join(file), bytes).unwrap();
+    gone.killed(&[], "ws-restore:staged-recorded-unplaced");
+    let listed = sb.ckpt(&["ws", "list"]).stdout;
+    let commands = shell::advised(&listed, "--yes");
+    assert_eq!(commands.len(), 1, "{listed}");
+    assert!(commands[0].contains(&gone.w.id), "{listed}");
+    let done = shell::pasted(&sb.0, commands[0]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    assert_eq!(work_in(&gone.w.tree), gone.work);
+}
+
 /// Another workspace has the name by now: what ckpt prints is about this one.
 #[test]
 fn another_workspace_has_the_name() {
@@ -346,6 +494,55 @@ fn a_copy_in_the_place_of_the_tree() {
     let done = shell::pasted(&gone.sb().0, undo[0]);
     assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
     same(&everything(&gone.w.tree), &before);
+}
+
+/// The same with the container of an earlier attempt, which the record names as
+/// the folder was spelled then.
+#[test]
+fn a_container_recorded_in_other_letter_case() {
+    for flag in ["--yes", "--abandon"] {
+        let gone = plain("stopped-case-left");
+        gone.killed(&[], "ws-restore:staged-recorded-unplaced");
+        let out = gone.restore(&["--abandon"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let parent = gone.parent().to_path_buf();
+        let upper = parent.file_name().unwrap().to_ascii_uppercase();
+        std::fs::rename(&parent, parent.with_file_name(upper)).unwrap();
+        gone.killed(&[], "ws-restore:staged-recorded-unplaced");
+        let record = gone.sb().record(&gone.w.id);
+        let staging = get(&record, &["restore", "staging"]).as_array().unwrap();
+        assert_eq!(staging.len(), 2, "{staging:?}");
+        let out = gone.restore(&[flag]);
+        assert_eq!(out.code, 0, "{flag}: {}{}", out.stdout, out.stderr);
+        let state = if flag == "--yes" {
+            "ready"
+        } else {
+            "reclaimed"
+        };
+        assert_eq!(gone.w.state(), state);
+    }
+}
+
+/// An error before Git knows the workspace leaves nothing of the run: not the
+/// container, not the private registration, not a record that says `restoring`.
+#[test]
+fn an_error_before_the_registration_is_undone() {
+    let gone = linked("stopped-undone");
+    let project = gone.sb().project();
+    let exclude = project.join(".git/info/exclude");
+    let text = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let out = gone.paused(&[], STAGED, || {
+        let marker = format!("{MARKER}\n");
+        std::fs::write(&exclude, text.replace(&marker, "")).unwrap();
+        run("attrib", &[&"+R", &exclude]);
+    });
+    run("attrib", &[&"-R", &exclude]);
+    let (code, message) = refusal(&out);
+    assert_eq!(code, "ws/restore-git-unfinished", "{message}");
+    gone.still_gone();
+    let staging = project.join(".git/ckpt-staging");
+    assert_eq!(std::fs::read_dir(staging).unwrap().count(), 0, "{message}");
+    gone.comes_back();
 }
 
 /// The folder above got other letter case meanwhile: it is the same folder.

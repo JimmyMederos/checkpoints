@@ -114,14 +114,18 @@ fn a_git_that_does_not_answer() {
     let gone = linked("attached-hangs");
     let bin = fake_git(gone.sb(), FakeGit::Hangs);
     let path = path_with(&bin);
-    let env = [("PATH", path.to_str().unwrap())];
+    let env = [
+        ("PATH", path.to_str().unwrap()),
+        ("CKPT_GIT_TIMEOUT_SECS", "2"),
+    ];
     for flag in ["--dry-run", "--yes"] {
         let started = Instant::now();
         let args = ["ws", "restore", "alpha", "--json", flag];
         let out = gone.sb().ckpt_env(&env, &args);
         let took = started.elapsed();
         assert_ne!(out.code, 0, "{}", out.stdout);
-        assert!(took < Duration::from_secs(130), "{flag}: {took:?}");
+        // One question is enough to stop.
+        assert!(took < Duration::from_secs(30), "{flag}: {took:?}");
         gone.still_gone();
     }
     gone.comes_back();

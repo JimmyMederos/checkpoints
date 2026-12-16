@@ -7,6 +7,8 @@ use super::*;
 #[cfg(unix)]
 #[path = "tests/git_exclude_concurrency.rs"]
 mod git_exclude_concurrency;
+#[path = "tests/names.rs"]
+mod names;
 
 struct Sandbox(PathBuf);
 
@@ -515,42 +517,6 @@ fn adopting_twice_is_idempotent_and_repairs_a_lost_marker() {
     assert_eq!(third.record.workspace_id, first.record.workspace_id);
     assert_eq!(third.record.marker_nonce, first.record.marker_nonce);
     assert!(liveness(&third.record).is_ok());
-}
-
-#[test]
-fn names_are_derived_numbered_or_refused() {
-    let sb = Sandbox::new("names");
-    let a = sb.tree("one/repo");
-    let b = sb.tree("two/repo");
-    let c = sb.tree("three/repo");
-    let reg = sb.registry();
-    assert_eq!(adopt(&reg, &a).record.name, "repo");
-    assert_eq!(adopt(&reg, &b).record.name, "repo-2");
-    let named = |tree: &Path, name| {
-        reg.adopt(AdoptRequest {
-            tree,
-            name: Some(name),
-            project_id: None,
-        })
-    };
-    assert_eq!(named(&c, "repo").unwrap_err().code, "ws/name-taken");
-    // No command could name one that reads as a flag.
-    for bad in ["a/b", "--foo", "-m", "--"] {
-        assert_eq!(named(&c, bad).unwrap_err().code, "ws/bad-name", "{bad}");
-    }
-    for (folder, name) in [
-        ("--foo", "foo"),
-        ("-m", "m"),
-        ("--", "workspace"),
-        ("-x", "-x"),
-    ] {
-        assert_eq!(adopt(&reg, &sb.tree(folder)).record.name, name);
-    }
-    assert_eq!(named(&c, "mine").unwrap().record.name, "mine");
-    // A refusal wrote nothing into the tree it refused.
-    let d = sb.tree("four/repo");
-    assert_eq!(named(&d, "mine").unwrap_err().code, "ws/name-taken");
-    assert!(!d.join(MARKER_FILE).exists());
 }
 
 #[test]

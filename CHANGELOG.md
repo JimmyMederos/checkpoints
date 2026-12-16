@@ -10,6 +10,23 @@
   rescue from Linux with symbolic links, or with names that Windows cannot have or
   tell apart, is refused before anything is written. `ws reclaim` now names `ws
   restore` as the way back.
+- **A `ws restore` that stopped can always be finished or let go of** (HAZARDS
+  H193, every system):
+  - `--abandon` no longer fails for good when the repository was moved or deleted
+    meanwhile, or when a file or a link is in the place of the restore's container.
+  - `--abandon` prints what it finished, kept and left, and has it in `--json`
+    (`notes`, `kept`, `leftovers`); it was only in the record. A container that can
+    hold files of yours is under `kept`, no longer named with `rm -rf`.
+  - A restore that fell back to plain files and was killed, or one that placed plain
+    files and is run again when Git could attach them, is finished as plain files.
+    Both were taken for somebody else's tree.
+- **`ws restore` looks at the folder of its target again** before it publishes the
+  Git registration and right before it places the tree (H193, every system). When
+  that folder was moved and a link left in its place meanwhile, it stops with
+  `ws/restore-parent-moved`; it registered the tree under the link's path.
+- **A branch that moves while `ws restore`, or `ws new` with an existing branch, is
+  at work stops it** (`ws/restore-branch-moved`, `ws/new-branch-moved`; H193, every
+  system). The worktree was attached to the commit that the branch had left.
 - **Windows: `ckpt ws adopt` and `ckpt ws save` run** (HAZARDS W47-W50). `ws
   adopt` makes a folder that ckpt did not make (a `git worktree add`, a clone, a
   plain folder) a workspace. A reclaim may delete that folder later, so it first
@@ -45,6 +62,12 @@
   named `ws reclaim <name> --yes`, which refuses.
 - **Windows: the project is found whatever the letter case of `.checkpoints`** in
   `--store`, by `ws new` and `ws adopt` too.
+- **Windows: the command that is printed to remove an empty folder cannot remove
+  anything else.** `Remove-Item` asks about a folder that is not empty any more,
+  and Enter means yes.
+- **Windows: a workspace name with a `"` is refused** (`ws/bad-name`), since Windows
+  PowerShell 5.1 does not pass one on as it is written. A workspace that has such a
+  name already is named by its id in the commands that ckpt prints.
 - **Windows: `ckpt ws new` says that the new workspace is private** to you and
   the system, with the command that lets another account read it (`access` in
   `--json`).
@@ -84,8 +107,7 @@
   refuses in the plan, with the tree whole, whatever Windows would stop on half
   way. The plan says how many files carry named data streams, which are not
   saved; ones added after the plan refuse (`ws/streams-changed`). The files
-  come back with `ckpt restore-files`, as the output spells out; `ws restore`
-  still refuses.
+  come back with `ckpt restore-files`, as the output spells out.
 - **Windows: a program that never answers cannot hang ckpt** (W41). Deleting or
   replacing a file that another program asked to be told about, and whose
   program is stuck, now refuses after 40 seconds instead of waiting for ever,

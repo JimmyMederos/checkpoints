@@ -337,7 +337,8 @@ Linux](#bringing-a-workspace-back-ws-restore), with these differences.
   (`ws/restore-target-exists`). Linux replaces an empty one. An empty folder on
   Windows can have an access list, named streams or a program that watches it, and
   Windows cannot exchange it for the tree in one step. The refusal has the command
-  that removes it. What appears at the target while the restore runs stays too:
+  that removes it, which does nothing to a folder that is not empty by then. What
+  appears at the target while the restore runs stays too:
   the restore then ends, takes its own work away and keeps the rescue
   (`ws/restore-target-appeared`).
 - **Where a tree may go** is what `ws new` and `ws adopt` ask: a local NTFS volume
@@ -351,22 +352,36 @@ Linux](#bringing-a-workspace-back-ws-restore), with these differences.
   makes one, whatever the folder was before. The report has the `icacls` command
   that lets another account read it.
 - **A rescue that Windows cannot hold as it was saved is refused whole**, before
-  anything is written. Only one that was saved on Linux or macOS can be: it holds
-  symbolic links (`ws/restore-links`), a name Windows cannot have
-  (`files/names-unwritable-on-windows`), names that differ only in case
-  (`files/case-collision`), or a name that Git or ckpt keeps
-  (`ws/restore-names-protected`). `ckpt take` gets the other files out. File modes
-  are not kept, and paths of more than 259 characters are restored; the report
-  says both.
+  anything is written: it holds symbolic links (`ws/restore-links`), a name Windows
+  cannot have (`files/names-unwritable-on-windows`), names that differ only in case
+  (`files/case-collision`), or a name that Git or ckpt keeps, ckpt's own marker at
+  any depth among them (`ws/restore-names-protected`). Most such rescues were saved
+  on Linux or macOS, and come back there. One that was saved on Windows itself can
+  be refused too: a file that is really called `PROGRA~1` is saved, but is not
+  written, since the name may stand for another one. The refusal prints the `ckpt
+  take` that gets the other files out; the refused ones come back with ckpt on
+  Linux, from a copy of the store. File modes are not kept, and paths of more than
+  259 characters are restored; the report says both.
 - **A program that has a file of the new tree open** (a virus scanner, an indexer)
   can keep it from being placed: `ws/restore-place-failed`. Run the command again.
+- **Something that appears at the target of a linked worktree** after its
+  registration was published stays, and the restore stays unfinished, with the tree
+  in its container (`ws/restore-placing-blocked`). Move what is there away and run
+  the command again, or let go of the restore.
+- **An error before anything is public is undone at once**: the registration that
+  was being built and the container go, and the workspace is `reclaimed` again.
 - **A container that somebody opened to others is not used**
-  (`fs/private-dir-changed`): nothing in it is placed or removed. `--abandon` lets
-  go of the restore and leaves the folder for you. Its report lists such a folder
-  under `kept`, without a command that removes it, when it can hold your files.
-- **A workspace that ckpt on Linux recycled** (`ws/recycled`) is refused, and one
-  of the registry's records that cannot be read stops every restore
-  (`ws/cannot-tell`), since it may be of the same folder.
+  (`fs/private-dir-changed`), and neither is one whose folder `tree` was opened, or
+  that a link or a file took the place of: nothing in it is placed or removed, and
+  no command is printed that removes it. `--abandon` lets go of the restore, leaves
+  the folder for you and lists it under `kept`.
+- **A workspace that ckpt on Linux recycled** (`ws/recycled`) is refused, with the
+  `ckpt restore-files` that brings its files back; so is a restore of one that was
+  begun there. And one of the registry's records that cannot be read stops every
+  restore (`ws/cannot-tell`), since it may be of the same folder.
+- **A workspace whose name has a `"`**, which Windows PowerShell 5.1 does not pass
+  on as it is written, is named by its id in the commands that are printed. `ws
+  new`, `ws adopt` and `--name` refuse such a name on Windows.
 
 Write a path with a space in it without a `\` at its end. Windows PowerShell 5.1
 passes `--root='C:\a b\'` to a program with the closing quote inside the path and
@@ -1676,7 +1691,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `update-ref` that stopped part way (`refs/heads/<b>.lock`) stops the run
   (`ws/new-branch-locked`: whose it is cannot be known, so ckpt leaves it
   and says so; HAZARDS.md H166), and so does another worktree that has the
-  branch checked out (`ws/new-branch-in-use`). Once the sentinel exists,
+  branch checked out (`ws/new-branch-in-use`), or when an existing branch
+  has moved since the run began (`ws/new-branch-moved`). Once the sentinel exists,
   or the record says `placing` or later, the tree may have been public:
   from then on nothing of it is deleted or rewritten. `--continue` renames
   a tree still in S to the target when that is free (when it is taken,
@@ -2114,6 +2130,8 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   asks what `ws new --continue` asks (the same state table): the restore's
   own registration is taken up while it is proven the restore's (its
   exact lock, the two-way link, the planned ref and commit, the marker);
+  a branch that moves before the registration is published stops it
+  (`ws/restore-branch-moved`, nothing published);
   anything else (the owner's own worktree or `git init`, a moved HEAD, a
   tree moved or replaced) refuses `ws/restore-not-ours` and names only
   `--abandon`; a tree still in the staging with the target taken refuses
@@ -2143,7 +2161,10 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
 - **Interrupted.** A run killed before the rename leaves the target as it
   was and the record `restoring`; the next run starts a new attempt and
   names the container the killed one left, with `rm -rf -- <path>`: nothing
-  removes another run's staging for you. A run killed after the rename left
+  removes another run's staging for you. The folder that the target is in is
+  looked at again before the registration is published and right before the
+  rename: moved, or with a link in its place, the restore stops
+  (`ws/restore-parent-moved`). A run killed after the rename left
   the whole verified tree; the next one recognises it by its identity
   (device, inode and birth time) and the operation's nonce, and finishes git
   and the record. A tree placed with no git is placed behind the same
@@ -2174,7 +2195,12 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   Then it puts a `restoring` record (one that stopped, or one whose
   operation an older ckpt dropped: `ws/restore-record-damaged`) back to
   `reclaimed` and stamps its rescue again. It deletes nothing that may have
-  been public and names any staging left. A restore with no git is refused
+  been public and names any staging left: a container that can hold a tree
+  which stood at its target, or whose place a link or a file took, without a
+  command that removes it. That the repository is gone does not stop it. It
+  prints what it did and left; with `--json`, `notes` has the same words, `kept`
+  the containers that can hold files of yours, and `leftovers` those that are
+  ckpt's alone. A restore with no git is refused
   (`ws/restore-placed`) while the tree an earlier run placed stands at the
   target: finish that with `--yes`.
 

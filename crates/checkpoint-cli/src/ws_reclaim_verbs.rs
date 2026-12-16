@@ -861,8 +861,8 @@ fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
 /// The state words `ws list` uses for a record that is not simply `ready`.
 pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<String> {
     let sweep = reclaim::sweep_command(store);
-    let back = reclaim::move_back_command(store, &record.name);
-    if let Some((_, why)) = reclaim::elsewhere_only(record) {
+    let back = reclaim::move_back_command(store, reclaim::selector(record));
+    if let Some((_, why)) = reclaim::elsewhere_only(store, record) {
         return Some(why);
     }
     match record.state.as_str() {
@@ -890,7 +890,7 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             Some(match phase {
                 "deleting" => format!(
                     "RECLAIMING: its purge matched the rescue and the delete stopped part way; {sweep} (or {}) finishes it",
-                    reclaim::named_command(store, &record.name, "--yes")
+                    reclaim::named_command(store, reclaim::selector(record), "--yes")
                 ),
                 "purging" => format!(
                     "RECLAIMING: a purge stopped part way; {sweep} purges it again (every check repeated), {back} returns it"
@@ -902,7 +902,7 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
         }
         STATE_RECLAIMING => Some(format!(
             "RECLAIMING: finish it with {}",
-            reclaim::named_command(store, &record.name, "--yes")
+            reclaim::named_command(store, reclaim::selector(record), "--yes")
         )),
         STATE_RECYCLING => {
             let info = record.recycle.as_ref();

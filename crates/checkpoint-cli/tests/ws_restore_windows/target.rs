@@ -72,11 +72,15 @@ fn what_is_there_already_is_left_as_it_is() {
         let said = gone.refused("ws/restore-target-exists");
         assert_eq!(untouched_mark(&gone.w.tree), mark, "{what}");
         if what.starts_with("an empty folder") {
-            let command = said
-                .split('`')
-                .find(|part| part.starts_with("Remove-Item "))
-                .expect("the command");
-            assert!(!command.contains("-Recurse"), "{command}");
+            let command = shell::starting(&said, "[IO.Directory]::Delete(")[0];
+            // What landed in it since is not removed, and nothing is asked.
+            write(&gone.w.tree, "landed.txt", "the owner's\n");
+            let out = shell::pasted(&gone.sb().0, command);
+            assert!(!out.stderr.trim().is_empty(), "nothing said");
+            let landed = gone.w.tree.join("landed.txt");
+            assert_eq!(std::fs::read(&landed).unwrap(), b"the owner's\n");
+            std::fs::remove_file(landed).unwrap();
+            run("attrib", &[&"+H", &gone.w.tree]);
             let out = shell::pasted(&gone.sb().0, command);
             assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
         } else {
@@ -84,6 +88,33 @@ fn what_is_there_already_is_left_as_it_is() {
         }
         gone.comes_back();
     }
+}
+
+/// Windows removes no read-only folder by that command: it says so first.
+#[test]
+fn an_empty_folder_that_is_read_only() {
+    let gone = plain("target-read-only");
+    std::fs::create_dir(&gone.w.tree).unwrap();
+    run("attrib", &[&"+R", &gone.w.tree]);
+    let said = gone.refused("ws/restore-target-exists");
+    assert!(said.contains("read-only"), "{said}");
+    run("attrib", &[&"-R", &gone.w.tree]);
+    std::fs::remove_dir(&gone.w.tree).unwrap();
+    gone.comes_back();
+}
+
+/// A link is told as a link, also one that leads to a workspace.
+#[test]
+fn a_link_to_another_workspace_is_called_a_link() {
+    let gone = plain("target-link");
+    let other = gone.sb().ws_dir().join("second").join("beta");
+    write(&other, "other.txt", "another\n");
+    gone.sb().adopt(&other);
+    ws_sandbox::link_dir(&other, &gone.w.tree);
+    let said = gone.refused("ws/restore-target-exists");
+    assert!(said.contains("is a link"), "{said}");
+    ws_sandbox::unlink_dir(&gone.w.tree);
+    gone.comes_back();
 }
 
 /// A folder that looks empty and is not: a named stream of its own.
@@ -173,6 +204,8 @@ fn what_happens_to_the_folder_above_while_the_restore_runs() {
             (INTENT, "linked"),
             (STAGED, "open"),
             (STAGED, "cloud"),
+            (STAGED, "moved"),
+            (STAGED, "linked"),
         ] {
             let gone = match with_git {
                 true => linked("target-above-git"),
@@ -180,18 +213,26 @@ fn what_happens_to_the_folder_above_while_the_restore_runs() {
             };
             let parent = gone.parent().to_path_buf();
             let away = parent.with_file_name("moved-away");
+            let mut held = false;
             let out = gone.paused(&[], seam, || match change {
                 "open" => open_to_all(&parent),
                 "cloud" => {
                     run("attrib", &[&"+O", &parent]);
                 }
                 _ => {
-                    std::fs::rename(&parent, &away).unwrap();
-                    if change == "linked" {
+                    // Not while the run has the staged tree in it open.
+                    held = std::fs::rename(&parent, &away).is_err();
+                    assert!(!held || seam == STAGED);
+                    if change == "linked" && !held {
                         ws_sandbox::link_dir(&away, &parent);
                     }
                 }
             });
+            if held {
+                assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+                gone.is_back_at(&gone.w.tree);
+                continue;
+            }
             let (code, message) = refusal(&out);
             let case = format!("{change}, git {with_git}, {seam}: {code} {message}");
             let wanted: &[&str] = match change {
