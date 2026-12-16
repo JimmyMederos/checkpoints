@@ -386,6 +386,10 @@ pub struct CreateInfo {
     /// then. A binary that predates the field drops it when it rewrites the
     /// record, which only brings the flag back.
     pub tree_verified_at: Option<String>,
+    /// The store that began the operation, by its real path: a copy of the
+    /// project has the record, but not the run. `None`: a record from before
+    /// this field, or one that a ckpt without it wrote again.
+    pub store: Option<String>,
 }
 
 /// Why `ws list` and `ws status` flag a ready workspace as possibly torn

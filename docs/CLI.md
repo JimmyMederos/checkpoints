@@ -359,7 +359,10 @@ for PowerShell and with the store filled in.
   is from another system), `--continue` refuses `ws/new-resume-changed`.
   `--abandon` lets go of a moved project's run where it is now. Of a copied one it
   drops only the copy's record and the copy's registration: the first project's
-  run stays as it is, and can go on there.
+  run stays as it is, and can go on there. The record names the store that began
+  the run, because a copy of a project that is itself a linked worktree has the
+  same repository; a run that an older ckpt began has no such name, and is judged
+  by its repository alone.
 - **What cannot be read is no answer** (`ws/cannot-tell`, exit 3): a program that
   holds the marker of the tree at the target, say.
 - **`--abandon` removes the branch that the run made** when nothing else happened

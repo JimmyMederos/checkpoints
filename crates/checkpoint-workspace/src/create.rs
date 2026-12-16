@@ -112,8 +112,8 @@ const INTERRUPTED_ON_MACOS: &str =
     "Workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name.";
 
 pub(crate) use attrs::{checkout_transforms, AttrCheck};
-pub(crate) use execute::checkpoint_for;
 pub use execute::execute;
+pub(crate) use execute::{checkpoint_for, real_store};
 pub(crate) use fast::GitChecked;
 pub(crate) use plan::{manifest_for_checkout, plan_source, refuse_unregistrable};
 pub use plan::{plan, preview};

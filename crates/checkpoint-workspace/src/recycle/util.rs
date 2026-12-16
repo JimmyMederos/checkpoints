@@ -459,6 +459,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
             tree_synced: None,
             boot_id: None,
             tree_verified_at: None,
+            store: Some(crate::create::real_store(&plan.source.request.store)),
         }),
         recycle: None,
         recycled_from: Some(RecycledFrom {

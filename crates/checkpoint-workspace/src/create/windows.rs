@@ -46,8 +46,9 @@ pub(crate) enum Reach {
     Moved(PathBuf, PathBuf),
     /// The record's is gone, and the project has none.
     Gone,
-    /// The record's is another one than the project's: the run is not this
-    /// project's to touch. Why, and the project's own, if it has one.
+    /// The record's is another one than the project's, or another store began
+    /// the run: it is not this project's to touch. Why, and the project's own
+    /// repository, if it has one that is not the run's.
     Elsewhere(String, Option<PathBuf>),
 }
 
@@ -91,10 +92,24 @@ pub(super) fn reach(request: &NewRequest, create: &CreateInfo) -> Result<Reach, 
         );
         return Ok(Reach::Elsewhere(why, now));
     }
-    if now
+    let same_repository = now
         .as_deref()
-        .is_some_and(|now| same_directory(now, recorded))
-    {
+        .is_some_and(|now| same_directory(now, recorded));
+    // The store that began the run is asked first: a copy of a project that is
+    // itself a linked worktree has the same repository. A record without it (from
+    // an older ckpt) is judged by the repository alone, so there such a copy is
+    // still taken for the project.
+    if let Some(store) = create.store.as_deref().map(Path::new) {
+        if !same_directory(store, &request.store) && !admin::is_gone(store) {
+            let why = format!(
+                "it was begun by the project whose store is {}, which is there and is not this \
+                 one: this project is a copy, or has another store now",
+                store.display()
+            );
+            return Ok(Reach::Elsewhere(why, now.filter(|_| !same_repository)));
+        }
+    }
+    if same_repository {
         return Ok(Reach::Here);
     }
     if admin::is_gone(recorded) {

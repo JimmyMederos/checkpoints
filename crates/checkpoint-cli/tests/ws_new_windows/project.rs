@@ -45,19 +45,113 @@ fn everything(dir: &Path) -> Vec<(String, support::Entry)> {
     all
 }
 
+/// A copy of the project of `s`, beside it.
+fn copied(s: &Stopped) -> PathBuf {
+    let copy = s.w.base.join("copy");
+    let out = Command::new("robocopy")
+        .args([&s.w.proj(), &copy])
+        .args(["/E", "/COPY:DAT", "/NFL", "/NDL", "/NJH", "/NP"])
+        .output()
+        .unwrap();
+    assert!(out.status.code().unwrap_or(99) < 8, "{out:?}");
+    copy
+}
+
+/// The project `<base>/two/proj`, a linked worktree of another one, with a
+/// store of its own.
+fn linked_project(tag: &str) -> (World, World) {
+    let first = World::new(tag);
+    let w = World {
+        base: first.base.join("two"),
+    };
+    std::fs::create_dir_all(w.base.join("home")).unwrap();
+    let proj = w.proj();
+    let at = proj.to_str().unwrap();
+    first.git(&first.proj(), &["worktree", "add", "-q", "-b", "two", at]);
+    let out = w.ckpt(&["init", "--project", "two", "--root", at]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    (first, w)
+}
+
+/// A copy of a project that is a linked worktree has the same repository: only
+/// the store tells them apart.
+#[test]
+fn a_copy_of_a_linked_worktree_leaves_the_first_ones_run_alone() {
+    for seam in ["staged-private", "published", "placing-recorded"] {
+        let (first, w) = linked_project("project-linked");
+        let s = Stopped::in_world(w, seam, &[]);
+        let copy = copied(&s);
+        let parts = [first.proj(), s.w.proj(), s.container.clone()];
+        let before = parts.each_ref().map(|part| everything(part));
+        let run = |flag: &str| s.w.ckpt_in(&copy, &["ws", "new", "agent", flag]);
+        let out = run("--continue");
+        assert_eq!(out.code_word(), "ws/new-resume-changed", "{}", said(&out));
+        let store = s.w.store();
+        assert!(
+            said(&out).contains(store.to_str().unwrap()),
+            "{}",
+            said(&out)
+        );
+        let out = run("--abandon");
+        let all = said(&out);
+        assert_eq!(out.code, 0, "{seam}: {all}");
+        let after = parts.each_ref().map(|part| everything(part));
+        assert!(after == before, "{seam}: {all}");
+        let listed = s.w.ckpt_in(&copy, &["ws", "list"]);
+        assert!(!listed.stdout.contains("CREATING"), "{}", listed.stdout);
+        s.goes_on();
+        s.is_exact();
+    }
+}
+
+/// The record of an older ckpt does not name its store: the repository alone
+/// says whose the run is. A rewrite by this one keeps the name where it is.
+#[test]
+fn a_record_that_names_no_store_is_finished_as_well() {
+    for flag in ["--continue", "--abandon"] {
+        let s = Stopped::at("project-no-store", "published", &[]);
+        let id = text(&s.w.records()[0], &["workspace_id"]).to_string();
+        let file = s.w.store().join("workspaces").join(format!("{id}.json"));
+        let record = std::fs::read_to_string(&file).unwrap();
+        let mut value = checkpoint_format::parse_json(&record)
+            .unwrap()
+            .into_object()
+            .unwrap();
+        let mut create = get(&s.w.records()[0], &["create"])
+            .clone()
+            .into_object()
+            .unwrap();
+        assert!(create.remove("store").is_some(), "{record}");
+        value.set("create", JsonValue::Object(create));
+        let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(value)).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        if flag == "--continue" {
+            s.goes_on();
+            s.is_exact();
+        } else {
+            s.lets_go();
+            s.nothing_left();
+        }
+    }
+    let s = Stopped::at("project-store-kept", "published", &[]);
+    let store = |s: &Stopped| text(&s.w.records()[0], &["create", "store"]).to_string();
+    let began = store(&s);
+    s.goes_on();
+    assert_eq!(store(&s), began);
+    for args in [["ws", "release", "agent"], ["ws", "verify", "agent"]] {
+        let out = s.w.ckpt(&args);
+        assert_eq!(out.code, 0, "{args:?}: {}", said(&out));
+        assert_eq!(store(&s), began, "{args:?}");
+    }
+}
+
 /// A copy of the project has the record too. The run is the first one's: the
 /// copy leaves it alone, and the first one finishes it.
 #[test]
 fn a_copy_of_the_project_leaves_the_first_ones_run_alone() {
     for seam in ["staged-private", "published", "placing-recorded"] {
         let s = Stopped::at("project-copied", seam, &[]);
-        let copy = s.w.base.join("copy");
-        let out = Command::new("robocopy")
-            .args([&s.w.proj(), &copy])
-            .args(["/E", "/COPY:DAT", "/NFL", "/NDL", "/NJH", "/NP"])
-            .output()
-            .unwrap();
-        assert!(out.status.code().unwrap_or(99) < 8, "{out:?}");
+        let copy = copied(&s);
         let before = (everything(&s.w.proj()), everything(&s.container));
         let run = |flag: &str| s.w.ckpt_in(&copy, &["ws", "new", "agent", flag]);
         let out = run("--continue");

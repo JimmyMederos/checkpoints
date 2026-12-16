@@ -232,6 +232,14 @@ pub(crate) fn import_note(tree: &GitTree, done: &import::Imported) -> String {
     )
 }
 
+/// What a record says of the store that began its operation.
+pub(crate) fn real_store(store: &Path) -> String {
+    checkpoint_fs::ntfs::real_path(store)
+        .unwrap_or_else(|_| store.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// The `creating` record this run will write (not written here).
 pub(super) fn new_record(
     plan: &NewPlan,
@@ -308,6 +316,7 @@ pub(super) fn new_record(
             tree_synced: Some(plan.request.durability == Durability::Durable),
             boot_id: crate::registry::current_boot_id(),
             tree_verified_at: None,
+            store: Some(real_store(&plan.request.store)),
         }),
     })
 }
