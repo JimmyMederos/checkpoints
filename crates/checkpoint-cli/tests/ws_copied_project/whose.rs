@@ -94,8 +94,14 @@ fn a_store_that_is_spelled_differently_is_the_same_store() {
         for given in &spelled {
             let store = format!("--store={given}");
             p.ok(&p.w.base, &["ws", "save", "agent", &store]);
-            p.name_store(named);
+            // It leads here, so it stays: the path given may be one that only
+            // this command has (a mount of a container).
+            assert_eq!(&recorded_store(&p.root).unwrap(), named, "{given}");
+            assert_eq!(&p.marker_store(), named, "{given}");
         }
+        p.ok(&p.root, &["ws", "adopt", p.tree().to_str().unwrap()]);
+        assert_eq!(&p.marker_store(), named);
+        assert_eq!(&recorded_store(&p.root).unwrap(), named);
         p.ok(&linked, RECLAIM);
         p.ok(&linked, &["ws", "restore", "agent", "--yes"]);
     }
@@ -145,6 +151,8 @@ fn what_cannot_be_told_deletes_nothing_until_the_owner_says_it() {
         assert_eq!(out.code_word(), "ws/cannot-tell", "{case}");
         assert_eq!(out.code, 3, "{case}");
         assert!(case.contains(&gone) && case.contains("ws adopt"), "{case}");
+        let mount = case.contains("another mount of this same project");
+        assert_eq!(mount, cfg!(unix), "{case}");
         assert!(p.tree_bytes() == before, "{case}");
     }
     let sweep = ["ws", "reclaim", "--stale", "--yes", "--json"];
@@ -246,8 +254,11 @@ fn the_owner_can_say_it_in_every_state() {
         };
         assert!(unlocked(p.bytes()) == unlocked(before), "{case}");
 
-        // From anywhere: it names the store.
-        let adopted = pasted(&p, &p.w.base, &out.stderr);
+        let put_away = [State::Quarantined, State::Reclaimed, State::Restoring];
+        let files = case.contains("restore-files");
+        assert_eq!(files, put_away.contains(&state), "{case}");
+
+        let adopted = pasted(&p, &p.root, &out.stderr);
         let said = format!("{case}\n{}{}", adopted.stdout, adopted.stderr);
         assert_eq!(adopted.code, 0, "{said}");
         p.ok(&p.root, verb);
@@ -272,17 +283,29 @@ fn the_owner_can_say_it_of_a_ready_workspace_without_a_marker_or_a_tree() {
     assert_eq!(pasted(&p, &p.root, &out.stderr).code, 0);
     p.ok(&p.root, RECLAIM);
 
-    // Somebody deleted the tree.
+    // Somebody deleted the tree, or put a file there.
+    for instead in [false, true] {
+        without_a_tree(&gone, instead);
+    }
+}
+
+fn without_a_tree(gone: &str, a_file_instead: bool) {
+    let take = |p: &Project| {
+        fs::rename(p.tree(), p.w.base.join("away")).unwrap();
+        if a_file_instead {
+            fs::write(p.tree(), "a file").unwrap();
+        }
+    };
     let p = Project::with("whose-no-tree", Kind::Repository, State::Ready);
-    p.made_on(&gone);
-    fs::rename(p.tree(), p.w.base.join("away")).unwrap();
+    p.made_on(gone);
+    take(&p);
     let out = p.run(&p.root, &[], RECLAIM);
     assert_eq!(out.code_word(), "ws/cannot-tell", "{}", out.stderr);
     let adopted = pasted(&p, &p.root, &out.stderr);
     assert_eq!(adopted.code, 0, "{}{}", adopted.stdout, adopted.stderr);
     // As in a project whose workspace was always its own.
     let own = Project::with("whose-own-no-tree", Kind::Repository, State::Ready);
-    fs::rename(own.tree(), own.w.base.join("away")).unwrap();
+    take(&own);
     let want = own.run(&own.root, &[], RECLAIM);
     let out = p.run(&p.root, &[], RECLAIM);
     assert_ne!(want.code_word(), "ws/cannot-tell", "{}", want.stderr);
@@ -396,6 +419,61 @@ fn the_folder_of_another_project_is_not_adopted() {
     assert_eq!(out.code_word(), "ws/other-store", "{}", out.stderr);
     assert!(p.bytes() == before);
     p.ok(&p.root, &adopt);
+}
+
+/// The folder of a project whose store cannot be looked at now: to adopt it here
+/// would write over the only marker that it has, and a reclaim here would then
+/// delete its tree. Its own project may, which has a record of it.
+#[test]
+fn the_folder_of_a_project_that_cannot_be_looked_at_is_not_adopted() {
+    let p = Project::with("whose-adopt-away", Kind::Repository, State::Ready);
+    let other = p.w.base.join("other");
+    fs::create_dir(&other).unwrap();
+    let at = other.to_str().unwrap();
+    p.ok(&other, &["init", "--project", "other", "--root", at]);
+    let tree = p.tree();
+    let adopt = ["ws", "adopt", tree.to_str().unwrap()];
+    let refused = |what: &str, store: &str, before: &[(String, Vec<u8>)], out: &Out| {
+        let case = format!("{what}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/cannot-tell", "{case}");
+        assert_eq!(out.code, 3, "{case}");
+        assert!(case.contains(store), "{case}");
+        let way = if cfg!(windows) { "::Delete(" } else { "rm -- " };
+        assert!(case.contains(way), "{case}");
+        assert!(p.tree_bytes() == before, "{case}");
+        let listed = p.ok(&other, &["ws", "list", "--all", "--json"]).json();
+        let rows = get(&listed, &["workspaces"]).as_array().unwrap();
+        assert!(rows.is_empty(), "{case}");
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let store = p.root.join(".checkpoints");
+        let before = p.tree_bytes();
+        if fs::metadata("/proc/self").is_ok_and(|me| std::os::unix::fs::MetadataExt::uid(&me) == 0)
+        {
+            eprintln!("SKIPPED the unreadable store: root reads everything");
+        } else {
+            let mode = |mode| fs::set_permissions(&store, fs::Permissions::from_mode(mode));
+            mode(0o000).unwrap();
+            let out = p.run(&other, &[], &adopt);
+            mode(0o755).unwrap();
+            refused("unreadable", store.to_str().unwrap(), &before, &out);
+        }
+    }
+
+    let gone = on_no_disk();
+    p.made_on(&gone);
+    let before = p.tree_bytes();
+    let out = p.run(&other, &[], &adopt);
+    refused("not attached", &gone, &before, &out);
+
+    p.ok(&p.root, &adopt);
+    let own = fs::canonicalize(p.root.join(".checkpoints")).unwrap();
+    assert_eq!(fs::canonicalize(p.marker_store()).unwrap(), own);
+    let out = p.run(&other, &[], &adopt);
+    assert_eq!(out.code_word(), "ws/other-store", "{}", out.stderr);
 }
 
 /// The plan found the workspace to be this project's. Every verb that deletes or

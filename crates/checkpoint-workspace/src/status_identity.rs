@@ -88,8 +88,8 @@ pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, Ch
         let its_own = |record: &&Record| {
             record.workspace_id == marker.workspace_id && registry.other_store(record).is_none()
         };
-        let same = canonical_tree(&marker.store).ok() == Some(canonical_tree(store)?);
-        if !same && !listing.records.iter().any(|record| its_own(&record)) {
+        if !registry.is_at(&marker.store) && !listing.records.iter().any(|record| its_own(&record))
+        {
             return Err(invalid(
                 "the workspace marker names another store; use its project store for status",
             ));

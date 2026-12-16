@@ -341,7 +341,7 @@ fn verbs(p: &Project, kind: Kind) -> Vec<Vec<String>> {
         }
         all.push(vec!["ws", "new", "next", "--recycle-from", "agent"]);
     }
-    // Last, because on Windows it drops the copy's own record.
+    // Last, because it drops the copy's own record of an unfinished one.
     all.push(vec!["ws", "new", "agent", "--abandon"]);
     let owned = |verb: Vec<&str>| verb.into_iter().map(str::to_owned).collect();
     all.into_iter().map(owned).collect()
@@ -361,8 +361,6 @@ fn is_refused_as_anothers(state: State, verb: &[String]) -> bool {
         "adopt" => matches!(state, State::Ready | State::Released),
         "release" => true,
         "run" => true,
-        "new" if has("--recycle-from") => false,
-        "new" => state == State::Creating && cfg!(unix),
         "reclaim" if has("--move-back") => true,
         "reclaim" => !history,
         "restore" if has("--abandon") => state == State::Restoring,
@@ -396,7 +394,10 @@ fn in_the_copy(kind: Kind, states: &[State]) {
             if is_refused_as_anothers(state, &verb) {
                 assert_eq!(out.code_word(), "ws/other-store", "{case}");
                 assert_eq!(out.code, 1, "{case}");
-                // It names the project to go to.
+                // It names the project to go to, and how to get the files here.
+                let put_away = [State::Quarantined, State::Reclaimed, State::Restoring];
+                let files = case.contains("restore-files");
+                assert_eq!(files, put_away.contains(&state), "{case}");
                 let store = p.root.join(".checkpoints");
                 assert!(case.contains(store.to_str().unwrap()), "{case}");
                 // Nothing was changed, as it says: not in the copy either (but
@@ -405,6 +406,16 @@ fn in_the_copy(kind: Kind, states: &[State]) {
                 now.retain(|entry| !own.contains(entry) && !entry.0.ends_with(".lock"));
                 let now: Vec<_> = now.iter().map(|(path, _)| path).collect();
                 assert!(now.is_empty(), "{now:?} after {case}");
+            }
+            if state == State::Creating
+                && verb.starts_with(&["ws", "new", "agent"].map(str::to_owned))
+            {
+                let word = match verb[3].as_str() {
+                    "--continue" => "ws/new-resume-changed",
+                    _ => "",
+                };
+                assert_eq!(out.code_word(), word, "{case}");
+                assert_eq!(out.code == 0, word.is_empty(), "{case}");
             }
             if verb[1] == "path" {
                 let told = out.stderr.contains("another project");
@@ -420,7 +431,7 @@ fn in_the_copy(kind: Kind, states: &[State]) {
         match rows.iter().find(|r| text(r, &["name"]) == "agent") {
             Some(agent) => assert_eq!(Path::new(text(agent, &["other_store"])), first),
             // There `ws new --abandon` drops the copy's record, and nothing else.
-            None => assert!(cfg!(windows) && state == State::Creating),
+            None => assert_eq!(state, State::Creating),
         }
         let sweep = ["ws", "reclaim", "--stale", "--dry-run", "--json"];
         let swept = p.run(&copy, &[], &sweep).json();

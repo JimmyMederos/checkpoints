@@ -262,7 +262,9 @@ impl Registry {
             _ => None,
         };
         if let (MarkerRead::Valid(marker), Some(named)) = (&marker, &named) {
-            self.refuse_anothers_tree(marker, named, tree_text)?;
+            let known = |r: &Record| r.workspace_id == marker.workspace_id;
+            let known = listing.records.iter().any(known);
+            self.refuse_anothers_tree(marker, named, tree_text, known)?;
         }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
@@ -378,9 +380,7 @@ impl Registry {
             // The marker names the store the project had before it was moved:
             // who adopts the tree says that the workspace is this one's.
             // So where it names none, and the record one that cannot be looked at.
-            let named_here = named
-                .as_deref()
-                .is_some_and(|named| same_path(named, store_real));
+            let named_here = named.as_deref().is_some_and(|named| self.is_at(named));
             if agrees && !moved && named_here {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
             }

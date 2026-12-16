@@ -51,6 +51,15 @@ pub(crate) fn remove_folder(path: &str) -> String {
     }
 }
 
+/// Remove the file `path`.
+pub(crate) fn remove_file(path: &str) -> String {
+    if cfg!(windows) {
+        format!("[IO.File]::Delete({})", quoted(path))
+    } else {
+        format!("rm -- {}", quoted(path))
+    }
+}
+
 /// Remove the repository `path`, which is the owner's and could not be
 /// compared: on Windows no command, because nothing has proven what is in it.
 pub(super) fn remove_repository(path: &str) -> String {

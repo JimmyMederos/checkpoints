@@ -149,7 +149,7 @@ impl Registry {
                 }
                 return Ok((record, value));
             }
-            self.settle_owner(&mut record)?;
+            let ours = self.settle_owner(&mut record)?;
             let value = f(&mut record, &listing)?;
             match held {
                 Some(authority) => {
@@ -158,7 +158,7 @@ impl Registry {
                 }
                 None => self.write_record(&PlatformRootedDir::open(&self.store)?, &record)?,
             }
-            if record.state == STATE_READY {
+            if ours && record.state == STATE_READY {
                 self.heal_marker(&record);
             }
             Ok((record, value))

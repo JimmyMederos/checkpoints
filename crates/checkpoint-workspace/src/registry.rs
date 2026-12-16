@@ -85,7 +85,7 @@ mod ops;
 pub(crate) use git_exclude::append_marker_at;
 pub(crate) use git_exclude::exclude_marker_from_git;
 mod own;
-mod owner;
+pub(crate) mod owner;
 mod reclaim_lock;
 mod records;
 mod release;

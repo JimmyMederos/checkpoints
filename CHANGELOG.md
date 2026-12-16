@@ -18,7 +18,8 @@
   `store` that 0.1.0 ignores. With 0.1.0, do not run `ws reclaim` or `ws restore`
   in a copy of a project.
 - **`ws adopt` takes no workspace from another project** (H199, Linux and macOS;
-  Windows did not). It wrote its own marker over the other's.
+  Windows did not). It wrote its own marker over the other's. Where that project's
+  store cannot be looked at now, it refuses `ws/cannot-tell` (every system).
 - **A reclaim that stopped is not finished as done when its trash area cannot be
   looked into** (H200, Linux), and `ws reclaim --stale` says so (exit 3).
 - **Windows: `ckpt ws new --continue`, `--abandon` and `--sync` run** (HAZARDS

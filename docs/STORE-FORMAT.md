@@ -1062,11 +1062,11 @@ last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?, store?}`.
 
 `store` is the real path of the store that the record belongs to: written with
 every new record, and with the changes that this store's ckpt makes under the
-store lock once it is certain. The records
-in a copy of the project still name the first one's store, and are not changed
-there (HAZARDS.md H199). The marker in the tree names the store too, and is
-believed first, unless the store it names cannot be looked at and the record
-names this one. A path that is not UTF-8 is written lossily, as in the marker.
+store lock once it is certain. A path that still leads to this store (a link, a
+bind mount) is kept as it is. The records in a copy of the project still name the
+first one's store, and are not changed there (HAZARDS.md H199). The marker in the
+tree names the store too, and is believed first, unless the store it names cannot
+be looked at and the record names this one. A path that is not UTF-8 is written lossily, as in the marker.
 
 `create.store` (below) is the store that began the `ws new` which made the
 workspace, and is never changed. `store` starts as the same, follows a project

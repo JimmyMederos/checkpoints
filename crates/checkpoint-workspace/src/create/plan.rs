@@ -124,7 +124,7 @@ fn plan_inner(
                 ),
             ));
         }
-        _ => registry.may_end_its_new(interrupted.as_ref())?,
+        _ => {}
     }
     if let (Some(record), Some(create)) = (
         &interrupted,
