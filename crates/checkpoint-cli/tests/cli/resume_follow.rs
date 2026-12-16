@@ -17,7 +17,7 @@ const SHELL_HEADS: &[&str] = if cfg!(windows) {
 /// A shell that runs `command` as the owner who pastes it does.
 fn shell(command: &str) -> Command {
     if cfg!(windows) {
-        let ckpt = crate::ws_sandbox::BIN.replace('\'', "''");
+        let ckpt = env!("CARGO_BIN_EXE_ckpt").replace('\'', "''");
         let command = match command.strip_prefix("ckpt ") {
             Some(rest) => format!("& '{ckpt}' {rest}"),
             None => command.to_string(),

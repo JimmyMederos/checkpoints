@@ -436,7 +436,10 @@ pub fn act(
                 target.file_name().unwrap().to_string_lossy()
             ));
             fs::rename(target, &real).unwrap();
+            #[cfg(windows)]
             crate::ws_sandbox::link_dir(&real, target);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&real, target).unwrap();
             owner
                 .files
                 .push((real.join("owner/linked.md"), b"behind a symlink\n".to_vec()));

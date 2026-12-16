@@ -83,15 +83,11 @@ fn a_container_that_was_opened_is_not_placed() {
         assert!(message.contains(container.to_str().unwrap()), "{message}");
         assert!(!gone.w.tree.exists());
         assert!(container.join("tree/theirs.txt").exists(), "not removed");
+        assert!(!container.join("tree/.git").exists(), "nothing is written");
         if with_git {
-            assert_eq!(gone.w.state(), "restoring");
             let project = gone.sb().project();
             let trees = git(&project, &["worktree", "list", "--porcelain"]);
             assert_eq!(trees.matches("worktree ").count(), 1, "{trees}");
-            let abandon = shell::advised(&message, "--abandon");
-            assert_eq!(abandon.len(), 1, "{message}");
-            let done = shell::pasted(&gone.sb().0, abandon[0]);
-            assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
         }
         assert_eq!(gone.w.state(), "reclaimed");
         assert!(container.join("tree/theirs.txt").exists(), "not removed");
@@ -103,16 +99,23 @@ fn a_container_that_was_opened_is_not_placed() {
     }
 }
 
-/// The same after Git knows the workspace: only `--abandon` goes on.
+/// The same in a later run, before and after Git knows the workspace: only
+/// `--abandon` goes on.
 #[test]
 fn a_container_that_was_opened_after_the_registration() {
-    for seam in ["ws-restore:published", "ws-restore:placing-recorded"] {
+    for seam in [
+        "ws-restore:registering-recorded",
+        "ws-restore:published",
+        "ws-restore:placing-recorded",
+    ] {
         let gone = linked("private-published");
         gone.killed(&[], seam);
         let container = containers(gone.parent()).remove(0);
         open_to_all(&container);
+        let before = everything(&container);
         let (code, message) = refusal(&gone.restore(&["--yes"]));
-        assert_eq!(code, "fs/private-dir-changed", "{message}");
+        assert_eq!(code, "fs/private-dir-changed", "{seam}: {message}");
+        same(&everything(&container), &before);
         let advised = |flag| shell::advised(&message, flag);
         assert_eq!(advised("--yes"), Vec::<&str>::new(), "{message}");
         assert_eq!(advised("--abandon").len(), 1, "{message}");

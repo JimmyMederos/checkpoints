@@ -296,6 +296,13 @@ impl Run<'_> {
             if let Err(err) = self.stage() {
                 return Err(self.abandon(err));
             }
+            // Before a `.git` is written into the tree in it (B5).
+            #[cfg(windows)]
+            if let (Some(parent), Some(staging)) = (&self.parent, &self.staging) {
+                if let Err(err) = windows::unchanged(parent, &staging.path, &staging.container) {
+                    return Err(self.abandon(err));
+                }
+            }
             self.build_private(&attach)?;
             let tree = staging_of(&self.op, &self.parent_path()?).join("tree");
             let failed = |why: String| refusal("ws/restore-git-unfinished", why, JsonObject::new());

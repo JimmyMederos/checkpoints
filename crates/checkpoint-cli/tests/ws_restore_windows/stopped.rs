@@ -294,3 +294,71 @@ fn through_quarantine_and_purge_and_back() {
     assert_eq!(verdict("2s"), "candidate");
     assert_ne!(verdict("1h"), "candidate");
 }
+
+/// Another workspace has the name by now: what ckpt prints is about this one.
+#[test]
+fn another_workspace_has_the_name() {
+    let gone = plain("stopped-name");
+    let sb = gone.sb();
+    let other = sb.ws_dir().join("second").join("alpha");
+    write(&other, "other.txt", "another\n");
+    let theirs = sb.adopt(&other);
+    assert_eq!(text(&sb.record(&theirs), &["name"]), "alpha");
+    gone.refused("ws/restore-name-taken");
+    let name = ["--name", "beta"];
+    for flag in ["--abandon", "--yes"] {
+        gone.killed(&name, "ws-restore:staged-recorded-unplaced");
+        let listed = sb.ckpt(&["ws", "list"]).stdout;
+        let commands = shell::advised(&listed, flag);
+        assert_eq!(commands.len(), 1, "{listed}");
+        assert!(commands[0].contains(&gone.w.id), "{listed}");
+        let done = shell::pasted(&sb.0, commands[0]);
+        assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+        if flag == "--abandon" {
+            let again = shell::advised(&done.stdout, "--dry-run");
+            assert!(again[0].contains(&gone.w.id), "{}", done.stdout);
+        }
+    }
+    assert_eq!(work_in(&gone.w.tree), gone.work);
+    assert_eq!(text(&sb.record(&gone.w.id), &["name"]), "beta");
+    assert_eq!(text(&sb.record(&theirs), &["state"]), "ready");
+    assert_eq!(work_in(&other)["other.txt"], b"another\n");
+}
+
+/// The tree that was placed is gone, and a copy of it, marker and all, is in
+/// its place: that is the owner's, and not what the restore placed.
+#[test]
+fn a_copy_in_the_place_of_the_tree() {
+    let gone = plain("stopped-copy");
+    gone.killed(&[], "ws-restore:placed-record-unfinished");
+    let copy = gone.parent().join("copy");
+    std::fs::create_dir(&copy).unwrap();
+    for name in [MARKER, ".ckptignore"] {
+        std::fs::copy(gone.w.tree.join(name), copy.join(name)).unwrap();
+    }
+    std::fs::remove_dir_all(&gone.w.tree).unwrap();
+    std::fs::rename(&copy, &gone.w.tree).unwrap();
+    let before = everything(&gone.w.tree);
+    let (code, message) = refusal(&gone.restore(&["--yes"]));
+    assert_eq!(code, "ws/restore-target-adopted", "{message}");
+    same(&everything(&gone.w.tree), &before);
+    let undo = shell::advised(&message, "--abandon");
+    let done = shell::pasted(&gone.sb().0, undo[0]);
+    assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
+    same(&everything(&gone.w.tree), &before);
+}
+
+/// The folder above got other letter case meanwhile: it is the same folder.
+#[test]
+fn the_folder_above_in_other_letter_case() {
+    for seam in ["ws-restore:registering-recorded", "ws-restore:published"] {
+        let gone = linked("stopped-case");
+        gone.killed(&[], seam);
+        let parent = gone.parent().to_path_buf();
+        let upper = parent.file_name().unwrap().to_ascii_uppercase();
+        std::fs::rename(&parent, parent.with_file_name(upper)).unwrap();
+        let out = gone.restore(&["--yes"]);
+        assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
+        assert_eq!(work_in(&gone.w.tree), gone.work, "{seam}");
+    }
+}
