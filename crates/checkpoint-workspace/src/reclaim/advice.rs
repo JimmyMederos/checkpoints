@@ -5,8 +5,11 @@
 use std::path::Path;
 
 use checkpoint_fs::ntfs::same_path;
+use checkpoint_reconcile::restore_command::RestoreCommand;
 
-use crate::registry::{is_history, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
+use crate::registry::{
+    is_history, is_record_file, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING,
+};
 
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
@@ -114,6 +117,17 @@ pub fn forget_command(store: &Path, id: Option<&str>, flags: &[&str]) -> String 
     command(store, "ws forget", id, flags)
 }
 
+/// `sentence` around [`forget_command`], or what to do by hand where that cannot be
+/// printed.
+pub fn describe_forget(
+    store: &Path,
+    id: Option<&str>,
+    flags: &[&str],
+    sentence: impl FnOnce(&str) -> String,
+) -> String {
+    rendered(store, "ws forget", id, flags).describe(sentence)
+}
+
 /// `ws new` of the workspace `name` with `flag`, as a command between
 /// backticks.
 pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
@@ -128,11 +142,12 @@ pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
     }
 }
 
-/// How the unfinished `ws new` of `record` is ended, on Windows. One that is a
+/// How the unfinished `ws new` of `record` is ended. On Windows one that is a
 /// recycle began on Linux ([`elsewhere_only`]).
 pub fn unfinished_new(store: &Path, record: &Record) -> String {
     let method = record.create.as_ref().map(|create| create.method.as_str());
-    if record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE) {
+    let recycles = record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE);
+    if cfg!(windows) && recycles {
         return RECYCLE_ELSEWHERE.to_string();
     }
     format!(
@@ -162,11 +177,13 @@ pub(super) fn unfinished_new_first(store: &Path, record: &Record) -> String {
 /// A command of ckpt's, quoted and between backticks. On Windows with the store it
 /// is for, elsewhere only with a `--store` that this command was given.
 fn command(store: &Path, verb: &str, name: Option<&str>, flags: &[&str]) -> String {
+    let command = rendered(store, verb, name, flags);
+    command.code().unwrap_or_else(|| command.plain())
+}
+
+fn rendered(store: &Path, verb: &str, name: Option<&str>, flags: &[&str]) -> RestoreCommand {
     use checkpoint_reconcile::restore_command::{render, with_recovery_store};
-    let said = || {
-        let command = render(verb, name, None, flags, Default::default());
-        command.code().unwrap_or_else(|| command.plain())
-    };
+    let said = || render(verb, name, None, flags, Default::default());
     if cfg!(windows) {
         with_recovery_store(store, said)
     } else {
@@ -196,9 +213,11 @@ pub fn sweep_command(store: &Path) -> String {
 }
 
 /// What names the workspace `record` in a command: its name. Its id where the
-/// name cannot be given: Windows PowerShell 5.1 passes no `"` on to a program.
+/// name cannot be given (Windows PowerShell 5.1 passes no `"` on to a program), and
+/// where it reads as an id, which another workspace can have.
 pub fn selector(record: &Record) -> &str {
-    if cfg!(windows) && record.name.contains('"') {
+    let reads_as_id = is_record_file(&format!("{}.json", record.name)).is_some();
+    if reads_as_id || (cfg!(windows) && record.name.contains('"')) {
         &record.workspace_id
     } else {
         &record.name
@@ -428,6 +447,57 @@ mod tests {
                 assert!(!text.contains(refused), "{text}");
             }
         }
+    }
+
+    /// A `creating` record of a recycle.
+    #[cfg(not(windows))]
+    fn recycled(name: &str) -> Record {
+        let record = format!(
+            r#"{{"schema":2,"workspace_id":"ws-00ff","name":"{name}","path":"/w",
+            "backend":"created","state":"creating","created_at":"t","last_seen_at":"t",
+            "marker_nonce":"n","recycled_from":{{"workspace_id":"ws-0aa0","name":"a","op":"o"}}}}"#
+        );
+        Record::from_json(&checkpoint_format::parse_json(&record).unwrap()).unwrap()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_own_recycle_that_stopped_is_ended_here() {
+        let record = recycled("next");
+        assert!(record.recycled_from.is_some());
+        assert_eq!(
+            unfinished_new(Path::new("/s"), &record),
+            "`ckpt ws new next --continue` finishes it, `ckpt ws new next --abandon` lets go of it"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_name_that_reads_as_an_id_is_not_used() {
+        for (name, is) in [
+            ("ws-0aa0", "ws-00ff"),
+            ("ws-AB", "ws-00ff"),
+            ("ws-next", "ws-next"),
+            ("ws-", "ws-"),
+            ("agent", "agent"),
+        ] {
+            assert_eq!(selector(&recycled(name)), is, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_cannot_be_printed_is_no_part_of_a_sentence() {
+        use checkpoint_reconcile::restore_command::with_invocation;
+        let given = std::ffi::OsStr::new("/a\nb");
+        let said = with_invocation(Some(given), false, true, || {
+            let flags = ["--all-foreign", "--yes"];
+            describe_forget(Path::new("/a\nb"), None, &flags, |code| {
+                format!("{code} drops them")
+            })
+        });
+        assert!(said.starts_with("Run the ws forget verb"), "{said}");
+        assert!(!said.contains("drops them"), "{said}");
     }
 
     #[cfg(not(windows))]

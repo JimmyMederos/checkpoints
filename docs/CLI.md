@@ -1270,6 +1270,10 @@ the workspace in `.checkpoints/workspaces` stay as well, as after
   until its head is deleted (`null`). What is gone with the record is the way to it
   by the workspace's name, and `ws restore` of it here if the first project is
   deleted one day.
+- Where a reclaim or a recycle saved the files in several checkpoints of that head,
+  it says so with the `ckpt log` command that lists them, because `restore-files` of
+  the head gives only the last one (`split_rescue` in `--json`:
+  `{checkpoints, said}`; `checkpoints` is empty when the record does not list them).
 - A workspace of this project is refused, `ws/own-workspace`, with the command that
   ends it. That is so too after the project was moved.
 - When it cannot be told whose it is: `ws/cannot-tell`, exit 3. `--all-foreign`
@@ -1296,8 +1300,8 @@ commands go on. What is left to do by hand:
 seconds, or was on a disk or drive that is not attached, what deletes or moves
 something refuses `ws/cannot-tell` (exit 3) and says why: `ws reclaim`, also with
 `--move-back`, `ws restore` and `ws new --recycle`. So does the restore of a
-workspace that ckpt 0.1.0 reclaimed when two projects of one repository have its
-record. Attach the disk and run it again; or, when this is the project that it was
+workspace that ckpt 0.1.0 reclaimed when another store in its repository has its
+record: 0.1.0 did not write down whose it is. `ws forget` drops no such record. Attach the disk and run it again; or, when this is the project that it was
 made in, the `ckpt ws adopt` in the message says so. That works in every state. Where
 no folder is left to adopt only the record changes (`"action": "claimed"` in
 `--json`), and one that is reclaimed is named by its id, since another folder can be

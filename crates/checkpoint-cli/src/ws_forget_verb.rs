@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_reconcile::restore_command::preview_in_store_empty_dir;
-use checkpoint_workspace::reclaim::forget_command;
-use checkpoint_workspace::registry::{KeptHead, Owner, Record, Registry};
+use checkpoint_workspace::reclaim::describe_forget;
+use checkpoint_workspace::registry::{split_rescue, KeptHead, Owner, Record, Registry};
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
@@ -115,6 +115,7 @@ pub(crate) fn cmd_ws_forget(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         found.push(look(record, other));
     }
 
+    let tried = found.len();
     if yes {
         let mut done = Vec::new();
         for foreign in found {
@@ -135,7 +136,7 @@ pub(crate) fn cmd_ws_forget(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     emit(
         parsed,
         &json(&opened.root, &found, &passed, yes),
-        &lines(&opened.root, &found, &passed, own, yes, all),
+        &lines(&opened.root, &found, &passed, own, yes, all, tried),
         stdout,
     )?;
     Ok(exit)
@@ -170,7 +171,11 @@ impl Passed {
 ///       "kept": [ { "head": "...", "checkpoint": "<id>",
 ///                   "gc_closes_at": "<iso>" | null } ]  // null: gc never does
 ///             | null,                       // what is kept cannot be read
-///       "kept_unread": "<why>"?
+///       "kept_unread": "<why>"?,
+///       // only where the rescue is in several checkpoints of the rescue head, and
+///       // the head alone is the last part: all of them, oldest first (empty: an
+///       // older ckpt did not note which), and what to do, with the `ckpt log` of them
+///       "split_rescue": { "checkpoints": [ "<id>" ], "said": "..." }?
 ///     } ],
 ///   "passed_over": [ { "workspace_id": "..." | null, "what": "...",
 ///                      "code": "...", "message": "..." } ] }
@@ -203,6 +208,17 @@ fn json(store: &Path, found: &[Foreign], passed: &[Passed], yes: bool) -> JsonVa
                 row.set("kept_unread", text(why));
             }
         }
+        let head = foreign.record.rescue_head.as_deref();
+        if let Some((parts, head)) = split_rescue(&foreign.record).zip(head) {
+            let ids = parts.checkpoints.iter().map(|id| text(id));
+            row.set(
+                "split_rescue",
+                JsonValue::Object(JsonObject::from([
+                    ("checkpoints", JsonValue::Array(ids.collect())),
+                    ("said", text(&parts.said(store, head))),
+                ])),
+            );
+        }
         JsonValue::Object(row)
     });
     let passed = passed.iter().map(|passed| {
@@ -233,9 +249,14 @@ fn lines(
     own: usize,
     yes: bool,
     all: bool,
+    tried: usize,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    if found.is_empty() && all {
+    if found.is_empty() && tried > 0 {
+        lines.push(format!(
+            "nothing was forgotten: {tried} record(s) of other projects could not be dropped now"
+        ));
+    } else if found.is_empty() && all {
         lines.push(format!(
             "nothing to forget: no record in {} is known to be another project's",
             store.display()
@@ -267,6 +288,11 @@ fn lines(
                         head.head,
                         preview_in_store_empty_dir(store, &head.head)
                     ));
+                    if let Some(parts) = split_rescue(record)
+                        .filter(|_| record.rescue_head.as_deref() == Some(head.head.as_str()))
+                    {
+                        lines.push(format!("        {}", parts.said(store, &head.head)));
+                    }
                     lines.push(match &head.gc_closes_at {
                         Some(at) => format!(
                             "        `ckpt gc` takes it from {at} on, as it would with the record"
@@ -298,10 +324,10 @@ fn lines(
         } else {
             &["--yes"]
         };
-        let command = forget_command(store, selector, flags);
-        lines.push(format!(
-            "Nothing was changed. {command} drops the record(s) from this store, no more"
-        ));
+        let how = describe_forget(store, selector, flags, |code| {
+            format!("{code} drops the record(s) from this store, no more")
+        });
+        lines.push(format!("Nothing was changed. {how}"));
     }
     lines
 }

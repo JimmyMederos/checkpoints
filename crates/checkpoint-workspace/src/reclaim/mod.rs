@@ -57,9 +57,10 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
-    elsewhere_only, forget_command, keep_branch_command, move_back_command, named_command,
-    new_command, release_command, restore_command, save_command, selector, status_command,
-    sweep_command, unfinished_new, unfinished_restore, verify_command, RECYCLE_ELSEWHERE,
+    describe_forget, elsewhere_only, forget_command, keep_branch_command, move_back_command,
+    named_command, new_command, release_command, restore_command, save_command, selector,
+    status_command, sweep_command, unfinished_new, unfinished_restore, verify_command,
+    RECYCLE_ELSEWHERE,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -377,41 +378,37 @@ pub fn plan(
             ))
         }
         crate::registry::STATE_RECYCLING => {
+            let into = record
+                .recycle
+                .as_ref()
+                .map_or("?", |r| r.into_name.as_str());
             return Err(refusal(
                 "ws/recycling",
                 format!(
-                    "{}'s tree is being recycled into workspace `{}`; finish that with `ckpt ws \
-                     new {} --continue` (or `--abandon`)",
+                    "{}'s tree is being recycled into workspace `{into}`; finish that with {} (or \
+                     `--abandon`)",
                     record.name,
-                    record
-                        .recycle
-                        .as_ref()
-                        .map_or("?", |r| r.into_name.as_str()),
-                    record
-                        .recycle
-                        .as_ref()
-                        .map_or("?", |r| r.into_name.as_str()),
+                    advice::new_command(registry.store(), into, "--continue"),
                 ),
                 JsonObject::from([(
                     "workspace_id",
                     JsonValue::from(record.workspace_id.as_str()),
                 )]),
-            ))
+            ));
         }
         crate::registry::STATE_RECYCLED => {
             return Err(refusal(
                 "ws/recycled",
                 format!(
                     "{}'s tree was recycled into workspace `{}`, which has it now; there is no \
-                     tree of {} to reclaim. Its rescue comes back elsewhere with `ckpt ws \
-                     restore {} --to <dir>`",
+                     tree of {} to reclaim. Its rescue comes back elsewhere with {}",
                     record.name,
                     record
                         .recycle
                         .as_ref()
                         .map_or("?", |r| r.into_name.as_str()),
                     record.name,
-                    record.workspace_id
+                    restore_command(registry.store(), &record, &["--to <dir>"])
                 ),
                 JsonObject::from([(
                     "workspace_id",

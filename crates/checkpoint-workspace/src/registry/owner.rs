@@ -32,7 +32,8 @@ pub enum Owner {
     /// store it was made for is not there any more, or does not know it).
     Ours,
     /// The project's whose store is this one, which is there and has the
-    /// workspace's record.
+    /// workspace's record. Only where the marker or the record names that store:
+    /// `ws forget` deletes on this answer.
     Another(PathBuf),
     /// It was made for this store, or may have been, and whether that is there
     /// could not be found out.
@@ -449,39 +450,37 @@ impl Registry {
         if named_at_all {
             return Owner::Ours;
         }
-        self.by_its_repository(record, mounts)
-    }
-
-    /// [`Self::owner`] of a record that no store is named for.
-    fn by_its_repository(&self, record: &Record, mounts: &Mounts) -> Owner {
-        let (mut here, mut other) = (false, None);
-        let mut unknown = None;
-        for store in stores_of_its_repository(record) {
-            match self.named(&store, &record.workspace_id, mounts) {
-                Named::This => here = true,
-                Named::Another => other = other.or(Some(store)),
-                Named::Gone | Named::Unaware => {}
-                Named::Unknown(why) => unknown = Some((store, why)),
-            }
-        }
-        match other {
-            None => unknown.map_or(Owner::Ours, |(store, why)| Owner::Unknown {
+        match self.by_its_repository(record, mounts) {
+            Ok(()) => Owner::Ours,
+            Err((store, why)) => Owner::Unknown {
                 store: Some(store),
                 why,
-            }),
-            Some(store) if !here => Owner::Another(store),
-            Some(store) => {
-                let why = format!(
-                    "{} has a record of it too, both are projects of its repository, and an \
-                     older ckpt did not write down whose it is",
-                    store.display()
-                );
-                Owner::Unknown {
-                    store: Some(store),
-                    why,
+            },
+        }
+    }
+
+    /// [`Self::owner`] of a record that no store is named for: `Err` with the store
+    /// that has it too, and why it cannot be told. A guess, so it never says that
+    /// the workspace is another's. A copy of a project looks the same here as the
+    /// project itself whose store is in a folder of the repository, or outside of
+    /// it, when there is a copy of that store in the repository.
+    fn by_its_repository(&self, record: &Record, mounts: &Mounts) -> Result<(), (PathBuf, String)> {
+        let mut unknown = Ok(());
+        for store in stores_of_its_repository(record) {
+            match self.named(&store, &record.workspace_id, mounts) {
+                Named::This | Named::Gone | Named::Unaware => {}
+                Named::Another => {
+                    let why = format!(
+                        "{} has a record of it too, in the repository that it was registered in, \
+                         and an older ckpt did not write down whose it is",
+                        store.display()
+                    );
+                    return Err((store, why));
                 }
+                Named::Unknown(why) => unknown = Err((store, why)),
             }
         }
+        unknown
     }
 
     /// The store of the project that `record` is a workspace of, when that is
@@ -727,7 +726,12 @@ impl Registry {
         let head = record.rescue_head.as_deref().filter(|_| has);
         head.map_or(String::new(), |head| {
             let back = preview_in_store_empty_dir(&self.store, head);
-            format!(" Its saved files can be had from this store too: {back}")
+            let split = forget::split_rescue(record);
+            let split = split.map(|parts| format!(". {}", parts.said(&self.store, head)));
+            format!(
+                " Its saved files can be had from this store too: {back}{}",
+                split.unwrap_or_default()
+            )
         })
     }
 

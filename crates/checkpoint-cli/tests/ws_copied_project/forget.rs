@@ -180,6 +180,116 @@ fn what_cannot_be_told_is_not_forgotten() {
     }
 }
 
+/// A record of ckpt 0.1.0 names no store, and nothing is left of the tree. Where a
+/// copy of the store is in the repository, the project itself looks like the copy
+/// when its store is in a folder of the repository or outside of it. It keeps its
+/// record, and so does the copy.
+#[test]
+fn a_project_of_an_older_ckpt_is_not_taken_for_a_copy() {
+    for inside in [true, false] {
+        let kind = if inside {
+            Kind::Subfolder
+        } else {
+            Kind::Repository
+        };
+        let tag = format!("forget-older-{inside}");
+        let p = Project::with(&tag, kind, State::Reclaimed);
+        p.made_by_an_older_ckpt();
+        let at_the_top = p.w.proj().join(".checkpoints");
+        // The project, and what gives its commands its store.
+        let (own, root) = if inside {
+            fs::remove_dir_all(&at_the_top).unwrap();
+            copy_all(&p.root.join(".checkpoints"), &at_the_top);
+            (p.root.join(".checkpoints"), p.root.clone())
+        } else {
+            let own = p.w.base.join("stores").join("own");
+            fs::create_dir_all(own.parent().unwrap()).unwrap();
+            copy_all(&at_the_top, &own);
+            (own, p.w.base.clone())
+        };
+        let store = format!("--store={}", own.display());
+        let run = |args: &[&str]| p.run(&root, &[], &[args, &[&store]].concat());
+        let has = |store: &Path| support::names(&store.join("workspaces"));
+        let before = (has(&own), has(&at_the_top));
+
+        let out = run(&["ws", "forget", "agent", "--yes"]);
+        let case = format!("inside: {inside}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/cannot-tell", "{case}");
+        assert_eq!(out.code, 3, "{case}");
+        let all = run(ALL);
+        assert_eq!(all.code, 3, "{case}");
+        let all = all.json();
+        assert!(get(&all, &["workspaces"]).as_array().unwrap().is_empty());
+        if inside {
+            let out = p.run(&p.w.proj(), &[], &["ws", "forget", "agent", "--yes"]);
+            assert_ne!(out.code, 0, "{case}");
+        }
+        assert_eq!((has(&own), has(&at_the_top)), before, "{case}");
+
+        // What deletes is refused as what it is, and the owner's word settles it.
+        let restore = ["ws", "restore", "agent", "--yes"];
+        let refused = run(&restore);
+        assert_eq!(refused.code_word(), "ws/cannot-tell", "{}", refused.stderr);
+        let adopted = pasted_as(&p, &root, &refused.stderr, "ckpt ws adopt ", "");
+        assert_eq!(adopted.code, 0, "{}", adopted.stderr);
+        let out = run(&restore);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        let out = run(&["ws", "forget", "agent", "--yes"]);
+        assert_eq!(out.code_word(), "ws/own-workspace", "{}", out.stderr);
+    }
+}
+
+/// The saved files are in two checkpoints of the head, and `restore-files` of the
+/// head gives the last one.
+#[test]
+fn a_split_rescue_is_told_as_one() {
+    let p = Project::with("forget-split", Kind::Repository, State::Reclaimed);
+    let whole = p.ok(&p.root, &["ws", "forget", "--all-foreign", "--json"]);
+    assert!(!whole.stdout.contains("split_rescue"));
+    let copy = p.copy();
+    let first = "a".repeat(64);
+    let listed = std::cell::RefCell::new(Vec::new());
+    edit_record(&copy, |record| {
+        let mut info = get_object(record, "reclaim");
+        let parts = get(&info.clone().into(), &["rescue_checkpoints"]).clone();
+        let last = parts.as_array().unwrap().last().unwrap().clone();
+        let parts = vec![first.as_str().into(), last];
+        *listed.borrow_mut() = parts.clone();
+        info.set(
+            "rescue_checkpoints",
+            checkpoint_format::JsonValue::Array(parts),
+        );
+        record.set("reclaim", info.into());
+    });
+    let says = |said: &str| {
+        assert!(said.contains("several checkpoints"), "{said}");
+        assert!(said.contains(&first[..12]), "{said}");
+        assert!(said.contains("ckpt log ws-"), "{said}");
+    };
+    says(&p.ok(&copy, &["ws", "forget", "agent"]).stdout);
+    let refused = p.run(&copy, &[], &["ws", "restore", "agent", "--yes"]);
+    assert_eq!(refused.code_word(), "ws/other-store", "{}", refused.stderr);
+    says(&refused.stderr);
+    let done = p.ok(&copy, FORGET).json();
+    let row = &get(&done, &["workspaces"]).as_array().unwrap()[0];
+    let split = get(row, &["split_rescue"]);
+    says(text(split, &["said"]));
+    let told = get(split, &["checkpoints"]).as_array().unwrap();
+    assert_eq!(told, listed.borrow().as_slice());
+
+    // An older ckpt noted that it is split, and not over which.
+    let copy = p.copy();
+    edit_record(&copy, |record| {
+        let mut info = get_object(record, "reclaim");
+        info.remove("rescue_checkpoints");
+        let note = "files changed after the rescue was verified and a delete was under way";
+        info.set("note", note.into());
+        record.set("reclaim", info.into());
+    });
+    let shown = p.ok(&copy, &["ws", "forget", "agent"]).stdout;
+    assert!(shown.contains("several checkpoints"), "{shown}");
+}
+
 /// A copy with two workspaces of the first project and one of its own, and a record
 /// that cannot be read.
 #[test]
@@ -355,6 +465,16 @@ fn a_workspace_that_a_command_is_at_work_on_is_not_forgotten() {
         let out = p.run(&copy, &[], &["ws", "forget", "agent", "--yes"]);
         assert_eq!(out.code_word(), "ws/busy", "{verb}: {}", out.stderr);
         assert_eq!(records(&copy).len(), 1, "{verb}");
+        // It does not say that there was none.
+        let all = ["ws", "forget", "--all-foreign", "--yes"];
+        let out = p.run(&copy, &[], &all);
+        assert_eq!(out.code, 1, "{verb}: {}", out.stdout);
+        assert!(
+            out.stdout.starts_with("nothing was forgotten"),
+            "{}",
+            out.stdout
+        );
+        assert!(out.stdout.contains("left alone: agent"), "{}", out.stdout);
     }
     // The locks are let go of, and their files stay.
     let locks = support::names(&copy.join(".checkpoints/workspaces")).len();

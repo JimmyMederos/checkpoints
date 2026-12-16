@@ -35,6 +35,57 @@ pub struct KeptHead {
     pub gc_closes_at: Option<String>,
 }
 
+/// The saved files of a workspace are in several checkpoints of its head: some
+/// changed while it was being deleted, and were saved once more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitRescue {
+    /// Oldest first. Empty: an older ckpt noted that there are some, not which.
+    pub checkpoints: Vec<String>,
+}
+
+impl SplitRescue {
+    /// What to say beside a command that gets the files of `head`, which is the last
+    /// of them alone.
+    pub fn said(&self, store: &Path, head: &str) -> String {
+        let short = |id: &String| id.get(..12).unwrap_or(id).to_owned();
+        let which: Vec<String> = self.checkpoints.iter().map(short).collect();
+        let which = if which.is_empty() {
+            String::new()
+        } else {
+            format!(" ({}, oldest first)", which.join(", "))
+        };
+        format!(
+            "That is only the last part: the saved files are in several checkpoints of that \
+             head{which}, because some changed while the workspace was being deleted. {} lists \
+             them; get the files of each into a folder of its own",
+            advice::log_command(store, head)
+        )
+    }
+}
+
+/// Is the rescue of `record` in more than one checkpoint?
+pub fn split_rescue(record: &Record) -> Option<SplitRescue> {
+    let parts = |checkpoints: &[String]| {
+        (checkpoints.len() > 1).then(|| SplitRescue {
+            checkpoints: checkpoints.to_vec(),
+        })
+    };
+    if let Some(info) = &record.reclaim {
+        let noted = |note: &String| note.contains(crate::reclaim::SPLIT_RESCUE_NOTE);
+        let unlisted = || {
+            (info.rescue_checkpoints.is_empty() && info.note.as_ref().is_some_and(noted)).then(
+                || SplitRescue {
+                    checkpoints: Vec::new(),
+                },
+            )
+        };
+        if let Some(split) = parts(&info.rescue_checkpoints).or_else(unlisted) {
+            return Some(split);
+        }
+    }
+    parts(&record.recycle.as_ref()?.rescue_checkpoints)
+}
+
 impl Registry {
     /// The store of the project that has the workspace `record`, for `ws forget`.
     /// Refuses this project's own (`ws/own-workspace`), and one that cannot be told
@@ -73,24 +124,30 @@ impl Registry {
                 ),
                 shown(Some(&self.store)),
             )),
-            Owner::Unknown { store, why } => Err(refusal(
-                "ws/cannot-tell",
-                format!(
-                    "whether {name} ({id}) is another project's workspace cannot be told: {why}. \
-                     Only a record of one that is known to be another's is dropped. Nothing was \
-                     changed. Make that readable (attach its disk, say) and run this again. Or, \
-                     if the workspace is this project's, {} says so",
-                    advice::adopt_command(
-                        &self.store,
-                        if is_history(&record.state) {
-                            id
-                        } else {
-                            &record.path
-                        }
-                    )
-                ),
-                shown(store.as_deref()),
-            )),
+            Owner::Unknown { store, why } => {
+                let named = if is_history(&record.state) {
+                    id
+                } else {
+                    &record.path
+                };
+                // There is no `ws adopt` on macOS yet.
+                let way = if cfg!(target_os = "macos") {
+                    String::new()
+                } else {
+                    let adopt = advice::adopt_command(&self.store, named);
+                    format!(". Or, if the workspace is this project's, {adopt} says so")
+                };
+                Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "whether {name} ({id}) is another project's workspace cannot be told: \
+                         {why}. Only a record of one that is known to be another's is dropped. \
+                         Nothing was changed. If the other store cannot be read now, make it \
+                         readable (attach its disk, say) and run this again{way}"
+                    ),
+                    shown(store.as_deref()),
+                ))
+            }
         }
     }
 

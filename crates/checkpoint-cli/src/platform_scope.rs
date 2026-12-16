@@ -332,8 +332,8 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
-                     `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
+                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `forget`, \
+                     `verify`, `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
                      run the other workspace verbs on Linux",
                 ),
             ),

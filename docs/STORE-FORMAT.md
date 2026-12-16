@@ -1074,7 +1074,8 @@ that was moved, and is there for every workspace, adopted ones too. Where both
 are there, `store` is asked first. Both are optional: ckpt 0.1.0 ignores them, and
 a record that it wrote again has neither. Such a record is judged by the marker,
 and where there is no tree by the projects of the repository it is registered
-in; the next change by a ckpt that knows `store` writes it again.
+in. That never says that it is another project's, only that it cannot be told. The
+next change by a ckpt that knows `store` writes it again.
 
 A record file is removed by `ws new --abandon` of a run that placed no tree, and by
 `ws forget`, which removes one of another project's workspace. The heads and

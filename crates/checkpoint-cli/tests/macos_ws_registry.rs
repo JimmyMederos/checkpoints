@@ -225,6 +225,15 @@ fn a_copied_project_forgets_the_workspace_of_the_first() {
     assert!(!record.exists());
     assert_eq!(Registry::open(&store).resolve("ws-ab").unwrap(), row);
     assert_eq!(listing(&scratch.0), before);
+
+    // Where it cannot be told, no verb is advised that macOS refuses.
+    let away = Path::new("/Volumes/ckpt no such disk/proj/.checkpoints");
+    marker(Path::new(&row.path), away, &row, &row.marker_nonce);
+    let out = ckpt(&scratch.0, &["ws", "forget", "agent", "--yes", "--json"]);
+    let refused = assert_refusal(&out, 3, "ws/cannot-tell");
+    let said = field(&refused, "message").as_str().unwrap().to_owned();
+    assert!(!said.contains("ws adopt"), "{said}");
+    assert_eq!(Registry::open(&store).resolve("ws-ab").unwrap(), row);
 }
 
 #[test]
