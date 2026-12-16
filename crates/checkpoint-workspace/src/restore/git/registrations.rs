@@ -224,7 +224,8 @@ fn registrations_and_unread(common: &Path) -> (Vec<Registration>, Option<String>
             continue;
         };
         found.push(Registration {
-            locked: std::fs::symlink_metadata(admin.join("locked")).is_ok(),
+            // One that cannot be looked at is not unlocked.
+            locked: !crate::staging::gone(&admin.join("locked")),
             lock: lock_reason_of(&admin),
             admin,
             tree,
@@ -285,22 +286,25 @@ pub(crate) fn locked_by(common: &Path, reason: &str) -> Vec<Registration> {
 /// still exactly `reason`: the `locked` file itself, as the quarantine's
 /// unlock does, never `git worktree unlock` by path (with two registrations
 /// naming one path git may unlock the other: review round 6, finding 6).
-/// `Ok(false)`: it carries no such lock.
+/// `Ok(false)`: it carries no such lock. One that cannot be read can be it.
 pub(crate) fn unlock_admin(admin: &Path, reason: &str) -> Result<bool, String> {
-    if !locked_with(admin, reason) {
-        return Ok(false);
-    }
     let lock = admin.join("locked");
+    match read_if_there(&lock) {
+        Ok(_) if locked_with(admin, reason) => {}
+        Ok(_) => return Ok(false),
+        Err(e) => return Err(format!("{} cannot be read ({e})", lock.display())),
+    }
     match checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock)) {
         Ok(()) => {}
         // Removed meanwhile (another ckpt clearing the same leftover lock).
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     }
-    if std::fs::symlink_metadata(&lock).is_ok() {
-        return Err("it is still there".to_string());
+    match crate::staging::there(&lock) {
+        Ok(false) => Ok(true),
+        Ok(true) => Err("it is still there".to_string()),
+        Err(e) => Err(format!("whether it is gone cannot be told ({e})")),
     }
-    Ok(true)
 }
 
 /// The command that removes ckpt's lock from `admin` by hand.
@@ -337,9 +341,11 @@ pub(crate) fn remove_command(common: &Path, tree: &Path, unlock: Option<&Path>) 
 /// removable media or a disk not mounted (round 7, finding 4), and one that
 /// is not locked may be a worktree moved away by hand.
 pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
-    let present = std::fs::symlink_metadata(&reg.tree).is_ok();
+    let there = crate::staging::there(&reg.tree);
     let lock = reg.lock.as_deref().filter(|_| reg.locked);
-    let advice = if present {
+    let advice = if let Err(err) = &there {
+        format!("Whether its tree is there cannot be told ({err})")
+    } else if matches!(there, Ok(true)) {
         "Something is at that path: it may be that worktree; look at it first".to_string()
     } else {
         match lock {
@@ -496,6 +502,45 @@ mod tests {
         std::fs::write(admin.join("locked"), "ckpt abc\n").unwrap();
         assert_eq!(unlock_admin(&admin, "ckpt abc"), Ok(true));
         assert!(!admin.join("locked").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A lock that cannot be read is a lock, and can be anybody's.
+    #[test]
+    fn a_lock_that_cannot_be_read_is_not_taken_for_none() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let base = scratch("unread-lock");
+        let common = base.join("repo.git");
+        let admin = common.join("worktrees/here");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        let lock = admin.join("locked");
+        std::fs::write(&lock, "ckpt abc\n").unwrap();
+        let mode = |bits| std::fs::Permissions::from_mode(bits);
+        std::fs::set_permissions(&lock, mode(0o000)).unwrap();
+        if std::fs::read(&lock).is_err() {
+            // Not as root, who may read it all the same.
+            let found = registrations(&common);
+            assert!(found[0].locked && found[0].lock.is_none(), "{found:?}");
+            let why = unlock_admin(&admin, "ckpt abc").unwrap_err();
+            assert!(why.contains("locked cannot be read"), "{why}");
+            assert!(lock.exists());
+        }
+        std::fs::set_permissions(&lock, mode(0o600)).unwrap();
+        // The tree it names cannot be looked at: not "its tree is not there".
+        let hidden = base.join("hidden");
+        std::fs::create_dir(&hidden).unwrap();
+        let reg = Registration {
+            admin,
+            tree: hidden.join("tree"),
+            locked: false,
+            lock: None,
+        };
+        std::fs::set_permissions(&hidden, mode(0o000)).unwrap();
+        let said = stale_registration(&common, &reg);
+        let root = std::fs::read_dir(&hidden).is_ok();
+        std::fs::set_permissions(&hidden, mode(0o700)).unwrap();
+        assert!(root || said.contains("cannot be told"), "{said}");
         let _ = std::fs::remove_dir_all(base);
     }
 

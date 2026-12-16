@@ -205,10 +205,10 @@ fn strings(items: &[String]) -> JsonValue {
     JsonValue::Array(items.iter().map(|s| JsonValue::from(s.as_str())).collect())
 }
 
-/// The exact command that removes a staging container a run left, between
-/// backticks.
-pub fn leftover_command(path: &str) -> String {
-    advice::code(&advice::remove_folder(path))
+/// What to do about a staging container a run left: look, then the exact
+/// command that removes it.
+pub fn leftover_advice(path: &str) -> String {
+    crate::staging::look_then(&advice::code(&advice::remove_folder(path)))
 }
 
 impl RestorePlan {
@@ -398,6 +398,11 @@ fn is_placed(target: &Path, workspace_id: &str, op: &RestoreInfo) -> Result<bool
         }
     }
     let parent = PlatformRootedDir::open(parent).map_err(unread)?;
+    // Another folder is not opened: whether it can be read is nothing to this
+    // restore. One with no identity to be had is, for the error to say why.
+    if identity_of(&parent, name).is_some_and(|now| now != *want) {
+        return Ok(false);
+    }
     let tree = parent.open_child_root(name).map_err(unread)?;
     if identity_of(&parent, name).as_deref() != Some(want.as_str()) {
         return Ok(false);
@@ -737,7 +742,7 @@ fn target_state(store: &Path, target: &Path, workspace_id: &str) -> Result<Targe
         )
     };
     match std::fs::symlink_metadata(target) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::Absent),
+        Err(err) if crate::staging::is_gone(&err) => Ok(TargetState::Absent),
         // Nothing can have this name, which the plan refuses itself.
         #[cfg(windows)]
         Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => Ok(TargetState::Absent),
@@ -833,6 +838,9 @@ struct Run<'a> {
     op: RestoreInfo,
     parent: Option<PlatformRootedDir>,
     staging: Option<Staging>,
+    /// This run's container could be written in by others from the start: the
+    /// file system keeps no modes, or not of this account's.
+    made_shared: bool,
 }
 
 /// Run a restore. The plan must have no blockers (the caller shows and
@@ -867,6 +875,7 @@ fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, Che
             from_reclaim: None,
             marker_nonce: String::new(),
             staging: Vec::new(),
+            staging_left: Vec::new(),
             tree_identity: None,
             git_temp: None,
             reclaim_op: plan.record.reclaim.as_ref().map(|i| i.op.clone()),
@@ -880,6 +889,7 @@ fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, Che
         plan,
         parent: None,
         staging: None,
+        made_shared: false,
     };
     run.drop_unused_registration();
     run.claim(placed)?;

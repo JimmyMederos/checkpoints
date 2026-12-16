@@ -500,7 +500,8 @@ pub(super) fn plan_target(
     let there = match crate::staging::there(&target) {
         Ok(there) => there,
         // (A name that Windows cannot have, which is refused by name.)
-        Err(_) if cfg!(windows) => false,
+        #[cfg(windows)]
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => false,
         Err(err) => {
             return Err(fail(
                 "ws/cannot-tell",
@@ -785,7 +786,7 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
          {}",
         path.display(),
-        advice::code(&advice::remove_folder(&shown))
+        crate::staging::look_then(&advice::code(&advice::remove_folder(&shown)))
     ))
 }
 

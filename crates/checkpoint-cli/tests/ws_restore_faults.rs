@@ -12,13 +12,13 @@ mod support;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
-#[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use checkpoint_format::JsonValue;
 use parked::{said, Parked};
-#[cfg(unix)]
-use support::staging_in;
 use support::{names, refused_code, Paused};
+#[cfg(unix)]
+use support::{staging_in, Mode};
 use ws_sandbox::{get, git, json, link_dir, text, unlink_dir, write};
 
 const INTENT: &str = "ws-restore:intent-recorded-before-staging";
@@ -27,8 +27,9 @@ const PREPARED: &str = "ws-restore:prepared-before-publication";
 const PLACING: &str = "ws-restore:placing-before-rename";
 
 /// Every seam at which the tree of an attached restore is not placed yet.
-const UNPLACED: [&str; 6] = [
+const UNPLACED: [&str; 7] = [
     "intent-recorded-nothing-staged",
+    "registration-named-nothing-staged",
     "staged-recorded-unplaced",
     "registering-recorded",
     "published",
@@ -70,6 +71,8 @@ mod an_empty_folder {
                 "{}",
                 plan.stdout
             );
+            let never = plan.stdout.contains("nothing is ever replaced");
+            assert!(!never, "{}", plan.stdout);
             let out = gone.restore(&["--yes"]);
             assert_eq!(out.code, 0, "git {with_git}: {}", said(&out));
             gone.is_back_at(&gone.tree, "fresh");
@@ -126,6 +129,12 @@ mod an_empty_folder {
                     // Refused while it is there, and done once it is moved.
                     let out = gone.restore(&["--yes"]);
                     assert_ne!(out.code, 0, "{case}");
+                    let ways = out.stderr.contains("--yes") && out.stderr.contains("--abandon");
+                    assert!(
+                        ways || !out.stderr.contains("placing-blocked"),
+                        "{}",
+                        said(&out)
+                    );
                     let mine = gone.tree.join("mine.txt");
                     std::fs::rename(mine, gone.sb.0.join("mine.txt")).unwrap();
                     let out = gone.restore(&["--yes"]);
@@ -258,12 +267,137 @@ fn a_restore_begun_again_somewhere_else_is_not_stuck() {
     }
 }
 
+/// A restore to `dir/ws` that was stopped while it was placing its tree and let
+/// go of with something at its target: its container, with `tree` and `placing`.
+fn let_go_while_placing(gone: &Parked, dir: &Path) -> PathBuf {
+    std::fs::create_dir(dir).unwrap();
+    let to = dir.join("ws");
+    gone.killed(&["--to", to.to_str().unwrap()], "placing-recorded");
+    write(&to, "mine.txt", "the owner's\n");
+    let container = gone.container();
+    let out = gone.restore(&["--abandon"]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    assert_eq!(names(&container), ["placing", "tree"]);
+    // The branch is free again.
+    git(gone.repo.as_ref().unwrap(), &["worktree", "prune"]);
+    assert_eq!(gone.registered(), "");
+    container
+}
+
+/// What an earlier restore left beside the target, tree and mark and all, is
+/// never taken for the container of the one that runs now: not when it has made
+/// none yet, nor by a record in which an older ckpt put both in one list.
+#[test]
+fn the_container_of_an_earlier_restore_is_never_taken() {
+    for end in ["--yes", "--abandon"] {
+        for how in ["redirected", "nothing staged", "an older record"] {
+            let gone = Parked::new("faults-earlier", true);
+            let (a, b) = (gone.sb.ws_dir().join("a"), gone.sb.ws_dir().join("b"));
+            let first = let_go_while_placing(&gone, &a);
+            let kept = support::snapshot_skipping(&first, &[], &[]);
+            let next = a.join("ws2");
+            let mut went = next.clone();
+            if how == "redirected" {
+                std::fs::create_dir(&b).unwrap();
+                went = b.join("ws");
+                gone.killed(
+                    &["--to", went.to_str().unwrap()],
+                    "staged-recorded-unplaced",
+                );
+                let before = gone.sb.record(&gone.id);
+                let out = gone.restore(&["--to", next.to_str().unwrap(), "--yes"]);
+                assert_eq!(
+                    refused_code(&out),
+                    "ws/restore-path-differs",
+                    "{}",
+                    said(&out)
+                );
+                assert_eq!(gone.sb.record(&gone.id), before);
+            } else {
+                gone.killed(
+                    &["--to", next.to_str().unwrap()],
+                    "registration-named-nothing-staged",
+                );
+            }
+            if how == "an older record" {
+                support::edit_record(&gone.sb, &gone.id, |record| {
+                    let mut op = record
+                        .get("restore")
+                        .unwrap()
+                        .clone()
+                        .into_object()
+                        .unwrap();
+                    op.remove("staging_left");
+                    let path = JsonValue::from(first.to_str().unwrap());
+                    op.set("staging", JsonValue::Array(vec![path]));
+                    record.set("restore", JsonValue::Object(op));
+                });
+            }
+            let mut out = gone.restore(&[end]);
+            let case = format!("{how}, {end}: {}", said(&out));
+            if how == "an older record" && end == "--yes" && out.code != 0 {
+                // Which is whose cannot be told there: it can be let go of.
+                assert!(said(&out).contains("--abandon"), "{case}");
+                out = gone.restore(&["--abandon"]);
+            }
+            assert_eq!(out.code, 0, "{case}: {}", said(&out));
+            assert_eq!(support::snapshot_skipping(&first, &[], &[]), kept, "{case}");
+            if gone.state() == "ready" {
+                assert_eq!(end, "--yes", "{case}");
+                gone.is_back_at(&went, &case);
+                registered_once(&gone, &case);
+            } else {
+                assert!(!next.exists(), "{case}");
+                gone.comes_back_elsewhere(&case);
+            }
+        }
+    }
+}
+
+/// Nor what an earlier attempt of the same restore left, which put the files
+/// there without Git.
+#[test]
+fn the_container_of_an_attempt_without_git_is_never_taken() {
+    let gone = Parked::new("faults-attempts", true);
+    let a = gone.sb.ws_dir().join("a");
+    std::fs::create_dir(&a).unwrap();
+    let (one, two) = (a.join("one"), a.join("two"));
+    gone.killed(
+        &["--files-only", "--to", one.to_str().unwrap()],
+        "staged-recorded-unplaced",
+    );
+    let first = gone.container();
+    // Killed between the mark and the rename.
+    std::fs::write(first.join("placing"), "placing\n").unwrap();
+    let kept = support::snapshot_skipping(&first, &[], &[]);
+    gone.killed(
+        &["--to", two.to_str().unwrap()],
+        "registration-named-nothing-staged",
+    );
+    let out = gone.restore(&["--abandon"]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    assert!(!two.exists(), "{}", said(&out));
+    assert!(
+        said(&out).contains(first.to_str().unwrap()),
+        "{}",
+        said(&out)
+    );
+    assert_eq!(support::snapshot_skipping(&first, &[], &[]), kept);
+    gone.comes_back_elsewhere("attempts");
+}
+
 /// Git knows of the registration of a stopped restore by one path. Another
 /// `--to` is refused before the record is changed, and the restore goes on where
 /// it began.
 #[test]
 fn a_registration_under_way_is_not_sent_somewhere_else() {
-    for seam in ["registering-recorded", "published", "placing-recorded"] {
+    for seam in [
+        "registration-named-nothing-staged",
+        "staged-recorded-unplaced",
+        "registering-recorded",
+        "published",
+        "placing-recorded",
+    ] {
         let gone = Parked::new("faults-redirected", true);
         gone.killed(&[], seam);
         let before = gone.sb.record(&gone.id);
@@ -320,7 +454,7 @@ fn a_file_in_the_place_of_the_folder_above() {
             let gone = Parked::new("faults-parent-file", with_git);
             gone.killed(&[], seam);
             let away = gone.parent().with_file_name("away");
-            std::fs::rename(gone.parent(), away).unwrap();
+            support::rename_soon(gone.parent(), &away);
             std::fs::write(gone.parent(), "the owner's\n").unwrap();
             let out = gone.restore(&["--yes"]);
             assert_ne!(out.code, 0, "{seam}: {}", said(&out));
@@ -336,21 +470,42 @@ fn a_file_in_the_place_of_the_folder_above() {
     }
 }
 
+/// Somebody's folder that nobody may read stands where a stopped restore was
+/// going. It is not the tree of the restore, which can go somewhere else.
+#[cfg(unix)]
+#[test]
+fn a_strangers_unreadable_folder_at_the_old_target_stops_nothing() {
+    if checkpoint_fs::account::effective_uid() == Some(0) {
+        eprintln!("SKIP: root reads every folder");
+        return;
+    }
+    for end in ["--yes", "--abandon"] {
+        let gone = Parked::new("faults-stranger", false);
+        gone.killed(&[], "staged-recorded-unplaced");
+        std::fs::create_dir(&gone.tree).unwrap();
+        let _unread = Mode::set(&gone.tree, 0o000, 0o755);
+        if end == "--yes" {
+            let to = gone.sb.ws_dir().join("elsewhere");
+            let out = gone.restore(&["--to", to.to_str().unwrap(), "--yes"]);
+            assert_eq!(out.code, 0, "{}", said(&out));
+            gone.is_back_at(&to, end);
+        } else {
+            let out = gone.restore(&["--abandon"]);
+            assert_eq!(out.code, 0, "{}", said(&out));
+            assert!(!said(&out).contains("cannot be told"), "{}", said(&out));
+            gone.comes_back_elsewhere(end);
+        }
+    }
+}
+
 /// A folder above a container that nobody can look into for now: the container
 /// stays in the record, and is named again once it can be seen.
 #[cfg(unix)]
 #[test]
 fn a_container_that_cannot_be_looked_at_is_not_forgotten() {
-    use ws_sandbox::set_mode;
     if checkpoint_fs::account::effective_uid() == Some(0) {
         eprintln!("SKIP: root reads every folder");
         return;
-    }
-    struct Open<'a>(&'a Path);
-    impl Drop for Open<'_> {
-        fn drop(&mut self) {
-            set_mode(self.0, 0o755);
-        }
     }
     for with_git in [true, false] {
         let gone = Parked::new("faults-hidden", with_git);
@@ -363,8 +518,7 @@ fn a_container_that_cannot_be_looked_at_is_not_forgotten() {
         );
         let container = gone.container();
         let shown = container.to_str().unwrap();
-        set_mode(&hidden, 0o000);
-        let open = Open(&hidden);
+        let hide = Mode::set(&hidden, 0o000, 0o755);
         let out = gone.restore(&["--abandon"]);
         let case = format!("git {with_git}: {}", said(&out));
         assert_eq!(out.code, 0, "{case}");
@@ -372,7 +526,7 @@ fn a_container_that_cannot_be_looked_at_is_not_forgotten() {
         assert!(!said(&out).contains(support::REMOVES_A_FOLDER), "{case}");
         let plan = gone.restore(&["--files-only", "--dry-run"]);
         assert!(plan.stdout.contains(shown), "hidden: {}", said(&plan));
-        drop(open);
+        drop(hide);
         let plan = gone.restore(&["--files-only", "--dry-run"]);
         assert!(plan.stdout.contains(shown), "seen: {}", said(&plan));
         assert!(
@@ -398,9 +552,9 @@ fn a_container_that_cannot_be_marked_does_not_hold_up_the_abandon() {
     gone.killed(&[], "placing-recorded");
     let container = gone.container();
     std::fs::remove_file(container.join("placing")).unwrap();
-    ws_sandbox::set_mode(&container, 0o500);
+    let read_only = Mode::set(&container, 0o500, 0o700);
     let out = gone.restore(&["--abandon"]);
-    ws_sandbox::set_mode(&container, 0o700);
+    drop(read_only);
     assert_eq!(out.code, 0, "{}", said(&out));
     let shown = container.to_str().unwrap();
     assert!(said(&out).contains(shown), "{}", said(&out));
@@ -435,9 +589,9 @@ fn a_placed_tree_that_cannot_be_read() {
         for end in ["--yes", "--abandon"] {
             let gone = Parked::new("faults-unread", with_git);
             gone.killed(&[], seam);
-            ws_sandbox::set_mode(&gone.tree, 0o000);
+            let unread = Mode::set(&gone.tree, 0o000, 0o755);
             let out = gone.restore(&[end]);
-            ws_sandbox::set_mode(&gone.tree, 0o755);
+            drop(unread);
             let case = format!("git {with_git}, {end}: {}", said(&out));
             assert!(said(&out).contains("cannot be told"), "{case}");
             assert!(said(&out).contains(gone.tree.to_str().unwrap()), "{case}");
@@ -456,6 +610,165 @@ fn a_placed_tree_that_cannot_be_read() {
     }
 }
 
+// ---- a container that others can write in ---------------------------------
+
+/// Others can write in the container before the tree is out of it: nothing is
+/// placed from it, and it is kept.
+#[cfg(unix)]
+#[test]
+fn a_container_that_others_can_write_in_is_not_placed_from() {
+    for (with_git, seam) in [
+        (false, STAGED),
+        (true, STAGED),
+        (true, PREPARED),
+        (true, PLACING),
+    ] {
+        for mode in [0o770, 0o702] {
+            let gone = Parked::new("faults-shared", with_git);
+            let held = Paused::start(&gone.sb, seam, &args(&gone));
+            let container = gone.container();
+            let _shared = Mode::set(&container, mode, 0o700);
+            let tree = support::snapshot_skipping(&container.join("tree"), &[], &[]);
+            let out = held.release();
+            let case = format!("git {with_git}, {seam}, {mode:o}: {}", said(&out));
+            assert_eq!(out.code, 1, "{case}");
+            assert!(said(&out).contains("fs/private-dir-changed"), "{case}");
+            assert!(said(&out).contains(container.to_str().unwrap()), "{case}");
+            assert!(!said(&out).contains(support::REMOVES_A_FOLDER), "{case}");
+            if seam == PLACING {
+                assert_eq!(gone.state(), "restoring", "{case}");
+                assert!(said(&out).contains("--abandon"), "{case}");
+                let again = gone.restore(&["--yes"]);
+                assert_eq!(again.code, 1, "{case}: {}", said(&again));
+                let out = gone.restore(&["--abandon"]);
+                assert_eq!(out.code, 0, "{case}: {}", said(&out));
+                assert!(said(&out).contains(container.to_str().unwrap()), "{case}");
+                assert!(!said(&out).contains(support::REMOVES_A_FOLDER), "{case}");
+            } else if with_git {
+                assert_eq!(gone.registered(), "", "{case}");
+            }
+            assert!(!gone.tree.exists(), "{case}");
+            assert_eq!(
+                support::snapshot_skipping(&container.join("tree"), &[], &[]),
+                tree,
+                "{case}"
+            );
+            gone.comes_back_elsewhere(&case);
+        }
+    }
+}
+
+// ---- the commands that are printed ----------------------------------------
+
+/// The commands of ckpt's between backticks in `text`.
+#[cfg(unix)]
+fn commands(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('`') {
+        let fence = rest[at..].chars().take_while(|c| *c == '`').count();
+        let body = &rest[at + fence..];
+        let Some(end) = body.find(&"`".repeat(fence)) else {
+            break;
+        };
+        if body[..end].starts_with("ckpt ") {
+            found.push(body[..end].to_string());
+        }
+        rest = &body[end + fence..];
+    }
+    found
+}
+
+/// The commands that a stopped restore prints reach this workspace, whatever it
+/// is called and whoever has its old name by now: run by a shell, as pasted.
+#[cfg(unix)]
+#[test]
+fn the_commands_of_a_stopped_restore_can_be_pasted() {
+    for (name, end) in [
+        (None, "--yes"),
+        (Some("it's `two` words"), "--yes"),
+        (Some("it's `two` words"), "--abandon"),
+    ] {
+        let gone = Parked::new("faults-named", true);
+        let mut asked = args(&gone).to_vec();
+        if let Some(name) = name {
+            // Somebody else is called `alpha` by now.
+            let other = gone.sb.ws_dir().join("alpha");
+            write(&other, "theirs.txt", "theirs\n");
+            gone.sb.adopt(&other);
+            asked.extend(["--name", name]);
+        }
+        let held = Paused::start(&gone.sb, PLACING, &asked);
+        write(&gone.tree, "mine.txt", "the owner's\n");
+        let out = held.release();
+        let case = format!("{name:?}, {end}: {}", said(&out));
+        assert_eq!(refused_code(&out), "ws/restore-placing-blocked", "{case}");
+        let mine = gone.tree.join("mine.txt");
+        std::fs::rename(mine, gone.sb.0.join("mine.txt")).unwrap();
+        std::fs::remove_dir(&gone.tree).unwrap();
+        // Those of the error, not the one of the plan.
+        let found = commands(&out.stderr);
+        let shell = found.iter().find(|c| c.contains(end));
+        let shell = shell.unwrap_or_else(|| panic!("{case}: {found:?}"));
+        let bin = std::path::Path::new(env!("CARGO_BIN_EXE_ckpt"));
+        let path = format!(
+            "{}:{}",
+            bin.parent().unwrap().display(),
+            std::env::var("PATH").unwrap()
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", shell])
+            .current_dir(gone.sb.project())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{case}: {shell}: {out:?}");
+        if end == "--yes" {
+            gone.is_back_at(&gone.tree, &case);
+        } else {
+            assert_eq!(gone.state(), "reclaimed", "{case}");
+            gone.is_whole(&gone.tree, &case);
+        }
+    }
+}
+
+/// A command that deletes is told with a look before it, for every container
+/// that is left, and with what is not looked for.
+#[test]
+fn every_leftover_is_told_with_a_look_first() {
+    let gone = Parked::new("faults-leftovers", false);
+    gone.killed(&[], "staged-recorded-unplaced");
+    let one = gone.container();
+    gone.killed(&[], "staged-recorded-unplaced");
+    let two = gone.container();
+    assert_ne!(one, two);
+    let told = |what: &str, out: &ws_sandbox::Out| {
+        for container in [&one, &two] {
+            let shown = container.to_str().unwrap();
+            let line = out.stdout.lines().find(|l| {
+                l.contains(shown) && l.contains("look") && l.contains(support::REMOVES_A_FOLDER)
+            });
+            let line = line.unwrap_or_else(|| panic!("{what}, {shown}: {}", said(out)));
+            let (look, command) = (line.find("look"), line.find(support::REMOVES_A_FOLDER));
+            assert!(look < command, "{what}: {line}");
+            assert!(line.contains("`tree`"), "{what}: {line}");
+            let removed = line.matches(shown).count();
+            assert!(removed >= 2, "{what}: named and in its command: {line}");
+        }
+    };
+    told("the plan", &gone.restore(&["--dry-run"]));
+    let out = gone.restore(&["--yes"]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    let report = out.stdout.rsplit("restored ").next().unwrap().to_string();
+    told(
+        "the report",
+        &ws_sandbox::Out {
+            stdout: report,
+            ..out
+        },
+    );
+}
+
 // ---- 8. the folder is asked for before anything is made in it -------------
 
 #[test]
@@ -469,7 +782,7 @@ fn no_container_is_made_behind_a_link() {
             &args(&gone),
         );
         let away = gone.parent().with_file_name("away");
-        std::fs::rename(gone.parent(), &away).unwrap();
+        support::rename_soon(gone.parent(), &away);
         link_dir(&away, gone.parent());
         let out = held.release();
         assert_eq!(
@@ -481,7 +794,7 @@ fn no_container_is_made_behind_a_link() {
         assert_eq!(names(&away), Vec::<String>::new());
         assert_eq!(gone.state(), "reclaimed");
         unlink_dir(gone.parent());
-        std::fs::rename(&away, gone.parent()).unwrap();
+        support::rename_soon(&away, gone.parent());
         let out = gone.restore(&["--yes"]);
         assert_eq!(out.code, 0, "{}", said(&out));
     }
@@ -504,9 +817,9 @@ fn placed_files_are_finished_without_asking_git() {
             }
             "no objects" => {
                 let objects = repo.join(".git/objects");
-                std::fs::rename(&objects, objects.with_file_name("objects-moved")).unwrap();
+                support::rename_soon(&objects, &objects.with_file_name("objects-moved"));
             }
-            _ => std::fs::rename(&repo, repo.with_file_name("main-moved")).unwrap(),
+            _ => support::rename_soon(&repo, &repo.with_file_name("main-moved")),
         }
         let out = gone.restore(&["--yes", "--json"]);
         assert_eq!(out.code, 0, "{what}: {}", said(&out));
@@ -581,7 +894,7 @@ fn a_restored_tree_is_not_called_torn_for_what_ws_new_did() {
         let record = gone.sb.record(&gone.id);
         assert_eq!(
             get(&record, &["create", "tree_synced"]),
-            &checkpoint_format::JsonValue::Bool(true),
+            &JsonValue::Bool(true),
             "{killed:?}"
         );
         // Only `ws verify` says this, and it did not look.

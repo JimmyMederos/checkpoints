@@ -36,27 +36,18 @@ fn linked_away(gone: &Parked) -> Option<PathBuf> {
     Some(away)
 }
 
-/// [`linked_away`] where no program of this suite has anything open: a scanner
-/// can have, for a moment (Windows).
+/// [`linked_away`] where no program of this suite has anything open.
 fn linked_away_soon(gone: &Parked) -> PathBuf {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        if let Some(away) = linked_away(gone) {
-            return away;
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "something keeps {} open",
-            gone.parent().display()
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+    let away = gone.parent().with_file_name("away");
+    support::rename_soon(gone.parent(), &away);
+    link_dir(&away, gone.parent());
+    away
 }
 
 fn put_back(gone: &Parked) {
     unlink_dir(gone.parent());
     let away = gone.parent().with_file_name("away");
-    std::fs::rename(away, gone.parent()).unwrap();
+    support::rename_soon(&away, gone.parent());
 }
 
 /// On every way to the placement the folder is asked for again: a worktree is

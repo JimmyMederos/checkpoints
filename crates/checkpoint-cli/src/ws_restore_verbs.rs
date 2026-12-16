@@ -21,7 +21,7 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::restore_command;
 use checkpoint_workspace::registry::Registry;
 use checkpoint_workspace::restore::{
-    self, git::GitPlan, leftover_command, RestoreOptions, RestorePlan, RestoreReport, TargetState,
+    self, git::GitPlan, leftover_advice, RestoreOptions, RestorePlan, RestoreReport, TargetState,
 };
 
 use crate::args::ParsedArgs;
@@ -98,24 +98,18 @@ pub(crate) fn cmd_ws_restore(
         for path in &done.leftovers {
             lines.push(row(
                 "leftover",
-                format!("{path} ({})", leftover_command(path)),
+                format!("{path}: {}", leftover_advice(path)),
             ));
         }
         emit(parsed, &done.to_json(), &lines, stdout)?;
         return Ok(0);
     }
-    #[cfg(not(windows))]
-    let name = record.name.clone();
     #[cfg(windows)]
     let _progress = (!parsed.flag_bool("json")).then(crate::ws_reclaim_verbs::show_progress);
     let plan = restore::plan(&registry, record, &options)?;
-    #[cfg(windows)]
-    let lines = plan_lines(&plan, &the_same_with_yes(registry.store(), &plan, &options));
-    #[cfg(not(windows))]
-    let lines = plan_lines(
-        &plan,
-        &format!("`ckpt ws restore {} --yes`", plan.record.name),
-    );
+    // As it can be pasted: with every option it had.
+    let again = the_same_with_yes(registry.store(), &plan, &options);
+    let lines = plan_lines(&plan, &again);
     let verdict_code = match plan.verdict() {
         "cannot_tell" => 3,
         "refused" => 1,
@@ -132,18 +126,6 @@ pub(crate) fn cmd_ws_restore(
             }
             return Err(refusal(blocker.code, blocker.message.clone(), JsonObject::new()).into());
         }
-        // As it can be pasted: in any folder, with every option it had.
-        #[cfg(windows)]
-        let again = the_same_with_yes(registry.store(), &plan, &options);
-        #[cfg(not(windows))]
-        let again = format!(
-            "ckpt ws restore {name} --yes{}",
-            options
-                .to
-                .as_ref()
-                .map(|to| format!(" --to {}", to.display()))
-                .unwrap_or_default()
-        );
         return Err(refusal(
             "ws/restore-needs-yes",
             format!(
@@ -166,7 +148,6 @@ pub(crate) fn cmd_ws_restore(
 }
 
 /// The command that was given, with `--yes`, as a command between backticks.
-#[cfg(windows)]
 fn the_same_with_yes(
     store: &std::path::Path,
     plan: &RestorePlan,
@@ -281,11 +262,14 @@ fn plan_lines(plan: &RestorePlan, go_ahead: &str) -> Vec<String> {
     lines.push(row(
         "staging",
         format!(
-            "built in {}, checked against the checkpoint, then renamed into place (nothing is \
-             ever replaced)",
+            "built in {}, checked against the checkpoint, then renamed into place ({})",
             plan.staging_parent()
                 .join(format!(".ckpt-restore-{}-*", record.workspace_id))
-                .display()
+                .display(),
+            match plan.target_state {
+                TargetState::EmptyDir => "nothing but the empty directory is replaced",
+                _ => "nothing is ever replaced",
+            }
         ),
     ));
     lines.extend(git_lines(&plan.git));
@@ -293,7 +277,7 @@ fn plan_lines(plan: &RestorePlan, go_ahead: &str) -> Vec<String> {
     for path in &plan.leftovers {
         lines.push(row(
             "leftover",
-            format!("{path} ({})", leftover_command(path)),
+            format!("{path}: {}", leftover_advice(path)),
         ));
     }
     for note in &plan.notes {

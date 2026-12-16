@@ -28,6 +28,9 @@ enum Container {
     /// Everyone may write in its tree.
     #[cfg(windows)]
     TreeOpened,
+    /// Others may write in it.
+    #[cfg(unix)]
+    Shared,
     /// Nobody may look into it.
     #[cfg(unix)]
     Unreadable,
@@ -65,6 +68,7 @@ const CONTAINERS: &[Container] = &[
 const CONTAINERS: &[Container] = &[
     Container::AsItWas,
     Container::Opened,
+    Container::Shared,
     Container::Unreadable,
     Container::TreeUnreadable,
     Container::ReadOnly,
@@ -125,6 +129,11 @@ fn disturb(how: Container, at: &Path, aside: &Path) -> Option<PathBuf> {
             open_to_all(at);
             #[cfg(unix)]
             ws_sandbox::set_mode(at, 0o755);
+            Some(at.to_path_buf())
+        }
+        #[cfg(unix)]
+        Container::Shared => {
+            ws_sandbox::set_mode(at, 0o777);
             Some(at.to_path_buf())
         }
         #[cfg(unix)]
@@ -237,12 +246,20 @@ fn row(with_git: bool, seam: &str, how: Container, repo: bool, verb: &str) {
     }
     #[cfg(unix)]
     drop(mode);
-    // One that everybody could look into is removed as ever once it is empty.
-    let emptied = cfg!(unix) && how == Container::Opened && !container.exists();
-    let after = match &theirs {
-        Some(_) if emptied => Some(Vec::new()),
-        theirs => theirs.as_deref().map(|at| all(how, at)),
+    // One that others could use is removed as ever once its tree is out of it.
+    #[cfg(unix)]
+    let others = how == Container::Opened || how == Container::Shared;
+    #[cfg(not(unix))]
+    let others = false;
+    let emptied = others && !container.exists();
+    let (before, after) = match &theirs {
+        Some(_) if emptied => (None, None),
+        theirs => (before, theirs.as_deref().map(|at| all(how, at))),
     };
+    #[cfg(unix)]
+    if emptied && how == Container::Shared {
+        assert!(placed, "nothing is placed from it: {end}");
+    }
     assert_eq!(after, before, "{end}");
     match how {
         Container::File => assert_eq!(std::fs::read(&container).unwrap(), b"the owner's\n"),

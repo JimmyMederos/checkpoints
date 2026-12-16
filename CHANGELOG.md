@@ -34,13 +34,19 @@
 - **A restore begun again with another `--to`, and stopped again, is no longer
   stuck** (H195, Linux). Both `--yes` and `--abandon` refused it. While a Git
   registration is under way, another `--to` is refused before the record changes
-  (`ws/restore-path-differs`).
+  (`ws/restore-path-differs`). What an earlier restore left beside the target is
+  never taken for this one's.
 - **`ws restore` brings an untracked `.git.ckpt-new` back** (H196, Linux). ckpt used
   that name itself, and the file was silently missing.
 - **`rm -rf` is printed only for a container that ckpt can see is its own and holds
   nothing else** (H197), by `ws restore` and by `ws new`. It was printed for one that
   could not be read, that had been opened to others, or that somebody had put files
   in. Such a one is kept and named, and no longer keeps `--abandon` from letting go.
+  The command is told with "look first" for every container that is left. On Linux
+  no tree is placed from a container that others can write in by then.
+- **Commands that `ws restore` prints can be pasted on Linux, too**: quoted, with the
+  options that were given, and with the workspace's id where its name may be
+  another's by now.
 - **A killed `ws restore --files-only` is finished without asking Git**, which could
   refuse it.
 - **The plan of a refused restore says what is at the target** (every system): "does

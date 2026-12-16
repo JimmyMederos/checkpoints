@@ -2164,8 +2164,13 @@ is the way back from `ckpt ws reclaim` (and from the purge of `ws reclaim
   directories, directory modes, ownership, extended attributes, timestamps.
 - **Interrupted.** A run killed before the rename leaves the target as it
   was and the record `restoring`; the next run starts a new attempt and
-  names the container the killed one left, with `rm -rf -- <path>`: nothing
-  removes another run's staging for you. The folder that the target is in is
+  names the container the killed one left, with `rm -rf -- <path>`: look
+  first, because changes made inside its `tree` are not looked for. Nothing
+  removes another run's staging for you, and nothing is placed from one that
+  an earlier restore left. Nor is the tree placed from a container that others
+  can write in by then (`fs/private-dir-changed`): it is kept, and `--abandon`
+  lets go of the restore. Once a restore has named the Git registration it will
+  make, another `--to` is refused (`ws/restore-path-differs`). The folder that the target is in is
   looked at again before the registration is published and right before the
   rename: moved, or with a link in its place, the restore stops
   (`ws/restore-parent-moved`). A run killed after the rename left

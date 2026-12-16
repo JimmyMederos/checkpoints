@@ -57,10 +57,10 @@ impl Journal for Run<'_> {
     }
 
     fn check_place(&self) -> Result<(), CheckpointError> {
-        match &self.parent {
-            Some(parent) => self.still_there(parent),
-            None => Ok(()),
+        if let Some(parent) = &self.parent {
+            self.still_there(parent)?;
         }
+        self.unshared()
     }
 
     fn replaces_an_empty_folder(&self) -> bool {
@@ -111,7 +111,7 @@ pub(super) fn check_staging_paths(
         .map_err(|why| fail("ws/restore-git-unfinished", why, record))?;
     }
     let prefix = format!("{STAGING_PREFIX}{}-", record.workspace_id);
-    for staging in &op.staging {
+    for staging in op.staging.iter().chain(&op.staging_left) {
         let path = Path::new(staging);
         let attempt = path
             .file_name()
@@ -145,9 +145,10 @@ pub(super) fn is_for(container: &str, target: &str) -> bool {
     beside(Path::new(container).parent(), Path::new(target).parent())
 }
 
-/// The current attempt's staging container (the last one the record names
-/// beside the target).
-fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
+/// The current attempt's staging container: the last one of this operation's
+/// (an older ckpt's record has those of others in the same list, also beside
+/// other targets).
+pub(super) fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
     op.staging
         .iter()
         .rfind(|path| is_for(path, &op.target))
@@ -173,8 +174,9 @@ fn stopped(store: &Path, record: &Record, stop: Stop) -> CheckpointError {
             "ws/restore-placing-blocked",
             format!(
                 "the restored tree was being placed and its target is taken meanwhile; nothing \
-                 was touched. Move what is there, then {} again",
-                advice::restore_command(store, record, &["--yes"])
+                 was touched. Move what is there, then {} again; {} lets go of it",
+                advice::restore_command(store, record, &["--yes"]),
+                advice::restore_command(store, record, &["--abandon"])
             ),
             JsonObject::new(),
         ),
@@ -300,6 +302,7 @@ impl Run<'_> {
                 manifest: Vec::new(),
             });
             self.record_op()?;
+            crash_point("ws-restore:registration-named-nothing-staged");
         }
         let mut next = Next::Restart;
         if began {
@@ -363,7 +366,7 @@ impl Run<'_> {
         // Asked again before Git hears of the place, on every way there: what is
         // published names it.
         if matches!(next, Next::Publish | Next::Adopt(_) | Next::Place(_)) {
-            if let Err(err) = self.same_place() {
+            if let Err(err) = self.same_place().and_then(|()| self.unshared()) {
                 return Err(self.undone(&common, err));
             }
         }
@@ -455,7 +458,10 @@ impl Run<'_> {
     fn undone(&mut self, common: &Path, mut err: CheckpointError) -> CheckpointError {
         let again = matches!(
             err.code,
-            "ws/restore-parent-moved" | "ws/restore-branch-moved" | "ws/restore-target-appeared"
+            "ws/restore-parent-moved"
+                | "ws/restore-branch-moved"
+                | "ws/restore-target-appeared"
+                | crate::staging::CHANGED
         );
         if self.staging.is_none() || !(cfg!(windows) || again) {
             return err;
@@ -521,6 +527,13 @@ impl Run<'_> {
             )
         })
     }
+}
+
+/// The marker of the tree at `tree` is the one `op` gives its tree. An older
+/// ckpt's record can name the container of another operation.
+fn is_staged_by(tree: &Path, workspace_id: &str, op: &RestoreInfo) -> bool {
+    let marker = PlatformRootedDir::open(tree).and_then(|dir| read_marker_at(&dir));
+    matches!(marker, Ok(Some(m)) if m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce)
 }
 
 /// What is said of a target that cannot be looked at when its restore is let
@@ -594,7 +607,8 @@ pub(super) fn abandon_attached(
     // A container that is no longer ckpt's alone is left whole (B5): nothing
     // in it is placed, and not even ckpt's marker is taken out of it. The
     // caller says so.
-    let lost = crate::staging::lost(&staging).is_some();
+    let lost =
+        crate::staging::lost(&staging).is_some() || crate::staging::shared(&staging).is_some();
     let mut ev = evidence::gather(&planned, &op.phase, placed);
     if lost {
         // What is in it decides nothing then: the phase says whether a tree
@@ -630,7 +644,13 @@ pub(super) fn abandon_attached(
             staging.join("tree").display()
         )
     };
-    if plan.place_staged && !lost {
+    let staged_tree = staging.join("tree");
+    if plan.place_staged && !lost && !is_staged_by(&staged_tree, &record.workspace_id, op) {
+        notes.push(format!(
+            "{} does not say that it is this restore's tree, so it was left where it is",
+            staged_tree.display()
+        ));
+    } else if plan.place_staged && !lost {
         if let Err(why) = run::leads_here(&parent) {
             notes.push(not_put(&why));
         } else if let (Ok(dir), Some(sname), Some(tname)) = (

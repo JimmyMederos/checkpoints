@@ -152,6 +152,7 @@ impl Run<'_> {
             }
             if let Some(earlier) = &resume {
                 op.staging = earlier.staging.clone();
+                op.staging_left = earlier.staging_left.clone();
                 op.started_at = earlier.started_at.clone();
                 op.tree_identity = earlier.tree_identity.clone();
                 op.git_temp = earlier.git_temp.clone();
@@ -177,6 +178,9 @@ impl Run<'_> {
                     if crate::register::evidence::may_have_been_public(&earlier.phase, false) {
                         abandon::mark_public(&mut op.staging, &earlier.target)?;
                     }
+                    // None of them is this attempt's (H195).
+                    let before = std::mem::take(&mut op.staging);
+                    op.staging_left.extend(before);
                     RESTORE_INTENT.to_string()
                 };
             } else if let Some(abandoned) = record
@@ -184,10 +188,12 @@ impl Run<'_> {
                 .as_ref()
                 .filter(|r| r.phase == RESTORE_ABANDONED)
             {
-                // Leftovers an abandoned attempt could not remove stay named.
-                op.staging = abandoned
+                // Leftovers an abandoned attempt could not remove stay named,
+                // apart from what this operation makes (H195).
+                op.staging_left = abandoned
                     .staging
                     .iter()
+                    .chain(&abandoned.staging_left)
                     .filter(|p| !crate::staging::gone(Path::new(p)))
                     .cloned()
                     .collect();
@@ -196,13 +202,9 @@ impl Run<'_> {
             // One that an attempt somewhere else left is named by this run's
             // plan and report.
             #[cfg(windows)]
-            op.staging.retain(|path| {
-                let beside = |path: &Path| path.parent().map(Path::to_path_buf);
-                match (beside(Path::new(path)), beside(Path::new(&target))) {
-                    (Some(a), Some(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
-                    _ => false,
-                }
-            });
+            for list in [&mut op.staging, &mut op.staging_left] {
+                list.retain(|path| attach::is_for(path, &target));
+            }
             op.marker_nonce = nonce.clone();
             record.state = STATE_RESTORING.to_string();
             record.restore = Some(op.clone());
@@ -275,6 +277,7 @@ impl Run<'_> {
             )
         })?;
         parent.chmod_dir(&sname, 0o700)?;
+        self.made_shared = crate::staging::shared(&spath).is_some();
         if container.identity().device != parent.identity().device {
             return Err(refusal(
                 "ws/restore-staging-unavailable",
@@ -410,6 +413,19 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Nobody else can write in the container that the tree is placed from,
+    /// unless its file system let them from the start.
+    pub(super) fn unshared(&self) -> Result<(), CheckpointError> {
+        if self.made_shared {
+            return Ok(());
+        }
+        let staging = attach::staging_of(&self.op, &self.parent_path()?);
+        match crate::staging::shared(&staging) {
+            Some(why) => Err(crate::staging::not_placed_from(&staging, &why)),
+            None => Ok(()),
+        }
+    }
+
     fn open_parent(&self) -> Result<PlatformRootedDir, CheckpointError> {
         let path = self.parent_path()?;
         PlatformRootedDir::open(&path).map_err(|err| match std::fs::symlink_metadata(&path) {
@@ -493,6 +509,7 @@ impl Run<'_> {
         // Private since it was made, or nothing in it is placed (B5).
         #[cfg(windows)]
         windows::unchanged(&parent, &spath, &container)?;
+        self.unshared()?;
         // 5. Place.
         refuse_mounts(&spath)?;
         if identity_of(&container, "tree").as_deref() != Some(identity.as_str()) {
@@ -692,7 +709,7 @@ impl Run<'_> {
         // named and left.
         // One that holds only the sentinel of a placement that landed (the
         // tree at the target is this restore's) loses the sentinel first.
-        for path in &op.staging {
+        for path in op.staging.iter().chain(&op.staging_left) {
             clear(Path::new(path));
         }
         let mut notes = self.plan.notes.clone();
@@ -701,22 +718,26 @@ impl Run<'_> {
         notes.push(windows::private_note(&self.plan.target));
         // An earlier attempt's container is named only as the plan named it
         // (one that may hold a once-placed tree is described there instead).
-        let earlier: Vec<&String> = self.plan.resume.iter().flat_map(|r| &r.staging).collect();
+        let resumed = self.plan.resume.iter();
+        let earlier: Vec<&String> = resumed
+            .flat_map(|r| r.staging.iter().chain(&r.staging_left))
+            .collect();
         let once_public =
             self.plan.resume.as_ref().is_some_and(|op| {
                 crate::register::evidence::may_have_been_public(&op.phase, false)
             });
         let once_public = |path: &String| {
-            let target = self.plan.resume.as_ref().map(|op| op.target.as_str());
+            let resumed = self.plan.resume.as_ref();
             once_public
-                && earlier.contains(&path)
-                && target.is_some_and(|target| attach::is_for(path, target))
+                && resumed
+                    .is_some_and(|r| r.staging.contains(path) && attach::is_for(path, &r.target))
         };
         // What another target's attempt left is not in this operation (Windows).
         let elsewhere = self.plan.leftovers.iter();
-        let elsewhere = elsewhere.filter(|p| cfg!(windows) && !op.staging.contains(p));
+        let elsewhere = elsewhere
+            .filter(|p| cfg!(windows) && !op.staging.contains(p) && !op.staging_left.contains(p));
         let mut leftovers: Vec<String> = Vec::new();
-        for path in elsewhere.chain(&op.staging) {
+        for path in elsewhere.chain(&op.staging).chain(&op.staging_left) {
             match look(Path::new(path), once_public(path)) {
                 Left::Gone => {}
                 Left::Removable => {
@@ -731,14 +752,13 @@ impl Run<'_> {
                 }
             }
         }
-        if !leftovers.is_empty() {
-            notes.push(format!(
-                "staging left by an earlier attempt is still there: {}; nothing removes it for \
-                 you: look, then {}",
-                leftovers.join(", "),
-                leftover_command(&leftovers[0])
-            ));
-        }
+        notes.extend(leftovers.iter().map(|path| {
+            format!(
+                "staging left by an earlier attempt is still there: {path}; nothing removes it \
+                 for you: {}",
+                leftover_advice(path)
+            )
+        }));
         crate::activity::journal::note(self.registry, &self.plan.target);
         Ok(RestoreReport {
             record,
@@ -764,7 +784,7 @@ impl Run<'_> {
             #[cfg(windows)]
             let private = windows::unchanged(parent, &staging.path, &staging.container);
             #[cfg(not(windows))]
-            let private = Ok::<(), CheckpointError>(());
+            let private = self.unshared();
             let removed = private
                 .and_then(|()| {
                     crate::reclaim::delete::remove_contents(&staging.container, &mut |_| {})
@@ -783,19 +803,15 @@ impl Run<'_> {
         match left {
             Left::Gone => {}
             Left::Removable => message.push_str(&format!(
-                ". The staging directory {at} could not be removed: look, then {}",
-                leftover_command(&at)
+                ". The staging directory {at} could not be removed: {}",
+                leftover_advice(&at)
             )),
             // The error says it already when it is why the run stopped.
             Left::Kept(_) if message.contains(&at) => {}
             Left::Kept(why) => message.push_str(&format!(". {why}")),
         }
         if rolled.is_err() {
-            let retry = if cfg!(windows) {
-                advice::restore_command(&self.store, &self.plan.record, &["--yes"])
-            } else {
-                "`ckpt ws restore --yes`".to_string()
-            };
+            let retry = advice::restore_command(&self.store, &self.plan.record, &["--yes"]);
             message.push_str(&format!(
                 ". The record could not be put back to `reclaimed`; {retry} retries the restore"
             ));

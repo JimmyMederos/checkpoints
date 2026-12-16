@@ -225,6 +225,8 @@ fn ready_but_locked(w: &World, seam: &str) {
 const CASES: &[(&str, bool, bool)] = &[
     // The intent is recorded and the rescue unstamped; nothing is staged.
     ("ws-restore:intent-recorded-nothing-staged", false, false),
+    // A linked worktree: the registration it will make is named, too.
+    ("ws-restore:registration-named-nothing-staged", true, false),
     // Files written into the private staging tree, not yet verified: a
     // half-written tree exists, but only there.
     ("ws-restore:files-written-unverified", false, false),

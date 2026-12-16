@@ -86,7 +86,9 @@ fn let_go_now(
             mark_public(&mut info.staging, &info.target)?;
         }
         info.phase = RESTORE_ABANDONED.to_string();
-        info.staging.retain(|p| !crate::staging::gone(Path::new(p)));
+        for list in [&mut info.staging, &mut info.staging_left] {
+            list.retain(|p| !crate::staging::gone(Path::new(p)));
+        }
         info.note = Some(note.to_string());
     }
     record.state = history_state(&record).to_string();
@@ -192,8 +194,8 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
             // been public.
             notes = attach::abandon_attached(registry.store(), record, op)?;
         }
-        for path in &op.staging {
-            let this_one = attach::is_for(path, &op.target);
+        for path in op.staging.iter().chain(&op.staging_left) {
+            let this_one = op.staging.contains(path) && attach::is_for(path, &op.target);
             match look(Path::new(path), once_public && this_one) {
                 Left::Gone => {}
                 Left::Kept(why) => kept.push((path.clone(), why)),

@@ -501,6 +501,9 @@ impl RestoreInfo {
         }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         o.set("staging", strings_json(&self.staging));
+        if !self.staging_left.is_empty() {
+            o.set("staging_left", strings_json(&self.staging_left));
+        }
         o.set("tree_identity", opt(&self.tree_identity));
         o.set("git_temp", opt(&self.git_temp));
         o.set("reclaim_op", opt(&self.reclaim_op));
@@ -539,6 +542,7 @@ impl RestoreInfo {
             },
             marker_nonce: req("marker_nonce")?,
             staging,
+            staging_left: strings_from(o.get("staging_left"), "restore: staging_left")?,
             tree_identity: maybe("tree_identity"),
             git_temp: maybe("git_temp"),
             reclaim_op: maybe("reclaim_op"),

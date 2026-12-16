@@ -144,6 +144,7 @@ pub const CRASH_POINTS: &[&str] = &[
     // Proven in checkpoint-cli's `ws_restore_crash.rs` (see
     // WS_RESTORE_CRASH_POINTS).
     "ws-restore:intent-recorded-nothing-staged",
+    "ws-restore:registration-named-nothing-staged",
     "ws-restore:files-written-unverified",
     "ws-restore:staged-recorded-unplaced",
     "ws-restore:placed-record-unfinished",
@@ -223,6 +224,7 @@ pub const UPGRADE_CRASH_POINTS: &[&str] = &[
 /// or finishes it.
 pub const WS_RESTORE_CRASH_POINTS: &[&str] = &[
     "ws-restore:intent-recorded-nothing-staged",
+    "ws-restore:registration-named-nothing-staged",
     "ws-restore:files-written-unverified",
     "ws-restore:staged-recorded-unplaced",
     "ws-restore:placed-record-unfinished",

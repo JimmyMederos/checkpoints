@@ -171,11 +171,10 @@ pub fn plan(
         }
     }
     // A registration under way is for one path, and its container is beside it.
-    // (Elsewhere than on Windows it is under way from when Git may know of it.)
-    if let Some(op) = resume.as_ref().filter(|op| {
-        let begun = cfg!(windows) || is_attaching(op);
-        !placed && op.register.is_some() && begun
-    }) {
+    if let Some(op) = resume
+        .as_ref()
+        .filter(|op| !placed && op.register.is_some())
+    {
         if !checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) {
             blockers.push(Blocker::verdict(
                 "ws/restore-path-differs",
@@ -244,14 +243,14 @@ pub fn plan(
     for path in resume
         .iter()
         .chain(record.restore.iter())
-        .flat_map(|op| op.staging.iter())
+        .flat_map(|op| op.staging.iter().chain(&op.staging_left))
         .filter(|path| !crate::staging::gone(Path::new(path)))
         .collect::<std::collections::BTreeSet<&String>>()
     {
         let here = Path::new(path);
         let this_one = resume
             .as_ref()
-            .is_some_and(|op| attach::is_for(path, &op.target));
+            .is_some_and(|op| op.staging.contains(path) && attach::is_for(path, &op.target));
         match look(here, placed_once && this_one) {
             Left::Kept(why) => {
                 notes.push(why);
