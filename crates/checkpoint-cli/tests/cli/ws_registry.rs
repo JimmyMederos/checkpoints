@@ -374,6 +374,47 @@ fn a_tree_with_the_marker_of_another_workspace_is_not_taken_for_this_one() {
     assert_eq!(id(&repaired), first);
 }
 
+/// The folder above a workspace has its marker, and the workspace lost its own:
+/// the workspace does not become the whole folder, which a reclaim would then
+/// delete. Both ways out that the refusal gives work.
+#[test]
+fn a_workspace_is_not_widened_to_the_folder_that_holds_it() {
+    const MARKER: &str = ".checkpoint-workspace";
+    let sb = Sandbox::new("widened");
+    let outer = sb.0.join("outer");
+    let tree = sb.tree("outer/w");
+    let id = |doc: &JsonValue| text(doc, &["workspace", "workspace_id"]).to_string();
+    let first = id(&sb.adopt(&tree));
+    let path = |doc: &JsonValue| text(doc, &["workspace", "path"]).to_string();
+    fs::rename(tree.join(MARKER), outer.join(MARKER)).unwrap();
+    let marker = fs::read(outer.join(MARKER)).unwrap();
+    let record = sb
+        .project()
+        .join(format!(".checkpoints/workspaces/{first}.json"));
+    let before = fs::read(&record).unwrap();
+
+    let out = sb.ckpt(&["ws", "adopt", outer.to_str().unwrap()]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/contains-workspace"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(fs::read(&record).unwrap(), before);
+    assert_eq!(fs::read(outer.join(MARKER)).unwrap(), marker);
+
+    // The workspace is where it was.
+    let repaired = sb.adopt(&tree);
+    assert_eq!(text(&repaired, &["action"]), "marker_repaired");
+    assert_eq!(id(&repaired), first);
+    // Its files are one folder up now, and its own folder is gone.
+    fs::remove_dir_all(&tree).unwrap();
+    let moved = sb.adopt(&outer);
+    assert_eq!(text(&moved, &["action"]), "moved");
+    assert_eq!(id(&moved), first);
+    assert!(path(&moved).ends_with("outer"), "{}", path(&moved));
+}
+
 #[test]
 fn a_lost_marker_is_reported_and_repaired_by_adopting_again() {
     let sb = Sandbox::new("marker");
