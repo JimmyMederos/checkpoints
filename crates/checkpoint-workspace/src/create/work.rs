@@ -6,17 +6,21 @@
 //! have come after it, also when it is such a file cut short: every byte of it
 //! is the commit's, up to where it ends or is zeros, and it is no longer than
 //! the whole one. Once the checkout was whole and the machine ran on, only
-//! somebody changes a file. Everything else is somebody's, whatever it is
-//! called; and what cannot be compared is not told to be either.
+//! somebody changes a file. Neither a kill nor a power loss gives a file another
+//! kind or makes it a program, and Git puts nothing in the folder of a submodule.
+//! Everything else is somebody's, whatever it is called; and what cannot be
+//! compared is not told to be either.
 
+use super::held::{above, read, shown, Held, Spelled, MOST};
 use super::reach::{not_a_registration, some, Reach};
 use super::*;
+use crate::git::GitError;
+use crate::register::admin;
 use crate::register::engine;
 use crate::register::evidence::{Evidence, Target, SENTINEL};
 use crate::register::resume::Next;
 use crate::registry::{Marker, MARKER_FILE};
-use checkpoint_fs::ntfs::fold_for_ntfs;
-use checkpoint_fs::EntryKind;
+use checkpoint_fs::{EntryKind, EntryMeta};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The run's private folder cannot be used: what is in it, or who may use it,
@@ -46,11 +50,19 @@ impl Work {
     }
 }
 
+/// Does a line of `<id> <path>` carry `path` to Git as it is? Git ends the line
+/// at a line feed, can drop a carriage return before it, and takes all the blanks
+/// after the id for one.
+fn is_carried(path: &[u8]) -> bool {
+    !path.contains(&b'\n')
+        && !path.contains(&b'\r')
+        && !path.starts_with(b" ")
+        && !path.starts_with(b"\t")
+}
+
 /// How much of the commit is asked for at once, and for how long in all. What is
 /// left then is not compared, so it cannot be told.
 const AT_ONCE: u64 = 64 << 20;
-/// No file larger than this is read to be compared.
-const MOST: u64 = 256 << 20;
 const COMPARING: Duration = Duration::from_secs(300);
 
 /// Is `found` what is left of `whole` when writing it was cut short? It may end
@@ -97,9 +109,18 @@ impl Drop for Scratch {
 struct Asked<'a> {
     git_dir: PathBuf,
     tree: PathBuf,
+    /// The same tree, held open.
+    held: &'a Held,
     index: Scratch,
     commit: &'a str,
+    /// How much of a checkout is held in memory at once: what Git's filters make
+    /// of a small object can be any size.
+    most: u64,
 }
+
+/// A file to be compared with the commit: its path, its object there and how
+/// long it is.
+type Compared<'a> = (Spelled, &'a str, u64);
 
 impl Asked<'_> {
     fn git(&self, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -107,17 +128,7 @@ impl Asked<'_> {
     }
 
     fn git_with(&self, input: Option<Vec<u8>>, args: &[&str]) -> Result<Vec<u8>, String> {
-        let env = [
-            ("GIT_DIR", self.git_dir.as_os_str()),
-            ("GIT_WORK_TREE", self.tree.as_os_str()),
-            // Attributes as the commit has them, whether or not they were
-            // written yet (Git 2.41; older ones do not know it).
-            ("GIT_ATTR_SOURCE", std::ffi::OsStr::new(self.commit)),
-        ];
-        let settings = ["core.hooksPath=/dev/null", "core.splitIndex=false"];
-        let index = Some(self.index.0.as_path());
-        let out = crate::git::run_raw(&self.tree, &settings, &env, index, input, args)
-            .map_err(|err| err.reason())?;
+        let out = self.run(input, args, None)?.ok_or("git said too much")?;
         if out.code == 0 {
             return Ok(out.stdout);
         }
@@ -129,24 +140,62 @@ impl Asked<'_> {
         ))
     }
 
-    fn paths(&self, which: &str) -> Result<Vec<String>, String> {
+    /// `None`: it says more than the `most` bytes that are given.
+    fn run(
+        &self,
+        input: Option<Vec<u8>>,
+        args: &[&str],
+        most: Option<u64>,
+    ) -> Result<Option<crate::git::RawOut>, String> {
+        let env = [
+            ("GIT_DIR", self.git_dir.as_os_str()),
+            ("GIT_WORK_TREE", self.tree.as_os_str()),
+            // Attributes as the commit has them, whether or not they were
+            // written yet (Git 2.41; older ones do not know it).
+            ("GIT_ATTR_SOURCE", std::ffi::OsStr::new(self.commit)),
+        ];
+        let settings = ["core.hooksPath=/dev/null", "core.splitIndex=false"];
+        let index = Some(self.index.0.as_path());
+        match crate::git::run_raw_most(&self.tree, &settings, &env, index, input, args, most) {
+            Ok(out) => Ok(Some(out)),
+            Err(GitError::TooMuch { .. }) => Ok(None),
+            Err(err) => Err(err.reason()),
+        }
+    }
+
+    /// What Git lists, in the bytes it has.
+    fn paths(&self, which: &str) -> Result<Vec<Spelled>, String> {
         let out = self.git(&["ls-files", "-z", which])?;
-        let mut paths = crate::git::parse_nul_paths(&out);
+        let paths = out.split(|byte| *byte == 0).filter(|path| !path.is_empty());
+        let mut paths: Vec<Spelled> = paths.map(<[u8]>::to_vec).collect();
         paths.dedup();
         Ok(paths)
     }
 
+    /// The setting `key` of the repository, or `unset`.
+    fn says(&self, key: &str, unset: bool) -> Result<bool, String> {
+        let args = ["config", "--type=bool", "--get", key];
+        let out = self.run(None, &args, None)?.ok_or("git said too much")?;
+        match (out.code, out.stdout.trim_ascii()) {
+            (0, b"true") => Ok(true),
+            (0, b"false") => Ok(false),
+            (1, _) => Ok(unset),
+            _ => Err(format!("git did not say what {key} is")),
+        }
+    }
+
     /// What the index, which is the commit's, has at each path.
-    fn listed(&self) -> Result<BTreeMap<String, Listed>, String> {
+    fn listed(&self) -> Result<BTreeMap<Spelled, Listed>, String> {
         // `<mode> <id> <stage>\t<path>`
-        let parse = |line: String| {
-            let (head, path) = line.split_once('\t')?;
-            let mut head = head.split(' ');
+        let parse = |line: Spelled| {
+            let tab = line.iter().position(|byte| *byte == b'\t')?;
+            let mut head = std::str::from_utf8(&line[..tab]).ok()?.split(' ');
             let (mode, id) = (head.next()?.to_string(), head.next()?.to_string());
-            Some((path.to_string(), Listed { mode, id }))
+            Some((line[tab + 1..].to_vec(), Listed { mode, id }))
         };
         let lines = self.paths("--stage")?.into_iter();
-        Ok(lines.filter_map(parse).collect())
+        let listed: Option<_> = lines.map(parse).collect();
+        listed.ok_or_else(|| "git did not say what the commit holds".to_string())
     }
 
     /// The size of each of these objects, in order.
@@ -163,27 +212,37 @@ impl Asked<'_> {
     }
 
     /// What a checkout writes for each of `files` (a path and its object), in
-    /// order.
-    fn written(&self, files: &[(&str, &str)]) -> Result<Vec<Vec<u8>>, String> {
+    /// order. `None`: more than is held at once.
+    fn written(&self, files: &[(&[u8], &str)]) -> Result<Option<Vec<Vec<u8>>>, String> {
         // Git tells the size of the object, not of what it makes of it, so each
         // one ends where the next begins, by a line that no file can know.
         let mark = new_hex(16).map_err(|err| err.message)?;
         let input = files
             .iter()
-            .flat_map(|(path, id)| format!("{id} {path}\n").into_bytes());
+            .flat_map(|(path, id)| [id.as_bytes(), b" ", path, b"\n"].concat());
         let batch = format!("--batch={mark} %(objectname)");
         let args = ["cat-file", "--filters", &batch];
-        let out = self.git_with(Some(input.collect()), &args)?;
+        // Each is led by a line of its own.
+        let most = self.most + files.len() as u64 * 128;
+        let Some(out) = self.run(Some(input.collect()), &args, Some(most))? else {
+            return Ok(None);
+        };
         let ids = files.iter().map(|(_, id)| *id);
-        taken_apart(&out, &mark, ids).ok_or_else(|| {
+        let all = taken_apart(&out.stdout, &mark, ids).filter(|_| out.code == 0);
+        all.map(Some).ok_or_else(|| {
             "git did not say what every file of the commit looks like in a tree".to_string()
         })
     }
 
-    /// Which of `files` are the commit's, cut short: a path, its object and its
-    /// bytes each. Every other one is somebody's. `Err`: not all were compared.
-    fn cut_short(&self, files: Vec<(String, &str, u64)>) -> Result<BTreeSet<String>, String> {
+    /// Which of `files` are the commit's, cut short. Every other one is
+    /// somebody's. `Err`: not all were compared.
+    fn cut_short(&self, files: &[Compared<'_>]) -> Result<BTreeSet<Spelled>, String> {
         let until = Instant::now() + COMPARING;
+        // What Git says of another name would be taken for what is in this one.
+        if let Some((path, ..)) = files.iter().find(|(path, ..)| !is_carried(path)) {
+            let path = path.escape_ascii();
+            return Err(format!("git cannot be asked for a file called {path}"));
+        }
         let ids: Vec<&str> = files.iter().map(|(_, id, _)| *id).collect();
         let sizes = if ids.is_empty() {
             Vec::new()
@@ -191,28 +250,43 @@ impl Asked<'_> {
             self.sizes(&ids)?
         };
         if let Some(((path, ..), _)) = files.iter().zip(&sizes).find(|(_, size)| **size > MOST) {
+            let path = shown(path);
             return Err(format!("{path} is too large in the commit to compare"));
         }
-        let mut cut = BTreeSet::new();
+        // As much at once as the objects say; less where more comes of them.
+        let mut batches = Vec::new();
         let mut rest = files.iter().zip(&sizes).peekable();
         while rest.peek().is_some() {
+            let (mut some, mut size) = (Vec::new(), 0);
+            while let Some(((path, id, found), whole)) =
+                rest.next_if(|((_, _, found), whole)| size == 0 || size + found + *whole <= AT_ONCE)
+            {
+                size += found + whole + 1;
+                some.push((path.as_slice(), *id));
+            }
+            batches.push(some);
+        }
+        let mut cut = BTreeSet::new();
+        while let Some(mut some) = batches.pop() {
             if Instant::now() >= until {
                 return Err(format!(
                     "comparing {} files with the commit took too long",
                     files.len()
                 ));
             }
-            let (mut some, mut size) = (Vec::new(), 0);
-            while let Some(((path, id, found), whole)) =
-                rest.next_if(|((_, _, found), whole)| size == 0 || size + found + *whole <= AT_ONCE)
-            {
-                size += found + whole + 1;
-                some.push((path.as_str(), *id));
-            }
-            for ((path, _), whole) in some.iter().zip(self.written(&some)?) {
-                let found = read(&self.tree.join(path))?;
+            let Some(written) = self.written(&some)? else {
+                if let [(path, _)] = some[..] {
+                    let path = shown(path);
+                    return Err(format!("{path} is too large in a checkout to compare"));
+                }
+                batches.push(some.split_off(some.len() / 2));
+                batches.push(some);
+                continue;
+            };
+            for ((path, _), whole) in some.iter().zip(written) {
+                let found = self.held.read(path)?;
                 if found.is_some_and(|found| cut_short(&found, &whole)) {
-                    cut.insert(path.to_string());
+                    cut.insert(path.to_vec());
                 }
             }
         }
@@ -224,6 +298,30 @@ impl Asked<'_> {
 struct Listed {
     mode: String,
     id: String,
+}
+
+/// What the file system and the repository say of files: do files there say
+/// whether they are programs, and does Git write a link as a file?
+struct Kinds {
+    programs: bool,
+    links_are_files: bool,
+}
+
+impl Listed {
+    /// Can `found`, in its place, be what is left of this entry when writing it
+    /// was cut short? Its kind is there from the first moment, and nothing but
+    /// somebody makes a program of it, or no program.
+    fn can_be_cut(&self, found: &EntryMeta, kinds: &Kinds) -> bool {
+        let program = match self.mode.as_str() {
+            "100644" => false,
+            "100755" => true,
+            "120000" if kinds.links_are_files => return found.kind == EntryKind::File,
+            _ => return false,
+        };
+        let is_program = found.mode.map(|mode| mode & 0o100 != 0);
+        let same = !kinds.programs || is_program.is_none_or(|is| is == program);
+        found.kind == EntryKind::File && same
+    }
 }
 
 /// The contents in `out`, where each is led by a line of `mark` and its id, and
@@ -275,13 +373,11 @@ fn own_write(found: &[u8], written: &[Vec<u8>], can: bool) -> Own {
 /// The text a gitfile of this repository has, for the registration that `found`
 /// names.
 fn gitfile(found: &[u8], common: &Path) -> Vec<u8> {
-    let lead = format!(
-        "gitdir: {}/worktrees/",
-        common.to_string_lossy().replace('\\', "/")
-    );
+    let lead = format!("gitdir: {}/worktrees/", admin::git_path_text(common));
     let id = String::from_utf8_lossy(found);
     let id = id.strip_prefix(&lead).unwrap_or("").lines().next();
-    let id = id.filter(|id| !id.contains(['/', '\\'])).unwrap_or("");
+    let id = id.filter(|id| !id.contains(std::path::is_separator));
+    let id = id.unwrap_or("");
     format!("{lead}{id}\n").into_bytes()
 }
 
@@ -298,59 +394,6 @@ fn is_unfinished_write(name: &str) -> bool {
         .and_then(|rest| rest.strip_suffix(".tmp"))
         .and_then(|rest| rest.split_once('-'))
         .is_some_and(|(process, random)| hex(process, 8) && random.len() == 16 && hex(random, 16))
-}
-
-/// The entries of a tree that Git does not tell of. No link is followed.
-#[derive(Default)]
-struct Untold {
-    /// Git follows them when they lead to a folder.
-    links: Vec<String>,
-    /// Repositories below the top.
-    repositories: Vec<String>,
-    /// Folders with nothing but folders in them.
-    empty: Vec<String>,
-}
-
-fn untold(tree: &PlatformRootedDir) -> Result<Untold, String> {
-    let mut found = Untold::default();
-    let mut folders = vec![String::new()];
-    let mut used = BTreeSet::new();
-    let mut at = 0;
-    while let Some(folder) = folders.get(at).cloned() {
-        at += 1;
-        let entries = if folder.is_empty() {
-            tree.root_entries().map(Some)
-        } else {
-            tree.read_dir(&folder)
-        };
-        let entries = entries.map_err(|err| format!("{folder}: {}", err.message))?;
-        for entry in entries.ok_or_else(|| format!("{folder} is gone"))? {
-            let name = entry.name.to_string_lossy();
-            let path = if folder.is_empty() {
-                name.to_string()
-            } else {
-                format!("{folder}/{name}")
-            };
-            if entry.kind == EntryKind::Dir && !(name.eq_ignore_ascii_case(".git") && at > 1) {
-                folders.push(path);
-                continue;
-            }
-            used.extend(above(&path).map(str::to_string));
-            if !folder.is_empty() && name.eq_ignore_ascii_case(".git") {
-                found.repositories.push(path);
-            } else if entry.kind != EntryKind::File {
-                found.links.push(path);
-            }
-        }
-    }
-    let folders = folders.into_iter().skip(1);
-    found.empty = folders.filter(|path| !used.contains(path)).collect();
-    Ok(found)
-}
-
-/// The folders that the entry `path` is in, the deepest first.
-fn above(path: &str) -> impl Iterator<Item = &str> {
-    path.rmatch_indices('/').map(|(at, _)| &path[..at])
 }
 
 /// What no commit holds and no listing shows, with what to say of it: named
@@ -387,7 +430,7 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
     let parent_path = run.parent_path();
     let parent = PlatformRootedDir::open(&parent_path).map_err(said)?;
     let name = run.staging_name().unwrap_or_default();
-    let container = staging::reopen(&parent, &parent_path, &name).map_err(said)?;
+    let container = staging::reopen_to_look(&parent, &parent_path, &name).map_err(said)?;
     for (path, more) in hidden(&container)? {
         match path.strip_prefix("tree") {
             Some("") => work.others.push(format!("the folder itself{more}")),
@@ -407,8 +450,9 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
             continue;
         }
         let own = match is_unfinished_write(&name) {
-            true => read(&staging.join(&name))?.map_or(Own::No, |found| {
-                own_write(&found, &[b"placing\n".to_vec()], false)
+            // A kill before it was whole leaves nothing of anybody's in it.
+            true => read(&container, &entry.name)?.map_or(Own::No, |found| {
+                own_write(&found, &[b"placing\n".to_vec()], true)
             }),
             false => Own::No,
         };
@@ -424,9 +468,7 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
         work.damaged = true;
         return Ok(work);
     }
-    let tree = staging::private_tree(&container, &staging)
-        .map_err(said)?
-        .ok_or("the staged tree is gone")?;
+    let tree = staging::reopen_to_look(&container, &staging, "tree").map_err(said)?;
     if tree.root_entries().map_err(said)?.is_empty() {
         work.damaged = true;
         return Ok(work);
@@ -440,7 +482,10 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
         .map_err(said)?
         .as_ref()
         == Some(&own);
-    let can_be_cut = !whole || run.create().tree_possibly_torn();
+    // Where the run may have been ended by another project already, which keeps
+    // what is somebody's and takes the marker out, only what is exact is ckpt's.
+    let can_be_cut =
+        (!whole || run.create().tree_possibly_torn()) && !reach::began_where_another_is(run);
 
     let private = PathBuf::from(&run.register_info().private);
     // (One that is not ckpt's any more is not followed.)
@@ -450,24 +495,42 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
     } else {
         common.to_path_buf()
     };
+    let held = Held::new(tree);
     let asked = Asked {
         git_dir,
         tree: staging.join("tree"),
+        held: &held,
         index: Scratch::new(&run.plan.request.store)?,
         commit: &run.plan.commit,
+        most: MOST,
     };
     asked.git(&["read-tree", asked.commit])?;
     let listed = asked.listed()?;
 
-    let found = untold(&tree)?;
-    work.others.extend(found.repositories);
+    let found = held.untold()?;
+    let mut others = found.repositories;
+    // No `ws new` puts anything in the folder of a submodule, and Git does not
+    // look into one.
+    for (path, _) in listed.iter().filter(|(_, entry)| entry.mode == "160000") {
+        others.extend(held.inside(path)?);
+    }
     // The links of the commit are compared with it below, like its files.
-    let is_link = |path: &String| listed.get(path).is_some_and(|entry| entry.mode == "120000");
-    work.others
-        .extend(found.links.into_iter().filter(|path| !is_link(path)));
+    let is_link = |path: &Spelled| listed.get(path).is_some_and(|entry| entry.mode == "120000");
+    // Where Git writes them as files, a link in the place of one is somebody's.
+    let links_are_files = || asked.says("core.symlinks", cfg!(unix)).map(|links| !links);
+    let of_the_commit = found.links.iter().any(is_link) && !links_are_files()?;
+    others.extend(
+        found
+            .links
+            .into_iter()
+            .filter(|path| !(of_the_commit && is_link(path))),
+    );
     if !found.empty.is_empty() {
         // One that the commit has was made before its files.
-        let folded = |path: &str| fold_for_ntfs(path);
+        let folded = |path: &[u8]| match cfg!(any(windows, target_os = "macos")) {
+            true => checkpoint_fs::ntfs::fold_for_ntfs(&shown(path)).into_bytes(),
+            false => path.to_vec(),
+        };
         let mut of_the_commit = BTreeSet::new();
         for (path, entry) in &listed {
             of_the_commit.extend(above(path).map(folded));
@@ -477,7 +540,7 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
         }
         let mut theirs = found.empty;
         theirs.retain(|path| !of_the_commit.contains(&folded(path)));
-        work.others.extend(theirs);
+        others.extend(theirs);
     }
 
     let marker = run
@@ -491,62 +554,69 @@ pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
     };
     let mut untracked = asked.paths("--others")?;
     // Git does not list the one at the top.
-    if !staging::gone(&asked.tree.join(".git")) {
-        untracked.push(".git".to_string());
+    if held.meta(b".git")?.is_some() {
+        untracked.push(b".git".to_vec());
     }
     for path in untracked {
-        let unfinished = is_unfinished_write(&path);
-        let found = if unfinished || path == ".git" || path == MARKER_FILE {
-            read(&asked.tree.join(&path))?
+        let unfinished = is_unfinished_write(&shown(&path));
+        let (gitfile_there, marker_there) = (path == b".git", path == MARKER_FILE.as_bytes());
+        let found = if unfinished || gitfile_there || marker_there {
+            held.read(&path)?
         } else {
             None
         };
         let own = found.map_or(Own::No, |found| {
             let mut written = Vec::new();
-            if path != ".git" {
+            if !gitfile_there {
                 written.push(marker.clone());
                 written.extend(own.rewritten(&found));
             }
-            if path != MARKER_FILE {
+            if !marker_there {
                 written.push(gitfile(&found, &recorded));
             }
             own_write(&found, &written, can_be_cut)
         });
         match own {
-            Own::No => work.others.push(path),
-            _ if unfinished => work.unfinished.push(format!("tree/{path}")),
+            Own::No => others.push(path),
+            _ if unfinished => work.unfinished.push(format!("tree/{}", shown(&path))),
             _ => {}
         }
     }
 
-    let mut compare = Vec::new();
-    for path in asked.paths("--modified")? {
-        let at = asked.tree.join(&path);
-        let meta = match std::fs::symlink_metadata(&at) {
-            Err(err) if staging::is_gone(&err) => {
-                work.damaged = true;
-                continue;
-            }
-            Err(err) => return Err(format!("{}: {err}", at.display())),
+    let modified = asked.paths("--modified")?;
+    let kinds = match can_be_cut && !modified.is_empty() {
+        true => Kinds {
+            programs: asked.says("core.fileMode", cfg!(unix))?,
+            links_are_files: links_are_files()?,
+        },
+        // Nothing is compared then.
+        false => Kinds {
+            programs: true,
+            links_are_files: false,
+        },
+    };
+    let mut compare: Vec<Compared<'_>> = Vec::new();
+    for path in modified {
+        let meta = match held.meta(&path)? {
             // What is in a folder in its place was listed above.
-            Ok(meta) if meta.is_dir() => {
+            Some(meta) if meta.kind != EntryKind::Dir => meta,
+            _ => {
                 work.damaged = true;
                 continue;
             }
-            Ok(meta) => meta,
         };
         match listed.get(&path) {
-            Some(entry) if can_be_cut && meta.is_file() => {
-                compare.push((path, entry.id.as_str(), meta.len()));
+            Some(entry) if can_be_cut && entry.can_be_cut(&meta, &kinds) => {
+                compare.push((path, entry.id.as_str(), meta.len));
             }
-            _ => work.others.push(path),
+            _ => others.push(path),
         }
     }
-    let all: Vec<String> = compare.iter().map(|(path, ..)| path.clone()).collect();
-    let cut = asked.cut_short(compare)?;
+    let cut = asked.cut_short(&compare)?;
     work.damaged |= !cut.is_empty();
-    work.others
-        .extend(all.into_iter().filter(|path| !cut.contains(path)));
+    let compared = compare.into_iter().map(|(path, ..)| path);
+    others.extend(compared.filter(|path| !cut.contains(path)));
+    work.others.extend(others.iter().map(|path| shown(path)));
     work.others.sort();
     work.others.dedup();
     Ok(work)
@@ -606,10 +676,16 @@ pub(super) fn go_on(
     if !found.others.is_empty() {
         let named = some(&found.others);
         if rebuild {
+            let why = if run.create().tree_possibly_torn() {
+                "the machine was restarted since this run wrote its tree, which may not be whole \
+                 on the disk"
+            } else {
+                "this run stopped before its tree was whole"
+            };
             return Err(fail(
                 CHANGED,
                 format!(
-                    "this run stopped before its tree was whole, and the private folder {} holds \
+                    "{why}, and the private folder {} holds \
                      files that ckpt did not put there, or that were changed since ({named}). \
                      Building the tree again would remove them, so nothing was changed. Move \
                      them out of it, then go on",
@@ -644,22 +720,6 @@ pub(super) fn go_on(
         return flow::decide_on(run, ev);
     }
     Ok(next)
-}
-
-/// The bytes of the regular file at `path`. `None`: it is none. `Err` also: it is
-/// too large to compare.
-fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
-    if !meta.is_file() {
-        return Ok(None);
-    }
-    if meta.len() > MOST {
-        return Err(format!("{} is too large to compare", path.display()));
-    }
-    checkpoint_fs::wait_limit::bounded(|| std::fs::read(path))
-        .map(Some)
-        .map_err(|err| format!("{}: {err}", path.display()))
 }
 
 #[cfg(test)]
@@ -704,6 +764,16 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_a_line_does_not_carry_is_not_asked_by() {
+        for name in ["a b.txt", "a\tb", "caf\u{e9}", "a ", "-a"] {
+            assert!(is_carried(name.as_bytes()), "{name:?}");
+        }
+        for name in ["a\nb", "\na", "a\r", "a\rb", " a", "\ta"] {
+            assert!(!is_carried(name.as_bytes()), "{name:?}");
+        }
+    }
+
+    #[test]
     fn only_the_exact_name_is_an_unfinished_write() {
         assert!(is_unfinished_write("write-1f-0123456789abcdef.tmp"));
         for other in [
@@ -743,19 +813,101 @@ mod tests {
 
     #[test]
     fn a_gitfile_is_ckpts_only_with_the_repository_of_the_run() {
-        let common = Path::new(r"C:\p\.git");
-        let ours = b"gitdir: C:/p/.git/worktrees/w1\n";
+        // A backslash is a separator on Windows and a letter elsewhere.
+        let (common, named) = match cfg!(windows) {
+            true => (r"C:\p\.git", "C:/p/.git"),
+            false => (r"/a\b/.git", r"/a\b/.git"),
+        };
+        let common = Path::new(common);
+        let line = |more: &str| format!("gitdir: {named}/worktrees/{more}").into_bytes();
+        let ours = line("w1\n");
         let own = |found: &[u8], can| own_write(found, &[gitfile(found, common)], can);
-        assert_eq!(own(ours, false), Own::Whole);
+        assert_eq!(own(&ours, false), Own::Whole);
         assert_eq!(own(&ours[..12], true), Own::CutShort);
         assert_eq!(own(&ours[..12], false), Own::No);
         assert_eq!(own(b"", false), Own::No);
         for other in [
-            &b"gitdir: C:/q/.git/worktrees/w1\n"[..],
-            b"gitdir: C:/p/.git/worktrees/w1/x\n",
-            b"gitdir: C:/p/.git/worktrees/w1\nmine\n",
+            b"gitdir: C:/q/.git/worktrees/w1\n".to_vec(),
+            line("w1/x\n"),
+            line("w1\nmine\n"),
         ] {
-            assert_eq!(own(other, true), Own::No);
+            assert_eq!(own(&other, true), Own::No);
+        }
+    }
+
+    /// A repository in a folder of its own, gone when dropped.
+    struct Repo(PathBuf);
+
+    impl Repo {
+        fn new(tag: &str) -> Repo {
+            let name = format!("ckpt-work-{tag}-{}", std::process::id());
+            let at = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(at.join("tree")).unwrap();
+            let repo = Repo(at);
+            repo.git(&["init", "-q"]);
+            repo
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let config = ["user.name=t", "user.email=t@example.com"];
+            let out = crate::git::run_raw(&self.0, &config, &[], None, None, args);
+            let out = out.map_err(|err| err.reason()).unwrap();
+            assert_eq!(out.code, 0, "{args:?}: {}", out.stderr);
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+    }
+
+    impl Drop for Repo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What a filter makes of a small object can be large: no more of it is held
+    /// than is meant to be, and one that is too large alone cannot be told.
+    #[test]
+    fn what_a_filter_writes_is_held_within_its_bound() {
+        let repo = Repo::new("filter");
+        // (Git runs a filter with its own shell, on Windows too.)
+        let many = "cat >&2; for n in 0 1 2 3 4 5 6 7 8 9; do for m in 0 1 2 3 4 5 6 7 8 9; do \
+                    printf 0123456789; done; done";
+        repo.git(&["config", "filter.big.smudge", many]);
+        std::fs::write(repo.0.join(".gitattributes"), "*.big filter=big\n").unwrap();
+        for n in 0..9 {
+            std::fs::write(repo.0.join(format!("{n}.big")), format!("{n}")).unwrap();
+        }
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "one"]);
+        let commit = repo.git(&["rev-parse", "HEAD"]);
+        let tree = repo.0.join("tree");
+        let held = Held::new(PlatformRootedDir::open(&tree).unwrap());
+        for (most, told) in [(100_000, true), (2_000, true), (500, false)] {
+            let asked = Asked {
+                git_dir: repo.0.join(".git"),
+                tree: tree.clone(),
+                held: &held,
+                index: Scratch::new(&repo.0).unwrap(),
+                commit: &commit,
+                most,
+            };
+            asked.git(&["read-tree", &commit]).unwrap();
+            let listed = asked.listed().unwrap();
+            let mut files: Vec<Compared<'_>> = Vec::new();
+            for (path, entry) in listed.iter().filter(|(path, _)| path.ends_with(b".big")) {
+                std::fs::write(tree.join(shown(path)), "01234567890123").unwrap();
+                files.push((path.clone(), &entry.id, 14));
+            }
+            std::fs::write(tree.join("4.big"), "mine").unwrap();
+            let cut = asked.cut_short(&files);
+            if told {
+                let cut = cut.unwrap();
+                assert_eq!(cut.len(), 8, "{most}: {cut:?}");
+                assert!(!cut.contains(b"4.big".as_slice()), "{most}");
+            } else {
+                let why = cut.unwrap_err();
+                assert!(why.contains("too large in a checkout"), "{why}");
+            }
         }
     }
 }

@@ -335,21 +335,27 @@ takes what it finds for its own by its name or place.
 
 - **Work that somebody put in the hidden folder is kept.** Before the tree is placed,
   ckpt compares the folder a run builds in (`.ckpt-wsnew-...`) with the commit. A
-  file is ckpt's when it has the commit's bytes. While the checkout was under way, or after a restart of the
-  machine, it is also ckpt's when it has them up to where the kill or the power
-  loss cut it short. All else is somebody's: another file (ignored ones too),
-  another content, an empty folder, a link, (on Windows) a named stream, a file beside the tree.
+  file is ckpt's when it has the commit's bytes. While the checkout was under way,
+  or after a restart of the machine, it is also ckpt's when it has them up to where
+  the kill or the power loss cut it short, and is still of the same kind: neither
+  makes a program of a file, or a file of a link. All else is somebody's: another
+  file (ignored ones too), another content, anything in the folder of a submodule,
+  an empty folder, a link that Git does not write there, (on Windows) a named
+  stream, a file beside the tree.
   When the tree has to be built again, `--continue` refuses
   `ws/new-staging-changed` and names it, and `--abandon` leaves the folder whole
   and says where it is. When the tree was whole already, `--continue` goes on: what
   was changed in it is in the workspace as it was put there, what was put beside it
   stays in that folder, and a note names both. When the files cannot be compared
-  (Git fails or takes too long, or a file is over 256 MiB), `--continue` refuses
+  (Git fails or takes too long, a file that is cut short has a line end in its name
+  or a blank before it, or a file is over 256 MiB, in the folder or as Git's
+  filters write it), `--continue` refuses
   `ws/new-git-unanswered`, and `--abandon` leaves the folder whole.
 - **What is in the place of the folder, or of the private registration, is not
   followed or removed** when it is a link or a file (`ws/new-staging-changed`).
   A folder that others can use by then is left whole: on Linux one that they can
-  write in (`fs/private-dir-changed`), on Windows one whose owner or access list is
+  write in, or that lets them into a tree that they can write in
+  (`fs/private-dir-changed`), on Windows one whose owner or access list is
   not what ckpt gave it.
 - **The project may have moved.** When the repository is not where the run began
   in it, is gone, or is another project's (the project was copied, or the record
@@ -357,9 +363,13 @@ takes what it finds for its own by its name or place.
   `--abandon` lets go of a moved project's run where it is now. Of a copied one it
   drops only the copy's record and the copy's registration: the first project's
   run stays as it is, and can go on there. The record names the store that began
-  the run, because a copy of a project that is itself a linked worktree has the
+  the run, because a copy of a project whose repository is not in it (a linked
+  worktree, a Git directory elsewhere, a folder of a larger repository) has the
   same repository; a run that an older ckpt began has no such name, and is judged
-  by its repository alone.
+  by its repository alone. Where that store cannot be looked at, the run is not
+  taken for this project's. When Git itself refuses the repository (its settings
+  are broken, or another account owns it), the run is still this project's:
+  `--continue` waits until Git answers, and `--abandon` ends the run.
 - **What cannot be read is no answer.** `--continue` refuses: `ws/cannot-tell`
   (exit 3) for the target, when a program holds the marker of the tree there, say,
   and `ws/new-staging-changed` for the run's own folders. `--abandon` ends the run

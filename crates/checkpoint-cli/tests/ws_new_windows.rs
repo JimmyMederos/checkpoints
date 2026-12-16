@@ -8,7 +8,8 @@
 //! - `place`: what happens to the target and the folder above it.
 //! - `sync`: what `--sync` promises, and where it refuses to.
 //! - `unread`: what cannot be looked at, or has something else in its place.
-//! - `letting_go`: `--abandon` that is killed, or meets a program in its way.
+//! - `killed`: `--abandon` that is killed.
+//! - `letting_go`: what it leaves, and a program in its way.
 #![cfg(windows)]
 #![allow(dead_code)]
 
@@ -23,6 +24,8 @@ mod support;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "ws_new_windows/killed.rs"]
+mod killed;
 #[path = "ws_new_windows/letting_go.rs"]
 mod letting_go;
 #[path = "ws_new_windows/place.rs"]

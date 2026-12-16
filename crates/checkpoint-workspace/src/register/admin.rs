@@ -356,7 +356,7 @@ pub(crate) fn free_id(common: &Path, base: &str) -> String {
 /// A path as git writes it into `gitdir` files: Git for Windows uses `/`
 /// (`E:/src/proj/.git`; `git worktree list` trims only a trailing `/.git`).
 /// The readers here compare `Path`s, which take either separator there.
-fn git_path_text(path: &Path) -> String {
+pub(crate) fn git_path_text(path: &Path) -> String {
     let text = path.display().to_string();
     if cfg!(windows) {
         text.replace('\\', "/")

@@ -131,26 +131,322 @@ fn a_copy_of_the_project_leaves_the_first_ones_run_alone() {
     }
 }
 
-/// A copy of a project that is a linked worktree has the same repository: only
-/// the store tells them apart.
-#[test]
-fn a_copy_of_a_linked_worktree_leaves_the_first_ones_run_alone() {
-    for seam in &SEAMS {
-        let first = World::new("project-linked");
-        let w = World {
-            base: first.base.join("two"),
+/// Where the repository of a project can be, other than in it.
+const ELSEWHERE: [&str; 3] = ["a linked worktree", "a git dir of its own", "a subfolder"];
+
+/// A project that is `what`, and the first one, which has its repository.
+fn elsewhere(what: &str) -> (World, World) {
+    let first = World::new("project-elsewhere");
+    if what == "a git dir of its own" {
+        let git = first.base.join("git");
+        let git = format!("--separate-git-dir={}", git.display());
+        first.git(&first.proj(), &["init", "-q", &git]);
+        let same = World {
+            base: first.base.clone(),
         };
-        fs::create_dir_all(w.base.join("home")).unwrap();
-        let proj = w.proj();
-        let at = proj.to_str().unwrap();
+        return (first, same);
+    }
+    let base = match what {
+        "a subfolder" => first.proj().join("in"),
+        _ => first.base.join("two"),
+    };
+    let w = World { base };
+    fs::create_dir_all(w.base.join("home")).unwrap();
+    let proj = w.proj();
+    let at = proj.to_str().unwrap();
+    if what == "a subfolder" {
+        support::write(&proj, "inner.txt", "inner\n");
+        first.git(&first.proj(), &["add", "in/proj/inner.txt"]);
+        first.git(&first.proj(), &["commit", "-q", "-m", "inner"]);
+    } else {
         first.git(&first.proj(), &["worktree", "add", "-q", "-b", "two", at]);
-        let out = w.ckpt(&["init", "--project", "two", "--root", at]);
-        assert_eq!(out.code, 0, "{}", said(&out));
-        let s = Stopped::at(w, seam, true);
+    }
+    let out = w.ckpt(&["init", "--project", "two", "--root", at]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    (first, w)
+}
+
+/// A copy of a project whose repository is not in it has the same repository:
+/// only the store tells them apart.
+#[test]
+fn a_copy_with_the_same_repository_leaves_the_first_ones_run_alone() {
+    for what in ELSEWHERE {
+        for seam in &SEAMS {
+            let at = format!("{what}, {seam}");
+            let (first, w) = elsewhere(what);
+            let s = Stopped::at(w, seam, is_read_by_ckpt(what));
+            let copy = match what {
+                "a subfolder" => first.proj().join("in/copy"),
+                _ => s.w.base.join("copy"),
+            };
+            copied(&s.w.proj(), &copy);
+            lets_go_of_the_record_alone(&s, &copy, &[s.w.proj(), repository(&first, what)], &at);
+            let out = s.w.ckpt(&["ws", "new", "agent", "--continue"]);
+            assert_eq!(out.code, 0, "{at}: {}", said(&out));
+            assert!(!s.container.exists() && !s.private.exists(), "{at}");
+            // The same world twice: only one of them removes it.
+            std::mem::forget((what == "a git dir of its own").then_some(first));
+        }
+    }
+}
+
+/// ckpt reads the repository itself there; else Git checks out.
+fn is_read_by_ckpt(what: &str) -> bool {
+    matches!(what, "the project" | "a linked worktree")
+}
+
+fn repository(first: &World, what: &str) -> PathBuf {
+    match what {
+        "a git dir of its own" => first.base.join("git"),
+        _ => first.proj().join(".git"),
+    }
+}
+
+/// Files of a copy can be the very ones of the first project (`cp -al`): none of
+/// them is written in.
+#[test]
+fn a_copy_of_hard_links_leaves_the_first_ones_run_alone() {
+    for seam in &SEAMS {
+        let s = Stopped::at(World::new("project-hard"), seam, true);
         let copy = s.w.base.join("copy");
-        copied(&s.w.proj(), &copy);
-        lets_go_of_the_record_alone(&s, &copy, &[first.proj(), s.w.proj()], seam);
+        let out = Command::new("cp")
+            .arg("-al")
+            .args([&s.w.proj(), &copy])
+            .output();
+        assert!(out.unwrap().status.success());
+        lets_go_of_the_record_alone(&s, &copy, &[s.w.proj()], seam);
         s.goes_on(seam);
+    }
+}
+
+/// The project that began the run has let go of it, and kept what was somebody's:
+/// a copy with the same repository has no say in that.
+#[test]
+fn what_the_first_project_kept_is_kept_by_a_copy() {
+    let (_first, w) = elsewhere("a linked worktree");
+    let s = Stopped::at(w, "published", true);
+    let copy = s.w.base.join("copy");
+    copied(&s.w.proj(), &copy);
+    let readme = s.container.join("tree/README.md");
+    fs::write(&readme, "the pro").unwrap();
+    for project in [s.w.proj(), copy] {
+        let out = verb(&s.w, &project, "--abandon");
+        assert_eq!(out.code, 0, "{}", said(&out));
+        assert_eq!(fs::read(&readme).unwrap(), b"the pro", "{}", said(&out));
+    }
+}
+
+/// A project was moved, and a new one made where it was: that one has a store
+/// and a repository there, and does not know the run.
+#[test]
+fn a_new_project_in_the_old_place_does_not_take_the_run() {
+    for what in ["the project", "a linked worktree"] {
+        for seam in &SEAMS {
+            for flag in ["--continue", "--abandon"] {
+                let at = format!("{what}, {seam}, {flag}");
+                // (The first of the two is kept until the end: it has the files.)
+                let (first, w) = match what {
+                    "the project" => (None, World::new("project-new")),
+                    _ => {
+                        let (first, w) = elsewhere(what);
+                        (Some(first), w)
+                    }
+                };
+                let s = Stopped::at(w, seam, true);
+                let now = s.w.base.join("moved");
+                fs::rename(s.w.proj(), &now).unwrap();
+                if first.is_some() {
+                    s.w.git(&now, &["worktree", "repair"]);
+                }
+                support::write(&s.w.proj(), "new.txt", "new\n");
+                s.w.git(&s.w.proj(), &["init", "-q"]);
+                let root = s.w.proj();
+                let init = ["init", "--project", "new", "--root", root.to_str().unwrap()];
+                let out = s.w.ckpt(&init);
+                assert_eq!(out.code, 0, "{at}: {}", said(&out));
+                let new = everything(&root);
+                let out = verb(&s.w, &now, flag);
+                let all = said(&out);
+                if flag == "--continue" && what == "the project" {
+                    // Its repository is another place now, as after any move.
+                    assert_eq!(out.code_word(), "ws/new-resume-changed", "{at}: {all}");
+                    assert!(!all.contains("not this project's"), "{at}: {all}");
+                } else {
+                    assert_eq!(out.code, 0, "{at}: {all}");
+                    assert!(!s.container.exists(), "{at}: {all}");
+                    let staged = now.join(".git/ckpt-staging");
+                    assert!(!staged.exists() || names(&staged).is_empty(), "{at}: {all}");
+                    assert!(!s.private.exists(), "{at}: {all}");
+                    let list = s.w.git(&now, &["worktree", "list", "--porcelain"]);
+                    assert!(!list.contains("locked"), "{at}: {list}");
+                    let listed = s.w.ckpt_in(&now, &["ws", "list"]);
+                    assert!(!listed.stdout.contains("CREATING"), "{}", said(&listed));
+                }
+                assert!(everything(&root) == new, "{at}: {all}");
+                drop(first);
+            }
+        }
+    }
+}
+
+/// A store that was copied to the folder above the project is another one: that
+/// the repository is below it says nothing once the run names its store.
+#[test]
+fn a_store_copied_to_the_folder_above_does_not_have_the_run() {
+    for ended in [true, false] {
+        let s = Stopped::at(World::new("project-above"), "published", true);
+        copied(&s.w.store(), &s.w.base.join(".checkpoints"));
+        if ended {
+            // The project kept what is somebody's.
+            fs::write(s.container.join("tree/README.md"), "the pro").unwrap();
+            let out = verb(&s.w, &s.w.proj(), "--abandon");
+            assert_eq!(out.code, 0, "{}", said(&out));
+        } else {
+            fs::remove_dir_all(s.w.store()).unwrap();
+        }
+        let look = || (everything(&s.w.proj()), snapshot(&s.container));
+        let before = look();
+        let out = verb(&s.w, &s.w.base, "--continue");
+        let all = said(&out);
+        assert_eq!(out.code_word(), "ws/new-resume-changed", "{ended}: {all}");
+        let out = verb(&s.w, &s.w.base, "--abandon");
+        let all = said(&out);
+        assert_eq!(out.code, 0, "{ended}: {all}");
+        assert!(all.contains("only this store's record"), "{ended}: {all}");
+        assert!(look() == before, "{ended}: {all}");
+    }
+}
+
+/// The store that began the run is there and cannot be looked at: whose the run
+/// is cannot be told, so nothing that it names is touched.
+#[test]
+fn a_run_of_a_store_that_cannot_be_read_is_not_touched() {
+    use std::os::unix::fs::PermissionsExt;
+    let (first, w) = elsewhere("a linked worktree");
+    let s = Stopped::at(w, "published", true);
+    let copy = s.w.base.join("copy");
+    copied(&s.w.proj(), &copy);
+    let hide = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(s.w.proj(), mode).unwrap();
+    };
+    let before = (everything(&first.proj()), snapshot(&s.container));
+    hide(0o000);
+    if fs::metadata(s.w.store()).is_ok() {
+        hide(0o755);
+        eprintln!("SKIP: root reads every folder");
+        return;
+    }
+    let refused = verb(&s.w, &copy, "--continue");
+    let let_go = verb(&s.w, &copy, "--abandon");
+    hide(0o755);
+    let all = said(&refused);
+    assert_eq!(refused.code_word(), "ws/new-resume-changed", "{all}");
+    assert!(all.contains("cannot be told"), "{all}");
+    assert_eq!(let_go.code, 0, "{}", said(&let_go));
+    let after = (everything(&first.proj()), snapshot(&s.container));
+    assert!(after == before, "{}", said(&let_go));
+    s.goes_on("after it");
+}
+
+/// Git does not answer, and the project is a moved one, or a linked worktree whose
+/// `.git` names nothing any more: the run ends, and its lock goes.
+#[test]
+fn a_run_ends_where_git_finds_no_repository() {
+    for moved in [true, false] {
+        let (first, w) = match moved {
+            true => (None, World::new("project-moved-broken")),
+            false => {
+                let (first, w) = elsewhere("a linked worktree");
+                (Some(first), w)
+            }
+        };
+        let s = Stopped::at(w, "published", true);
+        let mut now = s.w.proj();
+        let (broken, with) = if moved {
+            now = s.w.base.join("moved");
+            fs::rename(s.w.proj(), &now).unwrap();
+            (now.join(".git/config"), "[broken\n")
+        } else {
+            (now.join(".git"), "nothing that Git writes\n")
+        };
+        let whole = fs::read(&broken).unwrap();
+        fs::write(&broken, with).unwrap();
+        let out = verb(&s.w, &now, "--abandon");
+        let all = said(&out);
+        assert_eq!(out.code, 0, "{all}");
+        fs::write(&broken, whole).unwrap();
+        let list = s.w.git(&now, &["worktree", "list", "--porcelain"]);
+        assert!(!list.contains("locked"), "moved {moved}: {list}: {all}");
+        assert!(!s.private.exists(), "moved {moved}: {all}");
+        let staged = now.join(".git/ckpt-staging");
+        assert!(!staged.exists() || names(&staged).is_empty(), "{all}");
+        drop(first);
+    }
+}
+
+/// Git does not answer in the project: its settings are broken, or it takes the
+/// repository for another account's. The run is still this project's: it waits,
+/// and it can be let go of.
+#[test]
+fn a_run_ends_while_git_refuses_the_repository() {
+    let whole = |first: &World| World {
+        base: first.base.clone(),
+    };
+    for what in [
+        "the project",
+        "a linked worktree",
+        "a git dir of its own",
+        "a subfolder",
+    ] {
+        for broken in ["settings", "owner"] {
+            for seam in ["staged-private", "published", "placed-recorded"] {
+                let at = format!("{what}, {broken}, {seam}");
+                let (first, w) = match what {
+                    "the project" => {
+                        let first = World::new("project-broken");
+                        let same = whole(&first);
+                        (first, same)
+                    }
+                    _ => elsewhere(what),
+                };
+                let s = Stopped::at(w, seam, is_read_by_ckpt(what));
+                let config = repository(&first, what).join("config");
+                let before = fs::read(&config).unwrap();
+                let env = match broken {
+                    "settings" => {
+                        fs::write(&config, [&before[..], b"[broken\n"].concat()).unwrap();
+                        vec![]
+                    }
+                    _ => vec![("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1".to_string())],
+                };
+                let record = s.w.records();
+                let out = s.w.ckpt_env(&env, &["ws", "new", "agent", "--continue"]);
+                let all = said(&out);
+                assert_ne!(out.code, 0, "{at}: {all}");
+                assert!(!all.contains("not this project's"), "{at}: {all}");
+                assert_eq!(s.w.records(), record, "{at}: {all}");
+                let out = s.w.ckpt_env(&env, &["ws", "new", "agent", "--abandon"]);
+                let all = said(&out);
+                assert_eq!(out.code, 0, "{at}: {all}");
+                assert!(s.w.records().is_empty(), "{at}: {all}");
+                assert!(!s.private.exists(), "{at}: {all}");
+                // No lock outlives the record, and what could not be compared
+                // is there and named.
+                fs::write(&config, before).unwrap();
+                let list = s.w.git(&s.w.proj(), &["worktree", "list", "--porcelain"]);
+                assert!(!list.contains("locked"), "{at}: {list}");
+                let kept = s.container.exists();
+                assert!(
+                    !kept || all.contains(s.container.to_str().unwrap()),
+                    "{at}: {all}"
+                );
+                assert_eq!(s.target.exists(), seam == "placed-recorded", "{at}: {all}");
+                std::mem::forget(
+                    matches!(what, "the project" | "a git dir of its own").then_some(first),
+                );
+            }
+        }
     }
 }
 

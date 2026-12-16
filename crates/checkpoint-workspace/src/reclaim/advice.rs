@@ -98,7 +98,7 @@ pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
     if cfg!(windows) {
         command(store, "ws adopt", Some(path), &[])
     } else {
-        format!("`ckpt ws adopt {path}`")
+        as_given("ws adopt", path, &[])
     }
 }
 
@@ -114,7 +114,7 @@ pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
     } else if cfg!(windows) {
         command(store, "ws new", Some(name), &[flag])
     } else {
-        format!("`ckpt ws new {name} {flag}`")
+        as_given("ws new", name, &[flag])
     }
 }
 
@@ -142,10 +142,9 @@ pub(super) fn unfinished_new_first(store: &Path, record: &Record) -> String {
     if cfg!(windows) {
         unfinished_new(store, record)
     } else {
-        let name = &record.name;
         format!(
-            "finish it with `ckpt ws new {name} --continue` (or undo it with `--abandon`) before \
-             reclaiming it"
+            "finish it with {} (or undo it with `--abandon`) before reclaiming it",
+            new_command(store, &record.name, "--continue")
         )
     }
 }
@@ -235,14 +234,14 @@ fn restore(store: &Path, selector: &str, flags: &[&str]) -> String {
     if cfg!(windows) {
         return command(store, "ws restore", Some(selector), flags);
     }
+    as_given("ws restore", selector, flags)
+}
+
+/// A command of ckpt's, quoted and between backticks, with the `--store` that
+/// this command was given, if it was.
+fn as_given(verb: &str, name: &str, flags: &[&str]) -> String {
     use checkpoint_reconcile::restore_command::render;
-    let command = render(
-        "ws restore",
-        Some(selector),
-        None,
-        flags,
-        Default::default(),
-    );
+    let command = render(verb, Some(name), None, flags, Default::default());
     command.code().unwrap_or_else(|| command.plain())
 }
 
@@ -479,7 +478,11 @@ mod tests {
         assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");
         assert_eq!(
             marker_missing(store, "/a b"),
-            "`ckpt ws adopt /a b` repairs it"
+            "`ckpt ws adopt '/a b'` repairs it"
+        );
+        assert_eq!(
+            new_command(store, "it's `so`", "--abandon"),
+            r"``ckpt ws new 'it'\''s `so`' --abandon``"
         );
         assert_eq!(
             path_resolves_elsewhere(store, "/a", Path::new("/b")),

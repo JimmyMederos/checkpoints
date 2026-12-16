@@ -92,9 +92,12 @@ fn plan_inner(
                 )
             } else {
                 format!(
-                    "an earlier `ws new {}` (into {}) did not finish. Run `ckpt ws new {} \
-                     --continue` to finish it, or `ckpt ws new {} --abandon` to undo it",
-                    record.name, record.path, record.name, record.name
+                    "an earlier `ws new {}` (into {}) did not finish. Run {} to finish it, or {} \
+                     to undo it",
+                    record.name,
+                    record.path,
+                    advice::new_command(registry.store(), &record.name, "--continue"),
+                    advice::new_command(registry.store(), &record.name, "--abandon")
                 )
             };
             return Err(refusal(
@@ -127,7 +130,7 @@ fn plan_inner(
         &interrupted,
         interrupted.as_ref().and_then(|r| r.create.clone()),
     ) {
-        let reach = reach::reach(&request, &create)?;
+        let reach = reach::reach(&request, &create, &record.workspace_id)?;
         if request.resume == Resume::Continue {
             reach::refuse_unreachable(&reach, &create)?;
         }
@@ -247,8 +250,12 @@ fn plan_inner(
                                 "ws/new-resume-changed",
                                 format!(
                                     "a checkout of this commit would now be converted ({why}); \
-                                     `ckpt ws new {} --abandon`, then run ws new again",
-                                    record.name
+                                     {}, then run ws new again",
+                                    advice::new_command(
+                                        registry.store(),
+                                        &record.name,
+                                        "--abandon"
+                                    )
                                 ),
                             ));
                         }

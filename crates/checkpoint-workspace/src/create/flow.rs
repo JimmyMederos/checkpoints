@@ -63,8 +63,8 @@ impl Journal for Run<'_> {
         windows::check_place(self)
     }
     #[cfg(target_os = "linux")]
-    fn check_place(&self) -> Result<(), CheckpointError> {
-        self.unshared()
+    fn check_container(&self, container: &PlatformRootedDir) -> Result<(), CheckpointError> {
+        self.unshared_in(container)
     }
 
     #[cfg(windows)]
@@ -183,9 +183,18 @@ impl Run<'_> {
     /// Nobody else can write in the folder that a resume takes the tree from. A
     /// fresh run made it just now, as private as its file system lets it.
     fn unshared(&self) -> Result<(), CheckpointError> {
-        let staging = self.staging_path();
-        match staging::shared(&staging).filter(|_| self.plan.resume.is_some()) {
-            Some(why) => Err(staging::not_placed_from(&staging, &why)),
+        if self.plan.resume.is_none() || staging::gone(&self.staging_path()) {
+            return Ok(());
+        }
+        let (parent_path, name) = (self.parent_path(), self.staging_name().unwrap_or_default());
+        let parent = PlatformRootedDir::open(&parent_path)?;
+        self.unshared_in(&staging::reopen(&parent, &parent_path, &name)?)
+    }
+
+    /// [`Run::unshared`] of the folder that is held open.
+    fn unshared_in(&self, container: &PlatformRootedDir) -> Result<(), CheckpointError> {
+        match staging::open_to_others(container).filter(|_| self.plan.resume.is_some()) {
+            Some(why) => Err(staging::not_placed_from(&self.staging_path(), &why)),
             None => Ok(()),
         }
     }
@@ -686,8 +695,8 @@ pub(super) fn run_new(
         Next::Finish(_) => {
             #[cfg(not(target_os = "macos"))]
             with_reserve(|| engine::clear_staging(&spec))?;
-            #[cfg(windows)]
-            windows::tell_what_is_left(run, &staging);
+            #[cfg(not(target_os = "macos"))]
+            abandon::tell_what_is_left(run, &staging);
             // Placed and recorded, the sentinel and S gone, not yet ready.
             crash_point("ws-new:staging-cleared");
         }

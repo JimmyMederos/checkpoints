@@ -299,6 +299,14 @@ impl StdDir {
         Ok(())
     }
 
+    /// Whose this directory is (a user id) and its permission bits, read from
+    /// the handle.
+    pub(crate) fn owner_and_mode(&self) -> io::Result<(u32, u32)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = self.file.metadata()?;
+        Ok((meta.uid(), meta.mode() & 0o7777))
+    }
+
     fn open_child(&self, name: &OsStr, flags: OFlags) -> io::Result<File> {
         let fd = retry_on_intr(|| {
             rustix::fs::openat(&self.file, name, flags | OFlags::CLOEXEC, Mode::empty())

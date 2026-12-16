@@ -688,7 +688,10 @@ fn remove_into(
         ));
     }
     for entry in entries {
-        let Some(name) = entry.name.to_str() else {
+        // Where nothing is rescued the name is only shown: what is removed is
+        // what the listing gave ([`ChildName::Listed`]), in any bytes.
+        let spelled = entry.name.to_string_lossy();
+        if entry.name.to_str().is_none() && !known.unrestricted {
             return Err(failure(
                 format!(
                     "{shown}/{} is not a UTF-8 name and cannot be removed by the rooted \
@@ -697,7 +700,8 @@ fn remove_into(
                 ),
                 shown,
             ));
-        };
+        }
+        let name: &str = &spelled;
         let here = format!("{shown}/{name}");
         let rel = here.trim_start_matches('/');
         // What nothing is rescued from is removed by the name the listing

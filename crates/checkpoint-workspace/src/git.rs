@@ -24,6 +24,11 @@ use std::process::{Command, Stdio};
 
 use crate::classify::VcsView;
 
+#[path = "git/bounded.rs"]
+mod bounded;
+pub use bounded::SUBPROCESS_TIMEOUT_ENV;
+pub(crate) use bounded::{output_bounded, output_within, subprocess_timeout_secs, Bounded};
+
 /// What is known about the tree's version control.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Vcs {
@@ -78,6 +83,10 @@ pub(crate) enum GitError {
     TimedOut {
         seconds: u64,
     },
+    /// git said more than the `most` bytes its caller takes, and was killed.
+    TooMuch {
+        most: u64,
+    },
     /// git ended by a signal (no exit status): it said nothing, so its
     /// failure is never taken for a "no" (a commit absent, a branch gone).
     Killed,
@@ -89,6 +98,9 @@ impl GitError {
             GitError::Missing => "the git executable was not found".to_string(),
             GitError::Io(message) => format!("git could not be run: {message}"),
             GitError::Failed { stderr, .. } => format!("git failed: {}", failure_line(stderr)),
+            GitError::TooMuch { most } => {
+                format!("git's answer is longer than the {most} bytes that are read of it")
+            }
             GitError::TimedOut { seconds } => format!(
                 "git did not answer within {seconds} s and was stopped (set \
                  {GIT_TIMEOUT_ENV} to allow longer)"
@@ -303,6 +315,20 @@ pub(crate) fn run_raw(
     input: Option<Vec<u8>>,
     args: &[&str],
 ) -> Result<RawOut, GitError> {
+    run_raw_most(root, config, env, index, input, args, None)
+}
+
+/// [`run_raw`], with no more of its output held than `most` bytes
+/// ([`GitError::TooMuch`]).
+pub(crate) fn run_raw_most(
+    root: &Path,
+    config: &[&str],
+    env: &[(&str, &std::ffi::OsStr)],
+    index: Option<&Path>,
+    input: Option<Vec<u8>>,
+    args: &[&str],
+    most: Option<u64>,
+) -> Result<RawOut, GitError> {
     let mut command = Command::new("git");
     command.args(["-c", "core.fsmonitor=false"]);
     for setting in config {
@@ -355,11 +381,12 @@ pub(crate) fn run_raw(
         command.env("GIT_INDEX_FILE", index);
     }
     let output =
-        output_within_input(&mut command, git_timeout_secs(), input).map_err(|err| match err {
+        output_bounded(&mut command, git_timeout_secs(), input, most).map_err(|err| match err {
             Bounded::Spawn(err) if err.kind() == std::io::ErrorKind::NotFound => GitError::Missing,
             Bounded::Spawn(err) => GitError::Io(err.to_string()),
             Bounded::Wait(message) => GitError::Io(message),
             Bounded::TimedOut { seconds } => GitError::TimedOut { seconds },
+            Bounded::TooMuch { most } => GitError::TooMuch { most },
         })?;
     let Some(code) = output.status.code() else {
         return Err(GitError::Killed);
@@ -373,168 +400,6 @@ pub(crate) fn run_raw(
         stdout: output.stdout,
         stderr,
     })
-}
-
-/// How long `systemctl` (a session's scope) or `sudo` (`--sudo-scan`) may
-/// take before it is killed and the answer is "cannot tell": seconds,
-/// default 30. A hang would otherwise hold the stale-run lock and stall
-/// every later run.
-pub const SUBPROCESS_TIMEOUT_ENV: &str = "CKPT_SUBPROCESS_TIMEOUT_SECS";
-const SUBPROCESS_TIMEOUT_DEFAULT_SECS: u64 = 30;
-
-pub(crate) fn subprocess_timeout_secs() -> u64 {
-    std::env::var(SUBPROCESS_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(SUBPROCESS_TIMEOUT_DEFAULT_SECS)
-}
-
-/// Why [`output_within`] has no output.
-pub(crate) enum Bounded {
-    /// The program could not be started.
-    Spawn(std::io::Error),
-    /// Waiting on it failed.
-    Wait(String),
-    /// It did not finish within `seconds` and was killed.
-    TimedOut { seconds: u64 },
-}
-
-impl Bounded {
-    /// Why, for a person; `program` names what was run.
-    pub(crate) fn reason(&self, program: &str) -> String {
-        match self {
-            Bounded::Spawn(err) => format!("{program} could not be run: {err}"),
-            Bounded::Wait(message) => format!("waiting on {program} failed: {message}"),
-            Bounded::TimedOut { seconds } => format!(
-                "{program} did not answer within {seconds} s and was stopped (set \
-                 {SUBPROCESS_TIMEOUT_ENV} to allow longer)"
-            ),
-        }
-    }
-}
-
-/// Run `command` to completion with a deadline, collecting its output (the
-/// caller sets its stdin). A program that does not finish within `seconds`
-/// is killed with everything it started, and this returns at once: a
-/// question nobody answers is never waited on for good. Used for every
-/// program the workspace code asks something (git, systemctl, sudo).
-pub(crate) fn output_within(
-    command: &mut Command,
-    seconds: u64,
-) -> Result<std::process::Output, Bounded> {
-    output_within_input(command, seconds, None)
-}
-
-/// [`output_within`], writing `input` to the program's stdin (on a thread)
-/// when given.
-pub(crate) fn output_within_input(
-    command: &mut Command,
-    seconds: u64,
-    input: Option<Vec<u8>>,
-) -> Result<std::process::Output, Bounded> {
-    use std::io::Read;
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    // Its own process group (Unix), so that the whole tree it starts (git's
-    // filters and hooks, say) can be killed when the deadline passes. A
-    // grandchild that outlives a killed program keeps its pipes open.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn().map_err(Bounded::Spawn)?;
-    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        std::thread::spawn(move || {
-            use std::io::Write as _;
-            let _ = stdin.write_all(&input);
-        });
-    }
-    // Drain both pipes on threads so a chatty program cannot block on a full
-    // pipe while this waits for it.
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = out_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = err_pipe.as_mut() {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
-    // Polled, starting fine and backing off to 10 ms: most git calls finish
-    // in a few milliseconds, and a fixed 10 ms step added up to that much
-    // to every one of them.
-    let mut step = std::time::Duration::from_micros(250);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    kill_tree(&mut child);
-                    // Reaped if it went; not waited for if it did not (a
-                    // program running as another account, such as sudo, may
-                    // refuse the signal).
-                    let reap_by = std::time::Instant::now() + std::time::Duration::from_secs(1);
-                    while matches!(child.try_wait(), Ok(None))
-                        && std::time::Instant::now() < reap_by
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    // The reader threads end when every holder of the pipes
-                    // is gone; they are NOT waited for here, because a holder
-                    // that escaped the kill must not hold this call hostage.
-                    drop((out_thread, err_thread));
-                    return Err(Bounded::TimedOut { seconds });
-                }
-                std::thread::sleep(step);
-                step = (step * 2).min(std::time::Duration::from_millis(10));
-            }
-            Err(err) => return Err(Bounded::Wait(err.to_string())),
-        }
-    };
-    Ok(std::process::Output {
-        status,
-        stdout: out_thread.join().unwrap_or_default(),
-        stderr: err_thread.join().unwrap_or_default(),
-    })
-}
-
-/// Kill a program and everything it started. Unix: the process group (it was
-/// put in its own, see [`output_within`]), through the `kill` utility since
-/// this crate takes no unsafe and no libc. Windows: `taskkill /T`, which
-/// walks the tree. The direct child is killed regardless.
-fn kill_tree(child: &mut std::process::Child) {
-    let pid = child.id();
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
 }
 
 /// Version-control entries other than git that a tree can hold at its root.

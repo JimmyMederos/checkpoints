@@ -27,6 +27,15 @@
   `--continue` refuses `ws/new-staging-changed` when it would have to build the tree
   again, and `--abandon` leaves the folder whole. Nothing is placed from a folder
   that others can write in by then.
+- **What is put in the folder of a submodule of a stopped `ws new` is kept**, too
+  (every system, H165), and so is a file that somebody cut short when `--abandon`
+  was itself killed and run again. Both were deleted.
+- **A stopped `ws new` of a commit with names that are not UTF-8 ends** (Linux):
+  `--abandon` failed half way through removing it.
+- **`ws new --abandon` ends a run while Git refuses the repository** of a linked
+  worktree or of a separate Git directory: its settings are broken, or it is
+  another account's.
+- **`ws new` prints its commands quoted, with the `--store` it was given** (Linux).
 - **`ws new` prints no `rm -rf` for a hidden folder any more** (Linux, H197), as on
   Windows. `--abandon` removes what it can prove to be ckpt's, so what is left can be
   somebody's: it is named, with the reason, and whether it goes is yours to decide.

@@ -148,16 +148,6 @@ fn note_moved_rev(run: &mut Run<'_>) {
     }
 }
 
-/// Say of the folder that the tree was built in, when it is still there, why.
-pub(super) fn tell_what_is_left(run: &mut Run<'_>, staging: &Path) {
-    let shown = staging.display().to_string();
-    if let Some(why) = staging::lost(staging) {
-        run.notes.push(why);
-    } else if !staging::gone(staging) && !run.notes.iter().any(|note| note.contains(&shown)) {
-        run.notes.push(abandon::not_removed(staging));
-    }
-}
-
 /// Who may use the folder of a workspace that is ready.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {

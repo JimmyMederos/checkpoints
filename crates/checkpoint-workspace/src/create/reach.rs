@@ -14,7 +14,7 @@ use crate::git::GitError;
 use crate::reclaim::advice;
 use crate::register::admin;
 use crate::register::engine::{self, Verb};
-use crate::register::gitio::Answer;
+use crate::register::gitio::{self, Answer};
 
 /// What the record says cannot be gone on with from here.
 pub(super) const RESUME_CHANGED: &str = "ws/new-resume-changed";
@@ -25,8 +25,8 @@ pub(super) const RESUME_CHANGED: &str = "ws/new-resume-changed";
 pub(crate) enum Reach {
     /// Where the record says, and it is the project's.
     Here,
-    /// The record's is gone, and the project's is now this one; where the
-    /// record's was.
+    /// The record's is gone, or is a new project's by now, and the project's is
+    /// now this one; where the record's was.
     Moved(PathBuf, PathBuf),
     /// The record's is gone, and the project has none.
     Gone,
@@ -44,10 +44,91 @@ fn same_directory(a: &Path, b: &Path) -> bool {
         }
 }
 
-/// See [`Reach`]. `Err`: Git did not answer, so nothing is known.
-pub(super) fn reach(request: &NewRequest, create: &CreateInfo) -> Result<Reach, CheckpointError> {
+/// What the store that began a run is to the one that has its record here: a
+/// workspace is another's while that one's store is there and has it.
+enum Beginner {
+    This,
+    Another,
+    /// One is there that has no record of the run: a project that was made where
+    /// this one was before it was moved, or the one that this is a copy of, which
+    /// has ended the run. Either way nobody but this project has it.
+    Unaware,
+    /// It is not there.
+    Gone,
+    Unknown(String),
+}
+
+fn beginner(store: &Path, request: &NewRequest, id: &str) -> Beginner {
+    // As text first: a path that is not UTF-8 was written down as it is shown.
+    let here = execute::real_store(&request.store);
+    if ntfs::same_path(Path::new(&here), store) || same_directory(store, &request.store) {
+        return Beginner::This;
+    }
+    let cannot =
+        |why: &str| Beginner::Unknown(format!("{} cannot be read ({why})", store.display()));
+    match std::fs::metadata(store) {
+        Ok(meta) if !meta.is_dir() => return Beginner::Gone,
+        Ok(_) => {}
+        Err(err) if staging::is_gone(&err) => return Beginner::Gone,
+        Err(err) => return cannot(&err.to_string()),
+    }
+    let has = PlatformRootedDir::open(store).and_then(|dir| dir.metadata(&Registry::rel(id)));
+    match has {
+        Ok(Some(_)) => Beginner::Another,
+        Ok(None) => Beginner::Unaware,
+        Err(err) if matches!(err.code, "ENOENT" | "ENOTDIR") => Beginner::Unaware,
+        Err(err) => cannot(&err.message),
+    }
+}
+
+/// Another store is there where this run began, and does not know it
+/// ([`Beginner::Unaware`]).
+pub(super) fn began_where_another_is(run: &Run<'_>) -> bool {
+    let store = run.create().store.as_deref().map(Path::new);
+    store.is_some_and(|store| {
+        let is = beginner(store, &run.plan.request, &run.record.workspace_id);
+        matches!(is, Beginner::Unaware)
+    })
+}
+
+/// The repository of `project`, found as Git finds it, for when Git itself does
+/// not say: its settings are broken, or another account owns it.
+fn found_by_hand(project: &Path) -> Option<PathBuf> {
+    for folder in project.ancestors() {
+        let dotgit = folder.join(".git");
+        let Ok(meta) = std::fs::metadata(&dotgit) else {
+            continue;
+        };
+        let common = if meta.is_dir() {
+            if !matches!(staging::there(&dotgit.join("HEAD")), Ok(true)) {
+                continue;
+            }
+            dotgit
+        } else {
+            let text = gitio::read_small(&dotgit).ok()??;
+            let git_dir = folder.join(text.strip_prefix("gitdir:")?.trim());
+            match gitio::read_small(&git_dir.join("commondir")).ok()? {
+                Some(text) => git_dir.join(text.trim()),
+                None => git_dir,
+            }
+        };
+        let common = plan::plain_or_refuse(common, "the repository's git directory").ok()?;
+        return common.is_dir().then_some(common);
+    }
+    None
+}
+
+/// See [`Reach`]. The store that began the run is asked first, then the
+/// repository. What cannot be told is not this project's to touch, and
+/// `--abandon` lets go of it still: no run is left that no command ends.
+pub(super) fn reach(
+    request: &NewRequest,
+    create: &CreateInfo,
+    id: &str,
+) -> Result<Reach, CheckpointError> {
     let project = &request.project_root;
     let recorded = Path::new(&create.common_dir);
+    let mut unread = None;
     let now = match git_run(
         project,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -57,12 +138,10 @@ pub(super) fn reach(request: &NewRequest, create: &CreateInfo) -> Result<Reach, 
             "the repository's git directory",
         )?),
         Err(GitError::Failed { stderr }) if stderr.contains("not a git repository") => None,
-        // Its own repository, which Git does not read now: what is asked of it
-        // next says so.
-        Err(GitError::Failed { .. }) if ntfs::path_within(recorded, project) => {
-            return Ok(Reach::Here)
+        Err(err) => {
+            unread = Some(err.reason());
+            found_by_hand(project)
         }
-        Err(err) => return Err(engine::unanswered(Verb::New, &err.reason())),
     };
     if !recorded.is_absolute() {
         let why = format!(
@@ -74,34 +153,65 @@ pub(super) fn reach(request: &NewRequest, create: &CreateInfo) -> Result<Reach, 
     let same_repository = now
         .as_deref()
         .is_some_and(|now| same_directory(now, recorded));
-    // The store that began the run is asked first: a copy of a project that is
-    // itself a linked worktree has the same repository. A record without it (from
-    // an older ckpt) is judged by the repository alone, so there such a copy is
-    // still taken for the project.
-    if let Some(store) = create.store.as_deref().map(Path::new) {
-        if !same_directory(store, &request.store) && !admin::is_gone(store) {
-            let why = format!(
+    // A copy of a project that is itself a linked worktree has the same
+    // repository, and so has one whose repository is elsewhere: only the store
+    // tells them apart. A record without it (from an older ckpt) is judged by
+    // the repository alone, so there such a copy is still taken for the project.
+    let begun_by = create.store.as_deref().map(Path::new);
+    let begun_by = begun_by.map(|store| (store, beginner(store, request, id)));
+    let elsewhere = |why: String| {
+        let own = now.clone().filter(|_| !same_repository);
+        Ok(Reach::Elsewhere(why, own))
+    };
+    match &begun_by {
+        Some((store, Beginner::Another)) => {
+            return elsewhere(format!(
                 "it was begun by the project whose store is {}, which is there and is not this \
                  one: this project is a copy, or has another store now",
                 store.display()
-            );
-            return Ok(Reach::Elsewhere(why, now.filter(|_| !same_repository)));
+            ))
         }
+        Some((_, Beginner::Unknown(why))) => {
+            return elsewhere(format!(
+                "whether this project began it cannot be told: {why}"
+            ))
+        }
+        _ => {}
     }
+    // It was begun here, or in a project that was moved here or does not have the
+    // run any more ([`began_where_another_is`]).
     if same_repository {
         return Ok(Reach::Here);
     }
     if admin::is_gone(recorded) {
         return Ok(now.map_or(Reach::Gone, |now| Reach::Moved(now, recorded.to_path_buf())));
     }
-    if now.is_none() && ntfs::path_within(recorded, project) {
+    if let (Some((_, Beginner::Unaware)), Some(now)) = (&begun_by, &now) {
+        return Ok(Reach::Moved(now.clone(), recorded.to_path_buf()));
+    }
+    // Without a repository of this project to compare, where the recorded one is
+    // counts only while no other store is named: one can be a copy of it, in the
+    // folder above.
+    let here = match begun_by {
+        None => ntfs::path_within(recorded, project),
+        Some((_, Beginner::This)) => ntfs::path_within(recorded, project) || unread.is_some(),
+        Some(_) => false,
+    };
+    if now.is_none() && here {
         return Ok(Reach::Here);
     }
-    let why = format!(
-        "it was begun in the repository {}, which is there and is not this project's: this \
-         project is a copy, or has another repository now",
-        recorded.display()
-    );
+    let why = match unread {
+        Some(why) if now.is_none() => format!(
+            "whether the repository {}, in which it was begun, is this project's cannot be told: \
+             {why}",
+            recorded.display()
+        ),
+        _ => format!(
+            "it was begun in the repository {}, which is there and is not this project's: this \
+             project is a copy, or has another repository now",
+            recorded.display()
+        ),
+    };
     Ok(Reach::Elsewhere(why, now))
 }
 
@@ -113,8 +223,8 @@ pub(super) fn refuse_unreachable(
     let why = match reach {
         Reach::Here => return Ok(()),
         Reach::Moved(now, _) => format!(
-            "the repository is not at {} any more, where this run began to register the \
-             workspace; the project's is {} now",
+            "the project's repository is not at {} any more, where this run began to register \
+             the workspace; it is {} now",
             create.common_dir,
             now.display()
         ),

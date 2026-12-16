@@ -41,6 +41,10 @@ pub(crate) trait Journal {
     fn check_place(&self) -> Result<(), CheckpointError> {
         Ok(())
     }
+    /// The container, held open, that the tree is renamed out of next.
+    fn check_container(&self, _container: &PlatformRootedDir) -> Result<(), CheckpointError> {
+        Ok(())
+    }
     /// The tree is in its place, but the folder at the path given could not be
     /// flushed to the disk (Windows: no right to add files to it). Told, or an
     /// error where the operation promised to be durable.
@@ -423,6 +427,7 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
             }
             None => staging::reopen(&parent, parent_path, &sname)?,
         };
+        journal.check_container(&container)?;
         if let Err(err) = rename_tree(&container, &parent, &tname, over_empty) {
             return Err(if taken(&parent, &tname, over_empty)? {
                 blocked(spec)

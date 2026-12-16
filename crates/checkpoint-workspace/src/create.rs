@@ -103,6 +103,7 @@ mod darwin;
 mod execute;
 mod fast;
 mod flow;
+mod held;
 mod plan;
 mod reach;
 mod slow;
@@ -503,8 +504,9 @@ impl Run<'_> {
             ));
         }
         // Private since it was made (B5): a container whose owner or access
-        // list changed since is reported, never emptied.
-        let container = staging::reopen(&parent, &self.parent_path(), &name)?;
+        // list changed since is reported, never emptied, and so is one that
+        // something was mounted on.
+        let container = staging::reopen_to_empty(&parent, &self.parent_path(), &name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
         drop(container);
         staging::remove_emptied(&parent, &name)?;

@@ -1,11 +1,13 @@
 //! What somebody put or changed in the hidden folders of a `ws new` that stopped,
-//! on Linux: the cases of `ws_new_windows/work.rs`, as they are there, and a
-//! folder that others can write in (docs/HAZARDS.md H165).
+//! on Linux: the cases of `ws_new_windows/work.rs` and `killed.rs`, as they are
+//! there, and a folder that others can write in (docs/HAZARDS.md H165).
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
 #[path = "cli/advised.rs"]
 mod advised;
+#[path = "ws_new_windows/killed.rs"]
+mod killed;
 #[path = "cli/ws_new_stopped.rs"]
 mod stopped;
 #[path = "cli/ws_new_support.rs"]

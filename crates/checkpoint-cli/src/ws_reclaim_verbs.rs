@@ -966,9 +966,9 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             reclaim::unfinished_new(store, record)
         )),
         STATE_CREATING => Some(format!(
-            "CREATING at {}: a `ws new` stopped part way; `ckpt ws new {} --continue` finishes \
-             it, `--abandon` undoes it",
-            record.path, record.name
+            "CREATING at {}: a `ws new` stopped part way; {} finishes it, `--abandon` undoes it",
+            record.path,
+            reclaim::new_command(store, &record.name, "--continue")
         )),
         STATE_RESTORING => Some(format!(
             "RESTORING to {}: a restore stopped part way (its rescue is held out of GC retention \

@@ -52,6 +52,20 @@ impl<D: DirHandle> RootedDir<D> {
         Ok(child)
     }
 
+    /// [`Self::open_private_child_root`] for a caller that removes what is in
+    /// it: one that is a mount is refused (`fs/mount-boundary`).
+    pub fn open_private_child_root_no_xdev(
+        &self,
+        name: &str,
+    ) -> Result<RootedDir<D>, CheckpointError> {
+        let child = self.open_child_root_no_xdev(name)?;
+        child
+            .root
+            .check_private_dir()
+            .map_err(|e| io_err(e, "check the private directory", name))?;
+        Ok(child)
+    }
+
     /// Claim the directory a workspace's tree is built in, inside its private
     /// container, before one rename places it. On Linux and macOS it gets the
     /// user's usual permissions ([`Self::create_child_root_exclusive`]). On

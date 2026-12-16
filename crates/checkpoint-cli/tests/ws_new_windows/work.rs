@@ -464,3 +464,62 @@ fn what_was_staged_in_the_hidden_tree_is_found() {
     assert!(all.contains("staged.txt"), "{all}");
     assert!(s.tree().join("staged.txt").exists(), "{all}");
 }
+
+/// Neither way of making a workspace fills the folder of a submodule, and Git
+/// does not look into one: what is there is somebody's.
+#[test]
+fn what_is_put_in_the_folder_of_a_submodule_is_somebodys() {
+    let world = || {
+        let w = World::new("work-submodule");
+        let head = w.git(&w.proj(), &["rev-parse", "HEAD"]);
+        let entry = format!("160000,{},deps/sub", head.trim());
+        w.git(&w.proj(), &["update-index", "--add", "--cacheinfo", &entry]);
+        w.git(&w.proj(), &["commit", "-q", "-m", "a submodule"]);
+        w
+    };
+    for (seam, restarted) in [
+        ("staged-private", false),
+        ("published", true),
+        ("published", false),
+    ] {
+        let at = format!("{seam}, restarted {restarted}");
+        for change in ["none", "a file", "a folder", "a file in its place"] {
+            let s = Stopped::in_world(world(), seam, &[]);
+            let sub = s.tree().join("deps/sub");
+            assert!(sub.is_dir(), "{at}");
+            if restarted {
+                s.in_an_earlier_boot();
+            }
+            match change {
+                "none" => {
+                    s.goes_on();
+                    let made = s.target.join("deps/sub");
+                    assert!(names(&made).is_empty(), "{at}");
+                    continue;
+                }
+                "a file" => write(&sub, "mine.txt", "mine\n"),
+                "a folder" => std::fs::create_dir(sub.join("mine")).unwrap(),
+                _ => {
+                    std::fs::remove_dir(&sub).unwrap();
+                    std::fs::write(&sub, "mine\n").unwrap();
+                }
+            }
+            let name = match change {
+                "a file" => "deps/sub/mine.txt",
+                "a folder" => "deps/sub/mine",
+                _ => "deps/sub",
+            };
+            let before = whole(&s);
+            if seam == "staged-private" {
+                let all = s.refuses("ws/new-staging-changed");
+                assert!(all.contains(name), "{at}, {change}: {all}");
+                assert_eq!(whole(&s), before, "{at}, {change}");
+            }
+            let all = s.lets_go();
+            assert!(all.contains(name), "{at}, {change}: {all}");
+            let mut left = before;
+            left.retain(|(path, _)| path != &format!("tree/{MARKER}"));
+            assert_eq!(whole(&s), left, "{at}, {change}");
+        }
+    }
+}
