@@ -379,6 +379,10 @@ for PowerShell and with the store filled in.
   `ws/new-branch-exists`, and says how to work on the branch or remove it.
 - **A revision that moved meanwhile** is told: the workspace is made at the commit
   the run planned.
+- **Git settings that changed meanwhile** are not asked again for a tree that was
+  whole already: its files have the line ends and filters that were set when the
+  run wrote them, and a `config.worktree` made since is not in its registration.
+  `--abandon` and a new `ws new` use the settings of now.
 - **`--sync`** flushes, one by one, every file and folder of the tree, the private
   registration, the branch with its log, the registration, the record, and each
   folder that leads to one of them, and says `synced` only when Windows flushed
