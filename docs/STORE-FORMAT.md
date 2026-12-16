@@ -1076,6 +1076,11 @@ a record that it wrote again has neither. Such a record is judged by the marker,
 and where there is no tree by the projects of the repository it is registered
 in; the next change by a ckpt that knows `store` writes it again.
 
+A record file is removed by `ws new --abandon` of a run that placed no tree, and by
+`ws forget`, which removes one of another project's workspace. The heads and
+checkpoints that a removed record named stay, and GC, which does not read records,
+collects the same as before.
+
 `ws restore` adds the state `restoring` and the `restore` object `{op, phase
 (intent | staged | placed | attaching | done | abandoned), target, name,
 checkpoint, checkpoints: [every checkpoint combined, oldest first],

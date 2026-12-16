@@ -371,12 +371,18 @@ impl Registry {
 
     /// The stores of [`Self::other_store`] for each of `records`.
     pub fn other_stores(&self, records: &[Record]) -> Vec<Option<PathBuf>> {
-        let mounts = Arc::default();
-        let other = |record| match self.owner_with(record, &mounts) {
+        let other = |owner| match owner {
             Owner::Another(store) => Some(store),
             Owner::Ours | Owner::Unknown { .. } => None,
         };
-        records.iter().map(other).collect()
+        self.owners(records).into_iter().map(other).collect()
+    }
+
+    /// [`Self::owner`] of each of `records`.
+    pub fn owners(&self, records: &[Record]) -> Vec<Owner> {
+        let mounts = Arc::default();
+        let owner = |record| self.owner_with(record, &mounts);
+        records.iter().map(owner).collect()
     }
 
     fn owner_with(&self, record: &Record, mounts: &Arc<Mounts>) -> Owner {
@@ -736,11 +742,13 @@ impl Registry {
                 "{name} is a workspace of another project, whose store {shown} is there and has \
                  it: this project is a copy of that one, or its store is. Nothing was changed. \
                  Work on {name} from that project (or with {}). Here, make a workspace of this \
-                 project's own with `ckpt ws new` and another name.{files}",
+                 project's own with `ckpt ws new` and another name; {} drops this project's \
+                 record of {name}, and nothing else.{files}",
                 advice::code(&format!(
                     "--store={}",
                     advice::quoted(&store.to_string_lossy())
                 )),
+                advice::forget_command(&self.store, &record.workspace_id),
             ),
             detail([
                 (

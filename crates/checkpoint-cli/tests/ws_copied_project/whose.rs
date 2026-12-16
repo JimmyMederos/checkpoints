@@ -20,7 +20,7 @@ impl Project {
     }
 
     /// Let every marker and the record name `gone`, wherever the tree is.
-    fn made_on(&self, gone: &str) {
+    pub(super) fn made_on(&self, gone: &str) {
         let mut found = Vec::new();
         markers(&self.w.base.join("ws"), &mut found);
         let written = |path: &str| {
@@ -128,7 +128,7 @@ fn short_name(path: &Path) -> String {
 }
 
 /// A store on a disk that is not attached.
-fn on_no_disk() -> String {
+pub(super) fn on_no_disk() -> String {
     if cfg!(windows) {
         let free = ('D'..='Z').rev().map(|letter| format!(r"{letter}:\"));
         let mut free = free.filter(|root| !Path::new(root).exists());
@@ -194,14 +194,17 @@ fn markers(dir: &Path, out: &mut Vec<PathBuf>) {
 /// The `ckpt ws adopt` that `said` has between backticks, run in `dir` as a person
 /// pastes it.
 fn pasted(p: &Project, dir: &Path, said: &str) -> Out {
-    let at = said
-        .find("ckpt ws adopt ")
-        .unwrap_or_else(|| panic!("{said}"));
+    pasted_as(p, dir, said, "ckpt ws adopt ", "")
+}
+
+/// [`pasted`] of the first command that begins with `verb`, with `more` after it.
+pub(super) fn pasted_as(p: &Project, dir: &Path, said: &str, verb: &str, more: &str) -> Out {
+    let at = said.find(verb).unwrap_or_else(|| panic!("{said}"));
     let before = &said[..at];
     let fence = &before[before.trim_end_matches('`').len()..];
     assert!(!fence.is_empty(), "{said}");
     let command = &said[at + "ckpt ".len()..];
-    let command = &command[..command.find(fence).unwrap()];
+    let command = format!("{}{more}", &command[..command.find(fence).unwrap()]);
     let mut shell = if cfg!(windows) {
         let ckpt = format!("& '{}' {command}; exit $LASTEXITCODE", support::BIN);
         let mut shell = Command::new("powershell");

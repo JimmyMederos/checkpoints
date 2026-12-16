@@ -44,6 +44,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("reclaim") => crate::ws_reclaim_verbs::cmd_ws_reclaim(parsed, stdout),
         Some("restore") => crate::ws_restore_verbs::cmd_ws_restore(parsed, stdout),
         Some("release") => crate::ws_registry_verbs::cmd_ws_release(parsed, stdout),
+        Some("forget") => crate::ws_forget_verb::cmd_ws_forget(parsed, stdout),
         Some("setup-holder-scan") => cmd_ws_setup_holder_scan(parsed, stdout),
         Some("verify") => crate::ws_registry_verbs::cmd_ws_verify(parsed, stdout),
         // The command's own stdout is passed through untouched, so no single
@@ -58,7 +59,7 @@ pub(crate) fn cmd_ws(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
         Some("run") => crate::ws_stale_verbs::cmd_ws_run(parsed),
         other => Err(refusal(
             "cli/usage",
-            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `verify`, `reclaim`, `restore` or `setup-holder-scan` (see `ckpt help ws`)",
+            "ws takes a subcommand: `ckpt ws status`, `new`, `adopt`, `list`, `path`, `save`, `run`, `release`, `verify`, `reclaim`, `restore`, `forget` or `setup-holder-scan` (see `ckpt help ws`)",
             JsonObject::from([("subcommand", other.map_or(JsonValue::Null, JsonValue::from))]),
         )
         .into()),

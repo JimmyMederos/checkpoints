@@ -119,6 +119,10 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-adopt:marked-unrecorded",
     "ws-adopt:marker-repaired-record-untouched",
     "ws-adopt:recorded-unexcluded",
+    // `ws forget`: the one record that it removes. Proven in checkpoint-cli's
+    // `ws_copied_project/forget.rs` (see WS_FORGET_CRASH_POINTS).
+    "ws-forget:judged-record-standing",
+    "ws-forget:record-removed",
     // Workspaces: `ws save` and the eleven windows of `ws reclaim`. Proven
     // in checkpoint-cli's `ws_reclaim_crash.rs` (see WS_CRASH_POINTS).
     "ws-save:saved-head-untagged",
@@ -324,6 +328,14 @@ pub const WS_ADOPT_CRASH_POINTS: &[&str] = &[
     "ws-adopt:marked-unrecorded",
     "ws-adopt:marker-repaired-record-untouched",
     "ws-adopt:recorded-unexcluded",
+];
+
+/// The `ws forget` slice of [`CRASH_POINTS`], proven through the compiled binary
+/// in `crates/checkpoint-cli/tests/ws_copied_project/forget.rs`: the record is there whole or it
+/// is gone, and running the command again finishes.
+pub const WS_FORGET_CRASH_POINTS: &[&str] = &[
+    "ws-forget:judged-record-standing",
+    "ws-forget:record-removed",
 ];
 
 /// The slice of [`CRASH_POINTS`] that only a stale reclaim and its

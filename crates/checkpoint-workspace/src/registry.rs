@@ -79,6 +79,7 @@ mod adopt;
 mod adopt_windows;
 #[cfg(windows)]
 pub(crate) use adopt_windows::{a_place_for_a_restore, resolved};
+mod forget;
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]
@@ -92,6 +93,7 @@ mod release;
 mod state;
 mod streams;
 
+pub use forget::KeptHead;
 pub use owner::Owner;
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};

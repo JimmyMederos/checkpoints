@@ -111,6 +111,16 @@ pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
     }
 }
 
+/// What drops this store's record of the workspace `id`, which is another
+/// project's, as a command between backticks. Without `--yes` it only shows.
+pub fn forget_command(store: &Path, id: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws forget", Some(id), &[])
+    } else {
+        as_given("ws forget", id, &[])
+    }
+}
+
 /// `ws new` of the workspace `name` with `flag`, as a command between
 /// backticks.
 pub fn new_command(store: &Path, name: &str, flag: &str) -> String {

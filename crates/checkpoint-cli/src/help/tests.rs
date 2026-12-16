@@ -153,6 +153,7 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
             include_str!("../ws_registry_verbs.rs"),
             &["ws adopt", "ws list", "ws path", "ws release", "ws verify"],
         ),
+        (include_str!("../ws_forget_verb.rs"), &["ws forget"]),
         (include_str!("../ws_restore_verbs.rs"), &["ws restore"]),
         (include_str!("../ws_new_verb.rs"), &["ws new"]),
         (include_str!("../ws_verbs.rs"), &["ws status"]),

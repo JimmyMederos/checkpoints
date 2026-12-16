@@ -683,7 +683,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   no-replace rename never falls back. The CLI runs `init`, `save`, `load`,
   `restore-files`, `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`,
   the reading verbs, `ws status`, `ws list` with optional `--status` and `--all`, exact-name-or-ID `ws path`,
-  `ws release` with optional `--undo`, fresh unsynced `ws new` and `ws verify`. Release writes the ready workspace's
+  `ws release` with optional `--undo`, `ws forget` (it unlinks one record file of the store), fresh unsynced `ws new` and `ws verify`. Release writes the ready workspace's
   registry record under the store lock through a held APFS authority. Git
   worktree locks stay in place and imported systemd session liveness remains
   unknown. Fresh unsynced workspace creation checks the destination, registry

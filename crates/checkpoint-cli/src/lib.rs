@@ -61,6 +61,7 @@ pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
 mod version;
+mod ws_forget_verb;
 mod ws_new_verb;
 mod ws_reclaim_lock;
 mod ws_reclaim_verbs;

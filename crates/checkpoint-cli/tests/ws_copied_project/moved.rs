@@ -6,7 +6,7 @@ use super::*;
 impl Project {
     /// Move the project to another folder, and let Git find its worktrees
     /// again, as Git tells its users to.
-    fn moved(&self) -> PathBuf {
+    pub(super) fn moved(&self) -> PathBuf {
         let to = self.w.base.join("moved");
         fs::rename(&self.root, &to).unwrap();
         self.repair(&to);

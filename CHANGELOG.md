@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **`ckpt ws forget`**: a copy of a project can drop its records of the first
+  project's workspaces (every system). `ckpt ws forget <name|id>` drops one,
+  `--all-foreign` all of them; both only show it unless `--yes`. Only the record in
+  this store goes. The tree, its branch, the trash and the first project are not
+  touched, and what this store has saved of the workspace stays, with the command
+  that gets the files. A project's own workspaces are refused, also after it was
+  moved. The `ws/other-store` refusal and `ws list` name the command.
+
 ## 0.1.1
 
 Update if you use workspaces (`ckpt ws`). 0.1.0 can delete a workspace's folder

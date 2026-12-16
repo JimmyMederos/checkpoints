@@ -56,7 +56,7 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and `ws reclaim`
+`ws release`, `ws forget`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and `ws reclaim`
 (with every flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle` or `--recycle-from`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
@@ -69,7 +69,7 @@ On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 `log`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`,
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
 optional `--status` and `--all`, `ws path
-<name|id>` and `ws release <name|id>` with optional `--undo`, a fresh unsynced `ws new`
+<name|id>`, `ws forget` and `ws release <name|id>` with optional `--undo`, a fresh unsynced `ws new`
 (no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify
 <name|id>` (`ws path`, `ws release` and `ws verify` select a workspace only by
 its exact name or id on macOS).
@@ -549,7 +549,7 @@ working directory to the nearest directory that holds a `.checkpoints`.
   working directory: text output ends with `store: <path>` and `--json` documents
   carry `store`. The mutating verbs are `save`, `fork`, `delete`, `overwrite`,
   `undo`, `redo`, `load`, `take`, `restore-files`, `gc`, `upgrade`, and
-  `ws adopt`, `ws save`, `ws release`, `ws verify` and `ws reclaim`.
+  `ws adopt`, `ws save`, `ws release`, `ws forget`, `ws verify` and `ws reclaim`.
 - **Inside a workspace tree, `ckpt ws ...` uses the store its marker names.**
   When the walk passes a `.checkpoint-workspace` marker before it reaches a
   store (a sibling git worktree has no `.checkpoints` above it at all), the
@@ -1252,6 +1252,30 @@ it. `ws reclaim --stale` passes such workspaces over with that reason, an automa
 another name makes one of its own. What was saved before the copy was made is in
 both stores; the refusal has the command that gets the files of a workspace that is
 reclaimed, in quarantine, held or being restored.
+
+**Forgetting them.** `ckpt ws forget <name|id>` in the copy drops this store's
+record of such a workspace, and `ckpt ws forget --all-foreign` every one. Without
+`--yes` they only show what they would do. Nothing else is removed: no tree,
+marker, branch, registration, trash or container, nothing in the first project's
+store, and here not what was saved of the workspace. An operation that the record
+says is unfinished is the first project's and goes on there. The empty lock files of
+the workspace in `.checkpoints/workspaces` stay as well, as after
+`ws new --abandon`.
+
+- What this store has saved of the workspace is listed with the head it is on and
+  the command that gets the files (`kept` in `--json`). `ckpt gc` goes by the heads
+  and not by these records, so it keeps and takes the same with the record and
+  without: a workspace rescue until it is 30 days old (`gc_closes_at`, or as
+  `retention.workspace_rescue_days` in `store.json` has it), what `ws save` saved
+  until its head is deleted (`null`). What is gone with the record is the way to it
+  by the workspace's name, and `ws restore` of it here if the first project is
+  deleted one day.
+- A workspace of this project is refused, `ws/own-workspace`, with the command that
+  ends it. That is so too after the project was moved.
+- When it cannot be told whose it is: `ws/cannot-tell`, exit 3. `--all-foreign`
+  passes over that one, and a record that cannot be read, with the reason
+  (`passed_over`), drops the others, and exits 3.
+- While another command of this store is at work on the workspace: `ws/busy`.
 
 **Moved.** When the store that the workspace names is gone, or is there without
 the workspace (a new clone in the old place), the project was moved, and its
