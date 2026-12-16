@@ -476,7 +476,7 @@ fn moving_a_quarantined_linked_worktree_back_removes_only_its_own_lock() {
     let (main, wt, _id) = linked_worktree(&sb);
     stale_yes(&sb, &["--grace", "24h"]);
     let admin = main.join(".git/worktrees/wt1");
-    assert!(admin.join("locked").exists());
+    let ours = fs::read_to_string(admin.join("locked")).unwrap();
     let back = sb.ckpt(&["ws", "reclaim", "wt1", "--move-back"]);
     assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
     assert!(
@@ -488,6 +488,14 @@ fn moving_a_quarantined_linked_worktree_back_removes_only_its_own_lock() {
         "fn main() { /* edited */ }\n"
     );
     assert!(ws_sandbox::git(&wt, &["status", "--porcelain"]).contains("src/main.rs"));
+    // A move back that was killed before it took its lock off: the workspace is
+    // ready, and the next quarantine takes the lock over (H114).
+    fs::write(admin.join("locked"), &ours).unwrap();
+    let (_, doc) = stale_yes(&sb, &["--grace", "24h"]);
+    let done = action(&doc, "wt1").expect("it is taken");
+    assert_eq!(text(done, &["result"]), "quarantined", "{doc:?}");
+    let now = fs::read_to_string(admin.join("locked")).unwrap();
+    assert!(now.starts_with("ckpt-quarantine ") && now != ours, "{now}");
 }
 
 #[test]

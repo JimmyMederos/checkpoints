@@ -306,12 +306,25 @@ fn a_file_that_changes_while_it_is_read() {
     let sb = Sandbox::new("save-changing");
     let (tree, id) = workspace(&sb);
     write(&tree, "log.txt", &"0123456789abcde\n".repeat(200_000));
+    /// Ends the writer also when the test fails, or the scope waits for ever.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    // 64 MiB, should a save never end.
+    const MOST: usize = 4 << 20;
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _stop = Stop(&stop);
         scope.spawn(|| {
             let mut how = std::fs::OpenOptions::new();
             let mut log = how.append(true).open(tree.join("log.txt")).unwrap();
-            while !stop.load(Ordering::Relaxed) {
+            for _ in 0..MOST {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 log.write_all(b"0123456789abcde\n").unwrap();
             }
         });
@@ -323,7 +336,6 @@ fn a_file_that_changes_while_it_is_read() {
                 assert_eq!(sb.head(&id), tip);
             }
         }
-        stop.store(true, Ordering::Relaxed);
     });
     if sb.head(&id).is_some() {
         let held = &saved(&sb, &id)["log.txt"];
@@ -360,4 +372,87 @@ fn saves_of_different_workspaces_at_the_same_time() {
         assert_eq!(saved(&sb, id), files(&sb.ws_dir().join(name)), "{name}");
     }
     assert_eq!(sb.ckpt(&["verify"]).code, 0);
+}
+
+/// A file with two names, line ends of Windows, a name that changed its letter
+/// case only, and a named stream, which the checkpoint does not hold and the
+/// save does not mention (HAZARDS W7): `ws adopt` is the one that tells.
+#[test]
+fn names_line_ends_and_streams() {
+    let sb = Sandbox::new("save-forms");
+    let (tree, id) = workspace(&sb);
+    write(&tree, "docs/crlf.txt", "one\r\ntwo\r\n");
+    std::fs::hard_link(tree.join("docs/crlf.txt"), tree.join("docs/second.txt")).unwrap();
+    assert_eq!(save(&sb).code, 0);
+    assert_eq!(saved(&sb, &id), files(&tree));
+    assert_eq!(saved(&sb, &id)["docs/second.txt"], b"one\r\ntwo\r\n");
+
+    // `saved` writes into a new folder, so the case of the name shows.
+    std::fs::rename(tree.join("docs/crlf.txt"), tree.join("docs/CRLF.txt")).unwrap();
+    let out = save(&sb);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&json(&out), &["action"]), "saved");
+    let held = saved(&sb, &id);
+    assert!(held.contains_key("docs/CRLF.txt") && !held.contains_key("docs/crlf.txt"));
+    assert_eq!(held, files(&tree));
+
+    let stream = tree.join("docs/CRLF.txt:note");
+    std::fs::write(&stream, "not in the checkpoint").unwrap();
+    let out = sb.ckpt(&["ws", "save", "alpha"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("stream"), "{}", out.stdout);
+    assert_eq!(saved(&sb, &id), files(&tree));
+    assert_eq!(
+        std::fs::read_to_string(&stream).unwrap(),
+        "not in the checkpoint"
+    );
+    // By each of its two names.
+    let told = adopts(&sb, path_text(&tree));
+    assert_eq!(ws_sandbox::int(&told, &["named_streams", "entries"]), 2);
+}
+
+/// The plan of a reclaim, where the project was never saved: it says so, as
+/// JSON too, and what to run first.
+#[test]
+fn a_plan_for_a_project_that_was_never_saved() {
+    let sb = Sandbox::bare("save-plan");
+    let (tree, _) = workspace(&sb);
+    let before = everything(&tree);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+    let doc = json(&out);
+    let blocker = world::blocker(&doc, "ws/no-project-head");
+    let command = shell::advised(text(blocker, &["message"]), "ckpt save");
+    assert_eq!(command.len(), 1, "{doc:?}");
+    assert_ne!(out.code, 0);
+    same(&everything(&tree), &before);
+    assert_eq!(shell::pasted(&sb.0, command[0]).code, 0);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+/// A workspace that got a name like a flag before that was refused: no command
+/// can name it, and its id works everywhere.
+#[test]
+fn a_workspace_named_like_a_flag_is_used_by_its_id() {
+    let sb = Sandbox::new("save-flag");
+    let (tree, id) = workspace(&sb);
+    let file = sb.store().join("workspaces").join(format!("{id}.json"));
+    let record = std::fs::read_to_string(&file).unwrap();
+    let renamed = record.replace("\"name\":\"alpha\"", "\"name\":\"--foo\"");
+    assert_ne!(record, renamed);
+    std::fs::write(&file, renamed).unwrap();
+    assert_eq!(text(&records(&sb)[0], &["name"]), "--foo");
+    for args in [
+        &["ws", "save", &id][..],
+        &["ws", "status", path_text(&tree)],
+        &["ws", "path", &id],
+        &["ws", "release", &id],
+        &["ws", "release", &id, "--undo"],
+        &["ws", "reclaim", &id, "--dry-run"],
+        &["ws", "reclaim", &id, "--yes"],
+    ] {
+        let out = sb.ckpt(args);
+        assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    assert!(!tree.exists());
 }

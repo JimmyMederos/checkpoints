@@ -74,6 +74,7 @@ use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_store::seam::crash_point;
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
+mod adopt;
 #[cfg(windows)]
 mod adopt_windows;
 mod git_exclude;
@@ -762,6 +763,10 @@ pub struct AdoptOutcome {
     pub git_excluded: Option<bool>,
     /// `None` where there are none to look for (every platform but Windows).
     pub named_streams: Option<StreamsFound>,
+    /// The accounts that may change what is in the folder, besides this user,
+    /// the administrators and the system. `None` where it is not looked at
+    /// (every platform but Windows).
+    pub changeable_by: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -847,8 +852,8 @@ pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
         return Err(refusal(
             "ws/bad-name",
             format!(
-                "`{name}` reads as a flag, so no command could name the workspace; choose a name \
-                 that does not begin with a dash"
+                "`{name}` reads as a flag, so no command could name the workspace; choose one that \
+                 is not `-m` and does not begin with `--`"
             ),
             detail([("name", JsonValue::from(name))]),
         ));

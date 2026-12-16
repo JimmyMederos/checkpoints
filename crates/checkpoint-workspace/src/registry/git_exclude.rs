@@ -42,9 +42,57 @@ fn append_marker(tree: &Path) -> Option<()> {
         return None;
     }
     let admin = tree.join(path.parent()?.parent()?);
+    #[cfg(windows)]
+    if !named_without_a_link(tree, &admin) {
+        return None;
+    }
     let root = PlatformRootedDir::open(&admin).ok()?;
     append_marker_at(&root, false).ok()
 }
+
+/// `.git` is the folder's own, or a file that names where Git keeps it, and no
+/// step of either way is a link: the line would go into a repository that
+/// somebody else pointed the folder at. (A worktree's file names a folder of
+/// the repository it belongs to, which is where its exclude file is.)
+#[cfg(windows)]
+fn named_without_a_link(tree: &Path, admin: &Path) -> bool {
+    let no_link = |path: &Path| {
+        path.ancestors()
+            .take_while(|at| at.parent().is_some())
+            .all(|at| std::fs::symlink_metadata(at).is_ok_and(|meta| !meta.is_symlink()))
+    };
+    let own = tree.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&own) else {
+        return false;
+    };
+    if meta.is_symlink() {
+        return false;
+    }
+    if meta.is_file() {
+        let Some(named) = PlatformRootedDir::open(tree)
+            .and_then(|dir| dir.read_file_bounded(".git", GIT_FILE))
+            .ok()
+            .flatten()
+            .and_then(|bytes| {
+                let text = String::from_utf8(bytes).ok()?;
+                Some(text.strip_prefix("gitdir:")?.trim().to_string())
+            })
+        else {
+            return false;
+        };
+        if !no_link(&tree.join(named)) {
+            return false;
+        }
+    }
+    no_link(admin)
+}
+
+/// The most of a `.git` file that is read.
+#[cfg(windows)]
+const GIT_FILE: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
+    role: "git-file",
+    bytes: 64 * 1024,
+};
 
 /// Add the marker line to `info/exclude` below the Git directory `root`
 /// holds, unless a line already names it. The check and the append run under

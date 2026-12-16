@@ -571,9 +571,7 @@ impl<'a> Run<'a> {
         // move, so git never sees it prunable while it waits (H114).
         if self.stale.is_some() {
             if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
-                if let Err(why) =
-                    super::cleanup::quarantine_lock(&cleanup, &record.workspace_id, &self.op)
-                {
+                if let Err(why) = super::cleanup::quarantine_lock(&cleanup, &record, &self.op) {
                     let _ = self.rollback_intent();
                     return Err(refusal(
                         "ws/worktree-locked",

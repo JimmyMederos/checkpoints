@@ -238,3 +238,156 @@ fn ws_reclaim_reads_the_held_restore_directory_after_a_swap() {
     );
     tree_not_moved(&sb, &tree);
 }
+
+/// HAZARDS H64: a folder inside a workspace is a part of the workspace, however
+/// the store and the folder are named: its files do not go onto the project's
+/// head. (They did: only the workspace's own top was recognised.)
+#[test]
+fn a_folder_inside_a_workspace_is_not_saved_onto_the_projects_head() {
+    let sb = Sandbox::new("save-inside");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let marker = tree.join(".checkpoint-workspace");
+    let aside = sb.0.join("aside");
+    let store = sb.store();
+    let main = || sb.head("main");
+    let before = main();
+    assert!(before.is_some());
+    let refused = |what: &str| {
+        for inner in ["src", "target/deep"] {
+            let inner = tree.join(inner);
+            let root = ["save", "--files", "--root", inner.to_str().unwrap()];
+            for stated in [&[][..], &["--store", store.to_str().unwrap()]] {
+                let out = sb.ckpt(&[&root[..], stated].concat());
+                assert_eq!(out.code, 1, "{what}: {}{}", out.stdout, out.stderr);
+                assert!(
+                    out.stderr.starts_with("REFUSED [save/workspace-tree]"),
+                    "{what}: {}",
+                    out.stderr
+                );
+                assert!(
+                    out.stderr.contains(tree.to_str().unwrap()),
+                    "{}",
+                    out.stderr
+                );
+                assert_eq!(main(), before, "{what}: the project's head moved");
+            }
+        }
+    };
+    refused("registered and marked");
+    std::fs::rename(&marker, &aside).unwrap();
+    refused("registered");
+    std::fs::rename(&aside, &marker).unwrap();
+    let record = store.join("workspaces").join(format!("{id}.json"));
+    std::fs::rename(&record, &aside).unwrap();
+    refused("marked");
+    std::fs::rename(&aside, &record).unwrap();
+}
+
+/// What the rule above leaves alone: a project with a store of its own inside a
+/// workspace, a folder in a workspace of another store that the user pairs with
+/// a store by name, a folder of the project, and a folder where a workspace was.
+#[test]
+fn a_folder_that_is_no_part_of_a_workspace_of_this_store_is_saved_as_stated() {
+    let sb = Sandbox::new("save-stated");
+    let tree = sb.tree("alpha");
+    sb.adopt(&tree);
+    // A project inside the workspace, with its store.
+    let inner = tree.join("inner");
+    ws_sandbox::write(&inner, "src/a.txt", "a\n");
+    let own = inner.join(".checkpoints");
+    let (inner, own) = (inner.to_str().unwrap(), own.to_str().unwrap());
+    let runs: [&[&str]; 4] = [
+        &["init", "--project", "inner", "--store", own],
+        &["save", "--files", "--root", inner, "--store", own],
+        &[
+            "save",
+            "--files",
+            "--root",
+            &format!("{inner}/src"),
+            "--store",
+            own,
+        ],
+        &[
+            "init",
+            "--project",
+            "other",
+            "--store",
+            &format!("{}/other", sb.0.display()),
+        ],
+    ];
+    for args in runs {
+        let out = sb.ckpt(args);
+        assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+    }
+    // Also where the folder above is a workspace of that project's own store.
+    let outer = sb.ws_dir().join("outer");
+    let project = outer.join("proj");
+    ws_sandbox::write(&project, "src/a.txt", "a\n");
+    let own = project.join(".checkpoints");
+    let named = ["--store", own.to_str().unwrap()];
+    let out = sb.ckpt(&[&["init", "--project", "proj"][..], &named].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let store = own.to_str().unwrap().replace('\\', "\\\\");
+    let marker = format!(
+        "{{\"marker_nonce\":\"0123\",\"schema\":1,\"store\":\"{store}\",\"workspace_id\":\"ws-0123\"}}\n"
+    );
+    ws_sandbox::write(&outer, ".checkpoint-workspace", &marker);
+    ws_sandbox::write(&outer, "beside/b.txt", "b\n");
+    for (root, code) in [("proj", 0), ("proj/src", 0), ("beside", 1)] {
+        let root = outer.join(root);
+        let save = ["save", "--files", "--root", root.to_str().unwrap()];
+        let out = sb.ckpt(&[&save[..], &named].concat());
+        assert_eq!(out.code, code, "{root:?}: {}{}", out.stdout, out.stderr);
+    }
+    // A folder of the workspace, stated to be another store's.
+    let other = sb.0.join("other");
+    let part = tree.join("src");
+    let save = |root: &std::path::Path, store: &std::path::Path| {
+        let (root, store) = (root.to_str().unwrap(), store.to_str().unwrap());
+        let out = sb.ckpt(&["save", "--files", "--root", root, "--store", store]);
+        assert_eq!(out.code, 0, "{root}: {}{}", out.stdout, out.stderr);
+    };
+    save(&part, &other);
+    // A folder of the project itself.
+    ws_sandbox::write(&sb.project(), "part/b.txt", "b\n");
+    save(&sb.project().join("part"), &sb.store());
+    // History claims no path: the workspace is gone, and something else is
+    // where it was.
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
+    if out.code == 0 {
+        ws_sandbox::write(&tree, "new/c.txt", "c\n");
+        save(&tree.join("new"), &sb.store());
+    } else {
+        panic!("{}{}", out.stdout, out.stderr);
+    }
+}
+
+/// Two at once, of one workspace: they wait for each other, and its head holds
+/// the tree.
+#[test]
+fn two_saves_of_one_workspace_at_the_same_time() {
+    let sb = Sandbox::new("save-twice");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    for round in 0..3 {
+        std::fs::write(tree.join("src/lib.rs"), format!("pub fn r{round}() {{}}\n")).unwrap();
+        let outs: Vec<_> = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| sb.ckpt(&["ws", "save", "alpha", "--json"])))
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        let mut did: Vec<String> = Vec::new();
+        for out in &outs {
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+            did.push(ws_sandbox::text(&ws_sandbox::json(out), &["action"]).to_string());
+        }
+        did.sort();
+        assert_eq!(did, ["saved", "unchanged"], "round {round}");
+        let held = sb.restored(&id, &sb.0.join(format!("held-{round}")));
+        let lib = held.iter().find(|(path, _)| path == "src/lib.rs").unwrap();
+        assert_eq!(lib.1, format!("pub fn r{round}() {{}}\n"));
+    }
+    assert_eq!(sb.ckpt(&["verify"]).code, 0);
+}

@@ -19,12 +19,12 @@ impl Sandbox {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::create_dir_all(dir.join("project/.checkpoints")).unwrap();
         Sandbox(dir)
     }
 
     fn registry(&self) -> Registry {
-        Registry::open(self.0.join("store"))
+        Registry::open(self.0.join("project/.checkpoints"))
     }
 
     fn tree(&self, name: &str) -> PathBuf {
@@ -53,7 +53,7 @@ fn adopt(registry: &Registry, tree: &Path) -> AdoptOutcome {
 
 /// The registry's files, without the change-journal samples of Windows.
 fn registry_files(sb: &Sandbox) -> Vec<String> {
-    let files = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR)).unwrap();
+    let files = fs::read_dir(sb.0.join("project/.checkpoints").join(REGISTRY_DIR)).unwrap();
     let names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
     let samples = cfg!(windows).then_some("change-journal.json");
     names.filter(|n| Some(n.as_str()) != samples).collect()
@@ -126,7 +126,7 @@ fn git_exclude_uses_the_shared_directory_for_worktrees_and_the_submodules_own_di
         ],
     );
     let sub = main.join("sub");
-    assert_eq!(adopt(&sb.registry(), &sub).git_excluded, Some(true));
+    assert_eq!(exclude_marker_from_git(&sub), Some(true));
     git(&sub, &["check-ignore", MARKER_FILE]);
     assert!(fs::read(main.join(".git/modules/sub/info/exclude"))
         .unwrap()
@@ -574,7 +574,7 @@ fn refuses_missing_files_and_the_store_itself() {
         reg.adopt(request(&file)).unwrap_err().code,
         "ws/not-a-directory"
     );
-    let inside = sb.0.join("store").join("sub");
+    let inside = sb.0.join("project/.checkpoints").join("sub");
     fs::create_dir_all(&inside).unwrap();
     assert_eq!(
         reg.adopt(request(&inside)).unwrap_err().code,
@@ -668,7 +668,7 @@ fn marker_mismatch_and_damaged_records_are_reported() {
     fs::write(tree.join(MARKER_FILE), "not json").unwrap();
     assert_eq!(liveness(&first.record).marker, MarkerState::Mismatch);
 
-    let dir = sb.0.join("store").join(REGISTRY_DIR);
+    let dir = sb.0.join("project/.checkpoints").join(REGISTRY_DIR);
     fs::write(dir.join("ws-deadbeef.json"), "{ torn").unwrap();
     fs::write(dir.join("notes.txt"), "ignored").unwrap();
     let listing = reg.list().unwrap();

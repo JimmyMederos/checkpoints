@@ -496,9 +496,10 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-new:darwin-before-checkout",
     "ws-new:darwin-staged-before-publication",
     // `ws adopt` on Windows: the folder was looked at, the store's lock is
-    // next; and the marker is written, the record is next (see
-    // WS_ADOPT_PAUSE_POINTS).
+    // next; nobody claims it, the marker is next; and the marker is written,
+    // the record is next (see WS_ADOPT_PAUSE_POINTS).
     "ws-adopt:looked-before-lock",
+    "ws-adopt:claimed-before-mark",
     "ws-adopt:marked-before-record",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
@@ -683,11 +684,13 @@ pub const WS_STALE_PAUSE_POINTS: &[&str] = &[
 ];
 
 /// The `ws adopt` pause-seam slice of [`PAUSE_POINTS`]: a folder that is
-/// replaced, or claimed by another workspace, once it was looked at; and a
-/// registry that takes no record once the marker is written. Proven through
-/// the compiled CLI in `crates/checkpoint-cli/tests/ws_adopt_windows/marker.rs`.
+/// replaced, or claimed by another workspace or another store, once it was
+/// looked at; and a registry that takes no record once the marker is written.
+/// Proven through the compiled CLI in
+/// `crates/checkpoint-cli/tests/ws_adopt_windows/marker.rs`.
 pub const WS_ADOPT_PAUSE_POINTS: &[&str] = &[
     "ws-adopt:looked-before-lock",
+    "ws-adopt:claimed-before-mark",
     "ws-adopt:marked-before-record",
 ];
 

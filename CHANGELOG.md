@@ -7,17 +7,32 @@
   plain folder) a workspace. A reclaim may delete that folder later, so it first
   looks at every entry and refuses what a reclaim must not touch or could not
   remove: the project, a home folder, a drive, a folder that holds a store or
-  another workspace, entries of another account, a synced or network folder, a
-  link. A refusal changes nothing. One folder is one workspace by whatever path it
+  another workspace, a submodule, Windows's own folders, entries of another
+  account, a synced or network folder, a link. A refusal changes nothing. One folder is one workspace by whatever path it
   is named. `ws save` saves a workspace onto its own head; `ckpt save` of its
   folder refuses and prints that command.
+- **`ckpt save` no longer puts a folder inside a workspace onto the project's
+  head** (HAZARDS H64, every system). `ckpt save --root <workspace>/sub --store
+  <store>` saved the subfolder as if it were the project; only the workspace's
+  own top was recognised. It now refuses `save/workspace-tree`.
+- **`ws adopt` does not write one workspace's marker over another's** (HAZARDS
+  H190, every system). When the tree of a workspace had been moved or copied to
+  the path of another one, the other's marker went over it, and a reclaim of the
+  other then took its files. It now refuses `ws/marker-of-another` and says how to
+  go on.
+- **Windows: `ckpt ws new` says that the new workspace is private** to you and
+  the system, with the command that lets another account read it (`access` in
+  `--json`).
 - **`ws reclaim` says in its plan that the project was never saved**
   (`ws/no-project-head`), as do the reports and dry runs of `--stale`. They
   said that the workspace would go, and `--yes` then refused.
 - **A purge while the disk is not mounted no longer holds the workspace**
   (HAZARDS H188). The empty folder that a disk is mounted on read as "the tree
   is gone"; now a purge and `--move-back` answer `ws/cannot-tell`, and change
-  nothing.
+  nothing. A disk that Linux only gave another number at a restart is still
+  recognised.
+- **A lock that a killed `--move-back` left on a Git worktree no longer stops the
+  next stale reclaim** of that workspace (H114).
 - **A workspace name that reads as a flag is refused** (`--foo`, `-m`:
   `ws/bad-name`, H189). No command could name such a workspace.
 - **Windows: `ckpt ws reclaim --stale` and `--move-back` run** (HAZARDS

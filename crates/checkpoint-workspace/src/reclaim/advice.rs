@@ -159,7 +159,7 @@ pub fn release_command(store: &Path, name: &str) -> String {
 }
 
 /// How the project of `store` is saved for the first time.
-pub(super) fn first_project_save(store: &Path) -> String {
+pub(crate) fn first_project_save(store: &Path) -> String {
     if !cfg!(windows) {
         "run `ckpt save` in the project directory".to_string()
     } else if store.file_name().is_some_and(|name| name == ".checkpoints") {

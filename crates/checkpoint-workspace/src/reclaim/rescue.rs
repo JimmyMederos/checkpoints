@@ -604,7 +604,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(base.join("project")).unwrap();
-            let store = base.join("store");
+            let store = base.join("project/.checkpoints");
             checkpoint_store::init_store(&store, "demo", "demo", now_epoch_ms).unwrap();
             // A project save, so the store has the current head ws save needs.
             std::fs::write(base.join("project/README.md"), "the project\n").unwrap();
@@ -646,7 +646,7 @@ mod tests {
         }
 
         fn store(&self) -> PathBuf {
-            self.base.join("store")
+            self.base.join("project/.checkpoints")
         }
 
         fn workspace(&self, name: &str) -> (Record, PathBuf) {

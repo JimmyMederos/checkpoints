@@ -51,9 +51,7 @@ fn plain_world(tag: &str) -> World {
     let sb = Sandbox::new(tag);
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
-    if !cfg!(windows) {
-        assert_eq!(sb.ckpt(&["ws", "save", "alpha"]).code, 0);
-    }
+    assert_eq!(sb.ckpt(&["ws", "save", "alpha"]).code, 0);
     write(&tree, "src/lib.rs", "pub fn a() { 42 }\n");
     write(&tree, "docs/new.md", "after save\n");
     World {
@@ -274,11 +272,9 @@ fn intent_recorded_tree_in_place() {
     // The registry says so, and refuses to let the path be adopted afresh.
     let list = w.sb.ckpt(&["ws", "list"]);
     assert!(list.stdout.contains("RECLAIMING"), "{}", list.stdout);
-    if !cfg!(windows) {
-        let adopt = w.sb.ckpt(&["ws", "adopt", w.tree.to_str().unwrap()]);
-        assert_eq!(adopt.code, 1);
-        assert!(adopt.stderr.contains("ws/reclaiming"), "{}", adopt.stderr);
-    }
+    let adopt = w.sb.ckpt(&["ws", "adopt", w.tree.to_str().unwrap()]);
+    assert_eq!(adopt.code, 1);
+    assert!(adopt.stderr.contains("ws/reclaiming"), "{}", adopt.stderr);
     finish_reclaim(&w, true);
 }
 

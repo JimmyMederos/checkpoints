@@ -38,6 +38,17 @@ impl RootedDir<WinDir> {
         self.entry_answer(rel, "owner", WinDir::owner_sid, WinDir::entry_owner_sid)
     }
 
+    /// Where the held root is now, in the form that [`crate::ntfs::real_path`]
+    /// gives a path.
+    pub fn real_path(&self) -> Result<std::path::PathBuf, CheckpointError> {
+        let path = self
+            .root
+            .drive_path()
+            .map_err(|e| io_err(e, "read the root's path from its handle", "<root>"))?;
+        let plain = path.to_str().and_then(crate::ntfs::plain_from_verbatim);
+        Ok(plain.map_or(path, std::path::PathBuf::from))
+    }
+
     /// Which processes hold this tree (B7): every entry is asked. Costs
     /// milliseconds an entry, spread over `options.workers` threads, and
     /// leaves no handle behind. This process is not looked for.

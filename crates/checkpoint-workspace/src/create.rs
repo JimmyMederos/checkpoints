@@ -324,7 +324,28 @@ impl NewReport {
                     .collect(),
             ),
         );
+        if let Some(grant) = self.opened_with() {
+            o.set(
+                "access",
+                JsonValue::Object(JsonObject::from([
+                    ("private", JsonValue::Bool(true)),
+                    ("grant", JsonValue::from(grant.as_str())),
+                ])),
+            );
+        }
         JsonValue::Object(o)
+    }
+
+    /// On Windows `ws new` makes the workspace's folder private to the user
+    /// and the system, which the folder beside it need not be: the command that lets another account, named in `ACCOUNT`'s place,
+    /// read it. `None` elsewhere.
+    pub fn opened_with(&self) -> Option<String> {
+        cfg!(windows).then(|| {
+            format!(
+                "icacls {} /grant 'ACCOUNT:(OI)(CI)(RX)'",
+                checkpoint_format::shell_quote(&self.record.path)
+            )
+        })
     }
 }
 

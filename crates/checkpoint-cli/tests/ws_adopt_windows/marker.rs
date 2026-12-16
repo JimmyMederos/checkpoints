@@ -154,6 +154,70 @@ fn an_exclude_file_that_is_not_gits_alone_is_left_alone() {
     }
 }
 
+/// Takes the deny entry off a folder again, also when the test fails: it would
+/// keep the test's folder from being removed.
+struct Denied<'a>(&'a Path);
+
+impl Drop for Denied<'_> {
+    fn drop(&mut self) {
+        let mut command = std::process::Command::new("icacls");
+        let _ = command.arg(self.0).args(["/remove:d", "*S-1-1-0"]).output();
+    }
+}
+
+/// `.git` is a link, or a file whose way to the repository leads through one:
+/// the exclude file there is somebody else's, and Git's answer names it all the
+/// same. A worktree's own file leads to its repository, which is fine.
+#[test]
+fn a_git_folder_behind_a_link_is_not_written_to() {
+    let sb = Sandbox::new("marker-git-link");
+    let theirs = sb.0.join("theirs");
+    write(&theirs, "a.txt", "a\n");
+    git(&theirs, &["init", "-q", "-b", "main"]);
+    git(&theirs, &["add", "-A"]);
+    git(&theirs, &["commit", "-q", "-m", "one"]);
+    std::fs::create_dir_all(theirs.join(".git/info")).unwrap();
+    let linked = sb.0.join("linked");
+    ws_sandbox::link_dir(&theirs, &linked);
+    let worktree = sb.ws_dir().join("worktree");
+    git(
+        &theirs,
+        &["worktree", "add", "-q", path_text(&worktree), "-b", "side"],
+    );
+
+    let cases = ["junction", "file", "file of a worktree"];
+    for (at, what) in cases.into_iter().enumerate() {
+        let tree = sb.ws_dir().join(format!("tree-{at}"));
+        write(&tree, "a.txt", "a\n");
+        let own = tree.join(".git");
+        let through = path_text(&linked).replace('\\', "/");
+        match what {
+            "junction" => ws_sandbox::link_dir(&theirs.join(".git"), &own),
+            "file" => std::fs::write(&own, format!("gitdir: {through}/.git\n")).unwrap(),
+            _ => {
+                let gitdir = format!("gitdir: {through}/.git/worktrees/worktree\n");
+                std::fs::write(&own, gitdir).unwrap();
+            }
+        }
+        let exclude = theirs.join(EXCLUDE);
+        let before = std::fs::read(&exclude).ok();
+        let made = adopts(&sb, path_text(&tree));
+        assert_eq!(excluded(&made), Some(false), "{what}");
+        assert_eq!(std::fs::read(&exclude).ok(), before, "{what}");
+        let said = sb.ckpt(&["ws", "adopt", path_text(&tree)]).stdout;
+        let note = "could not add the marker to the repository's info/exclude";
+        assert!(said.contains(note), "{what}: {said}");
+        if what == "junction" {
+            ws_sandbox::unlink_dir(&own);
+        }
+    }
+    let made = adopts(&sb, path_text(&worktree));
+    assert_eq!(excluded(&made), Some(true));
+    let line = std::fs::read_to_string(theirs.join(EXCLUDE)).unwrap();
+    assert!(line.contains(MARKER), "{line}");
+    ws_sandbox::unlink_dir(&linked);
+}
+
 /// The registry takes no record: the marker is taken back, and what was there
 /// before is there again. When the registry cannot even be read to see that
 /// there is none, the marker stays; the next adopt replaces it, as it says.
@@ -164,7 +228,7 @@ fn a_record_that_cannot_be_written_takes_the_marker_back() {
     let registry = sb.store().join("workspaces");
     let tree = sb.tree("beta");
     let marker = tree.join(MARKER);
-    let seam = checkpoint_format::seam::WS_ADOPT_PAUSE_POINTS[1];
+    let seam = checkpoint_format::seam::WS_ADOPT_PAUSE_POINTS[2];
     let args = ["ws", "adopt", path_text(&tree), "--json"];
     let refused = |during: &dyn Fn(&str)| {
         let out = world.paused_command(&args, seam, &[], || {
@@ -201,10 +265,12 @@ fn a_record_that_cannot_be_written_takes_the_marker_back() {
         assert_eq!(records(sb).len(), 1);
     }
     // No new file in it: denied, for an administrator too.
+    let denied = std::cell::RefCell::new(None);
     let said = refused(&|_| {
+        *denied.borrow_mut() = Some(Denied(&registry));
         run("icacls", &[&registry, &"/deny", &"*S-1-1-0:(WD)"]);
     });
-    run("icacls", &[&registry, &"/remove:d", &"*S-1-1-0"]);
+    drop(denied);
     assert!(said.contains("the next `ws adopt` replaces it"), "{said}");
     assert_eq!(records(sb).len(), 1);
     let done = adopts(sb, path_text(&tree));

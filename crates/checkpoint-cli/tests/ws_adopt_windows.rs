@@ -6,6 +6,7 @@
 //! - `refused`: what a reclaim must not touch is never registered, and a
 //!   refusal changes nothing in the folder, the registry or the heads.
 //! - `paths`: one folder is one workspace, however its path is written.
+//! - `claimed`: who else has a claim to the folder, also at the same moment.
 //! - `marker`: the marker and Git's exclude file, and a step that fails.
 //! - `save`: what a save takes, and what it never writes.
 //! - `round`: adopt, edit, save, reclaim, and the files back.
@@ -26,6 +27,8 @@ mod world;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "ws_adopt_windows/claimed.rs"]
+mod claimed;
 #[path = "ws_adopt_windows/marker.rs"]
 mod marker;
 #[path = "ws_adopt_windows/paths.rs"]

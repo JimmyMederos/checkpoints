@@ -123,8 +123,8 @@ pub(super) fn registered_sync_roots() -> io::Result<Vec<SyncRoot>> {
 
 /// A string value as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Stored {
-    text: String,
+pub(super) struct Stored {
+    pub(super) text: String,
     /// `REG_EXPAND_SZ`: `%NAME%` stands for that user's variable.
     expand: bool,
 }
@@ -178,11 +178,11 @@ fn failed(status: WIN32_ERROR) -> io::Error {
 }
 
 /// An open registry key, closed on drop.
-struct Key(HKEY);
+pub(super) struct Key(HKEY);
 
 impl Key {
     /// `sub` under `parent`, for reading; `None` when it is not there.
-    fn open(parent: HKEY, sub: &str) -> io::Result<Option<Key>> {
+    pub(super) fn open(parent: HKEY, sub: &str) -> io::Result<Option<Key>> {
         let name = wide(sub);
         let mut key: HKEY = ptr::null_mut();
         // SAFETY: `name` is NUL-terminated UTF-16; `key` receives the handle,
@@ -234,7 +234,7 @@ impl Key {
     }
 
     /// Each string value, as (name, value).
-    fn strings(&self) -> io::Result<Vec<(String, Stored)>> {
+    pub(super) fn strings(&self) -> io::Result<Vec<(String, Stored)>> {
         let mut out = Vec::new();
         // A value name is at most 16,383 characters.
         let mut name = vec![0u16; 16_384];
