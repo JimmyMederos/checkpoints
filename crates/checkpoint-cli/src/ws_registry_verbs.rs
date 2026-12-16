@@ -247,9 +247,9 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
     }
     if let Some(who) = outcome.changeable_by.as_ref().filter(|who| !who.is_empty()) {
         lines.push(format!(
-            "  note   other accounts may change the files in it: {} (`{}` shows its access list)",
+            "  note   other accounts may change the files in it: {} ({} shows its access list)",
             who.join(", "),
-            access_command(&record.path)
+            checkpoint_reconcile::restore_command::fenced(&access_command(&record.path))
         ));
     }
     lines

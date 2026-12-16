@@ -1066,7 +1066,9 @@ checkpoint, checkpoints: [every checkpoint combined, oldest first],
 from_reclaim (the reclaim it undid, on the ready record) | absent,
 marker_nonce (the nonce the restored tree's marker carries; the
 record takes it when the restore finishes), staging: [paths of every staging
-container an attempt made, written before each is made], tree_identity
+container an attempt made, written before each is made], staging_left (those of
+earlier operations, and of attempts that went another way, that are still
+there: never placed from) | absent, tree_identity
 ("device:inode[:birth ns]" of the staged tree, recorded before it is renamed
 into place) | null, git_temp | null, reclaim_op | null, started_at,
 restored_at | null, git | null, note | null}`, kept with `phase: done` on the

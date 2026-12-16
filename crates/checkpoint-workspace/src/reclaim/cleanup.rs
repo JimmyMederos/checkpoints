@@ -246,8 +246,8 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
     let common = Path::new(&cleanup.common_dir);
     let drop_hint = || {
         format!(
-            "`{}` drops it and no other",
-            crate::restore::git::remove_command(common, tree, None)
+            "{} drops it and no other",
+            super::advice::code(&crate::restore::git::remove_command(common, tree, None))
         )
     };
     let gitdir = admin.join("gitdir");
@@ -274,7 +274,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
             ),
         );
     }
-    if std::fs::symlink_metadata(admin.join("locked")).is_ok() && !is_quarantine_lock(admin) {
+    if !crate::staging::gone(&admin.join("locked")) && !is_quarantine_lock(admin) {
         // Another lock is never removed here, and none is offered for
         // removal: a lock usually means the tree is on removable media or a
         // disk not mounted (review round 7, finding 4).

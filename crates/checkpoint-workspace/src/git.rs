@@ -831,7 +831,8 @@ pub fn parse_status_v2(out: &[u8], prefix: &str) -> StatusParse {
 /// Is a merge, rebase, cherry-pick, revert or bisect underway? Read from the
 /// markers git leaves in its own directory.
 pub fn in_progress(git_dir: &Path) -> Option<&'static str> {
-    let has = |name: &str| std::fs::symlink_metadata(git_dir.join(name)).is_ok();
+    // One that cannot be looked at is there: it stops a delete, as it should.
+    let has = |name: &str| !crate::staging::gone(&git_dir.join(name));
     if has("rebase-merge") || has("rebase-apply") {
         Some("rebase")
     } else if has("MERGE_HEAD") {

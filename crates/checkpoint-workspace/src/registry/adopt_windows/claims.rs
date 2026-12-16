@@ -376,6 +376,7 @@ mod tests {
             from_reclaim: None,
             marker_nonce: "restored".into(),
             staging: Vec::new(),
+            staging_left: Vec::new(),
             tree_identity: None,
             git_temp: None,
             reclaim_op: None,

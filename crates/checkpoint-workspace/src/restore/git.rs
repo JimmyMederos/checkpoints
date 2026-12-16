@@ -273,7 +273,7 @@ fn plan_linked(record: &GitRecord, target: &Path) -> Result<GitPlan, CheckpointE
     // answer (the audit's "I/O errors read as absence").
     let gone = match std::fs::metadata(&common) {
         Ok(meta) => !meta.is_dir(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) if crate::staging::is_gone(&e) => true,
         Err(e) => {
             return Err(unanswered(format!(
                 "the repository {} cannot be looked at ({e})",

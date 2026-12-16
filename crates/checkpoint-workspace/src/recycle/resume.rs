@@ -339,7 +339,7 @@ pub(super) fn abandon_run(
             run.remove_staging().ok();
             None
         } else {
-            Some(run.info().staging.clone()).filter(|s| Path::new(s).exists())
+            Some(run.info().staging.clone()).filter(|s| !staging::gone(Path::new(s)))
         };
         // The tree is let go of as it stands: its marker (the old
         // workspace's, unless the run got that far) is removed only when it is

@@ -508,6 +508,13 @@ pub fn act(
                 None => {
                     let s = staging?.to_path_buf();
                     fs::create_dir(&s).ok()?;
+                    // Whatever the umask: nothing is placed from one that a
+                    // group can write in either (H197).
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        fs::set_permissions(&s, fs::Permissions::from_mode(0o755)).ok()?;
+                    }
                     // On Windows a folder the owner made is not private, so
                     // nothing in it is placed: only `--abandon` goes on.
                     owner.tree_gone = cfg!(windows);

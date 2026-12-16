@@ -808,7 +808,7 @@ pub(crate) fn history_blockers(
 /// whether git being unavailable matters.)
 fn inside_a_repository(tree: &Path) -> bool {
     tree.ancestors()
-        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .any(|dir| !crate::staging::gone(&dir.join(".git")))
 }
 
 /// `Err`, unless `error` says that nothing is at `path`.

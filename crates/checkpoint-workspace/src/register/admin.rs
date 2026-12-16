@@ -514,12 +514,17 @@ pub(crate) fn branch_in_use(
     Answer::Yes(None)
 }
 
-/// The temporary [`write_gitfile`] writes beside `.git` (a commit tracking
-/// it is refused while planning: `create::plan`). Not used on Windows.
+/// The temporary that ckpt 0.1.0 wrote beside `.git`, over whatever had the
+/// name (H196). No longer written. `ws new` still refuses a commit
+/// tracking it (`create::plan`): an older ckpt can be the one that continues
+/// the run.
 pub(crate) const GITFILE_TEMP: &str = ".git.ckpt-new";
 
 /// `S/tree/.git`: the gitfile naming `<common>/worktrees/<wid>`, written
-/// (or rewritten, R2.4) while the tree is still private.
+/// (or rewritten, R2.4) while the tree is still private. At its own name, with
+/// no temporary: every other name in the tree can be a file of the owner's
+/// (H196). One that a kill left half written is written again before the tree
+/// is placed, because the phase is still `registering`.
 #[cfg(not(windows))]
 pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(), String> {
     let path = tree.join(".git");
@@ -527,11 +532,13 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
         "gitdir: {}\n",
         git_path_text(&common.join("worktrees").join(wid))
     );
-    let temp = tree.join(GITFILE_TEMP);
-    let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&temp));
-    write_file(&temp, text.as_bytes())?;
-    checkpoint_fs::wait_limit::bounded(|| std::fs::rename(&temp, &path))
-        .map_err(|e| fail("writing", &path, e))?;
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&path)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(fail("replacing", &path, e))
+        }
+        _ => {}
+    }
+    write_file(&path, text.as_bytes())?;
     sync_dir(tree);
     Ok(())
 }

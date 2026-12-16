@@ -13,14 +13,10 @@ pub(crate) fn quoted(text: &str) -> String {
     checkpoint_format::shell_quote(text)
 }
 
-/// The shell command `shell` between backticks: on Windows between more of them
-/// than a path in it has in a row, as a command of ckpt's is.
+/// The shell command `shell` between backticks: more of them than a path in it
+/// has in a row.
 pub(crate) fn code(shell: &str) -> String {
-    if cfg!(windows) {
-        checkpoint_reconcile::restore_command::fenced(shell)
-    } else {
-        format!("`{shell}`")
-    }
+    checkpoint_reconcile::restore_command::fenced(shell)
 }
 
 /// `text` as [`move_back`] takes it where it has always been quoted: for a
@@ -61,7 +57,7 @@ pub(super) fn remove_repository(path: &str) -> String {
     if cfg!(windows) {
         format!("delete the folder {path} yourself")
     } else {
-        format!("remove it by hand (`{}`)", remove_folder(path))
+        format!("remove it by hand ({})", code(&remove_folder(path)))
     }
 }
 
@@ -233,15 +229,29 @@ pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
     }
 }
 
+/// `ws restore` of the workspace `selector`, between backticks: with the store
+/// it is for on Windows, elsewhere only with one that this command was given.
+fn restore(store: &Path, selector: &str, flags: &[&str]) -> String {
+    if cfg!(windows) {
+        return command(store, "ws restore", Some(selector), flags);
+    }
+    use checkpoint_reconcile::restore_command::render;
+    let command = render(
+        "ws restore",
+        Some(selector),
+        None,
+        flags,
+        Default::default(),
+    );
+    command.code().unwrap_or_else(|| command.plain())
+}
+
 /// `ws restore` of `record` with `flags`, as a command between backticks.
 ///
-/// On Windows by its id where its name may be another's by now: a workspace
-/// that is gone gives its name back, and one that comes back under a new name
-/// does so because the old one is taken.
+/// By its id where its name may be another's by now: a workspace that is gone
+/// gives its name back, and one that comes back under a new name does so
+/// because the old one is taken.
 pub fn restore_command(store: &Path, record: &Record, flags: &[&str]) -> String {
-    if !cfg!(windows) {
-        return format!("`ckpt ws restore {} {}`", record.name, flags.join(" "));
-    }
     let renamed = record
         .restore
         .as_ref()
@@ -251,16 +261,12 @@ pub fn restore_command(store: &Path, record: &Record, flags: &[&str]) -> String 
     } else {
         self::selector(record)
     };
-    command(store, "ws restore", Some(selector), flags)
+    restore(store, selector, flags)
 }
 
 /// [`restore_command`] of the workspace `id`, with `flag`.
 pub(crate) fn restore_by_id_command(store: &Path, id: &str, flag: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws restore", Some(id), &[flag])
-    } else {
-        format!("`ckpt ws restore {id} {flag}`")
-    }
+    restore(store, id, &[flag])
 }
 
 /// How an unfinished restore of `record` is ended.
@@ -279,21 +285,8 @@ pub(crate) fn restore_to_command(
     target: &str,
     flag: &str,
 ) -> String {
-    if cfg!(windows) {
-        let to = format!("--to={}", quoted(target));
-        command(
-            store,
-            "ws restore",
-            Some(&record.workspace_id),
-            &[&to, flag],
-        )
-    } else {
-        format!(
-            "`ckpt ws restore {} --to {} {flag}`",
-            record.workspace_id,
-            quoted(target)
-        )
-    }
+    let to = format!("--to={}", quoted(target));
+    restore(store, &record.workspace_id, &[&to, flag])
 }
 
 /// What saves the workspace `selector` onto its own head, as a command between
@@ -478,6 +471,11 @@ mod tests {
             "`ckpt ws reclaim @a --yes`"
         );
         assert_eq!(remove_folder("/a b"), "rm -rf -- '/a b'");
+        // More backticks around a command than a path in it has.
+        assert_eq!(
+            remove_repository("/a`b"),
+            "remove it by hand (``rm -rf -- '/a`b'``)"
+        );
         assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");
         assert_eq!(
             marker_missing(store, "/a b"),

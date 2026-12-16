@@ -47,6 +47,11 @@ pub(crate) trait Journal {
     fn not_flushed(&mut self, _folder: &Path) -> Result<(), CheckpointError> {
         Ok(())
     }
+    /// The plan of this run saw an empty folder at the target and said that
+    /// the tree takes its place.
+    fn replaces_an_empty_folder(&self) -> bool {
+        false
+    }
     /// Record `phase` (and `register`, when given) in one durable write.
     fn record(
         &mut self,
@@ -402,7 +407,8 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
             Verb::New => pause_point("ws-new:placing-before-rename"),
         }
         journal.check_place()?;
-        if parent.metadata(&tname)?.is_some() {
+        let over_empty = journal.replaces_an_empty_folder();
+        if !over_empty && parent.metadata(&tname)?.is_some() {
             return Err(blocked(spec));
         }
         #[cfg(not(target_os = "macos"))]
@@ -417,8 +423,8 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
             }
             None => staging::reopen(&parent, parent_path, &sname)?,
         };
-        if let Err(err) = container.rename_noreplace_into("tree", &parent, &tname) {
-            return Err(if parent.metadata(&tname)?.is_some() {
+        if let Err(err) = rename_tree(&container, &parent, &tname, over_empty) {
+            return Err(if taken(&parent, &tname, over_empty)? {
                 blocked(spec)
             } else {
                 fail(
@@ -462,6 +468,38 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         return Ok(());
     }
     clear_staging(spec)
+}
+
+/// The folder `tree` of `container` renamed to `name` in `parent`, where
+/// nothing is, or (`over_empty`) an empty folder, which it takes the place of
+/// in one step (H194). Whatever else is there stays, and the rename fails.
+pub(crate) fn rename_tree(
+    container: &PlatformRootedDir,
+    parent: &PlatformRootedDir,
+    name: &str,
+    over_empty: bool,
+) -> Result<(), CheckpointError> {
+    #[cfg(unix)]
+    if over_empty {
+        return container.rename_dir_over_empty_into("tree", parent, name);
+    }
+    #[cfg(not(unix))]
+    let _ = over_empty;
+    container.rename_noreplace_into("tree", parent, name)
+}
+
+/// Did [`rename_tree`] fail because of what is at `name`? Not when that is
+/// the empty folder it was to replace: the error is about something else.
+pub(crate) fn taken(
+    parent: &PlatformRootedDir,
+    name: &str,
+    over_empty: bool,
+) -> Result<bool, CheckpointError> {
+    if parent.metadata(name)?.is_none() {
+        return Ok(false);
+    }
+    let empty = || parent.open_child_root(name)?.root_entries();
+    Ok(!(over_empty && empty().is_ok_and(|entries| entries.is_empty())))
 }
 
 /// Remove ckpt's marker from `tree` only if it is still the one this

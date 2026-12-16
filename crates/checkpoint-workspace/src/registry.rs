@@ -531,6 +531,10 @@ pub struct RestoreInfo {
     /// Every staging directory an attempt of this operation created (written
     /// BEFORE the directory is made), so one a crash left is always named.
     pub staging: Vec<String>,
+    /// Those of earlier operations, and of attempts of this one that went
+    /// another way, that were still there: named to the owner, and never taken
+    /// for this operation's (H195). An older ckpt does not know the field.
+    pub staging_left: Vec<String>,
     /// `device:inode[:birth ns]` of the staged tree's root, recorded before
     /// it is renamed into place: how a later run knows the tree at the
     /// target is the one this operation placed.

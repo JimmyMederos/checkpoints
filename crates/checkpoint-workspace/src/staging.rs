@@ -243,8 +243,53 @@ fn not_as_made(path: &Path) -> Option<String> {
     (mode != 0o700).then(|| format!("is not private to you (its mode is {mode:03o})"))
 }
 
-/// [`reopen`]: the container is not ckpt's alone any more.
+/// Why nothing is placed from the container at `path`: others can write in it,
+/// or it is another account's, so what is in it need not be what ckpt put
+/// there. (On Windows [`reopen`] refuses such a one.)
+#[cfg(not(windows))]
+pub(crate) fn shared(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None; // [`lost`] says what it is.
+    }
+    if Some(meta.uid()) != checkpoint_fs::account::effective_uid() {
+        return Some("belongs to another account".to_string());
+    }
+    let mode = meta.mode() & 0o777;
+    (mode & 0o022 != 0).then(|| format!("can be written in by others (its mode is {mode:03o})"))
+}
+
 #[cfg(windows)]
+pub(crate) fn shared(_: &Path) -> Option<String> {
+    None
+}
+
+/// The refusal to place anything from the container at `path` ([`shared`]).
+pub(crate) fn not_placed_from(path: &Path, why: &str) -> CheckpointError {
+    checkpoint_format::error::refusal(
+        CHANGED,
+        format!(
+            "the staging folder {} {why}, so nothing in it was placed or removed. {MOVE_OUT}",
+            path.display()
+        ),
+        checkpoint_format::JsonObject::from([(
+            "path",
+            JsonValue::from(path.to_string_lossy().as_ref()),
+        )]),
+    )
+}
+
+/// What to do about a container that is ckpt's alone ([`Left::Removable`]),
+/// with `command`, which removes it.
+pub(crate) fn look_then(command: &str) -> String {
+    format!(
+        "look first, because changes made inside its folder `tree` are not looked for, then \
+         {command}"
+    )
+}
+
+/// [`reopen`]: the container is not ckpt's alone any more.
 pub(crate) const CHANGED: &str = "fs/private-dir-changed";
 
 /// Say where the changed container is and how the run is finished. An older

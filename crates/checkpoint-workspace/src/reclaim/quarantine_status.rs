@@ -11,7 +11,7 @@ use crate::registry::{Record, PHASE_INTENT};
 pub(crate) fn quarantine_pending(store: &Path, record: &Record) -> CheckpointError {
     let info = record.reclaim.as_ref();
     let due = info.and_then(|i| i.due_at.clone()).unwrap_or_default();
-    let in_trash = info.is_some_and(|i| Path::new(&i.trash_path).exists());
+    let in_trash = info.is_some_and(|i| !crate::staging::gone(Path::new(&i.trash_path)));
     let phase = match info {
         Some(i) if purge_not_begun(i) => Some(PHASE_PURGING),
         Some(i) => Some(i.phase.as_str()),

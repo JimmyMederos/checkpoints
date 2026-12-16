@@ -259,6 +259,7 @@ fn record_round_trips_through_json() {
         from_reclaim: reclaiming.reclaim.clone(),
         marker_nonce: "m".repeat(32),
         staging: vec!["/x/.ckpt-restore-ws-00ff-0011".into()],
+        staging_left: vec!["/y/.ckpt-restore-ws-00ff-0022".into()],
         tree_identity: Some("1:2:3".into()),
         git_temp: None,
         reclaim_op: Some("0123456789abcdef".into()),

@@ -318,7 +318,7 @@ fn reclaim_in_store(
         keep_branch: parsed.flag_bool("keep-branch"),
         stale: false,
     };
-    let name = record.name.clone();
+    let name = reclaim::selector(&record).to_string();
     #[cfg(windows)]
     let _progress = (!parsed.flag_bool("json")).then(show_progress);
     let plan = reclaim::plan(&registry, record, &options)?;
@@ -679,7 +679,7 @@ fn resume_lines(plan: &ResumePlan) -> Vec<String> {
         ));
     }
     lines.push(
-        reclaim_confirmation(&record.name)
+        reclaim_confirmation(reclaim::selector(record))
             .describe(|code| format!("re-run with --yes to finish: {code}")),
     );
     lines
@@ -724,7 +724,7 @@ fn restore_lines(store: &std::path::Path, record: &Record) -> Vec<String> {
     }
     let workspace = render(
         "ws restore",
-        Some(&record.name),
+        Some(reclaim::selector(record)),
         None,
         &["--dry-run"],
         Destination::default(),

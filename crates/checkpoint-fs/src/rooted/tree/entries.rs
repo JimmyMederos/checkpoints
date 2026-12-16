@@ -345,4 +345,42 @@ impl<D: DirHandle> RootedDir<D> {
             .rename_noreplace(OsStr::new(from), &dest.root, OsStr::new(to))
             .map_err(|e| io_err(e, "rename", from))
     }
+
+    /// Rename the directory `from` of THIS directory (one component) to `to`
+    /// in `dest` (one component), where nothing or an EMPTY directory is, in
+    /// one step: `rename(2)` of a directory puts it in the place of an empty
+    /// one, and of nothing else. One that holds anything (`ENOTEMPTY`), a file
+    /// or a link (`ENOTDIR`) and a mount point (`EBUSY`) stay as they are.
+    /// `from` must be a directory: of a file, the same call replaces files.
+    #[cfg(unix)]
+    pub fn rename_dir_over_empty_into(
+        &self,
+        from: &str,
+        dest: &RootedDir<D>,
+        to: &str,
+    ) -> Result<(), CheckpointError> {
+        for name in [from, to] {
+            if validate_rel_path(name)?.len() != 1 {
+                return Err(io_err(
+                    io::Error::from(io::ErrorKind::InvalidInput),
+                    "rename_dir_over_empty_into takes single names",
+                    name,
+                ));
+            }
+        }
+        let meta = self
+            .root
+            .symlink_metadata(OsStr::new(from))
+            .map_err(|e| io_err(e, "inspect", from))?;
+        if meta.kind != crate::EntryKind::Dir {
+            return Err(io_err(
+                io::Error::from(io::ErrorKind::NotADirectory),
+                "rename over an empty directory",
+                from,
+            ));
+        }
+        self.root
+            .rename(OsStr::new(from), &dest.root, OsStr::new(to))
+            .map_err(|e| io_err(e, "rename", from))
+    }
 }

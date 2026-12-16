@@ -183,6 +183,16 @@ fn an_unanswered_branch_question_after_publication_keeps_everything() {
 /// restore offers to remove it.
 #[test]
 fn an_abandoned_plain_restore_keeps_a_once_public_tree_unremovable() {
+    // The folder they make, as a umask of 022, 002 or 000 has it.
+    for mode in [0o755, 0o775, 0o777] {
+        once_public_and_moved_back(mode);
+        if cfg!(windows) {
+            break;
+        }
+    }
+}
+
+fn once_public_and_moved_back(mode: u32) {
     let sb = Sandbox::new("plain-moved-back");
     let tree = sb.tree("alpha");
     let id = sb.adopt(&tree);
@@ -197,6 +207,10 @@ fn an_abandoned_plain_restore_keeps_a_once_public_tree_unremovable() {
     let staging = staging_of(&sb, &id);
     assert!(!staging.exists(), "cleanup removed it");
     fs::create_dir(&staging).unwrap();
+    #[cfg(unix)]
+    ws_sandbox::set_mode(&staging, mode);
+    #[cfg(not(unix))]
+    let _ = mode;
     write(&tree, "owner-after.txt", "written after the placement\n");
     fs::rename(&tree, staging.join("tree")).unwrap();
     let out = sb.ckpt(&["ws", "restore", "alpha", "--abandon"]);

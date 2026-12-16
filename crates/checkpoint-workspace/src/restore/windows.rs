@@ -19,7 +19,6 @@ use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_reconcile::TreeManifest;
 
 use crate::reclaim::advice;
-use crate::staging::CHANGED;
 
 /// A refusal of `ws new` or `ws adopt` as one of a restore.
 fn for_restore(mut err: CheckpointError) -> CheckpointError {
@@ -354,58 +353,6 @@ pub(super) fn damaged(
     ))
 }
 
-/// Is the tree at `target` the one `op` placed (see [`super::is_placed`])? A
-/// program can keep the folder or its marker from being read: then that is the
-/// answer, not "no".
-pub(super) fn is_placed(
-    target: &Path,
-    workspace_id: &str,
-    op: &RestoreInfo,
-) -> Result<bool, CheckpointError> {
-    let Some(want) = &op.tree_identity else {
-        return Ok(false);
-    };
-    let (Some(parent), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str()))
-    else {
-        return Ok(false);
-    };
-    let unread = |err: CheckpointError| CheckpointError {
-        message: format!(
-            "whether {} is the tree this restore placed cannot be told: {}",
-            target.display(),
-            err.message
-        ),
-        ..err
-    };
-    // Reads attributes only, so it waits for nobody.
-    match std::fs::symlink_metadata(target) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(false),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(false)
-        }
-        Err(err) => {
-            return Err(unread(CheckpointError::io(
-                err,
-                "look at",
-                JsonObject::new(),
-            )))
-        }
-    }
-    let parent = PlatformRootedDir::open(parent).map_err(unread)?;
-    let tree = parent.open_child_root(name).map_err(unread)?;
-    if identity_of(&parent, name).as_deref() != Some(want.as_str()) {
-        return Ok(false);
-    }
-    let marker = read_marker_at(&tree).map_err(unread)?;
-    Ok(marker.is_some_and(|m| m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce))
-}
-
 /// The container this run holds is still the one at `path`, as private as ckpt
 /// made it.
 pub(super) fn unchanged(
@@ -436,35 +383,4 @@ pub(super) fn private_note(target: &Path) -> String {
             git::q(&target.to_string_lossy())
         ))
     )
-}
-
-/// `err`, which stopped the restore of the workspace `id`, with how to go on
-/// when the restore is still under way and the error does not say.
-pub(super) fn with_the_way_on(
-    registry: &Registry,
-    id: &str,
-    mut err: CheckpointError,
-) -> CheckpointError {
-    let under_way = registry
-        .resolve_name_or_id(id)
-        .ok()
-        .filter(|record| record.state == STATE_RESTORING);
-    let Some(record) = under_way.filter(|_| !err.message.contains("ckpt ws restore")) else {
-        return err;
-    };
-    if err.code == CHANGED {
-        // Every further run meets the same folder.
-        err.message = format!(
-            "{}. The restore is not finished: {} lets go of it, and leaves that folder as it is",
-            err.message.trim_end_matches('.'),
-            advice::restore_command(registry.store(), &record, &["--abandon"])
-        );
-    } else {
-        err.message = format!(
-            "{}. The restore is not finished: {}",
-            err.message.trim_end_matches('.'),
-            advice::unfinished_restore(registry.store(), &record)
-        );
-    }
-    err
 }

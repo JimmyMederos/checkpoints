@@ -160,6 +160,44 @@ pub fn names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// Rename `from` to `to`. On Windows a scanner can have something below `from`
+/// open for a moment, which refuses it: asked again, for a while.
+pub fn rename_soon(from: &Path, to: &Path) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while let Err(err) = fs::rename(from, to) {
+        let held = cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied;
+        assert!(held, "{}: {err}", from.display());
+        assert!(
+            std::time::Instant::now() < until,
+            "something keeps {} open",
+            from.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// `path` with the mode `mode` until this is dropped, also by a test that
+/// fails: the sandbox could not be removed otherwise. Then it is `back`, if it
+/// is still there.
+#[cfg(unix)]
+pub struct Mode(std::path::PathBuf, u32);
+
+#[cfg(unix)]
+impl Mode {
+    pub fn set(path: &Path, mode: u32, back: u32) -> Mode {
+        super::ws_sandbox::set_mode(path, mode);
+        Mode(path.to_path_buf(), back)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
 /// Staging containers a restore left in `dir`.
 pub fn staging_in(dir: &Path) -> Vec<String> {
     names(dir)
@@ -191,6 +229,19 @@ pub struct Paused {
 
 impl Paused {
     pub fn start(sb: &Sandbox, point: &str, args: &[&str]) -> Paused {
+        Paused::with_env(sb, point, args, &[])
+    }
+
+    /// [`Paused::start`] of a run that, let go of, is killed at `seam`.
+    pub fn start_and_crash(sb: &Sandbox, point: &str, seam: &str, args: &[&str]) -> Paused {
+        let crash = [
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+            ("CHECKPOINT_CRASH_AT", seam),
+        ];
+        Paused::with_env(sb, point, args, &crash)
+    }
+
+    fn with_env(sb: &Sandbox, point: &str, args: &[&str], env: &[(&str, &str)]) -> Paused {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let signal = sb.0.join(format!("pause-{n}.signal"));
@@ -200,6 +251,7 @@ impl Paused {
             .env("CHECKPOINT_PAUSE_AT", point)
             .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
             .env("CHECKPOINT_PAUSE_RELEASE", &release)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
