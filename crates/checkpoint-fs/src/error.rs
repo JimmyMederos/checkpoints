@@ -271,7 +271,7 @@ pub fn workspace_refusal(
         R::PrivateDirChanged(_) => (
             "fs/private-dir-changed",
             "ckpt made this directory private and someone changed who may use it since, so \
-             nothing in it is trusted or removed; look at it and remove it yourself",
+             nothing in it is trusted or removed; look at it yourself: files in it can be yours",
         ),
         R::Volume(_) => (
             "fs/unsupported-volume",

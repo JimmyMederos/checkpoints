@@ -56,8 +56,8 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws verify`, `ws adopt`, `ws save` and `ws reclaim` (with every
-flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
+`ws release`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and `ws reclaim`
+(with every flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
@@ -230,10 +230,9 @@ Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 - **`.ckpt-trash` is yours and the system's only.** One that is there already
   with another owner or access list is refused (`fs/private-dir-changed`) and
   left alone: look at it, then rename or remove it.
-- **The way back** is `ckpt restore-files <head> --root=<empty dir>
-  --accept-different-root`, printed with the head and the store filled in; `ws
-  restore` does not run on Windows yet. It brings back the files, not the Git
-  worktree: `git worktree add` makes that again from the branch, which stays.
+- **The way back** is `ckpt ws restore` ([below](#ws-restore-on-windows)), or the
+  files alone with `ckpt restore-files <head> --root=<empty dir>
+  --accept-different-root`. Both are printed with the store filled in.
 - A program that begins to run or load a file of the tree after the last look
   can stop the delete part way (`ws/delete-failed`, with the programs in
   `details.holders`). The rescue is complete by then; close the program and run
@@ -328,6 +327,46 @@ sharing its reads refuses, with nothing saved. Named data streams are not saved,
 and `ws save` does not say so; `ws adopt` of the same path does. `ckpt save` of a
 workspace's folder, or of a folder in it, refuses `save/workspace-tree` by every
 way to write the path, and prints the `ckpt ws save` command to run.
+
+### `ws restore` on Windows
+
+`ckpt ws restore <workspace>` does on Windows what [it does on
+Linux](#bringing-a-workspace-back-ws-restore), with these differences.
+
+- **Nothing at the target is replaced, not even an empty folder**
+  (`ws/restore-target-exists`). Linux replaces an empty one. An empty folder on
+  Windows can have an access list, named streams or a program that watches it, and
+  Windows cannot exchange it for the tree in one step. The refusal has the command
+  that removes it. What appears at the target while the restore runs stays too:
+  the restore then ends, takes its own work away and keeps the rescue
+  (`ws/restore-target-appeared`).
+- **Where a tree may go** is what `ws new` and `ws adopt` ask: a local NTFS volume
+  (`ws/restore-volume-unsupported`), not a case-sensitive folder
+  (`ws/restore-case-sensitive`), not one that a sync client keeps
+  (`ws/restore-cloud-sync`), a parent that nobody else may change
+  (`ws/restore-parent-unsafe`), no bind link on the way, and not the project, a
+  folder of it, a home, one of Windows's or ckpt's own folders. It is asked in the
+  plan, again before anything is written, and again before the tree is placed.
+- **The tree comes back private**: it is yours and the system's only, as `ws new`
+  makes one, whatever the folder was before. The report has the `icacls` command
+  that lets another account read it.
+- **A rescue that Windows cannot hold as it was saved is refused whole**, before
+  anything is written. Only one that was saved on Linux or macOS can be: it holds
+  symbolic links (`ws/restore-links`), a name Windows cannot have
+  (`files/names-unwritable-on-windows`), names that differ only in case
+  (`files/case-collision`), or a name that Git or ckpt keeps
+  (`ws/restore-names-protected`). `ckpt take` gets the other files out. File modes
+  are not kept, and paths of more than 259 characters are restored; the report
+  says both.
+- **A program that has a file of the new tree open** (a virus scanner, an indexer)
+  can keep it from being placed: `ws/restore-place-failed`. Run the command again.
+- **A container that somebody opened to others is not used**
+  (`fs/private-dir-changed`): nothing in it is placed or removed. `--abandon` lets
+  go of the restore and leaves the folder for you. Its report lists such a folder
+  under `kept`, without a command that removes it, when it can hold your files.
+- **A workspace that ckpt on Linux recycled** (`ws/recycled`) is refused, and one
+  of the registry's records that cannot be read stops every restore
+  (`ws/cannot-tell`), since it may be of the same folder.
 
 Write a path with a space in it without a `\` at its end. Windows PowerShell 5.1
 passes `--root='C:\a b\'` to a program with the closing quote inside the path and

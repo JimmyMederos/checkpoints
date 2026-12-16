@@ -85,7 +85,7 @@ fn names(record: &Record, marker: &Marker) -> bool {
 
 /// Where `path` leads now, through every link and short name on the way to it,
 /// also when nothing is there any more.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let stands = path
         .ancestors()
         .find_map(|at| Some((at, real_path(at).ok()?)));
@@ -114,10 +114,6 @@ fn claims(
     let name = &record.name;
     let real = resolved(at);
     let here = same_path(at, tree) || same_path(&real, tree) || leads_to(at, identity);
-    let elsewhere = |fallback: (&'static str, String)| {
-        let (code, why) = advice::elsewhere_only(record).unwrap_or(fallback);
-        no(code, tree, format!("{shown}: {why}"))
-    };
     let ready = record.state == STATE_READY;
     if ready && here {
         // `adopt_locked` goes on with it.
@@ -148,11 +144,14 @@ fn claims(
                      is creating, and Windows cannot finish or undo that yet"
                 ),
             )),
+            STATE_RESTORING => Err(being_restored(store, record, tree)),
             STATE_PRESERVED => Err(super::adopt::preserved(record)),
-            state => Err(elsewhere((
-                "ws/not-ready",
-                format!("the workspace {name} is {state}"),
-            ))),
+            state => {
+                let (code, why) = advice::elsewhere_only(record).unwrap_or_else(|| {
+                    ("ws/not-ready", format!("the workspace {name} is {state}"))
+                });
+                Err(no(code, tree, format!("{shown}: {why}")))
+            }
         };
     }
     // A workspace that is gone has nothing here. (Its marker is not asked
@@ -170,10 +169,7 @@ fn claims(
         .flat_map(|at| [resolved(&at), at])
         .collect();
     if target.iter().any(|at| same_path(at, tree)) {
-        return Err(elsewhere((
-            "ws/restoring",
-            format!("the workspace {name} is being restored there"),
-        )));
+        return Err(being_restored(store, record, tree));
     }
     for place in [at, &real]
         .into_iter()
@@ -215,6 +211,19 @@ fn reclaiming(store: &Path, record: &Record, tree: &Path, is: &str) -> Checkpoin
             tree.display(),
             record.name,
             super::super::adopt::goes_on(store, record)
+        ),
+    )
+}
+
+fn being_restored(store: &Path, record: &Record, tree: &Path) -> CheckpointError {
+    no(
+        "ws/restoring",
+        tree,
+        format!(
+            "{}: the workspace {} is being restored; {}",
+            tree.display(),
+            record.name,
+            advice::unfinished_restore(store, record)
         ),
     )
 }

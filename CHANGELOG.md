@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws restore` runs** (HAZARDS W51-W53). It brings a reclaimed
+  workspace back, with its Git branch and registration, or finishes (`--yes`) or
+  lets go of (`--abandon`) a restore that stopped. Nothing at the target is
+  replaced, not even an empty folder. The tree goes only where `ws new` would make
+  one, is private from its first moment, and is what the checkpoint holds: a
+  rescue from Linux with symbolic links, or with names that Windows cannot have or
+  tell apart, is refused before anything is written. `ws reclaim` now names `ws
+  restore` as the way back.
 - **Windows: `ckpt ws adopt` and `ckpt ws save` run** (HAZARDS W47-W50). `ws
   adopt` makes a folder that ckpt did not make (a `git worktree add`, a clone, a
   plain folder) a workspace. A reclaim may delete that folder later, so it first

@@ -9,6 +9,8 @@ use std::path::Path;
 use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::{ChildName, PlatformRootedDir};
 
+use crate::restore::STAGING_PREFIX;
+
 /// Reopen the private container `name` in `parent` (the directory at
 /// `parent_path`). One whose owner or access list is not what ckpt gave it
 /// is refused (`fs/private-dir-changed`) with its full path and what to do:
@@ -35,10 +37,15 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
         .and_then(JsonValue::as_str)
         .unwrap_or("its owner or access list changed")
         .to_string();
-    let path = path.display().to_string();
     // `--abandon` only: `--continue` cannot go on once the tree was about to
     // be placed and is gone, and `ws restore` has none.
-    let finish = if cfg!(windows) {
+    let restoring = path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(STAGING_PREFIX));
+    let path = path.display().to_string();
+    let finish = if cfg!(windows) && restoring {
+        "What is in its folder `tree` can be your files"
+    } else if cfg!(windows) {
         "Look at it, then remove it yourself. Windows cannot resume or undo the command yet \
          (`--continue` and `--abandon` run on Linux only), so the workspace name stays taken"
     } else {
@@ -51,6 +58,13 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
     err.detail.set("path", JsonValue::from(path));
     err
 }
+
+/// What to add to "could not rename the staged tree".
+pub(crate) const HELD_OPEN: &str = if cfg!(windows) {
+    " (a program that has a file in it open keeps Windows from moving it: close that program)"
+} else {
+    ""
+};
 
 /// Remove the EMPTIED directory `name` in `parent`: a staging container, or
 /// the worktree administrative directory whose contents just went.

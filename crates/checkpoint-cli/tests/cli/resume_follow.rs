@@ -8,6 +8,32 @@ use std::process::Command;
 
 use crate::matrix::{git_works, owner_kept, Git, Owner};
 
+const SHELL_HEADS: &[&str] = if cfg!(windows) {
+    &["Remove-Item", "Move-Item", "git"]
+} else {
+    &["rm", "rmdir", "mv", "git", "[", "cp"]
+};
+
+/// A shell that runs `command` as the owner who pastes it does.
+fn shell(command: &str) -> Command {
+    if cfg!(windows) {
+        let ckpt = crate::ws_sandbox::BIN.replace('\'', "''");
+        let command = match command.strip_prefix("ckpt ") {
+            Some(rest) => format!("& '{ckpt}' {rest}"),
+            None => command.to_string(),
+        };
+        let mut shell = Command::new("powershell");
+        shell
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("{command}; exit $LASTEXITCODE"));
+        shell
+    } else {
+        let mut shell = Command::new("sh");
+        shell.arg("-c").arg(command);
+        shell
+    }
+}
+
 /// The shell commands in backticks that name a path (`rm -- '/x'`,
 /// `git -C '/p' …`), as printed. Mentions such as `git worktree add` name
 /// none and are not commands to follow.
@@ -22,8 +48,8 @@ pub fn printed_commands(text: &str) -> Vec<String> {
         let span = after[..close].trim();
         rest = &after[close + 1..];
         let head = span.split_whitespace().next().unwrap_or("");
-        let names_a_path = span.contains('/');
-        if names_a_path && matches!(head, "rm" | "rmdir" | "mv" | "git" | "[" | "cp") {
+        let names_a_path = span.contains(std::path::MAIN_SEPARATOR);
+        if names_a_path && SHELL_HEADS.contains(&head) {
             out.push(span.to_string());
         }
     }
@@ -112,11 +138,7 @@ pub fn follow(
     let index = worked.then(|| git(tree, &["ls-files", "-s"]).1);
     for command in &commands {
         eprintln!("{cell}: following `{command}`");
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(proj)
-            .output();
+        let _ = shell(command).current_dir(proj).output();
     }
     let mut broken = owner_kept(git, proj, owner, cell);
     for b in &mut broken {
@@ -193,8 +215,12 @@ pub fn follow_ckpt(
     commands.dedup();
     let mut broken = Vec::new();
     for command in &commands {
-        let words: Vec<&str> = command.split_whitespace().skip(1).collect();
-        let (code, out) = run(&words);
+        let (code, out) = if cfg!(windows) {
+            bounded(shell(command), std::time::Duration::from_secs(60))
+        } else {
+            let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+            run(&words)
+        };
         eprintln!("{cell}: following `{command}`: {code}");
         if code == -9 {
             broken.push(format!("{cell}: R6+ following `{command}` hung"));

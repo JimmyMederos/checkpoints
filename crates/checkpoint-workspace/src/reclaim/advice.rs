@@ -6,7 +6,7 @@ use std::path::Path;
 
 use checkpoint_fs::ntfs::same_path;
 
-use crate::registry::{Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
+use crate::registry::{is_history, Record, STATE_RECYCLED, STATE_RECYCLING};
 
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
@@ -141,6 +141,69 @@ pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
     }
 }
 
+/// `ws restore` of `record` with `flags`, as a command between backticks.
+///
+/// On Windows by its id where its name may be another's by now: a workspace
+/// that is gone gives its name back, and one that comes back under a new name
+/// does so because the old one is taken.
+pub fn restore_command(store: &Path, record: &Record, flags: &[&str]) -> String {
+    if !cfg!(windows) {
+        return format!("`ckpt ws restore {} {}`", record.name, flags.join(" "));
+    }
+    let renamed = record
+        .restore
+        .as_ref()
+        .is_some_and(|op| op.in_progress() && op.name != record.name);
+    let selector = if renamed || is_history(&record.state) {
+        &record.workspace_id
+    } else {
+        &record.name
+    };
+    command(store, "ws restore", Some(selector), flags)
+}
+
+/// [`restore_command`] of the workspace `id`, with `flag`.
+pub(crate) fn restore_by_id_command(store: &Path, id: &str, flag: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws restore", Some(id), &[flag])
+    } else {
+        format!("`ckpt ws restore {id} {flag}`")
+    }
+}
+
+/// How an unfinished restore of `record` is ended.
+pub fn unfinished_restore(store: &Path, record: &Record) -> String {
+    format!(
+        "{} finishes it, {} lets go of it",
+        restore_command(store, record, &["--yes"]),
+        restore_command(store, record, &["--abandon"])
+    )
+}
+
+/// [`restore_command`] into the folder `target`, with `flag`.
+pub(crate) fn restore_to_command(
+    store: &Path,
+    record: &Record,
+    target: &str,
+    flag: &str,
+) -> String {
+    if cfg!(windows) {
+        let to = format!("--to={}", quoted(target));
+        command(
+            store,
+            "ws restore",
+            Some(&record.workspace_id),
+            &[&to, flag],
+        )
+    } else {
+        format!(
+            "`ckpt ws restore {} --to {} {flag}`",
+            record.workspace_id,
+            quoted(target)
+        )
+    }
+}
+
 /// What saves the workspace `selector` onto its own head, as a command between
 /// backticks.
 pub fn save_command(store: &Path, selector: &str) -> String {
@@ -187,7 +250,6 @@ pub fn elsewhere_only(record: &Record) -> Option<(&'static str, String)> {
             "ws/recycled",
             "was recycled into another workspace, which has its tree",
         ),
-        STATE_RESTORING => ("ws/restoring", "is being restored"),
         _ => return None,
     };
     cfg!(windows).then(|| {

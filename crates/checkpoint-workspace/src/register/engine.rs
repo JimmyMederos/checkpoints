@@ -204,6 +204,8 @@ pub(crate) fn publish(
 ) -> Result<PathBuf, CheckpointError> {
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
+    #[cfg(windows)]
+    still_private(spec)?;
     let branch = match &spec.head {
         HeadSpec::Branch(b) => Some(b.as_str()),
         HeadSpec::Detached(_) => None,
@@ -261,6 +263,16 @@ pub(crate) fn publish(
     Ok(spec.common.join("worktrees").join(&info.wid))
 }
 
+/// The container that is about to be written in is as private as ckpt made it
+/// (B5), before Git hears of the tree in it. `place` asks again.
+#[cfg(windows)]
+fn still_private(spec: &Spec<'_>) -> Result<(), CheckpointError> {
+    let parent_path = spec.target.parent().unwrap_or(spec.target);
+    let name = spec.staging.file_name().unwrap_or_default();
+    let parent = PlatformRootedDir::open(parent_path)?;
+    staging::reopen(&parent, parent_path, &name.to_string_lossy()).map(drop)
+}
+
 /// The refusal when another worktree has the branch checked out (R2.3).
 pub(crate) fn in_use(verb: Verb, branch: &str, other: &Path) -> CheckpointError {
     fail(
@@ -280,6 +292,8 @@ pub(crate) fn adopt(
     journal: &mut dyn Journal,
     admin_dir: &Path,
 ) -> Result<(), CheckpointError> {
+    #[cfg(windows)]
+    still_private(spec)?;
     let wid = admin_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -358,9 +372,10 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
                 fail(
                     spec.verb.code("place-failed"),
                     format!(
-                        "could not rename the tree to {}: {}; it is kept in {}",
+                        "could not rename the tree to {}: {}{}; it is kept in {}",
                         spec.target.display(),
                         err.message,
+                        staging::HELD_OPEN,
                         spec.staging.join("tree").display()
                     ),
                 )
@@ -426,13 +441,23 @@ pub(crate) fn remove_own_marker(tree: &PlatformRootedDir, id: &str, nonce: &str)
         && !matches!(tree.metadata(marker), Ok(Some(_)))
 }
 
+/// The folder at `path` itself: on Windows a link put in its place is not
+/// followed, so nothing is written in a folder that is not ckpt's.
+fn opened_here(path: &Path) -> Result<PlatformRootedDir, CheckpointError> {
+    #[cfg(windows)]
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        return PlatformRootedDir::open(parent)?.open_child_root(name);
+    }
+    PlatformRootedDir::open(path)
+}
+
 /// A retained staging container that may hold a tree that was public keeps
 /// that history in itself (finding 3): the `placing` sentinel, written
 /// durably when it is missing (create-only: nothing there is replaced).
 /// Every scan that names staging for removal skips a container holding it.
 /// A container that is gone, or holds no tree, needs no mark.
 pub(crate) fn keep_public_mark(staging: &Path) -> Result<(), CheckpointError> {
-    let container = match PlatformRootedDir::open(staging) {
+    let container = match opened_here(staging) {
         Ok(container) => container,
         Err(_) if matches!(std::fs::symlink_metadata(staging), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
             return Ok(())
@@ -481,6 +506,10 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
         return Ok(());
     }
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {
+        // Its own handle, only while it is ckpt's alone (B5).
+        #[cfg(windows)]
+        staging::reopen(&parent, parent_path, &sname)?.remove_entry(SENTINEL)?;
+        #[cfg(not(windows))]
         parent.remove_entry(&format!("{sname}/{SENTINEL}"))?;
     }
     let _ = staging::remove_emptied(&parent, &sname);

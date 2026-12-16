@@ -25,10 +25,13 @@
 //! - `ws adopt`, which registers a folder that a reclaim may delete later: it
 //!   refuses one that a reclaim must not touch or could not remove (W47), and
 //!   changes nothing but its marker, its record and Git's exclude file;
-//! - `ws save`, which reads the tree and writes the workspace's own head.
+//! - `ws save`, which reads the tree and writes the workspace's own head;
+//! - `ws restore`, which brings a reclaimed workspace back (W51): it makes a
+//!   tree where nothing is, finishes or lets go of a restore that stopped, and
+//!   removes no folder but the private one it made itself.
 //!
-//! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`
-//! or `ws save` added later is refused on Windows until it is listed here. So
+//! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`,
+//! `ws save` or `ws restore` added later is refused on Windows until it is listed here. So
 //! are the `ws new` flags that recycle a tree, that resume or undo an
 //! interrupted run (`--continue`, `--abandon`: they remove staging found by
 //! name, and on Windows a directory's ACL is inherited, so the private
@@ -150,7 +153,7 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
 
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
-    "new", "list", "status", "path", "release", "verify", "reclaim", "adopt", "save",
+    "new", "list", "status", "path", "release", "verify", "reclaim", "adopt", "save", "restore",
 ];
 
 /// The flags Windows runs, besides the common ones, of the subcommands that
@@ -174,6 +177,10 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     ),
     ("adopt", &["name"]),
     ("save", &[]),
+    (
+        "restore",
+        &["to", "name", "files-only", "dry-run", "yes", "abandon"],
+    ),
 ];
 
 /// The `ws new` flags Windows refuses, each with why.
@@ -337,10 +344,9 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 "hint",
                 JsonValue::from(
                     "on Windows, `ckpt ws new` (without --recycle, --continue, --abandon or \
-                     --sync), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify` \
-                     and `reclaim` (of one workspace, or --stale, and --move-back) run; what a \
-                     reclaimed workspace held comes back with `ckpt restore-files`; run the \
-                     other workspace verbs on Linux",
+                     --sync), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
+                     `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
+                     run the other workspace verbs on Linux",
                 ),
             ),
         ]),
@@ -363,8 +369,6 @@ mod tests {
             &["ws"][..],
             &["ws", "setup-holder-scan"],
             &["ws", "run", "name", "--", "true"],
-            &["ws", "restore", "name"],
-            &["ws", "restore", "name", "--dry-run"],
             &["ws", "no-such-verb"],
         ] {
             let error = refuse_unsupported_verbs_on(Platform::Windows, &parsed(words)).unwrap_err();
@@ -413,10 +417,10 @@ mod tests {
         }
     }
 
-    /// Every flag of these three, each alone: exactly the listed ones and the
+    /// Every flag of these four, each alone: exactly the listed ones and the
     /// common ones run on Windows, also one added later.
     #[test]
-    fn every_flag_of_reclaim_adopt_and_save_runs_on_windows_and_no_other() {
+    fn every_flag_of_the_listed_verbs_runs_on_windows_and_no_other() {
         for (sub, runs) in WINDOWS_FLAGS {
             let verb = format!("ws {sub}");
             let spec = crate::help::VERBS.iter().find(|v| v.name == verb).unwrap();
@@ -481,6 +485,19 @@ mod tests {
             &["ws", "adopt", "some-dir", "--store", "s"],
             &["ws", "save", "agent-1"],
             &["ws", "save", "agent-1", "--store=s", "--json"],
+            &["ws", "restore", "agent-1", "--dry-run", "--json"],
+            &[
+                "ws",
+                "restore",
+                "agent-1",
+                "--yes",
+                "--to",
+                "d",
+                "--name",
+                "b",
+                "--files-only",
+            ],
+            &["ws", "restore", "agent-1", "--abandon", "--store=s"],
             &["ws", "new", "agent-1"],
             &["ws", "new", "agent-1", "--rev", "HEAD~1", "--detach"],
             &["ws", "new", "agent-1", "--branch", "b", "--path", "p"],

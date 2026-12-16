@@ -17,6 +17,12 @@ pub fn plan(
             &record,
         ));
     }
+    // Only ckpt on Linux recycles a workspace, and the restore of one that was
+    // is not shown to be right here yet.
+    #[cfg(windows)]
+    if let Some((code, why)) = advice::elsewhere_only(&record) {
+        return Err(fail(code, why, &record));
+    }
     let resume =
         match record.state.as_str() {
             STATE_RECLAIMED | crate::registry::STATE_RECYCLED => None,
@@ -27,25 +33,27 @@ pub fn plan(
                         "ws/restore-record-damaged",
                         format!(
                             "{} says it is being restored but its record names no operation (a \
-                             ckpt that predates `ws restore` rewrote it); `ckpt ws restore {} \
-                             --abandon` puts it back to reclaimed with its rescue",
-                            record.name, record.name
+                             ckpt that predates `ws restore` rewrote it); {} puts it back to \
+                             reclaimed with its rescue",
+                            record.name,
+                            advice::restore_command(registry.store(), &record, &["--abandon"])
                         ),
                         &record,
                     ))
                 }
             },
-            STATE_QUARANTINED | STATE_HELD => return Err(quarantined(&record)),
+            STATE_QUARANTINED | STATE_HELD => return Err(quarantined(registry.store(), &record)),
             STATE_RECLAIMING if record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) => {
-                return Err(quarantined(&record))
+                return Err(quarantined(registry.store(), &record))
             }
             STATE_RECLAIMING => {
                 return Err(fail(
                     "ws/restore-reclaim-unfinished",
                     format!(
-                        "the reclaim of {} has not finished; `ckpt ws reclaim {} --yes` finishes \
-                     or reports it, then it can be restored",
-                        record.name, record.name
+                        "the reclaim of {} has not finished; {} finishes or reports it, then it \
+                         can be restored",
+                        record.name,
+                        advice::named_command(registry.store(), &record.name, "--yes")
                     ),
                     &record,
                 ))
@@ -137,9 +145,19 @@ pub fn plan(
         Some(asked) => asked.clone(),
         None => real_path(&recorded_target),
     };
-    let placed = resume
-        .as_ref()
-        .is_some_and(|op| is_placed(Path::new(&op.target), &record.workspace_id, op));
+    // Spelled as the run before this one wrote it down: what that run made
+    // names it so, and Git compares the text.
+    #[cfg(windows)]
+    let target = match &resume {
+        Some(op) if checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) => {
+            PathBuf::from(&op.target)
+        }
+        _ => target,
+    };
+    let placed = match &resume {
+        Some(op) => is_placed(Path::new(&op.target), &record.workspace_id, op)?,
+        None => false,
+    };
     if let (true, Some(op)) = (placed, &resume) {
         if !checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) {
             blockers.push(Blocker::verdict(
@@ -152,12 +170,27 @@ pub fn plan(
             ));
         }
     }
+    // A registration under way is for one path, and its container is beside it.
+    #[cfg(windows)]
+    if let Some(op) = resume
+        .as_ref()
+        .filter(|op| !placed && op.register.is_some())
+    {
+        if !checkpoint_fs::ntfs::same_path(&target, Path::new(&op.target)) {
+            blockers.push(Blocker::verdict(
+                "ws/restore-path-differs",
+                format!(
+                    "an earlier run of this restore is putting the tree and its Git \
+                     registration at {}; finish it without --to, or let go of it first with {}",
+                    op.target,
+                    advice::restore_command(&store, &record, &["--abandon"])
+                ),
+            ));
+        }
+    }
     if asked.is_none() && !placed {
-        let to_command = format!(
-            "ckpt ws restore {} --to {} --dry-run",
-            record.workspace_id,
-            git::q(&target.to_string_lossy())
-        );
+        let to_command =
+            advice::restore_to_command(&store, &record, &target.to_string_lossy(), "--dry-run");
         if !checkpoint_fs::ntfs::same_path(&target, &recorded_target) {
             blockers.push(Blocker::verdict(
                 "ws/restore-parent-moved",
@@ -165,7 +198,7 @@ pub fn plan(
                     "{} now leads to {} (a directory on the way was replaced, by a symbolic \
                      link or otherwise), so it is not the place the workspace was reclaimed \
                      from. Nothing was written. If that is where it belongs, say so: \
-                     `{to_command}` (then --yes)",
+                     {to_command} (then --yes)",
                     recorded_target.display(),
                     target.display(),
                 ),
@@ -192,7 +225,7 @@ pub fn plan(
                         format!(
                             "{} is not the directory the workspace was reclaimed from (it was \
                              replaced since) and it is not yours. Nothing was written. If that \
-                             is where it belongs, say so: `{to_command}` (then --yes)",
+                             is where it belongs, say so: {to_command} (then --yes)",
                             parent.display()
                         ),
                     ));
@@ -225,7 +258,8 @@ pub fn plan(
         }
         if tree && (sentinel || placed_once) {
             notes.push(format!(
-                "{} may hold the tree this restore placed (or one that was public): ckpt does                  not remove it; look before you do",
+                "{} may hold the tree this restore placed (or one that was public): ckpt does \
+                 not remove it; look before you do",
                 here.join("tree").display()
             ));
         } else {
@@ -271,12 +305,16 @@ pub fn plan(
         ));
     };
     let by_hand = |what: &str| {
-        format!(
+        #[cfg(windows)]
+        let said = windows::by_hand(&store, &head, what);
+        #[cfg(not(windows))]
+        let said = format!(
             "{what}. Nothing was written. Look at every checkpoint of the head with `ckpt log \
              {head}`, and restore each by hand into an empty directory with `ckpt \
              restore-files <checkpoint> --root <empty dir> --accept-different-root --dry-run` \
              (then --yes)"
-        )
+        );
+        said
     };
     // A record from before the parts were recorded: its note was the only
     // account of a split, and a later note could replace it (review F1).
@@ -321,6 +359,8 @@ pub fn plan(
     if !placed {
         // Everything the rescue names is read back and re-hashed BEFORE
         // anything is written, by the reclaim's own verification.
+        #[cfg(windows)]
+        let _step = crate::reclaim::progress_step("reading every file of the rescue back");
         let mut done = HashSet::new();
         for part in &checkpoints {
             let proven = crate::reclaim::verify_objects(&store, part, &mut done)?;
@@ -420,15 +460,23 @@ pub fn plan(
 
     // ---- where it goes ------------------------------------------------
     let mut state = TargetState::Placed;
+    #[cfg(windows)]
+    let mut admit = false;
     if !placed {
         match target.parent() {
-            Some(parent) => blockers.extend(parent_blocker(parent)),
+            Some(parent) => {
+                blockers.extend(parent_blocker(parent));
+                #[cfg(windows)]
+                {
+                    admit = blockers.iter().all(|b| b.code != "ws/restore-no-parent");
+                }
+            }
             None => blockers.push(Blocker::verdict(
                 "ws/restore-no-parent",
                 format!("{} has no parent directory", target.display()),
             )),
         }
-        match target_state(&target, &record.workspace_id) {
+        match target_state(&store, &target, &record.workspace_id) {
             Ok(found) => state = found,
             Err(blocker) => {
                 state = TargetState::Absent;
@@ -470,6 +518,8 @@ pub fn plan(
         ));
     }
     let listing = registry.list()?;
+    #[cfg(windows)]
+    blockers.extend(windows::damaged(registry, &listing, &target));
     // Judged again under the store lock when the restore claims the target
     // (`Run::claim`): this read took no lock.
     let allowed_outer = original_outer(&record, &target, asked.is_none() && resume.is_none());
@@ -547,10 +597,10 @@ pub fn plan(
             format!(
                 "an earlier run of this restore was putting git back (it built a worktree \
                  registration), so `--files-only` cannot take it up as it stands. Nothing was \
-                 changed: `ckpt ws restore {} --abandon` lets go of it (by the same rules as \
-                 always), then `ckpt ws restore {} --files-only --yes` restores the files without \
-                 git",
-                record.name, record.name
+                 changed: {} lets go of it (by the same rules as always), then {} restores the \
+                 files without git",
+                advice::restore_command(&store, &record, &["--abandon"]),
+                advice::restore_command(&store, &record, &["--files-only", "--yes"])
             ),
             &record,
         ));
@@ -564,6 +614,13 @@ pub fn plan(
             options.files_only,
         )?,
     };
+    #[cfg(windows)]
+    if admit {
+        let was_here = checkpoint_fs::ntfs::same_path(&target, Path::new(&record.path));
+        let has_git = matches!(git, git::GitPlan::Attach(_));
+        blockers.extend(windows::place(&store, &target, was_here, has_git));
+        blockers.extend(windows::contents(&manifest, &target, has_git, &mut notes));
+    }
     let op = match &resume {
         Some(op) => op.op.clone(),
         None => new_hex(8)?,

@@ -54,7 +54,7 @@
 //!    container into the held parent. Whatever appeared at the target wins:
 //!    the rename fails, nothing is replaced, the restore is abandoned. An
 //!    empty target directory is removed with `rmdir` (which cannot remove
-//!    content) just before.
+//!    content) just before; on Windows it refuses, as any other entry does.
 //! 6. *Git* (see [`git`]): a linked worktree is registered again when its
 //!    branch is still at the recorded commit and free; otherwise files only,
 //!    with the commands that re-attach printed.
@@ -93,7 +93,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource, HeadStore, Publisher}
 
 use crate::classify::Policy;
 use crate::observe::observe_files;
-use crate::reclaim::{public_record, Blocker};
+use crate::reclaim::{advice, public_record, Blocker};
 use crate::registry::{
     now_iso, read_marker_at, Record, Registry, RestoreInfo, MARKER_FILE, RESTORE_ABANDONED,
     RESTORE_DONE, RESTORE_INTENT, RESTORE_PLACED, RESTORE_STAGED, STATE_DAMAGED, STATE_HELD,
@@ -106,6 +106,8 @@ use git::{GitOutcome, GitPlan};
 mod attach;
 mod plan;
 mod run;
+#[cfg(windows)]
+mod windows;
 
 pub use plan::plan;
 
@@ -191,7 +193,15 @@ fn strings(items: &[String]) -> JsonValue {
 
 /// The exact command that removes a staging container a run left.
 pub fn leftover_command(path: &str) -> String {
-    format!("rm -rf -- {}", git::q(path))
+    advice::remove_folder(path)
+}
+
+/// Can the container at `path` hold a tree that stood at its target? Its mark
+/// says so ([`crate::register::engine::keep_public_mark`]).
+#[cfg(windows)]
+pub fn may_hold_yours(path: &str) -> bool {
+    let holds = |name: &str| std::fs::symlink_metadata(Path::new(path).join(name)).is_ok();
+    holds("tree") && holds(crate::register::evidence::SENTINEL)
 }
 
 impl RestorePlan {
@@ -229,8 +239,12 @@ impl RestorePlan {
             .unwrap_or_default();
         format!(
             "what .ckptignore names (build output, caches) was never in the rescue and is not \
-             restored{freed}: rebuild it. Empty directories, directory modes, ownership, \
-             extended attributes and timestamps are not restored either"
+             restored{freed}: rebuild it. Empty directories, {} are not restored either",
+            if cfg!(windows) {
+                "access lists, attributes (read-only, hidden), named data streams and times"
+            } else {
+                "directory modes, ownership, extended attributes and timestamps"
+            }
         )
     }
 
@@ -346,29 +360,33 @@ pub(crate) fn identity_of(parent: &PlatformRootedDir, name: &str) -> Option<Stri
 
 /// Is the tree at `target` the one `op` placed? Its identity is the recorded
 /// one and its marker names this workspace with the operation's nonce.
-fn is_placed(target: &Path, workspace_id: &str, op: &RestoreInfo) -> bool {
+#[cfg(not(windows))]
+fn is_placed(target: &Path, workspace_id: &str, op: &RestoreInfo) -> Result<bool, CheckpointError> {
     let Some(want) = &op.tree_identity else {
-        return false;
+        return Ok(false);
     };
     let (Some(parent), Some(name)) = (target.parent(), target.file_name().and_then(|n| n.to_str()))
     else {
-        return false;
+        return Ok(false);
     };
     let Ok(parent) = PlatformRootedDir::open(parent) else {
-        return false;
+        return Ok(false);
     };
     if identity_of(&parent, name).as_deref() != Some(want.as_str()) {
-        return false;
+        return Ok(false);
     }
     let Ok(tree) = parent.open_child_root(name) else {
-        return false;
+        return Ok(false);
     };
-    matches!(read_marker_at(&tree), Ok(Some(m))
-        if m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce)
+    Ok(matches!(read_marker_at(&tree), Ok(Some(m))
+        if m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce))
 }
 
+#[cfg(windows)]
+use windows::is_placed;
+
 /// The quarantine refusal: the tree still exists, in the trash area.
-fn quarantined(record: &Record) -> CheckpointError {
+fn quarantined(store: &Path, record: &Record) -> CheckpointError {
     let trash = record
         .reclaim
         .as_ref()
@@ -377,8 +395,11 @@ fn quarantined(record: &Record) -> CheckpointError {
         "ws/restore-quarantined",
         format!(
             "{} is {} and its tree is still in the trash area at {trash}; nothing needs \
-             restoring. `ckpt ws reclaim {} --move-back` returns it to {} as it is",
-            record.name, record.state, record.name, record.path
+             restoring. {} returns it to {} as it is",
+            record.name,
+            record.state,
+            advice::move_back_command(store, &record.name),
+            record.path
         ),
         record,
     )
@@ -446,6 +467,10 @@ fn claims_of(other: &Record) -> Vec<(PathBuf, &'static str)> {
     }
     let mut out = Vec::new();
     for (path, what) in raw {
+        // Also when a folder above it is gone, or is a link by now.
+        #[cfg(windows)]
+        let real = crate::registry::resolved(&path);
+        #[cfg(not(windows))]
         let real = real_path(&path);
         if real != path {
             out.push((real, what));
@@ -480,7 +505,13 @@ fn owned_by_me(path: &Path) -> bool {
         let me = checkpoint_fs::account::effective_uid();
         std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && Some(m.uid()) == me)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let owner = PlatformRootedDir::open(path).and_then(|dir| dir.owner_sid(""));
+        let mine = |sid: &str| checkpoint_fs::windows_owner_is_mine(sid).unwrap_or(false);
+        owner.is_ok_and(|owner| owner.as_deref().is_some_and(mine))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         false
@@ -646,7 +677,7 @@ fn parent_blocker(parent: &Path) -> Option<Blocker> {
 /// there that carries a workspace marker is named as that workspace's tree,
 /// with the way out (review F7: a ckpt that predates `ws restore` can adopt
 /// a tree an interrupted restore placed).
-fn target_state(target: &Path, workspace_id: &str) -> Result<TargetState, Blocker> {
+fn target_state(store: &Path, target: &Path, workspace_id: &str) -> Result<TargetState, Blocker> {
     if let Some(marker) = PlatformRootedDir::open(target)
         .ok()
         .and_then(|dir| read_marker_at(&dir).ok().flatten())
@@ -657,18 +688,20 @@ fn target_state(target: &Path, workspace_id: &str) -> Result<TargetState, Blocke
                 "{} holds a workspace tree already: its marker names {}{}. Nothing was \
                  written. If it is the tree an interrupted restore placed and something (an \
                  older ckpt's `ws adopt`) registered it since, it is safe where it is: \
-                 `ckpt ws restore {workspace_id} --abandon` lets go of this restore, and the \
-                 rescue stays restorable elsewhere with --to",
+                 {} lets go of this restore, and the rescue stays restorable elsewhere with \
+                 --to",
                 target.display(),
                 marker.workspace_id,
                 if marker.workspace_id == workspace_id {
                     " (this workspace, under another nonce: not a tree this restore placed)"
                 } else {
                     ""
-                }
+                },
+                advice::restore_by_id_command(store, workspace_id, "--abandon")
             ),
         ));
     }
+    #[cfg(not(windows))]
     let exists = |what: String| {
         Blocker::verdict(
             "ws/restore-target-exists",
@@ -681,11 +714,18 @@ fn target_state(target: &Path, workspace_id: &str) -> Result<TargetState, Blocke
     };
     match std::fs::symlink_metadata(target) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(TargetState::Absent),
+        // Nothing can have this name, which the plan refuses itself.
+        #[cfg(windows)]
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => Ok(TargetState::Absent),
         Err(err) => Err(Blocker::cannot_tell(
             "ws/path-unreadable",
             format!("{} cannot be looked at: {err}", target.display()),
         )),
+        #[cfg(windows)]
+        Ok(meta) => Err(windows::taken(target, &meta)),
+        #[cfg(not(windows))]
         Ok(meta) if meta.file_type().is_symlink() => Err(exists("is a symbolic link".into())),
+        #[cfg(not(windows))]
         Ok(meta) if meta.is_dir() => {
             if checkpoint_fs::mounts::is_mount_point(target).unwrap_or(true) {
                 return Err(exists(
@@ -703,6 +743,7 @@ fn target_state(target: &Path, workspace_id: &str) -> Result<TargetState, Blocke
                 )),
             }
         }
+        #[cfg(not(windows))]
         Ok(_) => Err(exists("exists and is not a directory".into())),
     }
 }
@@ -781,6 +822,16 @@ pub fn execute(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, 
             JsonObject::new(),
         ));
     }
+    #[cfg(windows)]
+    {
+        let id = plan.record.workspace_id.clone();
+        run_plan(registry, plan).map_err(|err| windows::with_the_way_on(registry, &id, err))
+    }
+    #[cfg(not(windows))]
+    run_plan(registry, plan)
+}
+
+fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, CheckpointError> {
     if let Some(op) = &plan.resume {
         attach::check_staging_paths(&plan.record, op)?;
     }
@@ -920,16 +971,18 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Record, Checkpoin
             // A registration this restore was publishing: the state table
             // (design section 4, R3.1), never deleting a tree that may have
             // been public.
-            for line in attach::abandon_attached(record, op)? {
+            for line in attach::abandon_attached(registry.store(), record, op)? {
                 note.push_str(&format!("; {line}"));
             }
-        } else if is_placed(Path::new(&op.target), &record.workspace_id, op) {
+        } else if is_placed(Path::new(&op.target), &record.workspace_id, op)? {
             return Err(fail(
                 "ws/restore-placed",
                 format!(
-                    "the restored tree of {} already stands at {}; finish the restore with \
-                     `ckpt ws restore {} --yes` instead",
-                    record.name, op.target, record.name
+                    "the restored tree of {} already stands at {}; finish the restore with {} \
+                     instead",
+                    record.name,
+                    op.target,
+                    advice::restore_command(registry.store(), record, &["--yes"])
                 ),
                 record,
             ));

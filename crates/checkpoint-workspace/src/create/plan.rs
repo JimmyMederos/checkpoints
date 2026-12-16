@@ -684,6 +684,13 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
                         path.display(),
                         owner.name
                     )
+                } else if cfg!(windows) && owner.state == crate::registry::STATE_RESTORING {
+                    format!(
+                        "{} belongs to the unfinished `{verb}` of {}, which `ckpt ws list` shows \
+                         with the commands that end it",
+                        path.display(),
+                        owner.name
+                    )
                 } else if cfg!(windows) {
                     format!(
                         "{} belongs to the unfinished `{verb}` of {}, which Windows cannot \

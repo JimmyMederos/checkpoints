@@ -125,16 +125,17 @@ fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
         .unwrap_or_else(|| parent.join(format!("{STAGING_PREFIX}none")))
 }
 
-fn stopped(name: &str, stop: Stop) -> CheckpointError {
+fn stopped(store: &Path, record: &Record, stop: Stop) -> CheckpointError {
     match stop {
         Stop::Unanswered(why) => engine::unanswered(Verb::Restore, &why),
         Stop::BranchInUse(other) => refusal(
             "ws/restore-branch-in-use",
             format!(
                 "the branch is checked out in another worktree ({}); git keeps a branch to one \
-                 worktree, so the restore does not publish its own. Nothing was changed: `ckpt \
-                 ws restore {name} --abandon` lets go of it",
-                other.display()
+                 worktree, so the restore does not publish its own. Nothing was changed: {} lets \
+                 go of it",
+                other.display(),
+                advice::restore_command(store, record, &["--abandon"])
             ),
             JsonObject::new(),
         ),
@@ -142,7 +143,8 @@ fn stopped(name: &str, stop: Stop) -> CheckpointError {
             "ws/restore-placing-blocked",
             format!(
                 "the restored tree was being placed and its target is taken meanwhile; nothing \
-                 was touched. Move what is there, then `ckpt ws restore {name} --yes` again"
+                 was touched. Move what is there, then {} again",
+                advice::restore_command(store, record, &["--yes"])
             ),
             JsonObject::new(),
         ),
@@ -154,12 +156,13 @@ fn stopped(name: &str, stop: Stop) -> CheckpointError {
     }
 }
 
-fn not_ours(name: &str, why: &str) -> CheckpointError {
+fn not_ours(store: &Path, record: &Record, why: &str) -> CheckpointError {
     refusal(
         "ws/restore-not-ours",
         format!(
-            "{why}; nothing was touched, and the restore cannot finish it: `ckpt ws restore \
-             {name} --abandon` lets go of it and keeps the files as they are"
+            "{why}; nothing was touched, and the restore cannot finish it: {} lets go of it and \
+             keeps the files as they are",
+            advice::restore_command(store, record, &["--abandon"])
         ),
         JsonObject::new(),
     )
@@ -170,16 +173,16 @@ impl Run<'_> {
         format!("ckpt {}", self.op.marker_nonce)
     }
 
-    fn target_state(&self) -> Target {
-        if evidence::is_symlink(&self.plan.target) {
+    fn target_state(&self) -> Result<Target, CheckpointError> {
+        Ok(if evidence::is_symlink(&self.plan.target) {
             Target::Other
-        } else if is_placed(&self.plan.target, self.id(), &self.op) {
+        } else if is_placed(&self.plan.target, self.id(), &self.op)? {
             Target::Ours
         } else if std::fs::symlink_metadata(&self.plan.target).is_ok() {
             Target::Other
         } else {
             Target::Absent
-        }
+        })
     }
 
     /// The evidence for this operation (design section 4).
@@ -202,7 +205,7 @@ impl Run<'_> {
             register: &info,
         };
         Ok((
-            evidence::gather(&planned, &self.op.phase, self.target_state()),
+            evidence::gather(&planned, &self.op.phase, self.target_state()?),
             info,
         ))
     }
@@ -227,17 +230,16 @@ impl Run<'_> {
             new_branch: false,
             register: &info,
         };
-        let name = &self.plan.record.name;
+        let record = &self.plan.record;
         match resume::next(&ev, &planned) {
-            Next::Stop(stop) => Err(stopped(name, stop)),
-            Next::NotOurs(why) => Err(not_ours(name, &why)),
+            Next::Stop(stop) => Err(stopped(&self.store, record, stop)),
+            Next::NotOurs(why) => Err(not_ours(&self.store, record, &why)),
             next => Ok((next, ev, info)),
         }
     }
 
     /// The restore of a linked worktree, fresh or resumed.
     pub(super) fn attached(mut self, attach: Attach) -> Result<RestoreReport, CheckpointError> {
-        let name = self.plan.record.name.clone();
         let common = attach.common_dir.clone();
         if self.op.register.is_none() {
             let target_name = self.target_name()?;
@@ -270,7 +272,8 @@ impl Run<'_> {
                         })?;
                         if !taken {
                             return Err(not_ours(
-                                &name,
+                                &self.store,
+                                &self.plan.record,
                                 &format!(
                                     "the worktree registration {} this restore published has \
                                      been used or changed since (H165)",
@@ -298,6 +301,14 @@ impl Run<'_> {
             let failed = |why: String| refusal("ws/restore-git-unfinished", why, JsonObject::new());
             admin::write_gitfile(&tree, &common, &info.wid).map_err(failed)?;
             admin::exclude_marker(&common).map_err(failed)?;
+            // Nothing is public yet: what appeared at the target meanwhile
+            // ends the restore here, with nothing of it left.
+            #[cfg(windows)]
+            if std::fs::symlink_metadata(&self.plan.target).is_ok() {
+                let _ = admin::remove_private(&common, Path::new(&info.private));
+                let err = self.appeared("appeared");
+                return Err(self.abandon(err));
+            }
             next = Next::Publish;
         }
         let staging = staging_of(&self.op, &self.parent_path()?);
@@ -312,6 +323,11 @@ impl Run<'_> {
             new_branch: None,
             seams: &SEAMS,
         };
+        // Asked again before Git hears of the place: what is published names it.
+        #[cfg(windows)]
+        if matches!(next, Next::Publish | Next::Adopt(_) | Next::Place(_)) {
+            windows::admitted(&self.parent_path()?)?;
+        }
         // Publication, adoption and placement never lead to ready by
         // themselves: once the tree is placed the decider is asked again,
         // and only its `Finish` goes on (finding 1).
@@ -342,7 +358,8 @@ impl Run<'_> {
             }
             other => {
                 return Err(not_ours(
-                    &name,
+                    &self.store,
+                    &self.plan.record,
                     &format!("the restore could not be proven ready as it stands ({other:?})"),
                 ))
             }
@@ -390,9 +407,8 @@ impl Run<'_> {
                 "ws/restore-git-unfinished",
                 format!(
                     "building the restore's private registration failed ({why}); nothing was \
-                     published. The record stays `restoring`: `ckpt ws restore {} --yes` tries \
-                     again",
-                    self.plan.record.name
+                     published. The record stays `restoring`: {} tries again",
+                    advice::restore_command(&self.store, &self.plan.record, &["--yes"])
                 ),
                 JsonObject::new(),
             )
@@ -408,6 +424,7 @@ impl Run<'_> {
 /// Staging containers are named, never removed for you. What is left, in
 /// words.
 pub(super) fn abandon_attached(
+    store: &Path,
     record: &Record,
     op: &RestoreInfo,
 ) -> Result<Vec<String>, CheckpointError> {
@@ -440,7 +457,7 @@ pub(super) fn abandon_attached(
         new_branch: false,
         register: info,
     };
-    let placed = if is_placed(&target, &record.workspace_id, op) {
+    let placed = if is_placed(&target, &record.workspace_id, op)? {
         Target::Ours
     } else if std::fs::symlink_metadata(&target).is_ok() {
         Target::Other
@@ -454,13 +471,21 @@ pub(super) fn abandon_attached(
     }
     let failed = |why: String| refusal("ws/restore-git-unfinished", why, JsonObject::new());
     let mut notes = Vec::new();
-    if plan.place_staged {
+    // A container that is no longer ckpt's alone is left whole (B5): nothing
+    // in it is placed, and not even ckpt's marker is taken out of it.
+    #[cfg(windows)]
+    let left_whole = windows::left_whole(&parent, &staging)?;
+    #[cfg(not(windows))]
+    let left_whole: Option<String> = None;
+    if plan.place_staged && left_whole.is_none() {
         if let (Ok(dir), Some(sname), Some(tname)) = (
             PlatformRootedDir::open(&parent),
             staging.file_name().and_then(|n| n.to_str()),
             target.file_name().and_then(|n| n.to_str()),
         ) {
-            dir.rename_noreplace(&format!("{sname}/tree"), tname)?;
+            // From the container itself, only while it is ckpt's alone (B5).
+            let container = crate::staging::reopen(&dir, &parent, sname)?;
+            container.rename_noreplace_into("tree", &dir, tname)?;
             let _ = dir.sync_directory("");
             notes.push(format!(
                 "the placement an earlier run began was finished: the files are at {}",
@@ -483,16 +508,19 @@ pub(super) fn abandon_attached(
                 format!(
                     "ckpt could not remove its own lock from {} ({why}), so the restore is kept \
                      `restoring` (no lock outlives the record that names it): `{}` removes it, \
-                     then `ckpt ws restore {} --abandon` again",
+                     then {} again",
                     found.display(),
                     admin::release_lock_command(found),
-                    record.name
+                    advice::restore_command(store, record, &["--abandon"])
                 ),
                 JsonObject::new(),
             ));
         }
     }
     admin::remove_private(&common, Path::new(&info.private)).map_err(failed)?;
+    #[cfg(windows)]
+    let _ = windows::clear(&staging);
+    #[cfg(not(windows))]
     if let Ok(dir) = PlatformRootedDir::open(&parent) {
         if let Some(sname) = staging.file_name().and_then(|n| n.to_str()) {
             if matches!(dir.metadata(&format!("{sname}/tree")), Ok(None)) {
@@ -501,7 +529,8 @@ pub(super) fn abandon_attached(
             }
         }
     }
-    for tree in [target.clone(), staging.join("tree")] {
+    let staged = left_whole.is_none().then(|| staging.join("tree"));
+    for tree in std::iter::once(target.clone()).chain(staged) {
         if let Ok(dir) = PlatformRootedDir::open(&tree) {
             if matches!(read_marker_at(&dir), Ok(Some(m)) if m.workspace_id == record.workspace_id && m.marker_nonce == op.marker_nonce)
                 && engine::remove_own_marker(&dir, &record.workspace_id, &op.marker_nonce)
@@ -513,6 +542,7 @@ pub(super) fn abandon_attached(
             }
         }
     }
+    notes.extend(left_whole);
     notes.extend(plan.describe);
     Ok(notes)
 }

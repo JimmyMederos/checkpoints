@@ -33,15 +33,19 @@ mod mark;
 mod place;
 mod project;
 
+pub(crate) use claims::resolved;
 pub(super) use mark::{mark, record, Held};
 
 use place::{a_place_for_a_workspace, not_a_volume, system_folders};
 use project::{no_submodule, not_the_trees_own, Project};
 
+/// What every refusal of an adoption ends with.
+const UNCHANGED: &str = ". Nothing was registered and the folder was not changed";
+
 fn no(code: &'static str, path: &Path, message: String) -> CheckpointError {
     refusal(
         code,
-        format!("{message}. Nothing was registered and the folder was not changed"),
+        format!("{message}{UNCHANGED}"),
         detail([("path", JsonValue::from(path.to_string_lossy().as_ref()))]),
     )
 }
@@ -95,6 +99,40 @@ pub(super) fn admit(given: &Path, tree: &Path, store: &Path) -> Result<Admitted,
         identity: dir.identity(),
         streams: found.tree.streams,
         changeable_by,
+    })
+}
+
+/// May `ws restore` make a tree at `at`, where nothing is? Asked of the place
+/// alone, as [`admit`] asks it of a folder: not of the system's, a home, ckpt's
+/// own, around the store or the project. `was_here`: the workspace was at this
+/// very path, so it needs no proof that the project is elsewhere.
+/// `has_git`: the tree gets a `.git` of its own, so a folder of the project may
+/// hold it.
+pub(crate) fn a_place_for_a_restore(
+    at: &Path,
+    store: &Path,
+    was_here: bool,
+    has_git: bool,
+) -> Result<(), CheckpointError> {
+    let asked = || {
+        a_place_for_a_workspace(at, store, &system_folders(at)?)?;
+        let project = match Project::of(store, at) {
+            Ok(project) => project,
+            Err(_) if was_here => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        project.is_not(at)?;
+        project.is_not_in(at)?;
+        if was_here || has_git {
+            return Ok(());
+        }
+        project.has_no_folder(at)
+    };
+    asked().map_err(|mut err: CheckpointError| {
+        if let Some(message) = err.message.strip_suffix(UNCHANGED) {
+            err.message = message.to_string();
+        }
+        err
     })
 }
 

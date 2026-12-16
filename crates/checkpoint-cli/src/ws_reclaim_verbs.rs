@@ -329,7 +329,7 @@ fn reclaim_in_store(
             emit(
                 parsed,
                 &reclaimed_json(&report, dry_run),
-                &already_lines(record),
+                &already_lines(registry.store(), record),
                 stdout,
             )?;
             Ok(0)
@@ -353,7 +353,7 @@ fn reclaim_in_store(
                     emit(
                         parsed,
                         &reclaimed_json(&report, false),
-                        &reclaimed_lines(&report),
+                        &reclaimed_lines(registry.store(), &report),
                         stdout,
                     )?;
                     Ok(0)
@@ -396,7 +396,7 @@ fn reclaim_in_store(
                     emit(
                         parsed,
                         &reclaimed_json(&report, false),
-                        &reclaimed_lines(&report),
+                        &reclaimed_lines(registry.store(), &report),
                         stdout,
                     )?;
                     Ok(0)
@@ -413,7 +413,7 @@ fn reclaim_in_store(
 /// Through a handle of its own: this run holds the lock of `std::io::stderr`
 /// from its beginning to its end, and another thread would wait for that.
 #[cfg(windows)]
-fn show_progress() -> Option<reclaim::progress::Shown> {
+pub(crate) fn show_progress() -> Option<reclaim::progress::Shown> {
     use std::os::windows::io::AsHandle;
     let own = std::io::stderr().as_handle().try_clone_to_owned().ok()?;
     let own = std::fs::File::from(own);
@@ -685,7 +685,7 @@ fn resume_lines(plan: &ResumePlan) -> Vec<String> {
     lines
 }
 
-fn already_lines(record: &Record) -> Vec<String> {
+fn already_lines(store: &std::path::Path, record: &Record) -> Vec<String> {
     let info = record.reclaim.as_ref();
     let mut lines = vec![format!(
         "{} ({}) was already reclaimed{}; nothing to do",
@@ -695,25 +695,31 @@ fn already_lines(record: &Record) -> Vec<String> {
             .map(|t| format!(" at {t}"))
             .unwrap_or_default()
     )];
-    lines.extend(restore_lines(record));
+    lines.extend(restore_lines(store, record));
     lines
 }
 
-fn restore_lines(record: &Record) -> Vec<String> {
+fn restore_lines(store: &std::path::Path, record: &Record) -> Vec<String> {
     let Some(head) = record.rescue_head.as_deref() else {
         return Vec::new();
     };
-    use checkpoint_reconcile::restore_command::{preview_in_empty_dir, render, Destination};
+    use checkpoint_reconcile::restore_command::{
+        preview_in_empty_dir, preview_in_store_empty_dir, render, Destination,
+    };
     let files = preview_in_empty_dir(head);
-    // `ws restore` does not run on Windows yet: the files come back with
-    // `restore-files`, into any empty folder.
+    // Each names the store, so it can be pasted in any folder.
     if cfg!(windows) {
+        let files = preview_in_store_empty_dir(store, head);
         return vec![
             row("rescue head", head.to_string()),
             row(
-                "files back",
-                format!("{files}; then the same command with --yes instead of --dry-run"),
+                "restore",
+                format!(
+                    "{} (puts the workspace back at its path, then use --yes)",
+                    reclaim::restore_command(store, record, &["--dry-run"])
+                ),
             ),
+            row("", format!("or the files alone: {files}")),
         ];
     }
     let workspace = render(
@@ -736,7 +742,7 @@ fn restore_lines(record: &Record) -> Vec<String> {
     ]
 }
 
-fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
+fn reclaimed_lines(store: &std::path::Path, report: &ReclaimReport) -> Vec<String> {
     let record = &report.record;
     let info = record.reclaim.as_ref();
     let mut lines = vec![format!(
@@ -816,7 +822,7 @@ fn reclaimed_lines(report: &ReclaimReport) -> Vec<String> {
             ),
         ));
     }
-    lines.extend(restore_lines(record));
+    lines.extend(restore_lines(store, record));
     lines
 }
 
@@ -945,19 +951,9 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
         STATE_RECLAIMED => {
             let info = record.reclaim.as_ref();
             let head = record.rescue_head.as_deref().unwrap_or("none");
-            let back = if cfg!(windows) {
-                format!(
-                    "`ckpt restore-files {head} --root='<empty dir>' --accept-different-root \
-                     --dry-run` in PowerShell shows how its files come back"
-                )
-            } else {
-                format!(
-                    "`ckpt ws restore {} --dry-run` shows how it comes back",
-                    record.name
-                )
-            };
+            let back = reclaim::restore_command(store, record, &["--dry-run"]);
             Some(format!(
-                "reclaimed{}: rescue head {head}, freed {}; {back}",
+                "reclaimed{}: rescue head {head}, freed {}; {back} shows how it comes back",
                 info.and_then(|i| i.reclaimed_at.as_deref())
                     .map(|t| format!(" {t}"))
                     .unwrap_or_default(),
@@ -976,12 +972,19 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
         )),
         STATE_RESTORING => Some(format!(
             "RESTORING to {}: a restore stopped part way (its rescue is held out of GC retention \
-             until it ends); `ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",
+             until it ends); {}",
             record
                 .restore
                 .as_ref()
                 .map_or(record.path.as_str(), |op| op.target.as_str()),
-            record.name
+            if cfg!(windows) {
+                reclaim::unfinished_restore(store, record)
+            } else {
+                format!(
+                    "`ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",
+                    record.name
+                )
+            }
         )),
         _ => None,
     }

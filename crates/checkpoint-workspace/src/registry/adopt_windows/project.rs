@@ -112,29 +112,45 @@ impl Project {
     /// no repository of its own, which the project's checkpoints hold and its
     /// user works in.
     pub(super) fn holds_no_part(&self, tree: &Path) -> Result<(), CheckpointError> {
-        let shown = tree.display();
+        self.is_not_in(tree)?;
+        let own = [".git", ".jj", ".sl"]
+            .iter()
+            .any(|entry| std::fs::symlink_metadata(tree.join(entry)).is_ok());
+        if own {
+            return Ok(());
+        }
+        self.has_no_folder(tree)
+    }
+
+    /// `tree` does not hold the project.
+    pub(super) fn is_not_in(&self, tree: &Path) -> Result<(), CheckpointError> {
         if self.holds(tree) {
             return Err(no(
                 "ws/store-inside-tree",
                 tree,
-                format!("the project itself is inside {shown}: a reclaim would delete it too"),
+                format!(
+                    "the project itself is inside {}: a reclaim would delete it too",
+                    tree.display()
+                ),
             ));
         }
-        let above = tree.ancestors().skip(1).find(|at| self.is_at(at));
-        let own = [".git", ".jj", ".sl"]
-            .iter()
-            .any(|entry| std::fs::symlink_metadata(tree.join(entry)).is_ok());
-        match above {
-            Some(project) if !own => Err(no(
+        Ok(())
+    }
+
+    /// `tree`, which has no repository of its own, is no folder of the project.
+    pub(super) fn has_no_folder(&self, tree: &Path) -> Result<(), CheckpointError> {
+        match tree.ancestors().skip(1).find(|at| self.is_at(at)) {
+            Some(project) => Err(no(
                 "ws/adopt-project-folder",
                 tree,
                 format!(
-                    "{shown} is a folder of the project {}, not a working tree of its own (it has \
+                    "{} is a folder of the project {}, not a working tree of its own (it has \
                      no .git): a reclaim would take it out of the project",
+                    tree.display(),
                     project.display()
                 ),
             )),
-            _ => Ok(()),
+            None => Ok(()),
         }
     }
 

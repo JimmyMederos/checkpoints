@@ -309,8 +309,10 @@ impl Registry {
             return Err(refusal(
                 "ws/restoring",
                 format!(
-                    "{} is being restored there ({}); finish it with `ckpt ws restore {} --yes`",
-                    busy.name, busy.workspace_id, busy.name
+                    "{} is being restored there ({}); finish it with {}",
+                    busy.name,
+                    busy.workspace_id,
+                    advice::restore_command(&self.store, busy, &["--yes"])
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));

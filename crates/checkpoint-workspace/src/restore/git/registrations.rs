@@ -317,7 +317,7 @@ pub(crate) fn remove_command(common: &Path, tree: &Path, unlock: Option<&Path>) 
     let c = q(&common.to_string_lossy());
     let t = q(&tree.to_string_lossy());
     if cfg!(windows) {
-        // For PowerShell. `unlock` is for `ws restore`, which Windows refuses.
+        // For PowerShell. `unlock` is for a recycle, which Windows refuses.
         return format!(
             "if (-not (Test-Path -LiteralPath {t})) {{ git -C {c} worktree remove {t} }}"
         );

@@ -32,8 +32,7 @@ repositories. Rerun to finish a reclaim that stopped.
 A tree that a program uses (a terminal opened in it counts) is left as it is
 and the programs are named. So is one in a sync folder (OneDrive), or with a
 cloud placeholder, a case-sensitive folder or a bind link. Named data streams
-are not saved; the plan counts them. The files come back with `ckpt
-restore-files`, as the output prints it; `ws restore` does not run here yet.
+are not saved; the plan counts them. `ckpt ws restore` brings it back.
 
 --stale takes every workspace that is idle (no change for --idle, 24h), used
 by no program and all yours (with --released-only, also `ws release`d). It is

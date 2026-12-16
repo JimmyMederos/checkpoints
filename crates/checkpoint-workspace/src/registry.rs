@@ -77,6 +77,8 @@ use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, Getrand
 mod adopt;
 #[cfg(windows)]
 mod adopt_windows;
+#[cfg(windows)]
+pub(crate) use adopt_windows::{a_place_for_a_restore, resolved};
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]

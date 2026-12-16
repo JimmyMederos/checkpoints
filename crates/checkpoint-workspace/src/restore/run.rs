@@ -107,6 +107,10 @@ impl Run<'_> {
             let mut notes = Vec::new();
             let nested =
                 super::plan::claim_blockers(&listing, &record, at, fold, allowed, &mut notes);
+            #[cfg(windows)]
+            let nested = nested
+                .into_iter()
+                .chain(windows::damaged(self.registry, &listing, at));
             if let Some(blocker) = nested.into_iter().next() {
                 return Err(refusal(
                     blocker.code,
@@ -155,6 +159,17 @@ impl Run<'_> {
                     .cloned()
                     .collect();
             }
+            // Every container of an operation is beside its target, which the
+            // next run insists on. One that an attempt somewhere else left is
+            // named by this run's plan and report.
+            #[cfg(windows)]
+            op.staging.retain(|path| {
+                let beside = |path: &Path| path.parent().map(Path::to_path_buf);
+                match (beside(Path::new(path)), beside(Path::new(&target))) {
+                    (Some(a), Some(b)) => checkpoint_fs::ntfs::same_path(&a, &b),
+                    _ => false,
+                }
+            });
             op.marker_nonce = nonce.clone();
             record.state = STATE_RESTORING.to_string();
             record.restore = Some(op.clone());
@@ -211,7 +226,18 @@ impl Run<'_> {
     pub(super) fn stage(&mut self) -> Result<(), CheckpointError> {
         let parent_path = self.parent_path()?;
         self.target_name()?;
+        #[cfg(not(windows))]
         let parent = PlatformRootedDir::open(&parent_path)?;
+        #[cfg(windows)]
+        let parent =
+            PlatformRootedDir::open(&parent_path).map_err(
+                |err| match std::fs::symlink_metadata(&parent_path) {
+                    Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => self.parent_moved(),
+                    _ => err,
+                },
+            )?;
+        #[cfg(windows)]
+        self.still_there(&parent)?;
         let sname = format!("{STAGING_PREFIX}{}-{}", self.id(), new_hex(4)?);
         let spath = parent_path.join(&sname);
         // Named in the record BEFORE it exists: a crash after the mkdir
@@ -261,6 +287,8 @@ impl Run<'_> {
                 JsonObject::new(),
             )
         })?;
+        #[cfg(windows)]
+        let _step = crate::reclaim::progress_step("writing the tree and comparing it");
         let rplan = fresh_plan(&manifest, fresh.name_semantics())?;
         let written = write_fresh_tree(
             &mut fresh,
@@ -291,6 +319,26 @@ impl Run<'_> {
             ));
         }
         crash_point("ws-restore:files-written-unverified");
+
+        // Windows has no barrier for a whole volume. Every file was flushed as
+        // it was written; here are the folders that hold their names.
+        #[cfg(windows)]
+        match fresh.sync_directories() {
+            Ok(true) => {}
+            answer => {
+                return Err(refusal(
+                    "ws/restore-not-durable",
+                    format!(
+                        "the restored files could not be made durable ({}); nothing was placed",
+                        answer.map_or_else(
+                            |err| err.message,
+                            |_| "the volume does not flush folders".to_string()
+                        )
+                    ),
+                    JsonObject::new(),
+                ))
+            }
+        }
 
         // 3. Verify exactly, look for mounts, make it durable. The tree's
         // root handle is the one opened when it was created, before anything
@@ -339,10 +387,51 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The parent path still leads, with no link on the way, to the directory
+    /// held since the start: the record will name this path. On Windows it may
+    /// still hold a workspace, too.
+    pub(super) fn still_there(&self, parent: &PlatformRootedDir) -> Result<(), CheckpointError> {
+        let parent_path = self.parent_path()?;
+        let still = checkpoint_fs::ntfs::real_path(&parent_path)
+            .is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, &parent_path))
+            && PlatformRootedDir::open(&parent_path)
+                .map(|p| p.identity() == parent.identity())
+                .unwrap_or(false);
+        if !still {
+            return Err(self.parent_moved());
+        }
+        #[cfg(windows)]
+        windows::admitted(&parent_path)?;
+        Ok(())
+    }
+
+    fn parent_moved(&self) -> CheckpointError {
+        let parent = self.plan.target.parent().unwrap_or(&self.plan.target);
+        refusal(
+            "ws/restore-parent-moved",
+            format!(
+                "{} is no longer the directory the restore began in; nothing was placed",
+                parent.display()
+            ),
+            JsonObject::new(),
+        )
+    }
+
+    pub(super) fn appeared(&self, what: &str) -> CheckpointError {
+        refusal(
+            "ws/restore-target-appeared",
+            format!(
+                "{} {what} while the restore was being prepared. Nothing at it was touched or \
+                 replaced; the restored tree was not placed",
+                self.plan.target.display()
+            ),
+            JsonObject::new(),
+        )
+    }
+
     /// Step 5 of a restore that attaches no git: the staged tree renamed,
     /// no-replace, to the target.
     pub(super) fn place_plain(&mut self) -> Result<(), CheckpointError> {
-        let parent_path = self.parent_path()?;
         let target_name = self.target_name()?;
         let (parent, container, sname, spath, identity) = match (&self.parent, &self.staging) {
             (Some(parent), Some(staging)) => (
@@ -360,6 +449,9 @@ impl Run<'_> {
                 ))
             }
         };
+        // Private since it was made, or nothing in it is placed (B5).
+        #[cfg(windows)]
+        windows::unchanged(&parent, &spath, &container)?;
         // 5. Place.
         refuse_mounts(&spath)?;
         if identity_of(&container, "tree").as_deref() != Some(identity.as_str()) {
@@ -372,35 +464,13 @@ impl Run<'_> {
                 JsonObject::new(),
             ));
         }
-        // The parent path still leads, with no link on the way, to the
-        // directory held since the start: the record will name this path.
-        let still = checkpoint_fs::ntfs::real_path(&parent_path)
-            .is_ok_and(|real| checkpoint_fs::ntfs::same_path(&real, &parent_path))
-            && PlatformRootedDir::open(&parent_path)
-                .map(|p| p.identity() == parent.identity())
-                .unwrap_or(false);
-        if !still {
-            return Err(refusal(
-                "ws/restore-parent-moved",
-                format!(
-                    "{} is no longer the directory the restore began in; nothing was placed",
-                    parent_path.display()
-                ),
-                JsonObject::new(),
-            ));
-        }
-        let appeared = |what: &str| {
-            refusal(
-                "ws/restore-target-appeared",
-                format!(
-                    "{} {what} while the restore was being prepared. Nothing at it was \
-                     touched or replaced; the restored tree was not placed",
-                    self.plan.target.display()
-                ),
-                JsonObject::new(),
-            )
-        };
-        match target_state(&self.plan.target, &self.plan.record.workspace_id) {
+        self.still_there(&parent)?;
+        let appeared = |what: &str| self.appeared(what);
+        match target_state(
+            &self.store,
+            &self.plan.target,
+            &self.plan.record.workspace_id,
+        ) {
             Ok(TargetState::Absent) => {}
             Ok(TargetState::EmptyDir) => parent
                 .remove_empty_dir(&target_name)
@@ -418,9 +488,10 @@ impl Run<'_> {
                 Err(_) => refusal(
                     "ws/restore-place-failed",
                     format!(
-                        "could not rename the restored tree to {}: {}",
+                        "could not rename the restored tree to {}: {}{}",
                         self.plan.target.display(),
-                        err.message
+                        err.message,
+                        crate::staging::HELD_OPEN
                     ),
                     JsonObject::new(),
                 ),
@@ -466,9 +537,21 @@ impl Run<'_> {
                 format!(
                     "{} is not the tree this restore placed (its identity changed); nothing \
                      more was done. The record stays `restoring`; look at the directory, then \
-                     run `ckpt ws restore {} --yes` again",
+                     run {} again",
                     self.plan.target.display(),
-                    self.plan.record.name
+                    advice::restore_command(&self.store, &self.plan.record, &["--yes"])
+                ),
+                JsonObject::new(),
+            ));
+        }
+        // The tree's name is on disk before the record says it is there.
+        #[cfg(windows)]
+        if !matches!(parent.sync_directory(""), Ok(true)) {
+            return Err(refusal(
+                "ws/restore-placed-not-durable",
+                format!(
+                    "the tree is at {} but its folder could not be flushed to the disk",
+                    self.plan.target.display()
                 ),
                 JsonObject::new(),
             ));
@@ -553,12 +636,17 @@ impl Run<'_> {
         // tree at the target is this restore's) loses the sentinel first.
         for path in &op.staging {
             let here = Path::new(path);
-            if std::fs::symlink_metadata(here.join("tree")).is_err() {
-                // waits: no, `ws restore` is refused on Windows.
-                let _ = std::fs::remove_file(here.join(SENTINEL));
+            #[cfg(windows)]
+            let _ = windows::clear(here);
+            #[cfg(unix)]
+            {
+                if std::fs::symlink_metadata(here.join("tree")).is_err() {
+                    // waits: no, not Windows.
+                    let _ = std::fs::remove_file(here.join(SENTINEL));
+                }
+                // waits: no, not Windows.
+                let _ = std::fs::remove_dir(path);
             }
-            // waits: no, `ws restore` is refused on Windows.
-            let _ = std::fs::remove_dir(path);
         }
         // An earlier attempt's container is named only as the plan named it
         // (one that may hold a once-placed tree is described there instead).
@@ -573,8 +661,20 @@ impl Run<'_> {
             .filter(|p| std::fs::symlink_metadata(Path::new(p).join(SENTINEL)).is_err())
             .cloned()
             .collect();
+        #[cfg(windows)]
+        let leftovers: Vec<String> = {
+            // What another target's attempt left is not in this operation.
+            let elsewhere = self
+                .plan
+                .leftovers
+                .iter()
+                .filter(|p| !op.staging.contains(p));
+            elsewhere.cloned().chain(leftovers).collect()
+        };
         let mut notes = self.plan.notes.clone();
         notes.extend(git_notes);
+        #[cfg(windows)]
+        notes.push(windows::private_note(&self.plan.target));
         if !leftovers.is_empty() {
             notes.push(format!(
                 "staging left by an earlier attempt is still there: {}; nothing removes it for \
@@ -583,6 +683,7 @@ impl Run<'_> {
                 leftover_command(&leftovers[0])
             ));
         }
+        crate::activity::journal::note(self.registry, &self.plan.target);
         Ok(RestoreReport {
             record,
             resumed: self.plan.resume.is_some(),
@@ -603,7 +704,14 @@ impl Run<'_> {
     pub(super) fn abandon(&mut self, err: CheckpointError) -> CheckpointError {
         let mut left: Vec<String> = Vec::new();
         if let (Some(staging), Some(parent)) = (self.staging.take(), self.parent.as_ref()) {
-            let removed = crate::reclaim::delete::remove_contents(&staging.container, &mut |_| {})
+            #[cfg(windows)]
+            let private = windows::unchanged(parent, &staging.path, &staging.container);
+            #[cfg(not(windows))]
+            let private = Ok::<(), CheckpointError>(());
+            let removed = private
+                .and_then(|()| {
+                    crate::reclaim::delete::remove_contents(&staging.container, &mut |_| {})
+                })
                 .and_then(|_| {
                     drop(staging.container);
                     crate::staging::remove_emptied(parent, &staging.name)
@@ -622,10 +730,14 @@ impl Run<'_> {
             ));
         }
         if rolled.is_err() {
-            message.push_str(
-                ". The record could not be put back to `reclaimed`; `ckpt ws restore --yes` \
-                 retries the restore",
-            );
+            let retry = if cfg!(windows) {
+                advice::restore_command(&self.store, &self.plan.record, &["--yes"])
+            } else {
+                "`ckpt ws restore --yes`".to_string()
+            };
+            message.push_str(&format!(
+                ". The record could not be put back to `reclaimed`; {retry} retries the restore"
+            ));
         }
         CheckpointError { message, ..err }
     }

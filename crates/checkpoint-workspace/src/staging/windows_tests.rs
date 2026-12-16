@@ -168,3 +168,30 @@ fn a_read_only_emptied_container_goes() {
     assert!(remove_emptied(&parent, "full").is_err());
     assert!(scratch.0.join("full").join("f").exists());
 }
+
+/// The rename that places a tree replaces nothing, so what appears after the
+/// last look at the target is kept too: an empty folder, a file, and either in
+/// other letter case.
+#[test]
+fn the_rename_into_place_replaces_nothing() {
+    for (name, folder) in [("tree", true), ("TREE", true), ("tree", false)] {
+        let scratch = Scratch::new("noreplace");
+        let parent = PlatformRootedDir::open(&scratch.0).unwrap();
+        let there = scratch.0.join(name);
+        match folder {
+            true => std::fs::create_dir(&there).unwrap(),
+            false => std::fs::write(&there, b"mine").unwrap(),
+        }
+        std::fs::create_dir_all(scratch.0.join("box").join("tree")).unwrap();
+        std::fs::write(scratch.0.join("box").join("tree").join("a"), b"a").unwrap();
+        let container = parent.open_child_root("box").unwrap();
+        assert!(container
+            .rename_noreplace_into("tree", &parent, "tree")
+            .is_err());
+        assert!(scratch.0.join("box").join("tree").join("a").exists());
+        match folder {
+            true => assert_eq!(std::fs::read_dir(&there).unwrap().count(), 0),
+            false => assert_eq!(std::fs::read(&there).unwrap(), b"mine"),
+        }
+    }
+}

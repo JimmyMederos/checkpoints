@@ -58,7 +58,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
     elsewhere_only, keep_branch_command, move_back_command, named_command, release_command,
-    save_command, sweep_command,
+    restore_command, save_command, sweep_command, unfinished_restore,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -417,9 +417,10 @@ pub fn plan(
             return Err(refusal(
                 "ws/restoring",
                 format!(
-                    "{} is being restored (`ckpt ws restore`); finish it with `ckpt ws restore {} \
-                     --yes` before reclaiming it again",
-                    record.name, record.name
+                    "{} is being restored (`ckpt ws restore`); finish it with {} before \
+                     reclaiming it again",
+                    record.name,
+                    restore_command(registry.store(), &record, &["--yes"])
                 ),
                 JsonObject::from([(
                     "workspace_id",
