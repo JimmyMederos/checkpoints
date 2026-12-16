@@ -9,8 +9,9 @@ use super::world::{READ_WRITE_SHARE, SHARE_ALL};
 use super::*;
 
 /// Every seam, and whether the tree stands at its target there.
-const SEAMS: [(&str, bool); 11] = [
+const SEAMS: [(&str, bool); 12] = [
     ("intent-recorded-nothing-staged", false),
+    ("registration-named-nothing-staged", false),
     ("files-written-unverified", false),
     ("staged-recorded-unplaced", false),
     ("placed-record-unfinished", true),
@@ -27,7 +28,8 @@ const SEAMS: [(&str, bool); 11] = [
 fn reached(seam: &str, with_git: bool) -> bool {
     match seam {
         "placed-record-unfinished" => !with_git,
-        "registering-recorded"
+        "registration-named-nothing-staged"
+        | "registering-recorded"
         | "published"
         | "sentinel-written"
         | "placing-recorded"
@@ -510,8 +512,11 @@ fn a_container_recorded_in_other_letter_case() {
         std::fs::rename(&parent, parent.with_file_name(upper)).unwrap();
         gone.killed(&[], "ws-restore:staged-recorded-unplaced");
         let record = gone.sb().record(&gone.w.id);
-        let staging = get(&record, &["restore", "staging"]).as_array().unwrap();
-        assert_eq!(staging.len(), 2, "{staging:?}");
+        // The earlier one in a list of its own (H195).
+        for list in ["staging", "staging_left"] {
+            let staging = get(&record, &["restore", list]).as_array().unwrap();
+            assert_eq!(staging.len(), 1, "{list}: {staging:?}");
+        }
         let out = gone.restore(&[flag]);
         assert_eq!(out.code, 0, "{flag}: {}{}", out.stdout, out.stderr);
         let state = if flag == "--yes" {

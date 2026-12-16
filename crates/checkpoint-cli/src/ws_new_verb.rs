@@ -400,8 +400,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             lines.push(row(
                 "access",
                 format!(
-                    "private to you and the system; `{grant}` lets another \
-                     account read it (its name in place of ACCOUNT)"
+                    "private to you and the system; {} lets another account read it (its name \
+                     in place of ACCOUNT)",
+                    checkpoint_reconcile::restore_command::fenced(&grant)
                 ),
             ));
         }

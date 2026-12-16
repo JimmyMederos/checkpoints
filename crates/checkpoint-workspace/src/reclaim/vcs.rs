@@ -336,7 +336,7 @@ fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
 
 pub fn probe(root: &Path) -> VcsReclaim {
     for name in [".jj", ".sl"] {
-        if std::fs::symlink_metadata(root.join(name)).is_ok() {
+        if !crate::staging::gone(&root.join(name)) {
             return VcsReclaim::Unsupported {
                 kind: name.trim_start_matches('.').to_string(),
                 reason: format!("`{name}` is present at the tree's root"),
@@ -525,7 +525,7 @@ pub fn probe(root: &Path) -> VcsReclaim {
     // record and its unlock, removed by the verb before it acts (review
     // round 9). Neither is the owner's.
     let locked = linked
-        && std::fs::symlink_metadata(git_dir.join("locked")).is_ok()
+        && !crate::staging::gone(&git_dir.join("locked"))
         && !super::cleanup::is_quarantine_lock(&git_dir)
         && !crate::restore::git::lock_reason_of(&git_dir)
             .is_some_and(|r| crate::restore::git::is_ckpt_lock(&r));

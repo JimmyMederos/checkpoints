@@ -497,7 +497,22 @@ pub(super) fn plan_target(
             ),
         ));
     }
-    if std::fs::symlink_metadata(&target).is_ok() {
+    let there = match crate::staging::there(&target) {
+        Ok(there) => there,
+        // (A name that Windows cannot have, which is refused by name.)
+        #[cfg(windows)]
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidFilename => false,
+        Err(err) => {
+            return Err(fail(
+                "ws/cannot-tell",
+                format!(
+                    "whether something is at {} cannot be told ({err}); nothing was written",
+                    target.display()
+                ),
+            ))
+        }
+    };
+    if there {
         return Err(refusal(
             "ws/new-target-exists",
             format!(
@@ -739,12 +754,15 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
             path.display()
         ));
     }
-    // Nothing is proven of one that others can use by now (B5).
-    #[cfg(windows)]
-    if let Some(why) = crate::staging::lost(&path) {
-        return Some(format!(
+    // Nothing is proven of one that others can use by now (B5), or that
+    // cannot be read.
+    let kept = |why: String| {
+        Some(format!(
             "{why}. It was a `ws new` staging directory; {whose}"
-        ));
+        ))
+    };
+    if let Some(why) = crate::staging::lost(&path) {
+        return kept(why);
     }
     if children.is_empty() {
         return Some(format!(
@@ -753,17 +771,22 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
             advice::code(&advice::remove_empty_folder(&shown))
         ));
     }
-    if std::fs::symlink_metadata(path.join(crate::register::evidence::SENTINEL)).is_ok() {
+    if !crate::staging::gone(&path.join(crate::register::evidence::SENTINEL)) {
         return Some(format!(
             "{} was left by an interrupted `ws new` part way through placing its tree; {whose}",
             path.display()
         ));
     }
+    // Only what is as ckpt made it, and holds nothing else, is told with the
+    // command that deletes it.
+    if let crate::staging::Left::Kept(why) = crate::staging::look(&path, false) {
+        return kept(why);
+    }
     Some(format!(
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
          {}",
         path.display(),
-        advice::code(&advice::remove_folder(&shown))
+        crate::staging::look_then(&advice::code(&advice::remove_folder(&shown)))
     ))
 }
 

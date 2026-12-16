@@ -57,10 +57,14 @@ impl Journal for Run<'_> {
     }
 
     fn check_place(&self) -> Result<(), CheckpointError> {
-        match &self.parent {
-            Some(parent) => self.still_there(parent),
-            None => Ok(()),
+        if let Some(parent) = &self.parent {
+            self.still_there(parent)?;
         }
+        self.unshared()
+    }
+
+    fn replaces_an_empty_folder(&self) -> bool {
+        self.plan.target_state == TargetState::EmptyDir
     }
 }
 
@@ -107,17 +111,15 @@ pub(super) fn check_staging_paths(
         .map_err(|why| fail("ws/restore-git-unfinished", why, record))?;
     }
     let prefix = format!("{STAGING_PREFIX}{}-", record.workspace_id);
-    let parent = Path::new(&op.target).parent();
-    for staging in &op.staging {
+    for staging in op.staging.iter().chain(&op.staging_left) {
         let path = Path::new(staging);
         let attempt = path
             .file_name()
             .and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix(&prefix));
-        if !path.is_absolute()
-            || !beside(path.parent(), parent)
-            || !attempt.is_some_and(admin::is_attempt_id)
-        {
+        // One that is not beside the target is another attempt's: it is named,
+        // and nothing is done with it (H195).
+        if !path.is_absolute() || !attempt.is_some_and(admin::is_attempt_id) {
             return Err(fail(
                 "ws/restore-staging-unavailable",
                 "the recorded staging path does not match this restore",
@@ -137,10 +139,19 @@ fn beside(container: Option<&Path>, target: Option<&Path>) -> bool {
     }
 }
 
-/// The current attempt's staging container (the last one the record names).
-fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
+/// Is `container` one that was made for a restore to `target`? An operation
+/// can also name those of earlier attempts that went somewhere else.
+pub(super) fn is_for(container: &str, target: &str) -> bool {
+    beside(Path::new(container).parent(), Path::new(target).parent())
+}
+
+/// The current attempt's staging container: the last one of this operation's
+/// (an older ckpt's record has those of others in the same list, also beside
+/// other targets).
+pub(super) fn staging_of(op: &RestoreInfo, parent: &Path) -> PathBuf {
     op.staging
-        .last()
+        .iter()
+        .rfind(|path| is_for(path, &op.target))
         .map(PathBuf::from)
         .unwrap_or_else(|| parent.join(format!("{STAGING_PREFIX}none")))
 }
@@ -163,8 +174,9 @@ fn stopped(store: &Path, record: &Record, stop: Stop) -> CheckpointError {
             "ws/restore-placing-blocked",
             format!(
                 "the restored tree was being placed and its target is taken meanwhile; nothing \
-                 was touched. Move what is there, then {} again",
-                advice::restore_command(store, record, &["--yes"])
+                 was touched. Move what is there, then {} again; {} lets go of it",
+                advice::restore_command(store, record, &["--yes"]),
+                advice::restore_command(store, record, &["--abandon"])
             ),
             JsonObject::new(),
         ),
@@ -198,11 +210,25 @@ impl Run<'_> {
             Target::Other
         } else if is_placed(&self.plan.target, self.id(), &self.op)? {
             Target::Ours
-        } else if std::fs::symlink_metadata(&self.plan.target).is_ok() {
-            Target::Other
-        } else {
+        } else if self.is_free()? {
             Target::Absent
+        } else {
+            Target::Other
         })
+    }
+
+    /// The tree can go to the target: nothing is there, or the empty folder
+    /// that the plan said it replaces.
+    fn is_free(&self) -> Result<bool, CheckpointError> {
+        let target = &self.plan.target;
+        let there = crate::staging::there(target).map_err(|err| {
+            refusal(
+                "ws/path-unreadable",
+                format!("{} cannot be looked at: {err}", target.display()),
+                JsonObject::new(),
+            )
+        })?;
+        Ok(!there || (self.replaces_an_empty_folder() && is_empty_folder(target)))
     }
 
     /// The evidence for this operation (design section 4).
@@ -276,6 +302,7 @@ impl Run<'_> {
                 manifest: Vec::new(),
             });
             self.record_op()?;
+            crash_point("ws-restore:registration-named-nothing-staged");
         }
         let mut next = Next::Restart;
         if began {
@@ -339,9 +366,15 @@ impl Run<'_> {
         // Asked again before Git hears of the place, on every way there: what is
         // published names it.
         if matches!(next, Next::Publish | Next::Adopt(_) | Next::Place(_)) {
-            if let Err(err) = self.same_place() {
+            if let Err(err) = self.same_place().and_then(|()| self.unshared()) {
                 return Err(self.undone(&common, err));
             }
+        }
+        // The last moment at which nothing of the restore has to stay when the
+        // target was taken meanwhile.
+        if cfg!(not(windows)) && next == Next::Publish && !self.is_free()? {
+            let err = self.appeared(self.what_appeared());
+            return Err(self.undone(&common, err));
         }
         // Publication, adoption and placement never lead to ready by
         // themselves: once the tree is placed the decider is asked again,
@@ -411,9 +444,8 @@ impl Run<'_> {
             .map_err(|why| refusal("ws/restore-git-unfinished", why, JsonObject::new()))?;
         // Nothing is public yet: what appeared at the target meanwhile ends
         // the restore here, with nothing of it left.
-        #[cfg(windows)]
-        if std::fs::symlink_metadata(&self.plan.target).is_ok() {
-            return Err(self.appeared("appeared"));
+        if !self.is_free()? {
+            return Err(self.appeared(self.what_appeared()));
         }
         Ok(())
     }
@@ -426,7 +458,10 @@ impl Run<'_> {
     fn undone(&mut self, common: &Path, mut err: CheckpointError) -> CheckpointError {
         let again = matches!(
             err.code,
-            "ws/restore-parent-moved" | "ws/restore-branch-moved"
+            "ws/restore-parent-moved"
+                | "ws/restore-branch-moved"
+                | "ws/restore-target-appeared"
+                | crate::staging::CHANGED
         );
         if self.staging.is_none() || !(cfg!(windows) || again) {
             return err;
@@ -494,6 +529,29 @@ impl Run<'_> {
     }
 }
 
+/// The marker of the tree at `tree` is the one `op` gives its tree. An older
+/// ckpt's record can name the container of another operation.
+fn is_staged_by(tree: &Path, workspace_id: &str, op: &RestoreInfo) -> bool {
+    let marker = PlatformRootedDir::open(tree).and_then(|dir| read_marker_at(&dir));
+    matches!(marker, Ok(Some(m)) if m.workspace_id == workspace_id && m.marker_nonce == op.marker_nonce)
+}
+
+/// What is said of a target that cannot be looked at when its restore is let
+/// go of.
+pub(super) fn unread_target(err: &CheckpointError) -> String {
+    format!(
+        "{}. If it is, it is kept there as plain files",
+        err.message.trim_end_matches('.')
+    )
+}
+
+/// An empty folder is at `path`, and no mount point.
+pub(super) fn is_empty_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+        && !checkpoint_fs::mounts::is_mount_point(path).unwrap_or(true)
+}
+
 /// `ws restore --abandon` of a restore that was publishing a registration
 /// (the same table as `ws new --abandon`, R3.1): before anything may have
 /// been public, P goes and a pristine published admin directory is taken
@@ -535,20 +593,42 @@ pub(super) fn abandon_attached(
         new_branch: false,
         register: info,
     };
-    let placed = if is_placed(&target, &record.workspace_id, op)? {
-        Target::Ours
-    } else if std::fs::symlink_metadata(&target).is_ok() {
-        Target::Other
-    } else {
-        Target::Absent
+    let mut notes = Vec::new();
+    let placed = match is_placed(&target, &record.workspace_id, op) {
+        Ok(true) => Target::Ours,
+        Ok(false) if crate::staging::gone(&target) => Target::Absent,
+        Ok(false) => Target::Other,
+        Err(err) if cfg!(windows) => return Err(err),
+        Err(err) => {
+            notes.push(unread_target(&err));
+            Target::Other
+        }
     };
-    let ev = evidence::gather(&planned, &op.phase, placed);
+    // A container that is no longer ckpt's alone is left whole (B5): nothing
+    // in it is placed, and not even ckpt's marker is taken out of it. The
+    // caller says so.
+    let lost =
+        crate::staging::lost(&staging).is_some() || crate::staging::shared(&staging).is_some();
+    let mut ev = evidence::gather(&planned, &op.phase, placed);
+    if lost {
+        // What is in it decides nothing then: the phase says whether a tree
+        // can have been moved out of it.
+        ev.staging_io = None;
+    }
+    // Nothing was placed, so an empty folder (the one that the plan saw, say)
+    // has no part in the registration, which is taken back as if none was there.
+    if cfg!(not(windows))
+        && ev.target == Target::Other
+        && !ev.may_have_been_public()
+        && is_empty_folder(&target)
+    {
+        ev.target = Target::Absent;
+    }
     let plan = resume::abandon(&ev, &planned);
     if let Some(why) = plan.stop {
         return Err(engine::unanswered(Verb::Restore, &why));
     }
     let failed = |why: String| refusal("ws/restore-git-unfinished", why, JsonObject::new());
-    let mut notes = Vec::new();
     if admin::is_gone(&common) {
         notes.push(format!(
             "the repository {} is not there any more: if it was moved, what this restore had \
@@ -556,31 +636,44 @@ pub(super) fn abandon_attached(
             common.display()
         ));
     }
-    // A container that is no longer ckpt's alone is left whole (B5): nothing
-    // in it is placed, and not even ckpt's marker is taken out of it. The
-    // caller says so.
-    let lost = crate::staging::lost(&staging).is_some();
-    if plan.place_staged && !lost {
+    let not_put = |why: &CheckpointError| {
+        format!(
+            "the files were not put at {} ({}): they are kept in {}",
+            target.display(),
+            why.message,
+            staging.join("tree").display()
+        )
+    };
+    let staged_tree = staging.join("tree");
+    if plan.place_staged && !lost && !is_staged_by(&staged_tree, &record.workspace_id, op) {
+        notes.push(format!(
+            "{} does not say that it is this restore's tree, so it was left where it is",
+            staged_tree.display()
+        ));
+    } else if plan.place_staged && !lost {
         if let Err(why) = run::leads_here(&parent) {
-            notes.push(format!(
-                "the files were not put at {} ({}): they are kept in {}",
-                target.display(),
-                why.message,
-                staging.join("tree").display()
-            ));
+            notes.push(not_put(&why));
         } else if let (Ok(dir), Some(sname), Some(tname)) = (
             PlatformRootedDir::open(&parent),
             staging.file_name().and_then(|n| n.to_str()),
             target.file_name().and_then(|n| n.to_str()),
         ) {
             // From the container itself, only while it is ckpt's alone (B5).
-            let container = crate::staging::reopen(&dir, &parent, sname)?;
-            container.rename_noreplace_into("tree", &dir, tname)?;
-            let _ = dir.sync_directory("");
-            notes.push(format!(
-                "the placement an earlier run began was finished: the files are at {}",
-                target.display()
-            ));
+            let put = crate::staging::reopen(&dir, &parent, sname)
+                .and_then(|container| container.rename_noreplace_into("tree", &dir, tname));
+            match put {
+                Ok(()) => {
+                    let _ = dir.sync_directory("");
+                    notes.push(format!(
+                        "the placement an earlier run began was finished: the files are at {}",
+                        target.display()
+                    ));
+                }
+                // A program that has a file open keeps them there for now.
+                Err(err) if cfg!(windows) => return Err(err),
+                // A mode that does not let them out: they stay, and are told.
+                Err(err) => notes.push(not_put(&err)),
+            }
         }
     }
     if let Some(found) = &plan.unpublish {

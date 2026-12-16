@@ -473,6 +473,10 @@ fn matrix_intent_recorded_nothing_staged() {
     run_seam("ws-restore:intent-recorded-nothing-staged");
 }
 #[test]
+fn matrix_registration_named_nothing_staged() {
+    run_seam("ws-restore:registration-named-nothing-staged");
+}
+#[test]
 fn matrix_files_written_unverified() {
     run_seam("ws-restore:files-written-unverified");
 }
@@ -523,6 +527,7 @@ fn every_ws_restore_seam_is_in_the_matrix() {
     declared.sort_unstable();
     let mut here = vec![
         "ws-restore:intent-recorded-nothing-staged",
+        "ws-restore:registration-named-nothing-staged",
         "ws-restore:files-written-unverified",
         "ws-restore:staged-recorded-unplaced",
         "ws-restore:placed-record-unfinished",

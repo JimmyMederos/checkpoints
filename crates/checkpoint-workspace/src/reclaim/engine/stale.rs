@@ -90,13 +90,13 @@ impl Run<'_> {
         )
     }
 
-    /// The command that gives up on the tree in `trash` and puts it back.
+    /// The command that gives up on the tree in `trash` and puts it back,
+    /// between backticks.
     pub(super) fn way_back(&self, trash: &str) -> String {
         if self.stale_retry().is_some() {
-            let command = advice::move_back_command(&self.store, advice::selector(&self.record));
-            return command.trim_matches('`').to_string();
+            return advice::move_back_command(&self.store, advice::selector(&self.record));
         }
-        advice::move_back(trash, &self.record.path)
+        advice::code(&advice::move_back(trash, &self.record.path))
     }
 
     /// Windows: something is in the way of the purge that may be gone by

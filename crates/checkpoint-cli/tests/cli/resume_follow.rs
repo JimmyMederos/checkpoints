@@ -242,6 +242,23 @@ pub fn bounded(mut command: Command, limit: std::time::Duration) -> (i32, String
     (status.code().unwrap_or(-1), text)
 }
 
+/// The words of `command` as a POSIX shell takes them.
+fn shell_words(command: &str) -> Vec<String> {
+    let split = |text: &str, by: fn(char) -> bool| -> Vec<String> {
+        let words = text.split(by).filter(|word| !word.is_empty());
+        words.map(str::to_string).collect()
+    };
+    if !command.contains('\'') {
+        return split(command, char::is_whitespace);
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("printf '%s\\n' {command}")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{command}: {out:?}");
+    split(&String::from_utf8(out.stdout).unwrap(), |c| c == '\n')
+}
+
 /// GAP R6+: every `ckpt ...` command printed in backticks (no placeholder,
 /// no reclaim), followed as printed: none is a usage error or hangs.
 pub fn follow_ckpt(
@@ -257,7 +274,8 @@ pub fn follow_ckpt(
         let (code, out) = if cfg!(windows) {
             bounded(shell(command), FOLLOWED)
         } else {
-            let words: Vec<&str> = command.split_whitespace().skip(1).collect();
+            let words = shell_words(command);
+            let words: Vec<&str> = words.iter().skip(1).map(String::as_str).collect();
             run(&words)
         };
         eprintln!("{cell}: following `{command}`: {code}");

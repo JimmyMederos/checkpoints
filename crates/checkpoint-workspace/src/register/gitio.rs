@@ -68,9 +68,7 @@ pub(crate) fn read_small(path: &Path) -> Result<Option<String>, String> {
     };
     let dir = match checkpoint_fs::PlatformRootedDir::open(parent) {
         Ok(dir) => dir,
-        Err(_) if matches!(std::fs::symlink_metadata(parent), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
-            return Ok(None)
-        }
+        Err(_) if crate::staging::gone(parent) => return Ok(None),
         Err(e) => return Err(cannot(e.message)),
     };
     let file = match dir.open_regular_file(name) {

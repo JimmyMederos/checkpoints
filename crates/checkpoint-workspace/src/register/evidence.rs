@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::admin::{self, HeadSpec};
 use super::gitio::{self, Answer, Head};
 use crate::registry::{RegisterInfo, CREATE_DONE, PHASE_PLACED, PHASE_PLACING};
+use crate::staging;
 
 /// The PLACING sentinel's name inside the staging container S.
 pub(crate) const SENTINEL: &str = "placing";
@@ -80,6 +81,9 @@ pub(crate) struct Evidence {
     /// The first file-system look that failed (not "not there": a stat or
     /// a listing that errored). Every decision stops on it.
     pub io: Option<String>,
+    /// The same for S and what is in it. A verb that leaves S alone anyway
+    /// can let go of the operation all the same.
+    pub staging_io: Option<String>,
 }
 
 /// R3.1: once the sentinel exists, or the record says placing, placed or
@@ -109,12 +113,13 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Is `path` there? An error other than "not found" is kept in `io` and
-/// answers false (the decision stops on `io` before reading this).
+/// Is `path` there? An error other than "not there" ([`staging::is_gone`]) is
+/// kept in `io` and answers false (the decision stops on `io` before reading
+/// this).
 fn exists(path: &Path, io: &mut Option<String>) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) if staging::is_gone(&e) => false,
         Err(e) => {
             io.get_or_insert(format!("{} cannot be looked at ({e})", path.display()));
             false
@@ -130,10 +135,11 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
     let there = !admin::is_gone(planned.common);
     let private = there && exists(Path::new(&planned.register.private), &mut io);
     // A link or a file in its place is not S, and is not looked into.
-    let staging = exists(planned.staging, &mut io)
+    let mut staging_io = None;
+    let staging = exists(planned.staging, &mut staging_io)
         && std::fs::symlink_metadata(planned.staging).is_ok_and(|m| m.is_dir());
-    let sentinel = staging && exists(&planned.staging.join(SENTINEL), &mut io);
-    let staged_tree = staging && exists(&planned.staging.join("tree"), &mut io);
+    let sentinel = staging && exists(&planned.staging.join(SENTINEL), &mut staging_io);
+    let staged_tree = staging && exists(&planned.staging.join("tree"), &mut staging_io);
     let branch = planned.branch.map(|b| gitio::branch_tip(planned.common, b));
     let branch_lock = planned
         .branch
@@ -187,5 +193,6 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
         commit,
         unread,
         io,
+        staging_io,
     }
 }

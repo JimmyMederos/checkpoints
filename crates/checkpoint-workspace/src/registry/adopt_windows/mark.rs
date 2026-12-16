@@ -252,8 +252,11 @@ fn unmarkable(tree: &Path) -> CheckpointError {
     let marker = tree.join(MARKER_FILE);
     let why = if read_only(tree) {
         format!(
-            "it is read-only, which `attrib -R {}` takes off",
-            advice::quoted(&marker.to_string_lossy())
+            "it is read-only, which {} takes off",
+            advice::code(&format!(
+                "attrib -R {}",
+                advice::quoted(&marker.to_string_lossy())
+            ))
         )
     } else {
         "another program has it open, or you may not change it".to_string()

@@ -36,10 +36,18 @@ fn linked_away(gone: &Parked) -> Option<PathBuf> {
     Some(away)
 }
 
+/// [`linked_away`] where no program of this suite has anything open.
+fn linked_away_soon(gone: &Parked) -> PathBuf {
+    let away = gone.parent().with_file_name("away");
+    support::rename_soon(gone.parent(), &away);
+    link_dir(&away, gone.parent());
+    away
+}
+
 fn put_back(gone: &Parked) {
     unlink_dir(gone.parent());
     let away = gone.parent().with_file_name("away");
-    std::fs::rename(away, gone.parent()).unwrap();
+    support::rename_soon(&away, gone.parent());
 }
 
 /// On every way to the placement the folder is asked for again: a worktree is
@@ -111,7 +119,7 @@ fn abandon_puts_no_tree_behind_a_link() {
     let gone = Parked::new("moved-abandon", true);
     gone.killed(&[], "placing-recorded");
     let container = gone.container();
-    let away = linked_away(&gone).expect("nothing has it open");
+    let away = linked_away_soon(&gone);
     let out = gone.restore(&["--abandon", "--json"]);
     assert_eq!(out.code, 0, "{}", said(&out));
     assert!(!away.join("alpha").exists());
