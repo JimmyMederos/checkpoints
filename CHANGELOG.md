@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
+
+Update if you use workspaces (`ckpt ws`). 0.1.0 can delete a workspace's folder
+when `ckpt ws reclaim` is run in a copy of its project: the first entry below. On
+Windows, workspaces can now be adopted, saved, reclaimed, restored and cleaned up
+when stale, and a stopped `ws new` can be finished. `ws new --recycle` and `ws run`
+do not run there yet.
 
 - **Data loss fixed: in a copy of a project, ckpt acted on the first project's
   workspaces** (HAZARDS H199, every system; in 0.1.0). Records have absolute paths,
