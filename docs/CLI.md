@@ -532,7 +532,9 @@ and `ckpt show`.
   missing) and refuses the project directory itself, `ws/adopt-project-root`,
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`. A
   folder that is registered as one workspace and carries the marker of another
-  refuses `ws/marker-of-another`. A
+  refuses `ws/marker-of-another`. So does a folder that has the marker of a
+  workspace whose own folder is still there inside it, `ws/contains-workspace`:
+  the workspace would become all of the outer folder. A
   name that reads as a flag (`--foo`, `-m`) is refused, `ws/bad-name`, by
   `ws new` too; a folder called that gets the name without the dashes. On
   Windows it refuses more: see [below](#ws-adopt-and-ws-save-on-windows).

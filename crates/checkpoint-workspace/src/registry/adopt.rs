@@ -2,7 +2,7 @@
 
 use super::*;
 
-use checkpoint_fs::ntfs::path_within;
+use checkpoint_fs::ntfs::{path_within, real_path, same_path};
 
 use super::ops::same_place;
 
@@ -88,6 +88,38 @@ fn no_other_workspaces_marker(
             ("path", JsonValue::from(tree)),
             ("workspace_id", JsonValue::from(here.workspace_id.as_str())),
             ("marker_of", JsonValue::from(other.workspace_id.as_str())),
+        ]),
+    ))
+}
+
+/// The marker in the folder `tree` names the workspace `old`, whose own folder
+/// has lost it, and `old`'s folder is still there, inside `tree`: the marker is
+/// a copy, or was moved up. To follow it would make all of `tree` that
+/// workspace, and a reclaim of it would delete what was never its.
+fn does_not_hold_it(old: &Record, tree: &str) -> Result<(), CheckpointError> {
+    let Ok(was) = real_path(Path::new(&old.path)) else {
+        return Ok(());
+    };
+    let tree = Path::new(tree);
+    if same_path(&was, tree) || !path_within(&was, tree) {
+        return Ok(());
+    }
+    Err(refusal(
+        "ws/contains-workspace",
+        format!(
+            "{} has the marker of the workspace {} ({}), whose own folder {} is still there, \
+             inside it: a reclaim of the workspace would delete everything here. Adopt {} to \
+             repair the workspace, or remove that folder if the workspace's files are here now. \
+             Nothing was changed",
+            tree.display(),
+            old.name,
+            old.workspace_id,
+            old.path,
+            old.path
+        ),
+        detail([
+            ("path", JsonValue::from(tree.to_string_lossy().as_ref())),
+            ("workspace_id", JsonValue::from(old.workspace_id.as_str())),
         ]),
     ))
 }
@@ -336,6 +368,7 @@ impl Registry {
                         of: old.workspace_id.clone(),
                     };
                 } else {
+                    does_not_hold_it(old, tree_text)?;
                     let from = old.path.clone();
                     let mut moved = old.clone();
                     moved.path = tree_text.to_owned();

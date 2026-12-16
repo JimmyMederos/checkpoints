@@ -22,6 +22,11 @@
   the path of another one, the other's marker went over it, and a reclaim of the
   other then took its files. It now refuses `ws/marker-of-another` and says how to
   go on.
+- **`ws adopt` does not widen a workspace to the folder it is in** (HAZARDS
+  H191, every system). With the marker moved or copied one folder up and lost in
+  the workspace itself, adopting the outer folder made all of it the workspace,
+  and a reclaim would have deleted all of it. It now refuses
+  `ws/contains-workspace` and says how to go on.
 - **Windows: `ckpt ws new` says that the new workspace is private** to you and
   the system, with the command that lets another account read it (`access` in
   `--json`).
