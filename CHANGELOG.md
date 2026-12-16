@@ -6,14 +6,26 @@
   W54-W57). A `ws new` that stopped is finished as the same workspace, or let go of,
   at every step it can stop at. Before anything in the hidden folder of the run is
   removed or built again it is compared with the commit: files that somebody put or
-  changed there are kept and named. `--abandon` also removes the branch that the run
-  made, when nobody moved or used it. `--sync` flushes every file, folder, ref and
-  record, and refuses where Windows cannot flush one.
+  changed there are kept and named. `--abandon` ends a run also when its hidden
+  folder or its target cannot be read any more; it keeps the branch, as on Linux,
+  and prints the command that removes it. `--sync` flushes every file, folder, ref
+  and record, and refuses where Windows cannot flush one.
 - **Windows: a plain `ws new` says which folder Windows did not flush** to the disk
   after the tree was placed (it needs the right to add files to it). That was
   dropped.
 - **`ws new --sync` says `synced` also when Git did the checkout** (every system).
-  The tree was synced, but the output and `synced` in `--json` said no.
+  The tree was synced, but the output and `synced` in `--json` said no. A run that
+  an older ckpt began without recording whether it synced, and that is continued
+  with `--sync`, is no longer called synced: a note says that it cannot be told.
+- **`ws new` tells a target that cannot be read from an empty place** (Linux).
+  `--continue` refuses `ws/cannot-tell` where it said that something else is there,
+  and `--abandon` ends a run whose hidden folder or target cannot be read, which it
+  refused before. It leaves that as it is and names it.
+- **The commands that finish or undo a `ws new` are named again** (every system)
+  when an older, reclaimed workspace had the same name.
+- **Windows: printed commands hold for every path**: `icacls` and `fsutil` in the
+  refusals of a folder, and `ckpt ws verify` and `ckpt ws status` in `ws list`, `ws
+  status` and `ws verify`, are quoted for PowerShell and name the store.
 - **Windows: `ckpt ws restore` runs** (HAZARDS W51-W53). It brings a reclaimed
   workspace back, with its Git branch and registration, or finishes (`--yes`) or
   lets go of (`--abandon`) a restore that stopped. Nothing at the target is

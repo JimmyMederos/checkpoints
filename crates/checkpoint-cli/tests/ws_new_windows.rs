@@ -7,6 +7,7 @@
 //! - `project`: a project that was moved or copied, or has another repository.
 //! - `place`: what happens to the target and the folder above it.
 //! - `sync`: what `--sync` promises, and where it refuses to.
+//! - `unread`: what cannot be looked at, or has something else in its place.
 //! - `letting_go`: `--abandon` that is killed, or meets a program in its way.
 #![cfg(windows)]
 #![allow(dead_code)]
@@ -28,6 +29,8 @@ mod place;
 mod project;
 #[path = "ws_new_windows/sync.rs"]
 mod sync;
+#[path = "ws_new_windows/unread.rs"]
+mod unread;
 #[path = "ws_new_windows/work.rs"]
 mod work;
 
@@ -36,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::{JsonObject, JsonValue};
 use support::{get, names, snapshot, text, write, Out, World};
 
 const MARKER: &str = ".checkpoint-workspace";
@@ -78,6 +81,24 @@ impl Stopped {
 
     fn tree(&self) -> PathBuf {
         self.container.join("tree")
+    }
+
+    /// Change the `create` part of the record.
+    fn edit_record(&self, change: impl FnOnce(&mut JsonObject)) {
+        let record = self.w.records().pop().expect("a record");
+        let id = text(&record, &["workspace_id"]).to_string();
+        let file = self.w.store().join("workspaces").join(format!("{id}.json"));
+        let mut create = get(&record, &["create"]).clone().into_object().unwrap();
+        change(&mut create);
+        let mut record = record.into_object().unwrap();
+        record.set("create", JsonValue::Object(create));
+        let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(record)).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
+
+    /// The machine was restarted since: what was not flushed can be torn.
+    fn in_an_earlier_boot(&self) {
+        self.edit_record(|create| create.set("boot_id", JsonValue::from("an-earlier-boot")));
     }
 
     fn run(&self, flag: &str) -> Out {
@@ -164,7 +185,7 @@ fn paused(w: &World, seam: &str, args: &[&str], during: impl FnOnce()) -> Out {
     let (signal, release) = (w.base.join("pause.signal"), w.base.join("pause.release"));
     let _ = std::fs::remove_file(&signal);
     let _ = std::fs::remove_file(&release);
-    let mut child = w
+    let child = w
         .ckpt_command(args)
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", seam)
@@ -174,18 +195,20 @@ fn paused(w: &World, seam: &str, args: &[&str], during: impl FnOnce()) -> Out {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Ended when this test fails before it is released.
+    let mut child = finish::Running::new(child);
     let deadline = Instant::now() + Duration::from_secs(60);
     while !signal.exists() {
-        let ended = child.try_wait().unwrap().is_some();
+        let ended = child.child().try_wait().unwrap().is_some();
         if (ended && !signal.exists()) || Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("{seam} never engaged: {:?}", child.wait_with_output());
+            let output = child.finish(Duration::ZERO, seam);
+            panic!("{seam} never engaged: {output:?}");
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     during();
     std::fs::write(&release, b"go\n").unwrap();
-    let output = finish::finish(child, Duration::from_secs(120), seam);
+    let output = child.finish(Duration::from_secs(120), seam);
     Out {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -200,6 +223,22 @@ fn icacls(path: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+/// The account of this process, as `icacls` takes it: by its id, because a name
+/// can be another account's too, or be spelled in another code page.
+fn me() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| {
+        let out = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let id = said.trim().trim_matches('"').rsplit('"').next().unwrap();
+        assert!(id.starts_with("S-1-"), "{said}");
+        format!("*{id}")
+    })
 }
 
 /// The file at `path`, open with no right for others to delete or move it.

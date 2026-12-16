@@ -6,18 +6,16 @@ use support::Entry;
 /// The current user may not add files to `folder`, so Windows flushes it for
 /// nobody but others.
 fn cannot_be_flushed(folder: &Path) {
-    let me = format!("{}:(WD)", std::env::var("USERNAME").unwrap());
-    icacls(folder, &["/deny", &me]);
+    icacls(folder, &["/deny", &format!("{}:(WD)", me())]);
 }
 
 fn can_be_flushed(folder: &Path) {
-    icacls(folder, &["/remove:d", &std::env::var("USERNAME").unwrap()]);
+    icacls(folder, &["/remove:d", me()]);
 }
 
 #[test]
 fn a_synced_workspace_is_the_same_one() {
     let w = World::new("sync-plain");
-    write(&w.proj(), "read only.txt", "kept from writing\n");
     for n in 0..60 {
         write(&w.proj(), &format!("many/{n}/file.txt"), "one of many\n");
     }
@@ -38,6 +36,123 @@ fn a_synced_workspace_is_the_same_one() {
     );
     let plain = w.ckpt(&["ws", "new", "plain"]);
     assert!(!plain.stdout.contains(", synced"), "{}", plain.stdout);
+}
+
+/// Git leaves some files read-only, and somebody may make others so: they are
+/// flushed all the same.
+#[test]
+fn a_read_only_file_is_flushed_too() {
+    let w = World::new("sync-read-only");
+    w.new_ws(&["first", "--sync"]);
+    let exclude = w.proj().join(".git/info/exclude");
+    let read_only = |on: bool| {
+        let mut may = std::fs::metadata(&exclude).unwrap().permissions();
+        may.set_readonly(on);
+        std::fs::set_permissions(&exclude, may).unwrap();
+    };
+    read_only(true);
+    assert!(std::fs::OpenOptions::new()
+        .write(true)
+        .open(&exclude)
+        .is_err());
+    let out = w.ckpt(&["ws", "new", "second", "--sync", "--json"]);
+    read_only(false);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    assert_eq!(get(&out.json(), &["synced"]), &JsonValue::Bool(true));
+}
+
+/// What leads to the workspace is flushed, or the run does not say that it was:
+/// each folder that names it, and the log of its branch.
+#[test]
+fn everything_that_leads_to_it_is_asked_for() {
+    type Leads = (&'static str, fn(&Stopped) -> PathBuf);
+    let folders: &[Leads] = &[
+        ("the branch's log", |s| {
+            s.w.proj().join(".git/logs/refs/heads")
+        }),
+        ("the store", |s| s.w.store()),
+        ("the references", |s| s.w.proj().join(".git/refs")),
+        ("the registration", |s| {
+            s.w.proj().join(".git/worktrees/slot-01")
+        }),
+    ];
+    for (what, folder) in folders {
+        let s = Stopped::at("sync-leads", "staging-cleared", &["--sync"]);
+        let folder = PathBuf::from(folder(&s).to_str().unwrap().replace('/', "\\"));
+        assert!(folder.is_dir(), "{what}");
+        cannot_be_flushed(&folder);
+        let out = s.run("--continue");
+        can_be_flushed(&folder);
+        let all = said(&out);
+        assert_ne!(out.code, 0, "{what}: {all}");
+        assert_eq!(
+            out.code_word(),
+            "ws/new-placed-not-durable",
+            "{what}: {all}"
+        );
+        assert!(all.contains(folder.to_str().unwrap()), "{what}: {all}");
+        let all = s.goes_on();
+        assert!(all.contains(", synced"), "{what}: {all}");
+    }
+}
+
+/// The project's own parent gets an entry only when this run makes the folder
+/// of the workspaces: it is asked for then, and not flushed otherwise.
+#[test]
+fn the_folder_above_the_project_is_asked_for_only_when_it_changes() {
+    for there in [false, true] {
+        let w = World::new("sync-above");
+        if there {
+            std::fs::create_dir(w.base.join("proj.ws")).unwrap();
+        }
+        cannot_be_flushed(&w.base);
+        let out = w.ckpt(&["ws", "new", "agent", "--sync"]);
+        can_be_flushed(&w.base);
+        let all = said(&out);
+        if there {
+            assert_eq!(out.code, 0, "{all}");
+            assert!(all.contains(", synced"), "{all}");
+        } else {
+            assert_eq!(out.code_word(), "ws/new-sync-unavailable", "{all}");
+            assert!(w.records().is_empty(), "{all}");
+        }
+    }
+}
+
+/// The folder of the workspaces was made by the run, so the one above it is to
+/// be on the disk too before the workspace is called that.
+#[test]
+fn the_folder_above_the_project_is_flushed_when_the_run_changed_it() {
+    let s = Stopped::at("sync-above-late", "placed-recorded", &["--sync"]);
+    cannot_be_flushed(&s.w.base);
+    let out = s.run("--continue");
+    can_be_flushed(&s.w.base);
+    let all = said(&out);
+    assert_eq!(out.code_word(), "ws/new-placed-not-durable", "{all}");
+    assert_eq!(s.state().as_deref(), Some("creating"), "{all}");
+    let all = s.goes_on();
+    assert!(all.contains(", synced"), "{all}");
+}
+
+/// The record of an older ckpt does not say whether its tree was flushed: then
+/// neither does this one.
+#[test]
+fn a_run_that_does_not_say_is_not_called_synced() {
+    for seam in ["published", "placed-recorded"] {
+        let s = Stopped::at("sync-unsaid", seam, &[]);
+        s.edit_record(|create| {
+            assert!(create.remove("tree_synced").is_some());
+        });
+        let out =
+            s.w.ckpt(&["ws", "new", "agent", "--continue", "--sync", "--json"]);
+        assert_eq!(out.code, 0, "{seam}: {}", said(&out));
+        // Flushed by this run while it was private, or not at all.
+        let synced = get(&out.json(), &["synced"]).clone();
+        assert_eq!(synced, JsonValue::Bool(seam == "published"), "{seam}");
+        let told = out.stdout.contains("cannot say that it is on the disk");
+        assert_eq!(told, seam != "published", "{seam}: {}", said(&out));
+        s.is_exact();
+    }
 }
 
 /// A folder that cannot be flushed is named before anything is written.

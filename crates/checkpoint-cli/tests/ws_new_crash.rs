@@ -635,8 +635,7 @@ fn a_registered_tree_without_its_marker_is_let_go_not_finished() {
 
 /// Stopped right after publication (A is visible to git, locked; the tree
 /// still private): `--abandon` takes the pristine registration back and
-/// removes everything private; the branch this run made is kept and named (on
-/// Windows its log proves who made it, and it goes too).
+/// removes everything private; the branch this run made is kept and named.
 #[test]
 fn abandon_after_publication_takes_back_the_pristine_registration() {
     let w = World::new("abandon-published");
@@ -658,12 +657,7 @@ fn abandon_after_publication_takes_back_the_pristine_registration() {
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_eq!(out.code, 0, "{said}");
-    let branch = if cfg!(windows) {
-        "removed branch agent"
-    } else {
-        "was made by this run and is kept"
-    };
-    assert!(said.contains(branch), "{said}");
+    assert!(said.contains("was made by this run and is kept"), "{said}");
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(
         !list.contains("locked")
@@ -673,7 +667,7 @@ fn abandon_after_publication_takes_back_the_pristine_registration() {
     assert!(creating(&w).is_empty());
     assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
     let branches = w.git(&w.proj(), &["branch", "--list", "agent"]);
-    assert_eq!(branches.contains("agent"), !cfg!(windows), "{branches}");
+    assert!(branches.contains("agent"), "{branches}");
 }
 
 /// H168: a run killed after it published its registration, before its
@@ -681,9 +675,7 @@ fn abandon_after_publication_takes_back_the_pristine_registration() {
 /// loss can leave of a tree that was never synced). Resumed in the same
 /// boot the staged tree is taken up (nothing of it can have been lost
 /// there), and git shows the emptied file; resumed in another boot it is
-/// built again from the store: the exact checkout, clean. On Windows the
-/// staged tree is compared with the commit first, so it is built again in the
-/// same boot too.
+/// built again from the store: the exact checkout, clean.
 #[test]
 fn a_staged_tree_torn_in_another_boot_is_built_again() {
     let limit = std::time::Duration::from_secs(120);
@@ -693,7 +685,7 @@ fn a_staged_tree_torn_in_another_boot_is_built_again() {
             ("CHECKPOINT_TEST_BOOT_ID", id.to_string()),
         ]
     };
-    for (later, rebuilt) in [("boot-A", cfg!(windows)), ("boot-B", true)] {
+    for (later, rebuilt) in [("boot-A", false), ("boot-B", true)] {
         let w = World::new(&format!("torn-{later}"));
         let commit = w.git(&w.proj(), &["rev-parse", "HEAD"]).trim().to_string();
         let mut env = boot("boot-A");

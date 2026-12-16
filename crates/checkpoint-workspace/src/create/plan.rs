@@ -11,7 +11,9 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
         let name = request.name.clone();
         return plan_inner(registry, request, true, false).map_err(|err| {
             let listed = registry.list().ok();
-            let record = listed.and_then(|all| all.records.into_iter().find(|r| r.name == name));
+            // An older workspace of that name can be there too, long reclaimed.
+            let stopped = |r: &Record| r.name == name && r.state == STATE_CREATING;
+            let record = listed.and_then(|all| all.records.into_iter().find(stopped));
             match record {
                 Some(record) => windows::with_the_way_on(registry, &record.workspace_id, err),
                 None => err,

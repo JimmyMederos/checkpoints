@@ -277,7 +277,12 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
         workspace_store(&root)?.unwrap_or_else(|| root.join(DEFAULT_STORE_DIR))
     };
     let status = workspace_status(&root, &store)?;
-    emit(parsed, &status.to_json(), &status_lines(&status), stdout)?;
+    emit(
+        parsed,
+        &status.to_json(),
+        &status_lines(&status, &store),
+        stdout,
+    )?;
     Ok(if status.is_cannot_tell() { 3 } else { 0 })
 }
 
@@ -317,11 +322,11 @@ fn totals_text(files: u64, size: u64) -> String {
 }
 
 /// The short, scannable view: one line per question.
-fn status_lines(status: &WorkspaceStatus) -> Vec<String> {
+fn status_lines(status: &WorkspaceStatus, store: &std::path::Path) -> Vec<String> {
     let class = &status.classification;
     let mut lines = vec![status.root.display().to_string()];
     if let Some(risk) = status.torn_risk {
-        lines.push(risk.line(&status.root.display().to_string()));
+        lines.push(risk.line(store, &status.root.display().to_string()));
     }
     lines.push(status.policy.describe());
     lines.extend(status.policy.warning_line());

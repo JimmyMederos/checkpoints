@@ -184,13 +184,8 @@ pub(crate) fn make_branch(
     let full = format!("refs/heads/{branch}");
     #[cfg(target_os = "macos")]
     let args = ["update-ref", "--no-deref", &full, spec.commit, ""];
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(target_os = "macos"))]
     let args = ["update-ref", &full, spec.commit, ""];
-    // The branch's own log says which run made it (`--abandon` asks it).
-    #[cfg(windows)]
-    let made = admin::branch_made_by(Path::new(&journal.register().private));
-    #[cfg(windows)]
-    let args = ["update-ref", "-m", &made, &full, spec.commit, ""];
     if let Err(why) = gitio::write(spec.common, &[], None, &args) {
         // What git said is reported; the record stays (a resume looks at
         // the branch again: made, absent, or held by a ref lock, H166).
@@ -522,9 +517,7 @@ pub(crate) fn keep_public_mark(container: &Path) -> Result<bool, CheckpointError
         PlatformRootedDir::open(above).and_then(|parent| staging::reopen(&parent, above, name));
     let held = match opened {
         Ok(held) => held,
-        Err(_) if matches!(std::fs::symlink_metadata(container), Err(e) if e.kind() == std::io::ErrorKind::NotFound) => {
-            return Ok(true)
-        }
+        Err(_) if staging::gone(container) => return Ok(true),
         Err(e) => return Err(e),
     };
     if held.metadata("tree")?.is_none() || held.metadata(SENTINEL)?.is_some() {
@@ -572,6 +565,10 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if staging::carries_streams(spec.staging) {
         return Ok(());
     }
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {

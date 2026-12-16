@@ -413,8 +413,8 @@ impl TornRisk {
         }
     }
 
-    /// One line for the text views; `selector` names the workspace.
-    pub fn line(self, selector: &str) -> String {
+    /// One line for the text views; `selector` names the workspace in `store`.
+    pub fn line(self, store: &Path, selector: &str) -> String {
         let why = match self {
             TornRisk::Restarted if cfg!(windows) => {
                 "the machine has restarted since (or its clock was set)"
@@ -423,7 +423,8 @@ impl TornRisk {
             TornRisk::RestartUnknown => "whether the machine restarted since cannot be told here",
         };
         format!(
-            "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file torn by a power loss can look unmodified to git. `ckpt ws verify {selector}` checks every file"
+            "POSSIBLY TORN: `ws new` did not sync this tree and {why}; a file torn by a power loss can look unmodified to git. {} checks every file",
+            crate::reclaim::verify_command(store, selector)
         )
     }
 }

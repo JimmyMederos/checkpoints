@@ -104,15 +104,23 @@ fn a_folder_that_is_exchanged_meanwhile_gets_no_tree() {
     let target = parent.join("wt");
     let args = ["ws", "new", "agent", "--path", target.to_str().unwrap()];
     let aside = w.base.join("aside");
-    let mut exchanged = false;
+    let mut refused = None;
     let out = paused(&w, PLACING, &args, || {
-        if std::fs::rename(&parent, &aside).is_ok() {
-            std::fs::create_dir(&parent).unwrap();
-            exchanged = true;
+        // A scanner that looks at the new files keeps it for a moment.
+        for _ in 0..50 {
+            match std::fs::rename(&parent, &aside) {
+                Ok(()) => {
+                    std::fs::create_dir(&parent).unwrap();
+                    refused = None;
+                    return;
+                }
+                Err(err) => refused = Some(err),
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     });
-    if !exchanged {
-        eprintln!("SKIP: Windows keeps the folder from being moved meanwhile");
+    if let Some(err) = refused {
+        eprintln!("SKIP: Windows keeps the folder from being moved meanwhile: {err}");
         assert_eq!(out.code, 0, "{}", said(&out));
         return;
     }
@@ -172,19 +180,27 @@ fn a_folder_of_the_users_is_not_made_again() {
     s.is_exact();
 }
 
-/// A program has the marker or the folder at the target open: that is no
-/// answer, so neither verb takes the tree for somebody else's.
+/// A program has the marker at the target open: that is no answer, so it is not
+/// gone on with. Let go of, the tree stays as it is and is named.
 #[test]
 fn a_target_that_cannot_be_read_is_no_answer() {
-    let s = Stopped::at("place-unread", "placed-recorded", &[]);
-    let held = support::Unreadable::new(&s.target.join(MARKER));
-    s.refuses("ws/cannot-tell");
-    let out = s.run("--abandon");
-    assert_eq!(out.code_word(), "ws/cannot-tell", "{}", said(&out));
-    assert_eq!(s.state().as_deref(), Some("creating"));
-    drop(held);
-    s.goes_on();
-    s.is_exact();
+    for flag in ["--continue", "--abandon"] {
+        let s = Stopped::at("place-unread", "placed-recorded", &[]);
+        let held = support::Unreadable::new(&s.target.join(MARKER));
+        s.refuses("ws/cannot-tell");
+        if flag == "--continue" {
+            drop(held);
+            s.goes_on();
+            s.is_exact();
+            continue;
+        }
+        let all = s.lets_go();
+        assert!(all.contains(s.target.to_str().unwrap()), "{all}");
+        assert!(all.contains("cannot be told"), "{all}");
+        assert!(!all.contains("Remove-Item"), "{all}");
+        drop(held);
+        assert!(s.target.join("README.md").exists(), "{all}");
+    }
 }
 
 /// Who may use a finished workspace is read, not assumed.
@@ -208,12 +224,13 @@ fn the_access_that_is_told_is_the_folders() {
     assert_eq!(shown.code, 0, "{}{}", shown.stdout, shown.stderr);
 }
 
+const ODD: &str = "a $home `t it's \u{2019}q\u{2018} \u{201c}d\u{201d} & %TEMP% [x]";
+
 /// Every printed command, in a folder whose name PowerShell takes apart.
 #[test]
 fn the_printed_commands_hold_with_odd_paths() {
     let w = World::new("place-odd");
-    let odd = "a $home `t it's \u{2019}q\u{2018} \u{201c}d\u{201d} & %TEMP% [x]";
-    let parent = w.base.join(odd);
+    let parent = w.base.join(ODD);
     std::fs::create_dir(&parent).unwrap();
     let target = parent.join("wt");
     let s = Stopped::in_world(w, "placing-recorded", &["--path", target.to_str().unwrap()]);
@@ -235,4 +252,100 @@ fn the_printed_commands_hold_with_odd_paths() {
             assert_eq!(s.state().as_deref(), Some("ready"));
         }
     }
+}
+
+/// The same when the project, so its store and its repository, is in one, and
+/// the workspace has a name that needs quotes.
+#[test]
+fn the_printed_commands_hold_with_an_odd_store_and_name() {
+    let name = "it's $home `t [x]";
+    for flag in ["--continue", "--abandon"] {
+        let outer = World::new("place-odd-store");
+        let w = World {
+            base: outer.base.join(ODD),
+        };
+        std::fs::create_dir_all(w.base.join("home")).unwrap();
+        outer.git(
+            &outer.base,
+            &[
+                "clone",
+                "-q",
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.symlinks=false",
+                "proj",
+                w.proj().to_str().unwrap(),
+            ],
+        );
+        let at = w.proj();
+        let out = w.ckpt(&["init", "--project", "odd", "--root", at.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}", said(&out));
+        let args = ["ws", "new", name, "--branch", "agent"];
+        let out = w.ckpt_crash("ws-new:published", &args);
+        assert!(out.stdout.contains("CRASH-POINT"), "{}", said(&out));
+        let all = said(&w.ckpt(&args));
+        let told = shell::advised(&all, flag);
+        assert_eq!(told.len(), 1, "{all}");
+        let out = shell::pasted(&outer.base, told[0]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        if flag == "--abandon" {
+            let told = shell::starting(&out.stdout, "git -C ")[0].to_string();
+            let out = shell::pasted(&outer.base, &told);
+            assert_eq!(out.code, 0, "{told}: {}{}", out.stdout, out.stderr);
+            assert_eq!(w.git(&at, &["branch", "--list", "agent"]), "");
+            continue;
+        }
+        // Not flushed, and the machine restarted: each place that says so names
+        // a command that checks it.
+        let ws = w.ws(name);
+        let env = [
+            ("CHECKPOINT_ALLOW_CRASH_POINTS", "1".to_string()),
+            ("CHECKPOINT_TEST_BOOT_ID", "another-boot".to_string()),
+        ];
+        let status = ["ws", "status", ws.to_str().unwrap()];
+        let flagged = [&["ws", "list"][..], &status].map(|args| said(&w.ckpt_env(&env, args)));
+        for all in &flagged {
+            let told = shell::starting(all, "ckpt ws verify ");
+            assert_eq!(told.len(), 1, "{all}");
+            let out = shell::pasted(&outer.base, told[0]);
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        }
+    }
+}
+
+/// What lists who may change a folder, or shows its case flag, holds there too.
+#[test]
+fn the_commands_of_a_refused_folder_hold_with_odd_paths() {
+    let w = World::new("place-odd-refused");
+    let parent = w.base.join(ODD);
+    std::fs::create_dir(&parent).unwrap();
+    let target = parent.join("wt");
+    let args = ["ws", "new", "agent", "--path", target.to_str().unwrap()];
+    icacls(&parent, &["/grant", "*S-1-5-32-545:(DC)"]);
+    let out = w.ckpt(&args);
+    let all = said(&out);
+    assert_eq!(out.code_word(), "ws/new-parent-unsafe", "{all}");
+    let told = shell::starting(&all, "icacls ");
+    assert_eq!(told.len(), 1, "{all}");
+    let shown = shell::pasted(&w.base, told[0]);
+    assert_eq!(shown.code, 0, "{}{}", shown.stdout, shown.stderr);
+    icacls(&parent, &["/remove:g", "*S-1-5-32-545"]);
+    let made = Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&parent)
+        .arg("enable")
+        .output()
+        .unwrap();
+    if !made.status.success() {
+        eprintln!("SKIP-LOUD: this folder cannot be made case-sensitive: {made:?}");
+        return;
+    }
+    let out = w.ckpt(&args);
+    let all = said(&out);
+    assert_eq!(out.code_word(), "ws/new-case-sensitive", "{all}");
+    let told = shell::starting(&all, "fsutil ");
+    assert_eq!(told.len(), 1, "{all}");
+    let shown = shell::pasted(&w.base, told[0]);
+    assert_eq!(shown.code, 0, "{}{}", shown.stdout, shown.stderr);
 }

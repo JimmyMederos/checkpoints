@@ -26,7 +26,7 @@ mod durable;
 mod work;
 
 pub(super) use abandon::abandon_run;
-pub(super) use durable::{settle, sync_tree, workspaces_flushed, writable_to_the_disk};
+pub(super) use durable::{record_flushed, settle, sync_tree, unlock_flushed, writable_to_the_disk};
 
 /// The run's private folder cannot be used: what is in it, or who may use it,
 /// is not what ckpt left.
@@ -199,7 +199,7 @@ pub(super) fn check_place(run: &Run<'_>) -> Result<(), CheckpointError> {
     admit_parent(&path)?;
     checkpoint_fs::windows_no_bind_link_on_the_way(&path)?;
     match std::fs::symlink_metadata(&run.plan.target) {
-        Err(err) if is_absent(&err) => Ok(()),
+        Err(err) if staging::is_gone(&err) => Ok(()),
         Err(err) => Err(fail(
             "ws/cannot-tell",
             format!(
@@ -226,38 +226,31 @@ pub(super) fn hold_parent(run: &mut Run<'_>) {
     }
 }
 
-fn is_absent(err: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
-    matches!(err.kind(), NotFound | NotADirectory)
-}
-
-/// What stands at the target. What cannot be looked at, or a marker that a
-/// program keeps from being read, is an error: not "nothing", and not
-/// "somebody else's".
-pub(super) fn target_state(run: &Run<'_>) -> Result<Target, CheckpointError> {
-    let target = &run.plan.target;
-    let unread = |why: String| {
-        fail(
-            "ws/cannot-tell",
-            format!(
-                "whether {} is the tree this run placed cannot be told ({why}). Nothing was \
-                 changed",
-                target.display()
-            ),
-        )
-    };
-    match std::fs::symlink_metadata(target) {
-        Err(err) if is_absent(&err) => return Ok(Target::Absent),
-        Err(err) => return Err(unread(err.to_string())),
-        Ok(meta) if !meta.is_dir() => return Ok(Target::Other),
-        Ok(_) => {}
+/// What is in the place of this run's private folders and is not ckpt's, or
+/// cannot be read, is found before anything is decided on it.
+///
+/// While nothing was public the run cannot go on with it: it stops here. A tree
+/// that is in its place needs neither folder any more, so a look at one that
+/// failed then stops nothing.
+pub(super) fn without_what_changed(
+    run: &Run<'_>,
+    ev: &mut Evidence,
+) -> Result<(), CheckpointError> {
+    let placed = ev.may_have_been_public() && ev.target == Target::Ours;
+    let unread = ev.staging_io.is_some();
+    if let Some(why) = staging::lost(&run.staging_path()) {
+        if !ev.may_have_been_public() || (unread && !placed) {
+            return Err(fail(CHANGED, why));
+        }
+        ev.leave_staging();
     }
-    let tree = PlatformRootedDir::open(target).map_err(|err| unread(err.message))?;
-    let marker = read_marker_at(&tree).map_err(|err| unread(err.message))?;
-    let ours = marker.is_some_and(|m| {
-        m.workspace_id == run.record.workspace_id && m.marker_nonce == run.create().marker_nonce
-    });
-    Ok(if ours { Target::Ours } else { Target::Other })
+    if let Some(why) = work::not_a_registration(Path::new(&run.register_info().private)) {
+        if !ev.may_have_been_public() {
+            return Err(fail(CHANGED, why));
+        }
+        ev.io = None;
+    }
+    Ok(())
 }
 
 /// What a resume asks before it goes on with what [`resume::next`] answered,
@@ -274,13 +267,6 @@ pub(super) fn go_on(
         return Ok(next);
     }
     let staging = run.staging_path();
-    if let Some(why) = staging::lost(&staging) {
-        return Err(fail(CHANGED, why));
-    }
-    let private = PathBuf::from(&run.register_info().private);
-    if let Some(why) = work::not_a_registration(&private) {
-        return Err(fail(CHANGED, why));
-    }
     plan::refuse_unregistrable(
         &run.plan.request.project_root,
         &run.plan.common_dir,
@@ -304,10 +290,14 @@ pub(super) fn go_on(
     if !ev.staging {
         return Ok(next);
     }
-    let found = work::look(run, &run.plan.common_dir).map_err(|why| {
+    let mut found = work::look(run, &run.plan.common_dir).map_err(|why| {
         crate::register::engine::unanswered(crate::register::engine::Verb::New, &why)
     })?;
     let rebuild = next == Next::Restart || found.damaged;
+    // The folder itself is made again then, so what is beside the tree counts.
+    if rebuild {
+        found.others.append(&mut found.beside);
+    }
     if !found.others.is_empty() {
         let named = work::some(&found.others);
         if rebuild {
@@ -326,6 +316,22 @@ pub(super) fn go_on(
             "while the run was stopped, files were put or changed in the folder it was building \
              the workspace in; they are in the workspace as they were: {named}"
         ));
+    }
+    if !found.beside.is_empty() {
+        run.notes.push(format!(
+            "while the run was stopped, something was put beside the tree, in the folder {}: {}. \
+             It is not in the workspace: it stays there",
+            staging.display(),
+            work::some(&found.beside)
+        ));
+    }
+    if !rebuild && !found.unfinished.is_empty() {
+        // A kill came before these got their names; nobody else's are in there.
+        let parent = PlatformRootedDir::open(&run.parent_path())?;
+        for path in &found.unfinished {
+            let name = run.staging_name().unwrap_or_default();
+            let _ = parent.remove_entry(&format!("{name}/{path}"));
+        }
     }
     if found.damaged {
         // Not whole any more: built again, as a torn one is (H168).
@@ -373,6 +379,24 @@ fn note_moved_rev(run: &mut Run<'_>) {
             run.notes.push(note);
         }
     }
+}
+
+/// Say of the folder that the tree was built in, when it is still there, why.
+pub(super) fn tell_what_is_left(run: &mut Run<'_>, staging: &Path) {
+    let shown = staging.display().to_string();
+    if let Some(why) = staging::lost(staging) {
+        run.notes.push(why);
+    } else if !staging::gone(staging) && !run.notes.iter().any(|note| note.contains(&shown)) {
+        run.notes.push(not_removed(staging));
+    }
+}
+
+fn not_removed(staging: &Path) -> String {
+    format!(
+        "{} could not be removed: something is in it that this run did not put there, or a \
+         program has it open. Look at what is in it before you remove it",
+        staging.display()
+    )
 }
 
 /// Who may use the folder of a workspace that is ready.

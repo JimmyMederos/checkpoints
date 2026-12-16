@@ -415,8 +415,9 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             lines.push(row(
                 "access",
                 format!(
-                    "private to you and the system; `{grant}` lets another \
-                     account read it (its name in place of ACCOUNT)"
+                    "private to you and the system; {} lets another account read it (its name \
+                     in place of ACCOUNT)",
+                    checkpoint_reconcile::restore_command::fenced(&grant)
                 ),
             ));
         } else if let Some(why) = report.access_changed() {
@@ -424,8 +425,11 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                 "access",
                 format!(
                     "not private to you any more, as `ws new` makes it ({why}): whoever was let \
-                     in can still get in. `icacls {}` lists who may use it",
-                    checkpoint_format::shell_quote(&report.record.path)
+                     in can still get in. {} lists who may use it",
+                    checkpoint_reconcile::restore_command::fenced(&format!(
+                        "icacls {}",
+                        checkpoint_format::shell_quote(&report.record.path)
+                    ))
                 ),
             ));
         }

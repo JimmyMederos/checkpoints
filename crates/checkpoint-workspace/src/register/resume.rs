@@ -90,7 +90,11 @@ fn short(id: &str) -> &str {
 /// The first Unknown in the evidence, if any (a file-system look that
 /// failed counts).
 fn any_unknown(ev: &Evidence) -> Option<String> {
-    let mut all: Vec<Option<&str>> = vec![ev.io.as_deref(), ev.admins.unknown()];
+    let mut all: Vec<Option<&str>> = vec![
+        ev.io.as_deref(),
+        ev.staging_io.as_deref(),
+        ev.admins.unknown(),
+    ];
     all.push(ev.branch.as_ref().and_then(Answer::unknown));
     all.push(ev.branch_lock.as_ref().and_then(Answer::unknown));
     all.push(ev.head.as_ref().and_then(Answer::unknown));
@@ -328,7 +332,8 @@ pub(crate) struct Abandon {
 /// every question must be answered, and each Unknown is handled here by
 /// name, never ignored:
 /// - a failed file-system look, and an unanswered lock scan (which locks
-///   are ours), stop: everything kept;
+///   are ours), stop: everything kept (a look at S or P that failed only where
+///   the verb did not take it out: `staging_io`, `io`);
 /// - an Unknown pristine answer only forbids taking A back (deleting it):
 ///   A stays, and ckpt's own exact lock is still removed from it, which is
 ///   non-destructive; the text says the answer was missing;
@@ -339,7 +344,7 @@ pub(crate) struct Abandon {
 ///   directories and are removed without asking git anything.
 pub(crate) fn abandon(ev: &Evidence, p: &Planned<'_>) -> Abandon {
     let mut out = Abandon::default();
-    if let Some(why) = &ev.io {
+    if let Some(why) = ev.io.as_ref().or(ev.staging_io.as_ref()) {
         out.stop = Some(why.clone());
         return out;
     }
@@ -494,6 +499,7 @@ mod tests {
             commit,
             unread: Vec::new(),
             io: None,
+            staging_io: None,
         }
     }
 

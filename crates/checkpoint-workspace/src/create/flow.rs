@@ -3,6 +3,8 @@
 //! is decided by [`crate::register::resume`] alone; this carries it out.
 
 use super::*;
+use checkpoint_fs::wait_limit::with_reserve;
+
 use crate::register::admin::{self, HeadSpec};
 use crate::register::engine::{self, Journal, Seams, Spec};
 use crate::register::evidence::{self, Planned, Target};
@@ -129,7 +131,7 @@ impl Journal for Run<'_> {
         };
         // The tree is in its place: what says so gets the time kept back.
         let (updated, ()) = if phase == PHASE_PLACED {
-            checkpoint_fs::wait_limit::with_reserve(write)?
+            with_reserve(write)?
         } else {
             write()?
         };
@@ -181,27 +183,63 @@ impl Run<'_> {
         }
     }
 
-    #[cfg(windows)]
-    fn target_state(&self) -> Result<Target, CheckpointError> {
-        windows::target_state(self)
+    /// What stands at the target. `Err`, why: it cannot be looked at, or its
+    /// marker cannot be read. That is not "nothing", and not "somebody else's".
+    fn target_state(&self) -> Result<Target, String> {
+        let target = &self.plan.target;
+        match std::fs::symlink_metadata(target) {
+            Err(err) if staging::is_gone(&err) => return Ok(Target::Absent),
+            Err(err) => return Err(err.to_string()),
+            Ok(meta) if !meta.is_dir() => return Ok(Target::Other),
+            Ok(_) => {}
+        }
+        let tree = PlatformRootedDir::open(target).map_err(|err| err.message)?;
+        let marker = read_marker_at(&tree).map_err(|err| err.message)?;
+        let ours = marker.is_some_and(|m| {
+            m.workspace_id == self.record.workspace_id
+                && m.marker_nonce == self.create().marker_nonce
+        });
+        Ok(if ours { Target::Ours } else { Target::Other })
     }
 
-    #[cfg(not(windows))]
-    fn target_state(&self) -> Result<Target, CheckpointError> {
-        Ok(if evidence::is_symlink(&self.plan.target) {
-            Target::Other
-        } else if self.placed() {
-            Target::Ours
-        } else if std::fs::symlink_metadata(&self.plan.target).is_ok() {
-            Target::Other
-        } else {
-            Target::Absent
-        })
+    /// What is said of a target that [`Run::target_state`] could not tell.
+    fn untold(&self, why: &str) -> String {
+        format!(
+            "whether {} is the tree this run placed cannot be told ({why})",
+            self.plan.target.display()
+        )
     }
 }
 
 /// The evidence and what it decides, for this run as recorded.
-pub(super) fn judge(run: &Run<'_>) -> Result<(evidence::Evidence, RegisterInfo), CheckpointError> {
+fn judge(run: &Run<'_>) -> Result<(evidence::Evidence, RegisterInfo), CheckpointError> {
+    let target = run.target_state().map_err(|why| {
+        fail(
+            "ws/cannot-tell",
+            format!("{}. Nothing was changed", run.untold(&why)),
+        )
+    })?;
+    Ok(judge_with(run, target))
+}
+
+/// [`judge`] for `--abandon`, which ends a run whose target cannot be looked at
+/// too: what is there is then left like somebody else's, and told (the last).
+pub(super) fn judge_to_let_go(run: &Run<'_>) -> (evidence::Evidence, RegisterInfo, Option<String>) {
+    let (target, unread) = match run.target_state() {
+        Ok(target) => (target, None),
+        Err(why) => {
+            let told = format!(
+                "{}, so it was left as it is, with ckpt's marker {MARKER_FILE} if it has one",
+                run.untold(&why)
+            );
+            (Target::Other, Some(told))
+        }
+    };
+    let (ev, info) = judge_with(run, target);
+    (ev, info, unread)
+}
+
+fn judge_with(run: &Run<'_>, target: Target) -> (evidence::Evidence, RegisterInfo) {
     let info = run.register_info();
     let staging = run.staging_path();
     let lock = run.lock();
@@ -216,11 +254,11 @@ pub(super) fn judge(run: &Run<'_>) -> Result<(evidence::Evidence, RegisterInfo),
         new_branch: run.plan.new_branch,
         register: &info,
     };
-    let mut ev = evidence::gather(&planned, &run.create().phase, run.target_state()?);
+    let mut ev = evidence::gather(&planned, &run.create().phase, target);
     // H168: a staged tree that was never synced, from another boot, may be
     // torn; the decider builds it again while nothing was public.
     ev.staged_torn = run.create().tree_possibly_torn();
-    Ok((ev, info))
+    (ev, info)
 }
 
 pub(super) fn planned<'a>(
@@ -490,7 +528,14 @@ fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
 /// Ask the decider ([`resume::next`]) about the run as it is now; its
 /// stops and not-ours answers are refusals.
 fn decide(run: &Run<'_>) -> Result<(Next, evidence::Evidence, RegisterInfo), CheckpointError> {
+    #[cfg(not(windows))]
     let (ev, info) = judge(run)?;
+    #[cfg(windows)]
+    let (ev, info) = {
+        let (mut ev, info) = judge(run)?;
+        windows::without_what_changed(run, &mut ev)?;
+        (ev, info)
+    };
     Ok((decide_on(run, &ev)?, ev, info))
 }
 
@@ -512,6 +557,10 @@ pub(super) fn run_new(
 ) -> Result<NewReport, CheckpointError> {
     let fast = run.plan.method == Method::Fast;
     let mut built: Option<FastBuilt> = None;
+    // What `--sync` promises of the tree is said only when the record says it
+    // of the tree that an earlier run built, or this run did it.
+    let durable = run.plan.request.durability == Durability::Durable;
+    let mut tree_synced = run.create().tree_synced == Some(true);
     let mut next = if resumed {
         let (next, ev, info) = decide(run)?;
         #[cfg(windows)]
@@ -524,8 +573,9 @@ pub(super) fn run_new(
         } else {
             // What was put in the tree meanwhile goes with it.
             #[cfg(windows)]
-            if !ev.may_have_been_public() && run.plan.request.durability == Durability::Durable {
+            if durable && !ev.may_have_been_public() {
                 windows::sync_tree(run)?;
+                tree_synced = true;
             }
         }
         next
@@ -545,6 +595,7 @@ pub(super) fn run_new(
         } else {
             build_private(run, None)?;
             build_slow(run)?;
+            tree_synced = durable;
         }
         prepare_tree(run)?;
         if resumed {
@@ -562,7 +613,7 @@ pub(super) fn run_new(
             run.check_authorities(false)?;
             // Taken after intent: the run's record stays, so this is never
             // the slot race a new plan may retry (`ws/new-target-exists`).
-            if std::fs::symlink_metadata(&run.plan.target).is_ok() {
+            if !staging::gone(&run.plan.target) {
                 return Err(fail(
                     "ws/new-placing-blocked",
                     format!(
@@ -618,14 +669,16 @@ pub(super) fn run_new(
     };
     if placing {
         engine::place(&spec, run)?;
-        next = decide(run)?.0;
+        // The tree is in its place: what is left of the run gets the time kept
+        // back, so that it does not stop short of ready for another program.
+        next = with_reserve(|| decide(run))?.0;
     }
     match &next {
         Next::Finish(_) => {
             #[cfg(not(target_os = "macos"))]
-            engine::clear_staging(&spec)?;
+            with_reserve(|| engine::clear_staging(&spec))?;
             #[cfg(windows)]
-            run.notes.extend(crate::staging::lost(&staging));
+            windows::tell_what_is_left(run, &staging);
             // Placed and recorded, the sentinel and S gone, not yet ready.
             crash_point("ws-new:staging-cleared");
         }
@@ -641,20 +694,21 @@ pub(super) fn run_new(
     let t = Instant::now();
     let checkpoint = run.create().checkpoint.clone();
     #[cfg(windows)]
-    let durable = run.plan.request.durability == Durability::Durable;
-    #[cfg(windows)]
     if durable {
-        windows::settle(run)?;
+        with_reserve(|| windows::settle(run))?;
     }
-    let record = ready(run, if fast { checkpoint.clone() } else { None })?;
+    let record = with_reserve(|| ready(run, if fast { checkpoint.clone() } else { None }))?;
+    // Ready is ready: the lock goes whatever this answers, and then it is told.
     #[cfg(windows)]
-    if durable {
-        windows::workspaces_flushed(run)?;
-    }
+    let recorded = match durable {
+        true => with_reserve(|| windows::record_flushed(run)),
+        false => Ok(()),
+    };
     run.timings.push(("record", t.elapsed().as_millis() as u64));
     crash_point("ws-new:ready-lock-unremoved");
     #[cfg(not(target_os = "macos"))]
-    let left = engine::unlock(&run.plan.common_dir, &run.register_info().wid, &lock);
+    let left =
+        with_reserve(|| engine::unlock(&run.plan.common_dir, &run.register_info().wid, &lock));
     #[cfg(target_os = "macos")]
     let left = match run.darwin().unlock(&lock, &run.plan.common_dir) {
         Ok(()) => Vec::new(),
@@ -664,6 +718,18 @@ pub(super) fn run_new(
         )],
     };
     run.notes.extend(left);
+    #[cfg(windows)]
+    if durable {
+        recorded.and_then(|()| with_reserve(|| windows::unlock_flushed(run)))?;
+    }
+    let synced = built.as_ref().map_or(tree_synced, |b| b.synced);
+    if durable && !synced {
+        run.notes.push(
+            "the record of this run, from an older ckpt, does not say whether its tree was \
+             flushed, so ckpt cannot say that it is on the disk, though --sync was given"
+                .to_string(),
+        );
+    }
     let method = run.plan.method.clone();
     Ok(NewReport {
         record,
@@ -675,12 +741,7 @@ pub(super) fn run_new(
         files: built.as_ref().map_or(0, |b| b.files),
         links: built.as_ref().map_or(0, |b| b.links),
         bytes: built.as_ref().map_or(0, |b| b.bytes),
-        // Git's checkout, and a tree that an earlier run synced, went through
-        // the barrier of `--sync` too, or this run had refused.
-        synced: match &built {
-            Some(b) => b.synced,
-            None => run.plan.request.durability == Durability::Durable,
-        },
+        synced,
         resumed,
         index_prepared: built.is_some(),
         git: GitOutcome {
@@ -725,17 +786,23 @@ pub(super) const UNSAVED_TREE: &str =
 /// [`windows::abandon_run`].)
 #[cfg(not(windows))]
 pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
-    let (ev, info) = judge(run)?;
+    let (mut ev, info, unread) = judge_to_let_go(run);
     let staging = run.staging_path();
+    // A container that is not ckpt's to use any more, or cannot be read, stays
+    // as it is, and does not keep the run from ending.
+    let lost = staging::lost(&staging);
+    if lost.is_some() {
+        ev.leave_staging();
+    }
     let lock = run.lock();
     let p = planned(run, &staging, &lock, &info);
     let plan = resume::abandon(&ev, &p);
     if let Some(why) = plan.stop {
         return Err(engine::unanswered(engine::Verb::New, &why));
     }
-    let mut notes = Vec::new();
+    let mut notes: Vec<String> = lost.iter().cloned().collect();
     let failed = |why: String| fail("ws/new-register-failed", why);
-    if plan.place_staged {
+    if plan.place_staged && lost.is_none() {
         let parent = PlatformRootedDir::open(&run.parent_path())?;
         let sname = run.staging_name().unwrap_or_default();
         parent.rename_noreplace(&format!("{sname}/tree"), &run.target_name())?;
@@ -762,9 +829,9 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
     for found in &plan.release {
         if let Err(why) = admin::release_lock(found, &lock) {
             left.push(format!(
-                "ckpt could not remove its own lock from {} ({why}): `{}` removes it",
+                "ckpt could not remove its own lock from {} ({why}): {} removes it",
                 found.display(),
-                admin::release_lock_command(found)
+                checkpoint_reconcile::restore_command::fenced(&admin::release_lock_command(found))
             ));
         }
     }
@@ -783,25 +850,26 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
     if plan.remove_private {
         admin::remove_private(&run.plan.common_dir, Path::new(&info.private)).map_err(failed)?;
     }
-    let removed = plan.remove_staging && run.remove_staging()?;
+    let removed = plan.remove_staging && lost.is_none() && run.remove_staging()?;
     if ev.may_have_been_public() {
         // A tree kept in S may have been public: S keeps that in itself
         // before the record that says so is dropped (finding 3).
         engine::keep_public_mark(&staging)?;
     }
-    if !plan.remove_staging {
+    if !plan.remove_staging && lost.is_none() {
         let spec_parent = run.parent_path();
         if let Ok(parent) = PlatformRootedDir::open(&spec_parent) {
             let sname = run.staging_name().unwrap_or_default();
             if matches!(parent.metadata(&format!("{sname}/tree")), Ok(None)) {
                 let _ = parent.remove_entry(&format!("{sname}/{}", evidence::SENTINEL));
-                let _ = crate::staging::remove_emptied(&parent, &sname);
+                let _ = staging::remove_emptied(&parent, &sname);
             }
         }
     }
     // ckpt's own marker, wherever the tree is now.
     let mut where_kept = None;
-    for tree in [run.plan.target.clone(), staging.join("tree")] {
+    let staged = lost.is_none().then(|| staging.join("tree"));
+    for tree in std::iter::once(run.plan.target.clone()).chain(staged) {
         if let Ok(dir) = PlatformRootedDir::open(&tree) {
             if matches!(read_marker_at(&dir), Ok(Some(m)) if m.workspace_id == run.record.workspace_id)
             {
@@ -817,13 +885,14 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
             tree.display(),
             run.plan.rev
         ));
-    } else if std::fs::symlink_metadata(&run.plan.target).is_ok() {
+    } else if unread.is_none() && !staging::gone(&run.plan.target) {
         notes.push(format!(
             "{} is kept as it is (it holds no marker of this run); nothing in it was touched. \
              {UNSAVED_TREE}",
             run.plan.target.display()
         ));
     }
+    notes.extend(unread);
     notes.extend(plan.describe);
     notes.extend(plan.branch);
     if removed {

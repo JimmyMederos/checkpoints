@@ -109,7 +109,13 @@ pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
 /// `ws new` of the workspace `name` with `flag`, as a command between
 /// backticks.
 pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
-    if cfg!(windows) {
+    if cfg!(windows) && name.contains('"') {
+        // A record of another system can have such a name.
+        format!(
+            "`ws new` of it with {flag} (from another system: Windows PowerShell 5.1 passes no \
+             double quote on to a program, so no command here can name it)"
+        )
+    } else if cfg!(windows) {
         command(store, "ws new", Some(name), &[flag])
     } else {
         format!("`ckpt ws new {name} {flag}`")
@@ -119,7 +125,8 @@ pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
 /// How the unfinished `ws new` of `record` is ended, on Windows. One that is a
 /// recycle began on Linux ([`elsewhere_only`]).
 pub fn unfinished_new(store: &Path, record: &Record) -> String {
-    if record.recycled_from.is_some() {
+    let method = record.create.as_ref().map(|create| create.method.as_str());
+    if record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE) {
         return RECYCLE_ELSEWHERE.to_string();
     }
     format!(
@@ -163,6 +170,25 @@ pub(crate) fn log_command(store: &Path, head: &str) -> String {
         command(store, "log", Some(head), &[])
     } else {
         format!("`ckpt log {head}`")
+    }
+}
+
+/// What checks every file of the workspace `selector`, as a command between
+/// backticks.
+pub fn verify_command(store: &Path, selector: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws verify", Some(selector), &[])
+    } else {
+        format!("`ckpt ws verify {selector}`")
+    }
+}
+
+/// What looks at the tree at `path` by itself, as a command between backticks.
+pub fn status_command(store: &Path, path: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws status", Some(path), &[])
+    } else {
+        format!("`ckpt ws status {path}`")
     }
 }
 
@@ -399,6 +425,15 @@ mod tests {
         assert_eq!(
             new_command(store, "it's", "--continue"),
             r"`ckpt ws new 'it''s' --store='C:\my store' --continue`"
+        );
+        assert!(!new_command(store, "a\"b", "--continue").contains("`ckpt"));
+        assert_eq!(
+            verify_command(store, r"C:\it's"),
+            r"`ckpt ws verify 'C:\it''s' --store='C:\my store'`"
+        );
+        assert_eq!(
+            status_command(store, r"C:\it's"),
+            r"`ckpt ws status 'C:\it''s' --store='C:\my store'`"
         );
         // More backticks around a command than a path in it has.
         assert_eq!(code("x 'C:\\a`b'"), "``x 'C:\\a`b'``");

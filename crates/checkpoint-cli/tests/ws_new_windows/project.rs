@@ -29,8 +29,14 @@ fn a_project_that_was_moved_lets_go_where_it_is() {
         assert_eq!(s.target.exists(), placed, "{seam}: {}", out.stdout);
         let list = s.w.git(&proj, &["worktree", "list", "--porcelain"]);
         assert!(!list.contains("locked"), "{seam}: {list}");
+        // Kept with what it may hold by now, like everywhere.
         let branch = s.w.git(&proj, &["branch", "--list", "agent"]);
-        assert_eq!(!branch.is_empty(), placed, "{seam}: {}", out.stdout);
+        assert_eq!(
+            branch.is_empty(),
+            seam == "staged-private",
+            "{seam}: {}",
+            out.stdout
+        );
     }
 }
 
@@ -110,21 +116,9 @@ fn a_copy_of_a_linked_worktree_leaves_the_first_ones_run_alone() {
 fn a_record_that_names_no_store_is_finished_as_well() {
     for flag in ["--continue", "--abandon"] {
         let s = Stopped::at("project-no-store", "published", &[]);
-        let id = text(&s.w.records()[0], &["workspace_id"]).to_string();
-        let file = s.w.store().join("workspaces").join(format!("{id}.json"));
-        let record = std::fs::read_to_string(&file).unwrap();
-        let mut value = checkpoint_format::parse_json(&record)
-            .unwrap()
-            .into_object()
-            .unwrap();
-        let mut create = get(&s.w.records()[0], &["create"])
-            .clone()
-            .into_object()
-            .unwrap();
-        assert!(create.remove("store").is_some(), "{record}");
-        value.set("create", JsonValue::Object(create));
-        let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(value)).unwrap();
-        std::fs::write(&file, bytes).unwrap();
+        s.edit_record(|create| {
+            assert!(create.remove("store").is_some());
+        });
         if flag == "--continue" {
             s.goes_on();
             s.is_exact();
@@ -222,8 +216,7 @@ fn a_revision_that_moved_is_told() {
     s.is_exact();
 }
 
-/// The branch this run made is at another commit now: it is not taken, and not
-/// removed.
+/// The branch this run made is at another commit now: it is not taken.
 #[test]
 fn a_branch_that_moved_is_kept() {
     for seam in ["branch-made", "published"] {
@@ -232,33 +225,90 @@ fn a_branch_that_moved_is_kept() {
         s.w.git(&s.w.proj(), &["update-ref", "refs/heads/agent", "HEAD~1"]);
         let moved = there();
         s.refuses("ws/new-not-ours");
-        s.lets_go();
-        assert_eq!(there(), moved, "{seam}");
-        // Moved away and back: somebody used it.
-        let s = Stopped::at("project-branch-back", seam, &[]);
-        for to in ["HEAD~1", "HEAD"] {
-            s.w.git(&s.w.proj(), &["update-ref", "refs/heads/agent", to]);
-        }
         let all = s.lets_go();
-        assert!(s.has_branch(), "{seam}: {all}");
-        assert!(all.contains("is kept: its log shows more"), "{seam}: {all}");
-        // Checked out somewhere else.
+        assert_eq!(there(), moved, "{seam}");
+        assert!(shell::starting(&all, "git -C ").is_empty(), "{seam}: {all}");
+    }
+}
+
+/// Somebody has the branch checked out, whatever letters they gave it: a loose
+/// reference is a file here, so `AGENT` is the same one.
+#[test]
+fn a_branch_that_somebody_has_is_not_taken() {
+    for spelled in ["agent", "AGENT"] {
         let s = Stopped::at("project-branch-used", "branch-made", &[]);
         let theirs = s.w.base.join("theirs");
         s.w.git(
             &s.w.proj(),
-            &["worktree", "add", "-q", theirs.to_str().unwrap(), "agent"],
+            &["worktree", "add", "-q", theirs.to_str().unwrap(), spelled],
         );
+        let head = s.w.git(&theirs, &["symbolic-ref", "HEAD"]);
+        assert_eq!(head.trim(), format!("refs/heads/{spelled}"));
         s.refuses("ws/new-branch-in-use");
         let all = s.lets_go();
-        assert!(s.has_branch(), "{all}");
-        // No log: nothing says who made it.
-        let s = Stopped::at("project-branch-no-log", "branch-made", &[]);
-        std::fs::remove_file(s.w.proj().join(".git/logs/refs/heads/agent")).unwrap();
-        let all = s.lets_go();
-        assert!(s.has_branch(), "{all}");
-        assert!(all.contains("no log"), "{all}");
+        assert!(s.has_branch(), "{spelled}: {all}");
+        // Git would refuse it, so no command is told.
+        assert!(
+            shell::starting(&all, "git -C ").is_empty(),
+            "{spelled}: {all}"
+        );
     }
+}
+
+/// Copied inside its repository, a project that is one of its folders has the
+/// same repository too.
+#[test]
+fn a_copy_of_a_subfolder_leaves_the_first_ones_run_alone() {
+    for seam in ["staged-private", "published", "placing-recorded"] {
+        let first = World::new("project-subfolder");
+        let w = World {
+            base: first.proj().join("sub"),
+        };
+        std::fs::create_dir_all(w.base.join("home")).unwrap();
+        write(&w.proj(), "lib.rs", "pub fn lib() {}\n");
+        first.git(&first.proj(), &["add", "-A"]);
+        first.git(&first.proj(), &["commit", "-q", "-m", "a folder"]);
+        let at = w.proj();
+        let out = w.ckpt(&["init", "--project", "sub", "--root", at.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}", said(&out));
+        let s = Stopped::in_world(w, seam, &[]);
+        let copy = copied(&s);
+        let parts = [first.proj().join(".git"), s.w.store(), s.container.clone()];
+        let before = parts.each_ref().map(|part| everything(part));
+        let run = |flag: &str| s.w.ckpt_in(&copy, &["ws", "new", "agent", flag]);
+        let out = run("--continue");
+        assert_eq!(out.code_word(), "ws/new-resume-changed", "{}", said(&out));
+        let out = run("--abandon");
+        let all = said(&out);
+        assert_eq!(out.code, 0, "{seam}: {all}");
+        let after = parts.each_ref().map(|part| everything(part));
+        assert!(after == before, "{seam}: {all}");
+        s.goes_on();
+        s.is_exact();
+    }
+}
+
+/// The name was an older workspace's that is gone: what a refusal says is about
+/// the run, and names the commands that end it.
+#[test]
+fn an_older_workspace_of_that_name_is_not_meant() {
+    let w = World::new("project-older");
+    let out = w.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}", said(&out));
+    for branch in ["one", "two"] {
+        w.new_ws(&["agent", "--branch", branch]);
+        let out = w.ckpt(&["ws", "reclaim", "agent", "--yes", "--keep-branch"]);
+        assert_eq!(out.code, 0, "{}", said(&out));
+    }
+    let gone = w.records();
+    assert_eq!(gone.len(), 2);
+    let out = w.ckpt_crash("ws-new:staged-private", &["ws", "new", "agent"]);
+    assert!(out.stdout.contains("CRASH-POINT"), "{}", said(&out));
+    std::fs::rename(w.proj().join(".git"), w.base.join("away.git")).unwrap();
+    let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
+    let all = said(&out);
+    assert_ne!(out.code, 0, "{all}");
+    assert_eq!(shell::advised(&all, "--abandon").len(), 1, "{all}");
 }
 
 /// A recycle began on Linux: Windows neither finishes nor undoes it.
@@ -277,5 +327,24 @@ fn an_interrupted_recycle_is_left_to_linux() {
         assert_eq!(out.code_word(), "ws/recycling", "{}", said(&out));
         assert!(said(&out).contains("ckpt on Linux"), "{}", said(&out));
     }
+    let listed = said(&s.w.ckpt(&["ws", "list"]));
+    assert!(listed.contains("ckpt on Linux"), "{listed}");
+    assert!(!listed.contains("ckpt ws new"), "{listed}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+}
+
+/// A name that Linux allows and no command of PowerShell can give.
+#[test]
+fn a_name_that_cannot_be_given_gets_no_command() {
+    let s = Stopped::at("project-quoted", "published", &[]);
+    let id = text(&s.w.records()[0], &["workspace_id"]).to_string();
+    let file = s.w.store().join("workspaces").join(format!("{id}.json"));
+    let mut record = s.w.records().pop().unwrap().into_object().unwrap();
+    record.set("name", JsonValue::from("a\"b"));
+    let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(record)).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    let listed = said(&s.w.ckpt(&["ws", "list"]));
+    assert!(listed.contains("a\"b"), "{listed}");
+    assert!(!listed.contains("ckpt ws new"), "{listed}");
+    assert!(listed.contains("no double quote"), "{listed}");
 }

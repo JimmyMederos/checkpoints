@@ -270,7 +270,7 @@ fn a_run_before_publication_whose_commit_is_unanswered_publishes_nothing() {
         for how in [Unanswered::Unreadable, Unanswered::Killed] {
             if cfg!(windows) && how == Unanswered::Killed {
                 // A script cannot stand for `git.exe`.
-                eprintln!("SKIP {seam}, {how:?}: no wrapper for git on Windows");
+                eprintln!("NOT-ON-WINDOWS {seam}, {how:?}: no wrapper for git");
                 continue;
             }
             let w = World::new("commit-unanswered-early");

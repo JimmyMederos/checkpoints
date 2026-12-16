@@ -91,6 +91,13 @@ impl World {
         };
         let proj = world.proj();
         world.git(&proj, &["init", "-q", "-b", "main"]);
+        // Git for Windows sets these for the machine, each as its installer was
+        // answered. The repository says them, because ckpt takes no setting from
+        // the environment: both see the same.
+        #[cfg(windows)]
+        for key in ["core.autocrlf", "core.symlinks"] {
+            world.git(&proj, &["config", key, "false"]);
+        }
         write(&proj, "README.md", "the project\n");
         write(&proj, "src/main.rs", "fn main() {}\n");
         write(&proj, "src/deep/a/b/c.txt", "deep\n");
@@ -121,6 +128,10 @@ impl World {
         world.git(&proj, &["add", "-A"]);
         world.git(&proj, &["commit", "-q", "-m", "two"]);
         world.git(&proj, &["tag", "-a", "-m", "v1", "v1", "HEAD~1"]);
+        // Both links are in the commit as links, whatever Git was told.
+        let tree = world.git(&proj, &["ls-tree", "-r", "HEAD"]);
+        let links = tree.lines().filter(|line| line.starts_with("120000 "));
+        assert_eq!(links.count(), 2, "{tree}");
         let out = world.ckpt(&[
             "init",
             "--project",
@@ -191,6 +202,8 @@ impl World {
             .env("GIT_AUTHOR_EMAIL", "t@example.com")
             .env("GIT_COMMITTER_NAME", "t")
             .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            // Nothing of the machine's own configuration.
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")

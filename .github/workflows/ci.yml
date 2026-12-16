@@ -201,11 +201,10 @@ jobs:
 
   # Windows (NTFS) is supported for init, save, log, heads, diff, load, take,
   # restore-files, gc, verify and prove, and this job is required: every test
-  # in the workspace must pass. Of the workspace verbs only the create-only
-  # ones run there (a plain `ws new`, `list`, `status`, `path`, `release`);
-  # the rest refuse (cli/unsupported-on-windows). The tests that
-  # drive the workspace verbs are not built on Windows yet. The tests that plant a symbolic link
-  # need an account that may create one; the hosted runner's account may. What is still open on
+  # in the workspace must pass, here or in the job below. A workspace verb that
+  # does not run there yet refuses (cli/unsupported-on-windows), and its tests
+  # are not built. The tests that plant a symbolic link need an account that
+  # may create one; the hosted runner's account may. What is still open on
   # Windows is listed in docs/HAZARDS.md ("Windows"); the failing-test summary
   # below stays so a red run names its tests.
   test-windows:
@@ -224,7 +223,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: test
-      - name: cargo test --workspace
+      - name: All tests but the workspace states
         shell: bash
         env:
           # Skip markers are printed by passing tests, whose output is
@@ -232,7 +231,8 @@ jobs:
           RUST_TEST_NOCAPTURE: "1"
         run: |
           set -o pipefail
-          cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
+          # cargo test --workspace, less the targets of the job below.
+          python scripts/windows-test-jobs.py rest 2>&1 | tee test.log
       - name: Fail if any test skipped
         shell: bash
         run: scripts/check-test-log.sh no-skips test.log
@@ -245,6 +245,53 @@ jobs:
           failed=$(grep -E '^test .* \.\.\. FAILED$' plain.log | sort -u || true)
           {
             echo "### Windows test failures"
+            echo
+            echo "Failing tests: $(printf '%s\n' "$failed" | grep -c . || true)"
+            echo
+            echo '```'
+            printf '%s\n' "$failed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The matrices and tables that stop a workspace verb at every step. Their list is
+  # in scripts/windows-test-jobs.py, which keeps it out of the job above.
+  test-windows-ws-states:
+    name: test (windows, workspace states)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Git's bash first on PATH
+        # On a machine with WSL, `bash` on PATH is WSL's launcher, not Git Bash.
+        shell: pwsh
+        run: '"C:\Program Files\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8'
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: test
+      - name: The workspace states
+        shell: bash
+        env:
+          # Skip markers are printed by passing tests, whose output is
+          # otherwise discarded (#75).
+          RUST_TEST_NOCAPTURE: "1"
+        run: |
+          set -o pipefail
+          python scripts/windows-test-jobs.py states 2>&1 | tee test.log
+      - name: Fail if any test skipped
+        shell: bash
+        run: scripts/check-test-log.sh no-skips test.log
+      - name: List the failing tests in the step summary
+        if: always()
+        shell: bash
+        run: |
+          # The test harness may colour its output; strip colour and CRs first.
+          sed -E 's/\x1b\[[0-9;]*m//g; s/\r$//' test.log > plain.log
+          failed=$(grep -E '^test .* \.\.\. FAILED$' plain.log | sort -u || true)
+          {
+            echo "### Windows workspace state test failures"
             echo
             echo "Failing tests: $(printf '%s\n' "$failed" | grep -c . || true)"
             echo

@@ -158,6 +158,13 @@ const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
 /// on it may do that in another way.
 const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     (
+        "new",
+        &[
+            "rev", "branch", "detach", "path", "sync", "no-sync", "threads", "dry-run", "continue",
+            "abandon",
+        ],
+    ),
+    (
         "reclaim",
         &[
             "dry-run",
@@ -180,7 +187,7 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The `ws new` flags Windows refuses, each with why.
+/// Why Windows refuses the `ws new` flags that are known not to run there.
 const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
     (
         "recycle",
@@ -286,15 +293,6 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
              Linux only",
             None,
         ),
-        Some("new") => {
-            let refused = WINDOWS_REFUSED_NEW_FLAGS
-                .iter()
-                .find(|(f, _)| parsed.flag_bool(f) || parsed.flag(f).is_some());
-            match refused {
-                Some((flag, why)) => (format!("`ckpt ws new --{flag}`"), *why, Some(*flag)),
-                None => return Ok(()),
-            }
-        }
         Some(sub) => {
             let runs = WINDOWS_FLAGS.iter().find(|(name, _)| *name == sub);
             let refused = runs.and_then(|(_, runs)| {
@@ -308,7 +306,10 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             match refused {
                 Some(flag) => (
                     format!("`ckpt ws {sub} --{flag}`"),
-                    "this flag of it was not reviewed there",
+                    WINDOWS_REFUSED_NEW_FLAGS
+                        .iter()
+                        .find(|(name, _)| sub == "new" && *name == flag)
+                        .map_or("this flag of it was not reviewed there", |(_, why)| *why),
                     Some(flag),
                 ),
                 None => return Ok(()),
@@ -399,7 +400,7 @@ mod tests {
         }
     }
 
-    /// Every flag of these four, each alone: exactly the listed ones and the
+    /// Every flag of these, each alone: exactly the listed ones and the
     /// common ones run on Windows, also one added later.
     #[test]
     fn every_flag_of_the_listed_verbs_runs_on_windows_and_no_other() {
@@ -418,7 +419,8 @@ mod tests {
                 }
                 let answer =
                     refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
-                assert!(answer.is_ok(), "{sub} {name}");
+                let refused = WINDOWS_REFUSED_NEW_FLAGS.iter().any(|(no, _)| *no == name);
+                assert_eq!(answer.is_err(), *sub == "new" && refused, "{sub} {name}");
             }
             assert_eq!(known, runs.len(), "{sub}: a listed flag it does not have");
             // One of another verb, as one added later would be.

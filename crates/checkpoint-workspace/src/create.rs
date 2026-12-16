@@ -466,17 +466,6 @@ impl Run<'_> {
             .map(str::to_string)
     }
 
-    /// Whether the tree at the target is the one this operation placed.
-    #[cfg(not(windows))]
-    fn placed(&self) -> bool {
-        let Ok(tree) = PlatformRootedDir::open(&self.plan.target) else {
-            return false;
-        };
-        matches!(read_marker_at(&tree), Ok(Some(m))
-            if m.workspace_id == self.record.workspace_id
-                && m.marker_nonce == self.create().marker_nonce)
-    }
-
     /// Remove this operation's staging container, through handles, when it
     /// is there. `Ok(false)`: nothing was there.
     ///
@@ -492,7 +481,8 @@ impl Run<'_> {
         };
         let parent = match PlatformRootedDir::open(&self.parent_path()) {
             Ok(parent) => parent,
-            Err(_) => return Ok(false),
+            Err(_) if staging::gone(&self.parent_path().join(&name)) => return Ok(false),
+            Err(err) => return Err(err),
         };
         if parent.metadata(&name)?.is_none() {
             return Ok(false);

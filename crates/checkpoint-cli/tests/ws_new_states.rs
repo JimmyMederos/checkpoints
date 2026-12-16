@@ -208,13 +208,13 @@ fn row(seam: &str, how: Container, repo: bool, verb: &str) {
         assert!(!list.contains("locked"), "{end}: {list}");
         let private = w.proj().join(".git/ckpt-staging");
         assert_eq!(support::names(&private), Vec::<String>::new(), "{end}");
-        // The branch is there exactly while a worktree has it.
+        // The branch stays once it was made, with the way to remove it while no
+        // worktree has it.
+        let made = !["intent-recorded", "staged-private", "branching-recorded"].contains(&seam);
         let branch = w.git(&w.proj(), &["branch", "--list", "agent"]);
-        assert_eq!(
-            branch.is_empty(),
-            !list.contains("refs/heads/agent"),
-            "{end}: {branch}: {list}"
-        );
+        assert_eq!(!branch.is_empty(), made || state.is_some(), "{end}: {list}");
+        let free = made && !list.contains("refs/heads/agent");
+        assert_eq!(all.contains("branch -d "), free, "{end}: {list}");
     }
     if state.is_none() {
         // The name is free again, for a workspace somewhere else.

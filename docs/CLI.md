@@ -337,14 +337,17 @@ for PowerShell and with the store filled in.
 - **Work that somebody put in the hidden folder is kept.** On Linux the folder a
   run builds in (`.ckpt-wsnew-...`) is the run's own until the tree is placed. On
   Windows ckpt compares it with the commit first. A file is ckpt's when it has the
-  commit's bytes, or has them up to where a kill or a power loss cut it short. All
-  else is somebody's: another file (ignored ones too), another content, a named
-  stream, a link, a file beside the tree. When the tree has to be built again,
-  `--continue` refuses `ws/new-staging-changed` and names it, and `--abandon`
-  leaves the folder whole and says where it is. When the tree was whole already,
-  `--continue` goes on, and what was added is in the workspace as it was put there
-  and named in a note. More than 200 changed files are not compared one by one:
-  they count as somebody's.
+  commit's bytes. While the checkout was under way, or after a restart of the
+  machine, it is also ckpt's when it has them up to where the kill or the power
+  loss cut it short. All else is somebody's: another file (ignored ones too),
+  another content, an empty folder, a named stream, a link, a file beside the tree.
+  When the tree has to be built again, `--continue` refuses
+  `ws/new-staging-changed` and names it, and `--abandon` leaves the folder whole
+  and says where it is. When the tree was whole already, `--continue` goes on: what
+  was changed in it is in the workspace as it was put there, what was put beside it
+  stays in that folder, and a note names both. When the files cannot be compared
+  (Git fails or takes too long, or a file is over 256 MiB), `--continue` refuses
+  `ws/new-git-unanswered`, and `--abandon` leaves the folder whole.
 - **What is in the place of the folder, or of the private registration, is not
   followed or removed** when it is a link or a file, or when its owner or access
   list is not what ckpt gave it (`ws/new-staging-changed`).
@@ -363,18 +366,23 @@ for PowerShell and with the store filled in.
   the run, because a copy of a project that is itself a linked worktree has the
   same repository; a run that an older ckpt began has no such name, and is judged
   by its repository alone.
-- **What cannot be read is no answer** (`ws/cannot-tell`, exit 3): a program that
-  holds the marker of the tree at the target, say.
-- **`--abandon` removes the branch that the run made** when nothing else happened
-  to it: it is at the commit, no worktree has it checked out, and its log has the
-  run's one line. Otherwise it is kept, and a note says why (on Linux it is always
-  kept).
+- **What cannot be read is no answer.** `--continue` refuses: `ws/cannot-tell`
+  (exit 3) for the target, when a program holds the marker of the tree there, say,
+  and `ws/new-staging-changed` for the run's own folders. `--abandon` ends the run
+  all the same. It leaves what it cannot read as it is and names it. Only when the
+  repository's `worktrees` folder cannot be listed, or ckpt's lock there cannot be
+  removed, does it stop too: no lock outlives the record that names it.
+- **`--abandon` keeps the branch that the run made**, as on Linux. It names the
+  branch, and the command that removes it: `git branch -d`, which Git refuses when
+  the branch has commits that are nowhere else. When a worktree has it checked out
+  there is no command. A later `ws new` of that name refuses
+  `ws/new-branch-exists`, and says how to work on the branch or remove it.
 - **A revision that moved meanwhile** is told: the workspace is made at the commit
   the run planned.
 - **`--sync`** flushes, one by one, every file and folder of the tree, the private
-  registration, the branch with its log, the registration, and the record with its
-  folder, and says `synced` only when Windows flushed each. There is no flush of a
-  whole volume without an administrator. It refuses:
+  registration, the branch with its log, the registration, the record, and each
+  folder that leads to one of them, and says `synced` only when Windows flushed
+  each. There is no flush of a whole volume without an administrator. It refuses:
   - `ws/new-sync-unavailable`, before anything is written, when a folder that gets
     an entry cannot be flushed. Windows flushes a folder only for an account that
     may add files to it;
@@ -382,7 +390,10 @@ for PowerShell and with the store filled in.
     was not flushed. A symbolic link in the tree is one: Windows cannot be asked
     whether a link is on the disk;
   - `ws/new-placed-not-durable`, when the tree is in its place and something that
-    leads to it was not flushed. The workspace stays `creating`.
+    leads to it was not flushed. The workspace stays `creating`, and `--continue`
+    asks again. When only the last of it, the record that says `ready` or the
+    removal of ckpt's lock, was not flushed, the workspace is ready and the
+    message says so.
 
   A run goes on as it began: `--continue --sync` of a run without `--sync` refuses
   `ws/new-sync-not-begun`. Without `--sync`, a folder that Windows did not flush
@@ -1824,7 +1835,9 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   `torn_risk: "restarted"` (`POSSIBLY TORN` in text) when `ws new` wrote its
   tree without a sync, nothing verified it since, and the machine has
   restarted since (Linux `boot_id`), or `"restart_unknown"` where a restart
-  cannot be told (no boot id: Windows, macOS, a record without one). Otherwise
+  cannot be told (no boot id: macOS, a record without one). On Windows the moment
+  the system started stands in for a boot id, so a clock that was set counts as a
+  restart. Otherwise
   `torn_risk` is `null`. It never changes a verdict or an exit code.
 - **The check.** `ws verify` lists the tracked regular files with
   `git ls-files -s -v`. It leaves out the ones git was told not to watch

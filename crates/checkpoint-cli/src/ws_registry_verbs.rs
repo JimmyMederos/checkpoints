@@ -20,6 +20,7 @@ use std::path::PathBuf;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
+use checkpoint_workspace::reclaim::{selector as named, status_command, verify_command};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
     Record, RecordState, Registry, MARKER_FILE, STATE_READY,
@@ -573,7 +574,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
             lines.push(format!("      {note}"));
         }
         if let Some(risk) = row.record.torn_risk() {
-            lines.push(format!("      {}", risk.line(&row.record.name)));
+            lines.push(format!("      {}", risk.line(store, named(&row.record))));
         }
         #[cfg(not(target_os = "macos"))]
         if let Some(admin) = checkpoint_workspace::registry::leftover_lock(&row.record) {
@@ -648,9 +649,9 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
                 lines.push(format!("      saved: {}", saved_text(&status.saved)));
                 if class.is_cannot_tell() {
                     lines.push(format!(
-                        "      CANNOT TELL: {} unreadable path(s); run `ckpt ws status {}`",
+                        "      CANNOT TELL: {} unreadable path(s); run {}",
                         class.cannot_tell.len(),
-                        row.record.path
+                        status_command(store, &row.record.path)
                     ));
                 }
             }
@@ -845,6 +846,7 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
     );
     let name = &outcome.record.name;
     let path = &outcome.record.path;
+    let verify = verify_command(&opened.root, named(&outcome.record));
     let mut lines = Vec::new();
     match outcome.action {
         VerifyAction::NothingToDo => lines.push(format!(
@@ -860,7 +862,7 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
         )),
         VerifyAction::Changed => lines.push(format!(
             "{name}: files or git's index changed while they were being checked, so nothing \
-             was recorded; run `ckpt ws verify {name}` again when the tree is quiet"
+             was recorded; run {verify} again when the tree is quiet"
         )),
         VerifyAction::Differs => {
             lines.push(format!(
@@ -907,7 +909,7 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
                      where nothing is)."
                 ));
             }
-            lines.push(format!("then run `ckpt ws verify {name}` again"));
+            lines.push(format!("then run {verify} again"));
         }
     }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;

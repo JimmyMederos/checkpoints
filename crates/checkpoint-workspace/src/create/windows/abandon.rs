@@ -3,12 +3,20 @@
 //! not proven to be ckpt's kept and listed. In this order, so that a kill
 //! between any two leaves what the next run can read: the mark that a tree may
 //! have been public, its placement, the registration and its locks, the private
-//! folders, the marker, the branch, and the record last.
+//! folders, the marker, and the record last. The branch stays, and is named.
+//!
+//! It always ends the run: what cannot be looked at, or has something else in
+//! its place, is left as it is and told. Only a lock of the run that cannot be
+//! taken away, or a registration that cannot be asked for one, keeps the record
+//! that names it.
 
 use super::*;
+use checkpoint_fs::wait_limit::with_reserve;
+
 use crate::register::admin;
 use crate::register::engine::{self, Verb};
 use crate::register::evidence::SENTINEL;
+use crate::register::gitio::Answer;
 use crate::register::resume;
 
 fn left(note: String, notes: &mut Vec<String>) {
@@ -22,8 +30,18 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     if let Reach::Elsewhere(why, common) = &run.plan.reach {
         return leave(run, why, common.as_deref());
     }
-    let (ev, info) = flow::judge(run)?;
+    let (mut ev, info, unread) = flow::judge_to_let_go(run);
     let staging = run.staging_path();
+    let private = Path::new(&info.private);
+    // What is not ckpt's to use any more stays, so nothing about it is asked.
+    let lost = staging::lost(&staging);
+    if lost.is_some() {
+        ev.leave_staging();
+    }
+    let odd = work::not_a_registration(private);
+    if odd.is_some() {
+        ev.io = None;
+    }
     let lock = run.lock();
     let planned = flow::planned(run, &staging, &lock, &info);
     let plan = resume::abandon(&ev, &planned);
@@ -31,7 +49,6 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
         return Err(engine::unanswered(Verb::New, &why));
     }
     let common = &run.plan.common_dir;
-    let private = Path::new(&info.private);
     let failed = |why: String| fail("ws/new-register-failed", why);
     let once_public = ev.may_have_been_public();
     let mut notes = Vec::new();
@@ -44,18 +61,17 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     }
     // Asked while the registration is there to ask: what is in the private
     // folder, and whether it still is private.
-    let lost = staging::lost(&staging);
     let kept = match &lost {
         Some(why) => Some(why.clone()),
         None if once_public || !ev.staging => None,
-        None => match work::look(run, common) {
-            Ok(found) if found.others.is_empty() => None,
+        None => match work::look(run, common).map(work::Work::everything) {
+            Ok(found) if found.is_empty() => None,
             Ok(found) => Some(format!(
                 "{} holds files that ckpt did not put there, or that were changed since ({}): \
                  it was left whole, with what was written of the workspace. Move what you need \
                  out of it before you remove it",
                 staging.display(),
-                work::some(&found.others)
+                work::some(&found)
             )),
             Err(why) => Some(format!(
                 "whether {} holds anything but files of the commit cannot be told ({}), so it \
@@ -69,15 +85,14 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
             )),
         },
     };
-    let odd = work::not_a_registration(private);
 
     if once_public {
         // A tree that stays in the container may have been public: the
         // container says so before the record that does is dropped (finding 3).
-        engine::keep_public_mark(&staging)?;
+        with_reserve(|| engine::keep_public_mark(&staging))?;
     }
     if plan.place_staged && lost.is_none() {
-        place(run, &mut notes)?;
+        with_reserve(|| place(run, &mut notes))?;
         crash_point("ws-new:abandon-placed");
     }
     let mut release = plan.release.clone();
@@ -93,8 +108,8 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
             ));
         }
         Some(found) => {
-            let taken = admin::unpublish(common, found, private, &info.manifest);
-            if !taken.map_err(failed)? {
+            let take = || admin::unpublish(common, found, private, &info.manifest);
+            if !with_reserve(take).map_err(failed)? {
                 // Changed since the decision: kept, and only ckpt's lock goes.
                 release.push(found.clone());
             }
@@ -104,7 +119,7 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     let stuck: Vec<String> = release
         .iter()
         .filter_map(|found| {
-            let why = admin::release_lock(found, &lock).err()?;
+            let why = with_reserve(|| admin::release_lock(found, &lock)).err()?;
             Some(format!(
                 "ckpt could not remove its own lock from {} ({why}): {} removes it",
                 found.display(),
@@ -137,19 +152,19 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     }
     crash_point("ws-new:abandon-cleared");
     let staged = lost.is_none().then(|| staging.join("tree"));
-    forget_the_tree(run, staged, &mut notes);
+    with_reserve(|| forget_the_tree(run, staged, unread, &mut notes));
     // What was asked of a repository that is gone says nothing.
     notes.extend(plan.describe.into_iter().filter(|_| !gone || once_public));
     if let Some(kept) = plan.branch {
         let branch = run.plan.branch.as_deref().unwrap_or_default();
-        let answer = admin::take_branch_back(common, branch, &run.plan.commit, private);
-        notes.push(match answer {
-            Ok(()) => format!(
-                "removed branch {branch}, which this run had made at {} and nobody had moved or \
-                 used",
-                short(&run.plan.commit)
+        // Git would refuse it while a worktree has it; then it is in use.
+        let free = admin::branch_in_use(common, branch, None) == Answer::Yes(None);
+        let command = free.then(|| target::remove_branch(&run.plan.request.project_root, branch));
+        notes.push(match command.flatten() {
+            Some(command) => format!(
+                "{kept}; {command} removes it, unless it has commits by then that are nowhere else"
             ),
-            Err(why) => format!("{kept}: {why}"),
+            None => kept,
         });
     }
     crash_point("ws-new:abandon-unrecorded");
@@ -166,7 +181,7 @@ fn discard(run: &Run<'_>) -> Result<(), CheckpointError> {
         run.registry
             .discard_create(&run.record.workspace_id, &run.create().op)
     };
-    checkpoint_fs::wait_limit::with_reserve(drop)
+    with_reserve(drop)
 }
 
 /// Finish the placement an earlier run began, out of the container itself and
@@ -189,7 +204,7 @@ fn place(run: &Run<'_>, notes: &mut Vec<String>) -> Result<(), CheckpointError> 
     let name = run.staging_name().unwrap_or_default();
     let container = staging::reopen(&parent, &parent_path, &name)?;
     if let Err(err) = container.rename_noreplace_into("tree", &parent, &run.target_name()) {
-        if std::fs::symlink_metadata(target).is_ok() {
+        if !staging::gone(target) {
             notes.push(format!(
                 "{} appeared meanwhile, so the tree is kept in {}",
                 target.display(),
@@ -228,21 +243,24 @@ fn clear(run: &Run<'_>, staging: &Path, notes: &mut Vec<String>) {
     if !matches!(parent.metadata(&format!("{name}/tree")), Ok(None)) {
         return;
     }
-    let _ = parent.remove_entry(&format!("{name}/{SENTINEL}"));
-    if staging::remove_emptied(&parent, &name).is_err()
-        && std::fs::symlink_metadata(staging).is_ok()
-    {
-        notes.push(format!(
-            "{} could not be removed: something is in it that this run did not put there, or a \
-             program has it open. Look at what is in it before you remove it",
-            staging.display()
-        ));
+    if !staging::carries_streams(staging) {
+        let _ = parent.remove_entry(&format!("{name}/{SENTINEL}"));
+        let _ = staging::remove_emptied(&parent, &name);
+    }
+    if !staging::gone(staging) {
+        notes.push(not_removed(staging));
     }
 }
 
 /// Take ckpt's own marker out of the tree, wherever it is, and say where the
 /// tree is kept.
-fn forget_the_tree(run: &Run<'_>, staged: Option<PathBuf>, notes: &mut Vec<String>) {
+/// `unread`: the target cannot be looked at, in words.
+fn forget_the_tree(
+    run: &Run<'_>,
+    staged: Option<PathBuf>,
+    unread: Option<String>,
+    notes: &mut Vec<String>,
+) {
     let target = run.plan.target.clone();
     let mut found = None;
     for tree in std::iter::once(target.clone()).chain(staged) {
@@ -280,11 +298,12 @@ fn forget_the_tree(run: &Run<'_>, staged: Option<PathBuf>, notes: &mut Vec<Strin
             tree.display(),
             run.plan.rev
         )),
-        None if std::fs::symlink_metadata(&target).is_ok() => notes.push(format!(
+        None if unread.is_none() && !staging::gone(&target) => notes.push(format!(
             "{shown} is kept as it is (it holds no marker of this run); nothing in it was touched"
         )),
         None => {}
     }
+    notes.extend(unread);
 }
 
 /// What to do with a tree that `--abandon` left at the target.
@@ -314,11 +333,9 @@ fn leave(run: &Run<'_>, why: &str, common: Option<&Path>) -> Result<Vec<String>,
         let info = run.register_info();
         let (found, unread) = admin::find_own(common, &info.wid, &run.lock());
         let found = match found {
-            crate::register::gitio::Answer::Yes(found) => found,
-            crate::register::gitio::Answer::No => Vec::new(),
-            crate::register::gitio::Answer::Unknown(why) => {
-                return Err(engine::unanswered(Verb::New, &why))
-            }
+            Answer::Yes(found) => found,
+            Answer::No => Vec::new(),
+            Answer::Unknown(why) => return Err(engine::unanswered(Verb::New, &why)),
         };
         for admin_dir in &found {
             admin::release_lock(admin_dir, &run.lock())
