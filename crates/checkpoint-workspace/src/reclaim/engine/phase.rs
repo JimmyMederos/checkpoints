@@ -150,7 +150,7 @@ impl Run<'_> {
                 err.message,
                 self.stale_retry().unwrap_or_else(|| format!(
                     "a reclaiming record is finished or reported by {}",
-                    advice::named_command(&self.store, &record.name, "--yes")
+                    advice::named_command(&self.store, advice::selector(record), "--yes")
                 ))
             ),
             JsonObject::from([("code", JsonValue::from(err.code))]),

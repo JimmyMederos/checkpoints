@@ -37,7 +37,7 @@ repository. It does not back up `.git`.
 | Platform | State |
 |---|---|
 | Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Workspace creation, recycling, reclaim and restore are experimental. |
-| Windows | Experimental, NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (a plain `ws new`: no recycling, resume or `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify` and `ws reclaim` also run; the other `ckpt ws` commands refuse. |
+| Windows | Experimental, NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (a plain `ws new`: no recycling, resume or `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`, `ws reclaim` and `ws restore` also run; the other `ckpt ws` commands refuse. |
 | macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name\|id>`, `ws release` with optional `--undo`, fresh unsynced `ws new`, and `ws verify`. Store writes, restore destinations, and the destination and Git administration for fresh workspaces require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each

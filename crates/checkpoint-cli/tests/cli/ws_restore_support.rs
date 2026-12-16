@@ -5,7 +5,6 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -20,6 +19,34 @@ pub enum Entry {
     File { mode: u32, bytes: Vec<u8> },
     Link { target: PathBuf },
 }
+
+/// `path` below `root`, with `/` between its names on every system.
+fn rel_to(root: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(root).unwrap().to_string_lossy();
+    if cfg!(windows) {
+        rel.replace('\\', "/")
+    } else {
+        rel.into_owned()
+    }
+}
+
+/// The permission bits. Windows has none.
+pub fn mode_of(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777;
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
+}
+
+/// What a printed command starts with that removes a folder with all it holds.
+pub const REMOVES_A_FOLDER: &str = if cfg!(windows) {
+    "Remove-Item -Recurse"
+} else {
+    "rm -rf"
+};
 
 /// Every file and link under `dir` (directories are implied by their
 /// contents), skipping the names in `skip` at any depth and the top-level
@@ -36,12 +63,7 @@ pub fn snapshot_skipping(dir: &Path, skip: &[&str], skip_top: &[&str]) -> Vec<(S
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
+            let rel = rel_to(root, &entry.path());
             if skip.contains(&name.as_str()) || skip_top.contains(&rel.as_str()) {
                 continue;
             }
@@ -59,7 +81,7 @@ pub fn snapshot_skipping(dir: &Path, skip: &[&str], skip_top: &[&str]) -> Vec<(S
                 out.push((
                     rel,
                     Entry::File {
-                        mode: meta.permissions().mode() & 0o7777,
+                        mode: mode_of(&meta),
                         bytes: fs::read(entry.path()).unwrap(),
                     },
                 ));
@@ -77,8 +99,16 @@ pub fn project_snapshot(tree: &Path, ignored: &[&str]) -> Vec<(String, Entry)> {
     snapshot_skipping(tree, &[".checkpoint-workspace", ".git"], ignored)
 }
 
+/// On Windows only whether the file may be written.
 pub fn chmod(path: &Path, mode: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(unix)]
+    ws_sandbox::set_mode(path, mode);
+    #[cfg(not(unix))]
+    {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(mode & 0o200 == 0);
+        fs::set_permissions(path, permissions).unwrap();
+    }
 }
 
 pub fn record_state(sb: &Sandbox, id: &str) -> String {
@@ -103,12 +133,7 @@ pub fn store_bytes(sb: &Sandbox) -> Vec<(String, Vec<u8>)> {
         let mut entries: Vec<_> = fs::read_dir(here).unwrap().map(|e| e.unwrap()).collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            let rel = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
+            let rel = rel_to(root, &entry.path());
             let kind = entry.file_type().unwrap();
             if kind.is_dir() {
                 walk(root, &entry.path(), out);
@@ -199,6 +224,13 @@ impl Paused {
         paused
     }
 
+    /// End it where it waits, as a crash there would.
+    pub fn kill(mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     pub fn release(mut self) -> Out {
         fs::write(&self.release, b"go\n").unwrap();
         let output = self.child.take().unwrap().wait_with_output().unwrap();
@@ -248,6 +280,7 @@ pub fn stamped(sb: &Sandbox, id: &str) -> bool {
 
 /// `command`, run by `sh` under a soft limit of `n` open files (`ulimit -n`),
 /// with the same working directory and environment.
+#[cfg(unix)]
 pub fn with_fd_limit(command: &Command, n: u32) -> Command {
     let mut limited = Command::new("/bin/sh");
     limited

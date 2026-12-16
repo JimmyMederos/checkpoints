@@ -5,6 +5,7 @@ use super::*;
 use checkpoint_fs::ntfs::{path_within, real_path, same_path};
 
 use super::ops::same_place;
+use crate::reclaim::{advice, purge_not_begun};
 
 /// The folder to adopt, open from the last look at it to its record.
 pub(super) struct HeldTree {
@@ -122,6 +123,42 @@ fn does_not_hold_it(old: &Record, tree: &str) -> Result<(), CheckpointError> {
             ("workspace_id", JsonValue::from(old.workspace_id.as_str())),
         ]),
     ))
+}
+
+/// How the reclaim of `record` that is under way is ended. `ws reclaim <name>
+/// --yes` goes on with an ordinary one, and with the delete of a purge that was
+/// already sure. A stale one that stopped earlier is continued as one
+/// (`ws/quarantined` otherwise).
+pub(super) fn goes_on(store: &Path, record: &Record) -> String {
+    let deletes = |info: &ReclaimInfo| {
+        info.due_at.is_none() || (info.phase == PHASE_DELETING && !purge_not_begun(info))
+    };
+    if record.reclaim.as_ref().is_none_or(deletes) {
+        let finishes = advice::named_command(store, advice::selector(record), "--yes");
+        format!("{finishes} finishes that")
+    } else {
+        format!(
+            "{} continues that, every check repeated, and {} returns the workspace to ready",
+            advice::sweep_command(store),
+            advice::move_back_command(store, advice::selector(record))
+        )
+    }
+}
+
+/// The ready workspace whose registered path leads to the folder `tree` holds,
+/// but is not its own path: a folder above it was moved, and a link left in its
+/// place.
+fn registered_by_another_path<'a>(
+    listing: &'a Listing,
+    tree: &PlatformRootedDir,
+) -> Option<&'a Record> {
+    let mut ready = listing.records.iter().filter(|r| r.state == STATE_READY);
+    ready.find(|record| leads_to(Path::new(&record.path), tree.identity()))
+}
+
+/// Does `path` lead to the folder `folder`?
+pub(super) fn leads_to(path: &Path, folder: checkpoint_fs::HandleIdentity) -> bool {
+    PlatformRootedDir::open(path).is_ok_and(|dir| dir.identity() == folder)
 }
 
 impl Registry {
@@ -253,9 +290,9 @@ impl Registry {
             return Err(refusal(
                 "ws/reclaiming",
                 format!(
-                    "{tree_text}{inside} is being reclaimed ({}); finish it with `ckpt ws \
-                     reclaim {} --yes`",
-                    busy.workspace_id, busy.name
+                    "{tree_text}{inside} is being reclaimed ({}); {}",
+                    busy.workspace_id,
+                    goes_on(&self.store, busy)
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
@@ -272,8 +309,10 @@ impl Registry {
             return Err(refusal(
                 "ws/restoring",
                 format!(
-                    "{} is being restored there ({}); finish it with `ckpt ws restore {} --yes`",
-                    busy.name, busy.workspace_id, busy.name
+                    "{} is being restored there ({}); finish it with {}",
+                    busy.name,
+                    busy.workspace_id,
+                    advice::restore_command(&self.store, busy, &["--yes"])
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));
@@ -319,11 +358,8 @@ impl Registry {
             .iter()
             .find(|r| same_place(&r.path, tree_text) && r.state == STATE_READY);
         // The same, registered by a path that still leads here but is no
-        // longer the folder's own (a folder above it was moved, and a link
-        // left in its place): never a second workspace of one folder.
-        #[cfg(windows)]
-        let ready_here =
-            ready_here.or_else(|| adopt_windows::registered_by_another_path(&listing, &tree.dir));
+        // longer the folder's own: never a second workspace of one folder.
+        let ready_here = ready_here.or_else(|| registered_by_another_path(&listing, &tree.dir));
         if let Some(existing) = ready_here {
             no_other_workspaces_marker(&listing, existing, &marker, tree_text)?;
             let agrees = matches!(&marker, MarkerRead::Valid(m)

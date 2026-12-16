@@ -107,8 +107,9 @@ fn a_container_whose_access_list_changed_is_not_placed_from() {
         let target = scratch.0.join("w1");
         let staging = scratch.0.join(".ckpt-wsnew-1");
         let parent = PlatformRootedDir::open(&scratch.0).unwrap();
-        drop(parent.create_private_child_root(".ckpt-wsnew-1").unwrap());
-        std::fs::create_dir(staging.join("tree")).unwrap();
+        let container = parent.create_private_child_root(".ckpt-wsnew-1").unwrap();
+        drop(container.create_fresh_workspace_tree("tree").unwrap());
+        drop(container);
         std::fs::write(staging.join("tree").join("a.txt"), b"a").unwrap();
         if sentinel_there {
             std::fs::write(staging.join(SENTINEL), b"placing\n").unwrap();
@@ -167,4 +168,31 @@ fn a_read_only_emptied_container_goes() {
     std::fs::write(scratch.0.join("full").join("f"), b"f").unwrap();
     assert!(remove_emptied(&parent, "full").is_err());
     assert!(scratch.0.join("full").join("f").exists());
+}
+
+/// The rename that places a tree replaces nothing, so what appears after the
+/// last look at the target is kept too: an empty folder, a file, and either in
+/// other letter case.
+#[test]
+fn the_rename_into_place_replaces_nothing() {
+    for (name, folder) in [("tree", true), ("TREE", true), ("tree", false)] {
+        let scratch = Scratch::new("noreplace");
+        let parent = PlatformRootedDir::open(&scratch.0).unwrap();
+        let there = scratch.0.join(name);
+        match folder {
+            true => std::fs::create_dir(&there).unwrap(),
+            false => std::fs::write(&there, b"mine").unwrap(),
+        }
+        std::fs::create_dir_all(scratch.0.join("box").join("tree")).unwrap();
+        std::fs::write(scratch.0.join("box").join("tree").join("a"), b"a").unwrap();
+        let container = parent.open_child_root("box").unwrap();
+        assert!(container
+            .rename_noreplace_into("tree", &parent, "tree")
+            .is_err());
+        assert!(scratch.0.join("box").join("tree").join("a").exists());
+        match folder {
+            true => assert_eq!(std::fs::read_dir(&there).unwrap().count(), 0),
+            false => assert_eq!(std::fs::read(&there).unwrap(), b"mine"),
+        }
+    }
 }

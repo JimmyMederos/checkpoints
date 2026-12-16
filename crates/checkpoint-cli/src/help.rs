@@ -765,47 +765,7 @@ session). Exits with the command's exit code.",
         examples: &["ckpt ws verify agent-2"],
     },
     reclaim::RECLAIM,
-    Verb {
-        name: "ws restore",
-        group: Group::Workspaces,
-        summary: "bring a reclaimed workspace back from its rescue",
-        usage: &[
-            "ckpt ws restore <name|id|path> [--to <dir>] [--name <name>] [--files-only] [--dry-run | --yes]",
-            "ckpt ws restore <name|id|path> --abandon",
-        ],
-        about: "\
-Brings a reclaimed (or purged) workspace back: the way back from `ckpt ws
-reclaim`. Its verified rescue is read back first; the tree is built in a
-private .ckpt-restore-* directory beside the target, compared with the
-checkpoint exactly, made durable and renamed into place without replacing
-anything. The target (its old path, or --to) must be absent or an empty
-directory. A linked git worktree is registered again if its branch is
-where it was and free; else the files come back alone and what git has is
-said in words. If git cannot say whether the commit is there it refuses:
---files-only restores the files without git. A clone's .git and what
-.ckptignore named were never saved. A quarantined or held tree is not
-restored: --move-back returns it. Rerun to finish a restore that stopped.",
-        flags: &[
-            ("--to <dir>", "restore here instead of the old path"),
-            ("--files-only", "restore the files, asking git nothing"),
-            (
-                "--name <name>",
-                "the name it comes back under (if its own is taken)",
-            ),
-            ("--dry-run", "print the plan and change nothing"),
-            ("--yes", "go ahead (after reading the plan)"),
-            (
-                "--abandon",
-                "let go of an unfinished restore: reclaimed again, nothing deleted",
-            ),
-        ],
-        exit: "3 when something could not be read or compared.",
-        examples: &[
-            "ckpt ws restore agent-2 --dry-run",
-            "ckpt ws restore agent-2 --yes",
-            "ckpt ws restore agent-2 --to ../agent-2-back --yes",
-        ],
-    },
+    restore::RESTORE,
     // ------------------------------------------------------------ maintenance
     Verb {
         name: "verify",
@@ -1167,6 +1127,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 
 mod options;
 mod reclaim;
+mod restore;
 mod workspace;
 use options::OPTIONS_PAGE;
 

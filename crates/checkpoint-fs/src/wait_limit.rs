@@ -138,6 +138,18 @@ pub fn with_reserve<T>(call: impl FnOnce() -> T) -> T {
     call()
 }
 
+/// Run `call` without waiting for any other program: what one would have to
+/// allow is refused at once, as when the command may not wait any more. For
+/// what is only looked at, and not needed. The command's account is neither
+/// asked nor charged.
+pub fn without_waiting<T>(call: impl FnOnce() -> T) -> T {
+    let none = Limits {
+        one: Duration::ZERO,
+        all: Duration::ZERO,
+    };
+    within(none, call)
+}
+
 /// Run `call` with `limits` and an account of its own for what this thread
 /// waits in it; a thread that `call` starts has the process's. An inner one
 /// replaces the outer one until it returns. Tests only: a command has one

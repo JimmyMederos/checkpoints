@@ -6,11 +6,21 @@ use std::path::Path;
 
 use checkpoint_fs::ntfs::same_path;
 
-use crate::registry::{Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
+use crate::registry::{is_history, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
 
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
     checkpoint_format::shell_quote(text)
+}
+
+/// The shell command `shell` between backticks: on Windows between more of them
+/// than a path in it has in a row, as a command of ckpt's is.
+pub(crate) fn code(shell: &str) -> String {
+    if cfg!(windows) {
+        checkpoint_reconcile::restore_command::fenced(shell)
+    } else {
+        format!("`{shell}`")
+    }
 }
 
 /// `text` as [`move_back`] takes it where it has always been quoted: for a
@@ -42,6 +52,16 @@ pub(crate) fn remove_folder(path: &str) -> String {
         format!("Remove-Item -Recurse -Force -LiteralPath {}", quoted(path))
     } else {
         format!("rm -rf -- {}", quoted(path))
+    }
+}
+
+/// Remove the repository `path`, which is the owner's and could not be
+/// compared: on Windows no command, because nothing has proven what is in it.
+pub(super) fn remove_repository(path: &str) -> String {
+    if cfg!(windows) {
+        format!("delete the folder {path} yourself")
+    } else {
+        format!("remove it by hand (`{}`)", remove_folder(path))
     }
 }
 
@@ -110,12 +130,31 @@ fn command(store: &Path, verb: &str, name: Option<&str>, flags: &[&str]) -> Stri
     })
 }
 
+/// What lists the checkpoints of `head`, as a command between backticks.
+pub(crate) fn log_command(store: &Path, head: &str) -> String {
+    if cfg!(windows) {
+        command(store, "log", Some(head), &[])
+    } else {
+        format!("`ckpt log {head}`")
+    }
+}
+
 /// The stale reclaim that acts, as a command between backticks.
 pub fn sweep_command(store: &Path) -> String {
     if cfg!(windows) {
         command(store, "ws reclaim", None, &["--stale", "--yes"])
     } else {
         "`ckpt ws reclaim --stale --yes`".to_string()
+    }
+}
+
+/// What names the workspace `record` in a command: its name. Its id where the
+/// name cannot be given: Windows PowerShell 5.1 passes no `"` on to a program.
+pub fn selector(record: &Record) -> &str {
+    if cfg!(windows) && record.name.contains('"') {
+        &record.workspace_id
+    } else {
+        &record.name
     }
 }
 
@@ -138,6 +177,69 @@ pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
         command(store, "ws reclaim", Some(name), &[flag])
     } else {
         format!("`ckpt ws reclaim {name} {flag}`")
+    }
+}
+
+/// `ws restore` of `record` with `flags`, as a command between backticks.
+///
+/// On Windows by its id where its name may be another's by now: a workspace
+/// that is gone gives its name back, and one that comes back under a new name
+/// does so because the old one is taken.
+pub fn restore_command(store: &Path, record: &Record, flags: &[&str]) -> String {
+    if !cfg!(windows) {
+        return format!("`ckpt ws restore {} {}`", record.name, flags.join(" "));
+    }
+    let renamed = record
+        .restore
+        .as_ref()
+        .is_some_and(|op| op.in_progress() && op.name != record.name);
+    let selector = if renamed || is_history(&record.state) {
+        &record.workspace_id
+    } else {
+        self::selector(record)
+    };
+    command(store, "ws restore", Some(selector), flags)
+}
+
+/// [`restore_command`] of the workspace `id`, with `flag`.
+pub(crate) fn restore_by_id_command(store: &Path, id: &str, flag: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws restore", Some(id), &[flag])
+    } else {
+        format!("`ckpt ws restore {id} {flag}`")
+    }
+}
+
+/// How an unfinished restore of `record` is ended.
+pub fn unfinished_restore(store: &Path, record: &Record) -> String {
+    format!(
+        "{} finishes it, {} lets go of it",
+        restore_command(store, record, &["--yes"]),
+        restore_command(store, record, &["--abandon"])
+    )
+}
+
+/// [`restore_command`] into the folder `target`, with `flag`.
+pub(crate) fn restore_to_command(
+    store: &Path,
+    record: &Record,
+    target: &str,
+    flag: &str,
+) -> String {
+    if cfg!(windows) {
+        let to = format!("--to={}", quoted(target));
+        command(
+            store,
+            "ws restore",
+            Some(&record.workspace_id),
+            &[&to, flag],
+        )
+    } else {
+        format!(
+            "`ckpt ws restore {} --to {} {flag}`",
+            record.workspace_id,
+            quoted(target)
+        )
     }
 }
 
@@ -178,29 +280,50 @@ pub(crate) fn first_project_save(store: &Path) -> String {
 }
 
 /// A state only ckpt on Linux brings a workspace into, and only ckpt there can
-/// go on from: no command to give here. `None` on the other platforms.
-/// The refusal's code, and what to say.
-pub fn elsewhere_only(record: &Record) -> Option<(&'static str, String)> {
+/// go on from. `None` on the other platforms. The refusal's code, and what to
+/// say: how the files of a recycled one come back here.
+pub fn elsewhere_only(store: &Path, record: &Record) -> Option<(&'static str, String)> {
+    use crate::restore::history_state;
+    let recycled = || history_state(record) == STATE_RECYCLED;
     let (code, what) = match record.state.as_str() {
-        STATE_RECYCLING => ("ws/recycling", "is being recycled into another workspace"),
+        STATE_RECYCLING => (
+            "ws/recycling",
+            "is being recycled into another workspace; only ckpt on Linux, where that began, can \
+             go on with it",
+        ),
         STATE_RECYCLED => (
             "ws/recycled",
-            "was recycled into another workspace, which has its tree",
+            "was recycled into another workspace, which has its tree; only ckpt on Linux, where \
+             that was done, makes it a workspace again",
         ),
-        STATE_RESTORING => ("ws/restoring", "is being restored"),
+        STATE_RESTORING if recycled() => (
+            "ws/recycled",
+            "was recycled into another workspace and is being restored; only ckpt on Linux, where \
+             that began, can finish the restore or let go of it",
+        ),
         _ => return None,
     };
     cfg!(windows).then(|| {
         let name = &record.name;
-        let why = format!("{name} {what}; only ckpt on Linux, where that began, can go on with it");
-        (code, why)
+        let files = record
+            .rescue_head
+            .as_deref()
+            .filter(|_| code == "ws/recycled")
+            .map(|head| {
+                use checkpoint_reconcile::restore_command::preview_in_store_empty_dir;
+                let back = preview_in_store_empty_dir(store, head);
+                format!(". Its files can be had here: {back}")
+            });
+        (code, format!("{name} {what}{}", files.unwrap_or_default()))
     })
 }
 
-/// Remove the empty folder `path`.
+/// Remove the empty folder `path`, and no other: where something landed in it
+/// meanwhile the command fails. (`Remove-Item` asks whether to delete all of
+/// it, and Enter means yes.)
 pub(crate) fn remove_empty_folder(path: &str) -> String {
     if cfg!(windows) {
-        format!("Remove-Item -LiteralPath {}", quoted(path))
+        format!("[IO.Directory]::Delete({})", quoted(path))
     } else {
         format!("rmdir -- {}", quoted(path))
     }
@@ -246,6 +369,12 @@ mod tests {
             let said = format!(r"run `ckpt save --store='C:\p\{name}'`");
             assert_eq!(first_project_save(&store), said);
         }
+        // More backticks around a command than a path in it has.
+        assert_eq!(code("x 'C:\\a`b'"), "``x 'C:\\a`b'``");
+        assert_eq!(
+            remove_empty_folder(r"C:\it's"),
+            r"[IO.Directory]::Delete('C:\it''s')"
+        );
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),

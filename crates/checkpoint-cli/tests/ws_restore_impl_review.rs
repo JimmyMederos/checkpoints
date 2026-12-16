@@ -1,7 +1,7 @@
 //! The implementation review of the atomic registration (`ws restore`):
 //! each test is a reviewer's reproduction or source scenario, ported
 //! (findings 2, 3 and 6; docs/HAZARDS.md H155, H164, H167).
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -11,10 +11,13 @@ mod ws_sandbox;
 mod support;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 
-use support::{ckpt_command, record_state};
+use support::ckpt_command;
+#[cfg(unix)]
+use support::record_state;
 use ws_sandbox::{get, git, git_available, json, repo, text, with_origin, write, Out, Sandbox};
 
 fn said(out: &Out) -> String {
@@ -114,6 +117,7 @@ fn files_only_on_a_restore_in_flight_refuses_with_the_way_through() {
 /// stops with everything kept: the record `restoring`, the published
 /// registration untouched (same inode). Claim no longer rolls the phase
 /// back to `intent`, so the decider sees the unanswered fact.
+#[cfg(unix)]
 #[test]
 fn an_unanswered_branch_question_after_publication_keeps_everything() {
     if !git_available() {
@@ -197,13 +201,12 @@ fn an_abandoned_plain_restore_keeps_a_once_public_tree_unremovable() {
     fs::rename(&tree, staging.join("tree")).unwrap();
     let out = sb.ckpt(&["ws", "restore", "alpha", "--abandon"]);
     assert_eq!(out.code, 0, "{}", said(&out));
-    assert!(staging.join("placing").is_file(), "the history stays in S");
+    // On Windows the folder they made is not ckpt's: nothing is written in it.
+    let marked = staging.join("placing").is_file();
+    assert_eq!(marked, cfg!(unix), "the history stays in S");
     let out = sb.ckpt(&["ws", "restore", "alpha", "--yes"]);
     assert_eq!(out.code, 0, "{}", said(&out));
     let text = said(&out);
-    assert!(
-        !text.contains(&format!("rm -rf -- '{}'", staging.display())),
-        "{text}"
-    );
+    assert!(!text.contains(support::REMOVES_A_FOLDER), "{text}");
     assert!(staging.join("tree/owner-after.txt").is_file());
 }

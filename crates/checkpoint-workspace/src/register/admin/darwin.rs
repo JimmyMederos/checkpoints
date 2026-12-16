@@ -109,22 +109,3 @@ pub(crate) fn publish_on_apfs(
     common.sync_directory("")?;
     Ok(true)
 }
-
-/// The tree's `.git` gitfile, written durably through the held tree.
-pub(crate) fn write_gitfile_on_apfs(
-    tree: &PlatformRootedDir,
-    common: &Path,
-    wid: &str,
-) -> Result<(), String> {
-    let text = format!(
-        "gitdir: {}\n",
-        git_path_text(&common.join("worktrees").join(wid))
-    );
-    tree.durable_write(
-        ".git",
-        text.as_bytes(),
-        checkpoint_fs::PublishOptions::DURABLE,
-    )
-    .map(|_| ())
-    .map_err(|err| err.message)
-}

@@ -18,7 +18,7 @@ pub(crate) fn quarantine_pending(store: &Path, record: &Record) -> CheckpointErr
         None => None,
     };
     let sweep = advice::sweep_command(store);
-    let back = advice::move_back_command(store, &record.name);
+    let back = advice::move_back_command(store, advice::selector(record));
     let message = match phase {
         Some(PHASE_PURGING) => format!(
             "a purge of {} stopped part way; {sweep} purges it again (every check repeated), \

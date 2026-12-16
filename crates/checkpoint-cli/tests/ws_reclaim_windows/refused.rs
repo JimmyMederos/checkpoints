@@ -156,11 +156,7 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
     let path = w.sb.store().join("workspaces");
     let path = path.join(format!("{}.json", w.id));
     let ready = std::fs::read_to_string(&path).unwrap();
-    for (state, code) in [
-        ("recycling", "ws/recycling"),
-        ("recycled", "ws/recycled"),
-        ("restoring", "ws/restoring"),
-    ] {
+    for (state, code) in [("recycling", "ws/recycling"), ("recycled", "ws/recycled")] {
         let record = ready.replace(r#""state":"ready""#, &format!(r#""state":"{state}""#));
         assert_ne!(record, ready);
         std::fs::write(&path, record).unwrap();
@@ -191,8 +187,7 @@ fn the_other_verbs_that_change_a_tree_are_still_refused() {
     let w = World::new("refused-verbs");
     let before = everything(&w.tree);
     for args in [
-        &["ws", "restore", "alpha", "--yes"][..],
-        &["ws", "new", "beta", "--recycle"],
+        &["ws", "new", "beta", "--recycle"][..],
         &["ws", "run", "alpha", "--", "cmd"],
     ] {
         let out = w.sb.ckpt(args);

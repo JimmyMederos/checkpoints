@@ -77,6 +77,8 @@ use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, Getrand
 mod adopt;
 #[cfg(windows)]
 mod adopt_windows;
+#[cfg(windows)]
+pub(crate) use adopt_windows::{a_place_for_a_restore, resolved};
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]
@@ -845,6 +847,16 @@ pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
         return Err(refusal(
             "ws/bad-name",
             "a workspace name is 1-128 characters with no slashes or control characters",
+            detail([("name", JsonValue::from(name))]),
+        ));
+    }
+    if cfg!(windows) && name.contains('"') {
+        return Err(refusal(
+            "ws/bad-name",
+            format!(
+                "Windows PowerShell 5.1 passes no double quote on to a program, so no command \
+                 could name the workspace {name}; choose a name without one"
+            ),
             detail([("name", JsonValue::from(name))]),
         ));
     }

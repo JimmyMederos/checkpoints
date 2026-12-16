@@ -14,6 +14,15 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_history::store::StoreReader;
 
 pub const DEFAULT_STORE_DIR: &str = ".checkpoints";
+
+/// Is the store called `.checkpoints` (in any letter case on Windows)? Then the
+/// folder it is in is its project.
+pub(crate) fn has_default_name(store: &Path) -> bool {
+    store.file_name().is_some_and(|name| {
+        checkpoint_fs::ntfs::same_path(Path::new(name), Path::new(DEFAULT_STORE_DIR))
+    })
+}
+
 /// Name of the test-only clock override (`CHECKPOINT_RS_NOW_MS`, epoch
 /// milliseconds), kept as a public name for callers that set it in tests.
 /// It is read only in builds with the `test-seams` feature (see

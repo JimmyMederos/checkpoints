@@ -524,8 +524,12 @@ pub const PAUSE_POINTS: &[&str] = &[
     // nothing is staged; the verified tree is staged and about to be renamed
     // into place. Proven through the compiled CLI in
     // `crates/checkpoint-cli/tests/ws_restore.rs` (see WS_RESTORE_PAUSE_POINTS).
+    // With Git: everything private is made and Git is about to hear of it; the
+    // placement is recorded and the rename is next (`ws_restore_moved.rs`).
     "ws-restore:intent-recorded-before-staging",
     "ws-restore:staged-before-rename",
+    "ws-restore:prepared-before-publication",
+    "ws-restore:placing-before-rename",
     // restore-files: a path has been resolved for unlinking and the unlink
     // has not happened. A harness that makes a mount appear here proves the
     // unlink does not follow the path into it (see RESTORE_PAUSE_POINTS).
@@ -705,6 +709,8 @@ pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &["ws-recycle:staged-before-last-ch
 pub const WS_RESTORE_PAUSE_POINTS: &[&str] = &[
     "ws-restore:intent-recorded-before-staging",
     "ws-restore:staged-before-rename",
+    "ws-restore:prepared-before-publication",
+    "ws-restore:placing-before-rename",
 ];
 
 /// The CAS repair's pause-seam slice of [`PAUSE_POINTS`], proven through the

@@ -5,8 +5,10 @@
 //! read), the restore again, `--abandon` if that refused, `ws release` if
 //! the workspace is ready, and every shell command ckpt printed, followed as
 //! printed. Each cell keeps the rules R1–R6 in `cli/resume_matrix.rs`, or
-//! (a labelled cell: H162, H165) its own asserted outcome.
-#![cfg(target_os = "linux")]
+//! (a labelled cell: H162, H165) its own asserted outcome. On Windows no
+//! workspace goes under a `.ckpt-*` folder: the third kind is restored `--to`
+//! an ordinary one there, and what is printed is followed in PowerShell.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -90,7 +92,8 @@ fn world(tag: &str, kind: Kind) -> World {
     let out = sb.ckpt(&["ws", "reclaim", "wt1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let (target, to) = if kind == Kind::GitDotted {
-        let to = sb.0.join(".ckpt-mine").join("wt1");
+        let other = if cfg!(windows) { "other" } else { ".ckpt-mine" };
+        let to = sb.0.join(other).join("wt1");
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         (to.clone(), Some(to))
     } else {
@@ -247,8 +250,10 @@ fn cell(kind: Kind, seam: &str, action: Action) -> Option<Vec<String>> {
         let mut verbs: Vec<Vec<&str>> = vec![
             vec!["ws", "reclaim", w.name, "--yes"],
             vec!["ws", "release", w.name],
-            vec!["ws", "run", w.name, "--", "true"],
         ];
+        if cfg!(target_os = "linux") {
+            verbs.push(vec!["ws", "run", w.name, "--", "true"]);
+        }
         // (`ws restore <name> --to <elsewhere> --yes` re-targets an
         // unplaced restore by design; it is left out so it does not
         // change what the cell checks.)
@@ -426,6 +431,18 @@ fn run_seam(seam: &str) {
     let mut kinds: Vec<Kind> = Vec::new();
     for kind in [Kind::Plain, Kind::Git, Kind::GitDotted] {
         for action in ACTIONS {
+            // On Windows the third kind differs in its path alone: the
+            // actions that move or remove what stands there are enough.
+            let moves = [
+                Action::Nothing,
+                Action::DeleteTree,
+                Action::MoveTree,
+                Action::RmStaging,
+                Action::MoveBackIntoStaging,
+            ];
+            if cfg!(windows) && kind == Kind::GitDotted && !moves.contains(action) {
+                continue;
+            }
             if let Some(b) = cell(kind, seam, *action) {
                 reached = true;
                 if !kinds.contains(&kind) {

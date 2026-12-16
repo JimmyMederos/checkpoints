@@ -27,7 +27,10 @@ fn refused_with(
         message = text(&doc, &["message"]).to_string();
         assert!(!message.contains("  "), "{message}");
         // Nothing is advised that Windows refuses, or that is a Linux command.
-        for wrong in ["ws restore", "--continue", "--abandon", "rm -", "mv ", "<"] {
+        // (`--abandon` is right only for a restore, in another store.)
+        let abandon = message.contains("--abandon") && code != "ws/other-store";
+        assert!(!abandon, "{message}");
+        for wrong in ["--continue", "rm -", "mv ", "<"] {
             assert!(!message.contains(wrong), "{message}");
         }
     }
@@ -350,7 +353,7 @@ fn what_belongs_to_another_store() {
     let said = refused(&sb, &tree, "ws/other-store");
     let remove = said
         .split('`')
-        .find(|part| part.starts_with("Remove-Item "))
+        .find(|part| part.starts_with("[IO.File]::Delete("))
         .expect("the command");
     assert_eq!(shell::pasted(&sb.0, remove).code, 0);
     then_adopted(&sb, &tree, || {});
@@ -363,6 +366,28 @@ fn what_belongs_to_another_store() {
         assert!(said.contains(".CHECKPOINTS"), "{said}");
         std::fs::remove_dir_all(at.join(".CHECKPOINTS")).unwrap();
     }
+}
+
+/// A restore of another store has put its tree there and is not finished: its
+/// record has the marker's nonce under the restore, not as its own yet.
+#[test]
+fn a_tree_that_another_store_is_restoring() {
+    let sb = Sandbox::new("adopt-restored");
+    let other = Sandbox::new("adopt-restored-other");
+    let tree = sb.ws_dir().join("theirs").join("alpha");
+    write(&tree, "a.txt", "a\n");
+    let made = adopts(&other, path_text(&tree));
+    let id = text(&made, &["workspace", "workspace_id"]).to_string();
+    let out = other.ckpt(&["ws", "reclaim", &id, "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let seam = "ws-restore:placed-record-unfinished";
+    let out = other.ckpt_crash(seam, &["ws", "restore", &id, "--yes"]);
+    assert!(out.stdout.contains(seam), "{}{}", out.stdout, out.stderr);
+    let said = refused(&sb, &tree, "ws/other-store");
+    let finish = shell::advised(&said, "--yes");
+    assert_eq!(finish.len(), 1, "{said}");
+    assert_eq!(shell::pasted(&sb.0, finish[0]).code, 0, "{said}");
+    assert_eq!(text(&other.record(&id), &["state"]), "ready");
 }
 
 #[test]

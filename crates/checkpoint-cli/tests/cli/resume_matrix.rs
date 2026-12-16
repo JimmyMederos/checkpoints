@@ -83,6 +83,8 @@ pub enum Label {
     H166,
 }
 
+/// On Windows `FifoDotGit` applies nowhere (there are no FIFOs), and a link is
+/// a junction.
 pub const ACTIONS: &[Action] = &[
     Action::Nothing,
     Action::OwnerFile,
@@ -384,7 +386,7 @@ pub fn act(
                 return None;
             }
             let dotgit = target.join(".git");
-            if fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_dir()) {
+            if cfg!(windows) || fs::symlink_metadata(&dotgit).is_ok_and(|m| m.is_dir()) {
                 return None;
             }
             let _ = fs::remove_file(&dotgit);
@@ -405,8 +407,9 @@ pub fn act(
                 return None;
             }
             for gitdir in &ours {
-                fs::set_permissions(gitdir, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-                    .unwrap();
+                let mut read_only = fs::metadata(gitdir).unwrap().permissions();
+                read_only.set_readonly(true);
+                fs::set_permissions(gitdir, read_only).unwrap();
             }
             if git_works(git, target) {
                 owner
@@ -433,6 +436,9 @@ pub fn act(
                 target.file_name().unwrap().to_string_lossy()
             ));
             fs::rename(target, &real).unwrap();
+            #[cfg(windows)]
+            crate::ws_sandbox::link_dir(&real, target);
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&real, target).unwrap();
             owner
                 .files
@@ -488,6 +494,9 @@ pub fn act(
                 None => {
                     let s = staging?.to_path_buf();
                     fs::create_dir(&s).ok()?;
+                    // On Windows a folder the owner made is not private, so
+                    // nothing in it is placed: only `--abandon` goes on.
+                    owner.tree_gone = cfg!(windows);
                     s
                 }
             };
@@ -712,9 +721,7 @@ pub fn git_truth(
         .iter()
         .filter_map(|(p, _)| {
             let p = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            p.strip_prefix(&real)
-                .ok()
-                .map(|r| r.to_string_lossy().into_owned())
+            p.strip_prefix(&real).ok().map(slashed)
         })
         .chain(owner.loose.iter().cloned())
         .collect();
@@ -770,13 +777,19 @@ pub fn git_truth(
     broken
 }
 
+/// `rel` with `/` between its names, as git and the snapshots write it.
+fn slashed(rel: &Path) -> String {
+    rel.to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
+}
+
 /// The owner's files under `tree`, as paths relative to it.
 pub fn owner_paths(owner: &Owner, tree: &Path) -> Vec<String> {
     owner
         .files
         .iter()
         .filter_map(|(p, _)| p.strip_prefix(tree).ok())
-        .map(|r| r.to_string_lossy().into_owned())
+        .map(slashed)
         .chain(owner.loose.iter().cloned())
         .collect()
 }

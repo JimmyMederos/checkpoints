@@ -74,6 +74,18 @@ fn get<'a>(value: &'a JsonValue, path: &[&str]) -> &'a JsonValue {
     })
 }
 
+/// NTFS does not tell `.checkpoints` from `.CHECKPOINTS`, whichever the command
+/// or the folder has.
+#[test]
+fn ws_new_finds_the_project_whatever_the_case_of_the_stores_name() {
+    let scratch = Scratch::new("ws-store-case");
+    let project = git_project(&scratch);
+    let store = project.join(".CHECKPOINTS");
+    let args = ["ws", "new", "alpha", "--store", store.to_str().unwrap()];
+    must_succeed(ckpt(&project, &args));
+    assert!(scratch.path("proj.ws/slot-01/a.txt").is_file());
+}
+
 #[test]
 fn ws_new_refuses_a_parent_others_may_rename_entries_in_and_accepts_an_ordinary_one() {
     let scratch = Scratch::new("ws-parent");

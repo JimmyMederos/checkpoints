@@ -477,8 +477,21 @@ impl Registry {
             .store
             .join(REGISTRY_DIR)
             .join(format!(".restore-{workspace_id}.lock"));
-        let Ok(file) = checkpoint_fs::wait_limit::bounded(|| std::fs::File::open(&path)) else {
-            return Ok(());
+        let file = match checkpoint_fs::wait_limit::bounded(|| std::fs::File::open(&path)) {
+            Ok(file) => file,
+            // A program can keep it from being opened: that is no answer.
+            Err(err) if cfg!(windows) && err.kind() != std::io::ErrorKind::NotFound => {
+                return Err(refusal(
+                    "ws/cannot-tell",
+                    format!(
+                        "whether a `ws restore` of {workspace_id} is running cannot be told: \
+                         {} cannot be opened ({err})",
+                        path.display()
+                    ),
+                    detail([("workspace_id", JsonValue::from(workspace_id))]),
+                ))
+            }
+            Err(_) => return Ok(()),
         };
         match file.try_lock_shared() {
             Ok(()) => Ok(()),

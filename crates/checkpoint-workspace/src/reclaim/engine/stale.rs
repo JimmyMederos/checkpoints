@@ -75,7 +75,7 @@ impl Run<'_> {
             format!(
                 "{} goes on with it (every check repeated), and {} returns the tree",
                 advice::sweep_command(&self.store),
-                advice::move_back_command(&self.store, &self.record.name)
+                advice::move_back_command(&self.store, advice::selector(&self.record))
             )
         })
     }
@@ -93,7 +93,7 @@ impl Run<'_> {
     /// The command that gives up on the tree in `trash` and puts it back.
     pub(super) fn way_back(&self, trash: &str) -> String {
         if self.stale_retry().is_some() {
-            let command = advice::move_back_command(&self.store, &self.record.name);
+            let command = advice::move_back_command(&self.store, advice::selector(&self.record));
             return command.trim_matches('`').to_string();
         }
         advice::move_back(trash, &self.record.path)
@@ -272,7 +272,7 @@ impl Run<'_> {
             format!(
                 "{why}. {} is held at {trash}: nothing will delete it; {} returns it{}",
                 self.record.name,
-                advice::move_back_command(&self.store, &self.record.name),
+                advice::move_back_command(&self.store, advice::selector(&self.record)),
                 if written.is_ok() {
                     ""
                 } else {
@@ -354,7 +354,7 @@ pub fn quarantine(
 /// holds them, and nobody reads the plan that would tell of them before they go.
 pub fn undisclosed_streams(store: &Path, plan: &ReclaimPlan) -> Option<Blocker> {
     let found = plan.named_streams.as_ref()?.sentence()?;
-    let look = advice::named_command(store, &plan.record.name, "--dry-run");
+    let look = advice::named_command(store, advice::selector(&plan.record), "--dry-run");
     Some(Blocker::verdict(
         "ws/named-streams",
         format!(

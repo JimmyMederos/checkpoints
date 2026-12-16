@@ -1,9 +1,9 @@
 //! `ckpt ws restore`: park (reclaim) and unpark (restore), through the
 //! compiled CLI on real trees (docs/HAZARDS.md H139-H143).
 //!
-//! Linux only, like the rest of the workspace verbs (they are refused on
-//! Windows).
-#![cfg(target_os = "linux")]
+//! What Windows does differently is in `ws_restore_windows.rs`. macOS has no
+//! `ws restore`.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -11,6 +11,9 @@ mod ws_sandbox;
 
 #[path = "cli/ws_restore_support.rs"]
 mod support;
+
+#[path = "ws_restore/purged.rs"]
+mod purged;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,7 +23,10 @@ use support::{
     chmod, edit_record, names, project_snapshot, record_state, refused_code, staging_in, stamped,
     store_bytes, Paused,
 };
-use ws_sandbox::{get, git, git_available, int, json, repo, text, with_origin, write, Sandbox};
+use ws_sandbox::{
+    get, git, git_available, int, json, link_dir, repo, text, unlink_dir, with_origin, write,
+    Sandbox,
+};
 
 const PAUSE_INTENT: &str = "ws-restore:intent-recorded-before-staging";
 const PAUSE_STAGED: &str = "ws-restore:staged-before-rename";
@@ -36,8 +42,12 @@ fn rich_tree(sb: &Sandbox, name: &str) -> PathBuf {
     chmod(&tree.join("secret/key.pem"), 0o600);
     write(&tree, "empty.txt", "");
     write(&tree, "deep/a/b/c/d.txt", "deep\n");
-    std::os::unix::fs::symlink("src/lib.rs", tree.join("lib-link")).unwrap();
-    std::os::unix::fs::symlink("../nowhere", tree.join("dangling")).unwrap();
+    // A rescue with links is refused on Windows, which saves none either.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("src/lib.rs", tree.join("lib-link")).unwrap();
+        std::os::unix::fs::symlink("../nowhere", tree.join("dangling")).unwrap();
+    }
     tree
 }
 
@@ -63,7 +73,7 @@ fn a_reclaimed_workspace_comes_back_byte_identical_with_its_identity() {
     write(&tree, "docs/after.md", "written after the save\n");
     let expected = project_snapshot(&tree, &["target"]);
     assert!(expected.iter().any(|(p, _)| p == "bin/run.sh"));
-    assert!(expected.iter().any(|(p, _)| p == "lib-link"));
+    assert!(cfg!(windows) || expected.iter().any(|(p, _)| p == "lib-link"));
     let before = sb.record(&id);
     let old_nonce = text(&before, &["marker_nonce"]).to_string();
     sb.ckpt(&["ws", "release", "alpha"]);
@@ -120,10 +130,16 @@ fn a_restore_into_an_empty_directory_or_elsewhere_with_to_and_a_new_name() {
     reclaim_yes(&sb, "alpha");
 
     // An empty directory at the old path is replaced (rmdir, then rename).
+    // Windows replaces none.
     fs::create_dir(&tree).unwrap();
     let out = restore(&sb, &["alpha", "--dry-run", "--json"]);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(text(&json(&out), &["target_state"]), "empty_dir");
+    if cfg!(windows) {
+        assert_eq!(refused_code(&out), "ws/restore-target-exists");
+        assert!(out.stdout.contains("is an empty folder"), "{}", out.stdout);
+    } else {
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(text(&json(&out), &["target_state"]), "empty_dir");
+    }
     fs::remove_dir(&tree).unwrap();
 
     let elsewhere = sb.ws_dir().join("beta-home");
@@ -158,7 +174,7 @@ fn a_target_that_exists_is_never_written_into() {
         match setup {
             "dir" => write(&tree, "mine.txt", "someone else's\n"),
             "file" => fs::write(&tree, "a file\n").unwrap(),
-            _ => std::os::unix::fs::symlink(sb.ws_dir(), &tree).unwrap(),
+            _ => link_dir(&sb.ws_dir(), &tree),
         }
         let before = store_bytes(&sb);
         let out = restore(&sb, &["alpha", "--yes"]);
@@ -174,7 +190,7 @@ fn a_target_that_exists_is_never_written_into() {
                 assert_eq!(fs::read_to_string(&tree).unwrap(), "a file\n");
                 fs::remove_file(&tree).unwrap();
             }
-            _ => fs::remove_file(&tree).unwrap(),
+            _ => unlink_dir(&tree),
         }
         assert_eq!(record_state(&sb, &id), "reclaimed");
         assert_eq!(staging_in(&sb.ws_dir()), Vec::<String>::new());
@@ -191,6 +207,10 @@ fn a_parent_that_does_not_exist_or_others_can_rename_in_is_refused() {
     let out = restore(&sb, &["alpha", "--to", missing.to_str().unwrap(), "--yes"]);
     assert_eq!(refused_code(&out), "ws/restore-no-parent", "{}", out.stderr);
     assert!(!sb.ws_dir().join("no").exists(), "no parent is created");
+    // (Windows: `ws_restore_windows.rs`, by the parent's access list.)
+    if cfg!(windows) {
+        return;
+    }
 
     let open = sb.0.join("open");
     fs::create_dir(&open).unwrap();
@@ -584,9 +604,10 @@ fn a_parent_made_again_at_the_same_path_by_you_takes_the_workspace_back() {
     let id = sb.adopt(&tree);
     reclaim_yes(&sb, "alpha");
     let recorded = text(&sb.record(&id), &["reclaim", "parent_identity"]).to_string();
+    // Windows: the volume and the file id, which counts its reuses itself.
     assert_eq!(
         recorded.split(':').count(),
-        3,
+        if cfg!(windows) { 2 } else { 3 },
         "with its birth time: {recorded}"
     );
     fs::remove_dir_all(&home).unwrap();
@@ -617,7 +638,7 @@ fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_stor
     let id = sb.adopt(&alpha);
     reclaim_yes(&sb, "alpha");
     fs::remove_dir(&other).unwrap();
-    std::os::unix::fs::symlink(&beta, &other).unwrap();
+    link_dir(&beta, &other);
     let out = restore(&sb, &["alpha", "--yes"]);
     assert_eq!(
         refused_code(&out),
@@ -627,7 +648,7 @@ fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_stor
         out.stderr
     );
     assert!(
-        out.stderr.contains(&format!("ckpt ws restore {id} --to")),
+        out.stderr.contains(&format!("ckpt ws restore {id} --")) && out.stderr.contains("--to"),
         "{}",
         out.stderr
     );
@@ -643,8 +664,8 @@ fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_stor
     );
     assert!(!beta.join("alpha").exists());
     // Into the store.
-    fs::remove_file(&other).unwrap();
-    std::os::unix::fs::symlink(sb.store(), &other).unwrap();
+    unlink_dir(&other);
+    link_dir(&sb.store(), &other);
     let out = restore(&sb, &["alpha", "--yes"]);
     assert_eq!(
         refused_code(&out),
@@ -666,7 +687,9 @@ fn a_symlinked_parent_does_not_lead_a_restore_into_another_workspace_or_the_stor
 }
 
 /// Review F6: a workspace adopted inside another comes back to its own path
-/// inside that same workspace, and nowhere else inside one.
+/// inside that same workspace, and nowhere else inside one. (Windows adopts
+/// none inside another.)
+#[cfg(target_os = "linux")]
 #[test]
 fn a_nested_workspace_comes_back_where_it_was_and_nowhere_else_inside() {
     let sb = Sandbox::new("restore-nested");
@@ -813,6 +836,7 @@ fn a_restore_an_older_ckpt_interfered_with_has_a_way_out() {
 }
 
 /// `<pid>:<start time>` of this test process: a live `ws run` runner.
+#[cfg(target_os = "linux")]
 fn own_runner() -> String {
     let stat = fs::read_to_string("/proc/self/stat").unwrap();
     let rest = &stat[stat.rfind(')').unwrap() + 1..];
@@ -820,6 +844,7 @@ fn own_runner() -> String {
     format!("{}:{start}", std::process::id())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_workspace_whose_session_is_live_is_not_restored_over() {
     let sb = Sandbox::new("restore-session");
@@ -1027,12 +1052,8 @@ fn a_target_that_appears_before_the_rename_wins_and_the_restore_backs_out() {
     // The verified tree is staged beside the target, in a private directory.
     let staging = staging_in(&sb.ws_dir());
     assert_eq!(staging.len(), 1, "{staging:?}");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(sb.ws_dir().join(&staging[0]))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o700);
+    let mode = support::mode_of(&fs::metadata(sb.ws_dir().join(&staging[0])).unwrap());
+    assert!(cfg!(windows) || mode == 0o700, "{mode:o}");
     write(&tree, "theirs.txt", "arrived while the restore waited\n");
     let out = held.release();
     assert_eq!(
@@ -1091,12 +1112,11 @@ fn a_damaged_rescue_is_refused_before_anything_is_written() {
 /// declared `ws restore` pause slice.
 #[test]
 fn the_ws_restore_pause_slice_is_what_this_suite_arms() {
-    assert_eq!(
-        checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS,
-        &[PAUSE_INTENT, PAUSE_STAGED]
-    );
-    for point in [PAUSE_INTENT, PAUSE_STAGED] {
-        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&point));
+    // `ws_restore_moved.rs` arms the others.
+    let mine = &checkpoint_format::seam::WS_RESTORE_PAUSE_POINTS[..2];
+    assert_eq!(mine, &[PAUSE_INTENT, PAUSE_STAGED]);
+    for point in mine {
+        assert!(checkpoint_format::seam::PAUSE_POINTS.contains(point));
     }
 }
 
@@ -1313,12 +1333,14 @@ fn registering_a_worktree_again_runs_no_filter_or_hook_of_the_repository() {
     let sb = Sandbox::new("restore-filter");
     let (main, wt, _id) = linked(&sb);
     let ran = sb.0.join("RAN");
+    // As the `sh` that runs them reads it, on Windows too.
+    let ran_text = ran.display().to_string().replace('\\', "/");
     git(
         &main,
         &[
             "config",
             "filter.x.clean",
-            &format!("sh -c 'echo clean >> {}; cat'", ran.display()),
+            &format!("sh -c 'echo clean >> {ran_text}; cat'"),
         ],
     );
     git(&main, &["config", "filter.x.smudge", "cat"]);
@@ -1332,7 +1354,7 @@ fn registering_a_worktree_again_runs_no_filter_or_hook_of_the_repository() {
         write(
             &main,
             &format!(".git/hooks/{hook}"),
-            &format!("#!/bin/sh\necho {hook} >> {}\n", ran.display()),
+            &format!("#!/bin/sh\necho {hook} >> {ran_text}\n"),
         );
         chmod(&path, 0o755);
     }
@@ -1385,130 +1407,4 @@ fn a_standalone_clone_comes_back_as_files_and_its_git_is_never_fabricated() {
     let detail = text(&doc, &["git", "detail"]);
     assert!(detail.contains(bare.to_str().unwrap()), "{detail}");
     assert!(detail.contains("plain files"), "{detail}");
-}
-
-// ---------------------------------------------------------------------
-// stale purge (needs sudo for --sudo-scan, like ws_stale_lifecycle.rs)
-// ---------------------------------------------------------------------
-
-fn sudo_ok(test: &str) -> bool {
-    let ok = std::process::Command::new("sudo")
-        .args(["-n", "true"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        println!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
-        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
-    }
-    ok
-}
-
-#[test]
-fn a_purged_stale_workspace_comes_back_and_a_quarantined_one_is_moved_back() {
-    if !sudo_ok("a_purged_stale_workspace_comes_back") {
-        return;
-    }
-    let sb = Sandbox::new("restore-purge");
-    let tree = rich_tree(&sb, "w1");
-    let id = sb.adopt(&tree);
-    let expected = project_snapshot(&tree, &["target"]);
-    let stale = |grace: &str| {
-        sb.ckpt(&[
-            "ws",
-            "reclaim",
-            "--stale",
-            "--yes",
-            "--sudo-scan",
-            "--idle",
-            "0s",
-            "--grace",
-            grace,
-            "--json",
-        ])
-    };
-    let out = stale("0s");
-    assert!(
-        out.code == 0 || out.code == 3,
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(record_state(&sb, &id), "quarantined", "{}", out.stdout);
-    let out = restore(&sb, &["w1", "--yes"]);
-    assert_eq!(
-        refused_code(&out),
-        "ws/restore-quarantined",
-        "{}",
-        out.stderr
-    );
-    // The purge: compared with the rescue, deleted, `reclaimed`.
-    let out = stale("0s");
-    assert!(
-        out.code == 0 || out.code == 3,
-        "{}{}",
-        out.stdout,
-        out.stderr
-    );
-    assert_eq!(record_state(&sb, &id), "reclaimed", "{}", out.stdout);
-    assert!(!tree.exists());
-    // The purge's tip is the last (here the only) part, and the counts are
-    // that part's (review N1).
-    let reclaim = get(&sb.record(&id), &["reclaim"]).clone();
-    let parts: Vec<&str> = get(&reclaim, &["rescue_checkpoints"])
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert_eq!(
-        parts.last().copied(),
-        Some(text(&reclaim, &["rescue_checkpoint"]))
-    );
-    assert_eq!(int(&reclaim, &["saved_files"]) as usize, expected.len());
-    let out = restore(&sb, &["w1", "--yes"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert_eq!(project_snapshot(&tree, &[]), expected);
-    assert_eq!(record_state(&sb, &id), "ready");
-    // Not released any more: the next timer run does not take it straight
-    // back (it was just written, so it is not idle either).
-    assert!(sb
-        .record(&id)
-        .as_object()
-        .unwrap()
-        .get("released_at")
-        .is_none());
-}
-
-/// Review item 1: the fresh-tree writer held one descriptor per directory
-/// for the whole build, so a workspace with more directories than the open
-/// file limit could be parked and never unparked (EMFILE). Under `ulimit -n
-/// 1024`, 2,100 directories come back exactly.
-#[test]
-fn a_tree_with_more_directories_than_open_files_comes_back() {
-    let sb = Sandbox::new("restore-many-dirs");
-    let tree = sb.tree("alpha");
-    for i in 0..2100 {
-        write(
-            &tree,
-            &format!("many/d{:02}/e{i:04}/f.txt", i % 30),
-            &format!("{i}\n"),
-        );
-    }
-    sb.adopt(&tree);
-    let expected = project_snapshot(&tree, &["target"]);
-    reclaim_yes(&sb, "alpha");
-    let output = support::with_fd_limit(
-        &support::ckpt_command(&sb, &["ws", "restore", "alpha", "--yes", "--json"]),
-        1024,
-    )
-    .output()
-    .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(project_snapshot(&tree, &[]), expected);
-    assert_eq!(staging_in(&sb.ws_dir()), Vec::<String>::new());
 }

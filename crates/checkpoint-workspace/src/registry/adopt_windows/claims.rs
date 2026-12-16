@@ -1,7 +1,7 @@
 //! Who else has a claim to the folder, asked under the store's lock.
 
+use super::super::adopt::leads_to;
 use super::*;
-use crate::reclaim::purge_not_begun;
 
 impl Admitted {
     /// Under the store's lock: the folder is the one that was looked at, its
@@ -83,23 +83,9 @@ fn names(record: &Record, marker: &Marker) -> bool {
         || (record.state == STATE_CREATING && marker.workspace_id == *id)
 }
 
-/// The ready workspace whose registered path leads to the folder `tree` holds,
-/// but is not its own path.
-pub(in crate::registry) fn registered_by_another_path<'a>(
-    listing: &'a Listing,
-    tree: &PlatformRootedDir,
-) -> Option<&'a Record> {
-    let mut ready = listing.records.iter().filter(|r| r.state == STATE_READY);
-    ready.find(|record| leads_to(Path::new(&record.path), tree.identity()))
-}
-
-fn leads_to(path: &Path, folder: HandleIdentity) -> bool {
-    PlatformRootedDir::open(path).is_ok_and(|dir| dir.identity() == folder)
-}
-
 /// Where `path` leads now, through every link and short name on the way to it,
 /// also when nothing is there any more.
-fn resolved(path: &Path) -> PathBuf {
+pub(crate) fn resolved(path: &Path) -> PathBuf {
     let stands = path
         .ancestors()
         .find_map(|at| Some((at, real_path(at).ok()?)));
@@ -128,10 +114,6 @@ fn claims(
     let name = &record.name;
     let real = resolved(at);
     let here = same_path(at, tree) || same_path(&real, tree) || leads_to(at, identity);
-    let elsewhere = |fallback: (&'static str, String)| {
-        let (code, why) = advice::elsewhere_only(record).unwrap_or(fallback);
-        no(code, tree, format!("{shown}: {why}"))
-    };
     let ready = record.state == STATE_READY;
     if ready && here {
         // `adopt_locked` goes on with it.
@@ -150,7 +132,7 @@ fn claims(
                 format!(
                     "{shown} belongs to the workspace {name}, whose tree a stale reclaim holds; \
                      {} returns it",
-                    advice::move_back_command(store, name)
+                    advice::move_back_command(store, advice::selector(record))
                 ),
             )),
             STATE_RECLAIMING => Err(reclaiming(store, record, tree, "is the tree of")),
@@ -162,11 +144,14 @@ fn claims(
                      is creating, and Windows cannot finish or undo that yet"
                 ),
             )),
+            STATE_RESTORING => Err(being_restored(store, record, tree)),
             STATE_PRESERVED => Err(super::adopt::preserved(record)),
-            state => Err(elsewhere((
-                "ws/not-ready",
-                format!("the workspace {name} is {state}"),
-            ))),
+            state => {
+                let (code, why) = advice::elsewhere_only(store, record).unwrap_or_else(|| {
+                    ("ws/not-ready", format!("the workspace {name} is {state}"))
+                });
+                Err(no(code, tree, format!("{shown}: {why}")))
+            }
         };
     }
     // A workspace that is gone has nothing here. (Its marker is not asked
@@ -184,10 +169,7 @@ fn claims(
         .flat_map(|at| [resolved(&at), at])
         .collect();
     if target.iter().any(|at| same_path(at, tree)) {
-        return Err(elsewhere((
-            "ws/restoring",
-            format!("the workspace {name} is being restored there"),
-        )));
+        return Err(being_restored(store, record, tree));
     }
     for place in [at, &real]
         .into_iter()
@@ -220,30 +202,28 @@ fn claims(
     Ok(())
 }
 
-/// `ws reclaim <name> --yes` goes on with an ordinary reclaim, and with the
-/// delete of a purge that was already sure. A stale one that stopped earlier
-/// is continued as one (`ws/quarantined` otherwise).
 fn reclaiming(store: &Path, record: &Record, tree: &Path, is: &str) -> CheckpointError {
-    let deletes = |info: &ReclaimInfo| {
-        info.due_at.is_none() || (info.phase == PHASE_DELETING && !purge_not_begun(info))
-    };
-    let finish = if record.reclaim.as_ref().is_none_or(deletes) {
-        let finishes = advice::named_command(store, &record.name, "--yes");
-        format!("{finishes} finishes that")
-    } else {
-        format!(
-            "{} continues that, every check repeated, and {} returns the workspace to ready",
-            advice::sweep_command(store),
-            advice::move_back_command(store, &record.name)
-        )
-    };
     no(
         "ws/reclaiming",
         tree,
         format!(
-            "{} {is} the workspace {}, which is being reclaimed; {finish}",
+            "{} {is} the workspace {}, which is being reclaimed; {}",
             tree.display(),
-            record.name
+            record.name,
+            super::super::adopt::goes_on(store, record)
+        ),
+    )
+}
+
+fn being_restored(store: &Path, record: &Record, tree: &Path) -> CheckpointError {
+    no(
+        "ws/restoring",
+        tree,
+        format!(
+            "{}: the workspace {} is being restored; {}",
+            tree.display(),
+            record.name,
+            advice::unfinished_restore(store, record)
         ),
     )
 }
@@ -285,9 +265,10 @@ pub(super) fn of_another_store(
     });
     let shown = tree.display();
     let remove = format!(
-        "`Remove-Item -Force -LiteralPath {}`",
+        "[IO.File]::Delete({})",
         advice::quoted(&tree.join(MARKER_FILE).to_string_lossy())
     );
+    let remove = advice::code(&remove);
     let gone = |why: String| {
         no(
             "ws/other-store",
@@ -314,11 +295,10 @@ pub(super) fn of_another_store(
             err.message
         ))
     })?;
-    let record = listing.records.iter().find(|r| {
-        !is_history(&r.state)
-            && r.workspace_id == marker.workspace_id
-            && r.marker_nonce == marker.marker_nonce
-    });
+    // Also one that an unfinished restore there gave its tree.
+    let mut live = listing.records.iter().filter(|r| !is_history(&r.state));
+    let record = live.find(|r| names(r, marker));
+    let its_own = |r: &Record| r.marker_nonce == marker.marker_nonce;
     match record {
         None if listing.damaged.is_empty() => Ok(()),
         None => Err(gone(format!(
@@ -326,16 +306,28 @@ pub(super) fn of_another_store(
             real.display()
         ))),
         // The folder is a copy of it, which the workspace does not need.
-        Some(record) if liveness(record).is_ok() && !same_path(Path::new(&record.path), tree) => {
+        Some(record)
+            if its_own(record)
+                && liveness(record).is_ok()
+                && !same_path(Path::new(&record.path), tree) =>
+        {
             Ok(())
         }
         Some(record) => Err(no(
             "ws/other-store",
             tree,
             format!(
-                "{shown} is the workspace {} of another store, {}",
+                "{shown} is the workspace {} of another store, {}{}",
                 record.name,
-                real.display()
+                real.display(),
+                if record.state == STATE_RESTORING {
+                    format!(
+                        ", where it is being restored: {}",
+                        advice::unfinished_restore(&real, record)
+                    )
+                } else {
+                    String::new()
+                }
             ),
         )),
     }

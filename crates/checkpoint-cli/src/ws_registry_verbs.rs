@@ -29,7 +29,7 @@ use checkpoint_workspace::{workspace_status, WorkspaceStatus};
 
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
-use crate::store::{resolve_store, CliError};
+use crate::store::{has_default_name, resolve_store, CliError};
 use crate::ws_verbs::{saved_text, vcs_text};
 
 /// Schema of both documents.
@@ -76,7 +76,7 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
     let project_dir = opened
         .root
         .parent()
-        .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"))
+        .filter(|_| has_default_name(&opened.root))
         .and_then(|parent| checkpoint_fs::ntfs::real_path(parent).ok());
     // On Windows the registry looks itself, at more than this.
     let tree_real = checkpoint_fs::ntfs::real_path(&tree)

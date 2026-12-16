@@ -389,7 +389,7 @@ impl<'a> Run<'a> {
                     JsonValue::from(format!(
                         "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with `{}` and run {} to plan afresh under the policy now in force",
                         self.way_back(trash),
-                        advice::named_command(&self.store, &self.record.name, "--dry-run")
+                        advice::named_command(&self.store, advice::selector(&self.record), "--dry-run")
                     )),
                 )]),
             ));
@@ -1562,8 +1562,7 @@ impl<'a> Run<'a> {
                 "The repository in the trash could not be read and compared, so it was NOT \
                  deleted{}. At risk is any commit, stash or ref in it that exists nowhere \
                  else. Look first: `git --git-dir {qgit} log --all --oneline` (or move the tree \
-                 back: `{}`). When you have saved what you need, remove it by hand \
-                 (`{}`) and retry the reclaim of {name} with --yes and the original absolute --store, which then finishes \
+                 back: `{}`). When you have saved what you need, {} and retry the reclaim of {name} with --yes and the original absolute --store, which then finishes \
                  the record (there is nothing left to delete)",
                 if began_removal {
                     " (an earlier run had started to remove it)"
@@ -1571,7 +1570,7 @@ impl<'a> Run<'a> {
                     ""
                 },
                 advice::move_back(&advice::posix(trash), &advice::posix(&self.record.path)),
-                advice::remove_folder(&git.to_string_lossy()),
+                advice::remove_repository(&git.to_string_lossy()),
             )
         } else {
             "Nothing in the repository was deleted. Deal with it (push or save what is in \

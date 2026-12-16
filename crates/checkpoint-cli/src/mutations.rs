@@ -29,8 +29,8 @@ use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
 use crate::emit::emit;
 use crate::store::{
-    explicit_store_root, init_hint, locate_store, preflight_key_input, resolve_store, CliError,
-    OpenedStore, DEFAULT_STORE_DIR,
+    explicit_store_root, has_default_name, init_hint, locate_store, preflight_key_input,
+    resolve_store, CliError, OpenedStore, DEFAULT_STORE_DIR,
 };
 use checkpoint_format::layout::WORKSPACE_MARKER;
 
@@ -619,14 +619,6 @@ fn save_root(
         }
     }
     Ok(root)
-}
-
-/// Is the store called `.checkpoints` (in any letter case on Windows)? Then the
-/// folder it is in is its project.
-fn has_default_name(store: &Path) -> bool {
-    store
-        .file_name()
-        .is_some_and(|name| same_path(Path::new(name), Path::new(DEFAULT_STORE_DIR)))
 }
 
 /// A workspace the registry knows by path, whether or not its marker file is

@@ -377,6 +377,13 @@ pub(crate) fn abandon(ev: &Evidence, p: &Planned<'_>) -> Abandon {
             ));
         }
     }
+    for other in &ev.unread {
+        out.describe.push(format!(
+            "the worktree registration {} could not be read, so ckpt cannot say whether it \
+             carries a lock of this run; it was left as it is",
+            other.display()
+        ));
+    }
     if public {
         if ev.staged_tree {
             if ev.target == Target::Absent {
@@ -483,6 +490,7 @@ mod tests {
             staged_link: None,
             names_target: None,
             commit,
+            unread: Vec::new(),
             io: None,
         }
     }

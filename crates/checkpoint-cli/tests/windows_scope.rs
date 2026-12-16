@@ -101,9 +101,6 @@ const WS_COMMANDS: &[&[&str]] = &[
     &["ws", "new", "agent", "--abandon", "--json"],
     &["ws", "new", "agent", "--sync"],
     &["ws", "run", "agent", "--", "cmd"],
-    &["ws", "restore", "agent"],
-    &["ws", "restore", "agent", "--dry-run", "--json"],
-    &["ws", "restore", "agent", "--yes"],
 ];
 
 const COMMANDS_THAT_RUN: &[&[&str]] = &[
@@ -112,6 +109,13 @@ const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "adopt", "some-dir", "--name", "agent", "--json"],
     &["ws", "save", "agent"],
     &["ws", "save", "agent", "--json"],
+    &["ws", "restore", "agent"],
+    &["ws", "restore", "agent", "--dry-run", "--json"],
+    &[
+        "ws", "restore", "agent", "--yes", "--to", "d", "--name", "b",
+    ],
+    &["ws", "restore", "agent", "--yes", "--files-only"],
+    &["ws", "restore", "agent", "--abandon"],
     &["ws", "list"],
     &["ws", "status"],
     &["ws", "status", "some-dir"],
@@ -194,7 +198,7 @@ fn the_refusal_does_not_depend_on_a_store_existing_or_on_flags() {
         &scratch.0,
         &[
             "ws",
-            "restore",
+            "run",
             "agent",
             "--store",
             "no-such-store",

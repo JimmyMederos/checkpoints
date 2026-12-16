@@ -12,7 +12,7 @@
 //! named with the command that removes it, and never removed for you.
 //!
 //! The executed set is asserted equal to the declared slice.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -171,7 +171,7 @@ fn kill_and_recover(w: &World, seam: &str, placed: bool) {
     // What the report says is left is what is left (review F5).
     let notes = format!("{:?}", get(&doc, &["notes"]));
     assert_eq!(
-        notes.contains("rm -rf"),
+        notes.contains(support::REMOVES_A_FOLDER),
         !left_now.is_empty(),
         "{seam}: {notes}"
     );
@@ -376,7 +376,7 @@ fn review_r8_restore_drop_advice_deletes_an_owners_worktree() {
         "{said}"
     );
     assert!(
-        !said.contains("By hand") && !said.contains("rm -rf"),
+        !said.contains("By hand") && !said.contains(support::REMOVES_A_FOLDER),
         "{said}"
     );
     let ab = w.sb.ckpt(&["ws", "restore", w.name, "--abandon"]);
@@ -422,7 +422,7 @@ fn review_r8_restore_unlocks_before_its_attach_is_recorded() {
     let said = format!("{}{}", out.stdout, out.stderr);
     eprintln!("rerun exit {}: {said}", out.code);
     assert!(
-        !said.contains("rm -rf -- ") || !said.contains("worktrees/wt1"),
+        !said.contains(support::REMOVES_A_FOLDER) || !said.contains("worktrees/wt1"),
         "the restore's own attached registration is offered for deletion: {said}"
     );
     // Its lock stayed on until the ready record: the rerun proves it and
@@ -509,7 +509,8 @@ fn review_r8_restore_reattach_advice_replaces_an_owners_git() {
 /// want them", `rm -f -- <tree>/.git && rmdir ...` for the restored
 /// worktree's own registration: `scratch_drop` takes any parent named
 /// `.ckpt-*` for ckpt's scratch. Followed, the ready workspace loses its
-/// `.git`.
+/// `.git`. (On Windows a folder named `.ckpt-*` is refused as a target.)
+#[cfg(target_os = "linux")]
 #[test]
 fn review_r9_successful_restore_names_rm_of_its_own_dotgit_under_a_dot_ckpt_parent() {
     if !git_available() {
@@ -592,16 +593,6 @@ fn a_commit_git_reports_missing_is_unknown_and_files_only_is_the_owners_choice()
     if !git_available() {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
-    if std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .unwrap()
-        .stdout
-        == b"0\n"
-    {
-        return; // root reads anything
-    }
     let w = git_world("rcrash-files-only");
     let main = w.main.clone().unwrap();
     git(&main, &["repack", "-adq"]);
@@ -612,14 +603,13 @@ fn a_commit_git_reports_missing_is_unknown_and_files_only_is_the_owners_choice()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "idx"))
         .collect();
-    for p in &idx {
-        fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
-    }
+    let closed: Option<Vec<_>> = idx.iter().map(|p| ws_sandbox::unreadable(p)).collect();
+    let Some(closed) = closed else {
+        return; // root reads anything
+    };
     let out = w.sb.ckpt(&["ws", "restore", w.name, "--yes"]);
     let said = format!("{}{}", out.stdout, out.stderr);
-    for p in &idx {
-        fs::set_permissions(p, fs::Permissions::from_mode(0o444)).unwrap();
-    }
+    drop(closed);
     assert_eq!(out.code, 1, "{said}");
     assert!(said.contains("ws/restore-git-unanswered"), "{said}");
     assert!(said.contains("--files-only"), "{said}");

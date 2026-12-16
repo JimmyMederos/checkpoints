@@ -58,7 +58,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
     elsewhere_only, keep_branch_command, move_back_command, named_command, release_command,
-    save_command, sweep_command,
+    restore_command, save_command, selector, sweep_command, unfinished_restore,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -302,7 +302,7 @@ pub fn plan(
             JsonObject::new(),
         ));
     }
-    if let Some((code, why)) = elsewhere_only(&record) {
+    if let Some((code, why)) = elsewhere_only(registry.store(), &record) {
         let id = JsonValue::from(record.workspace_id.as_str());
         let detail = JsonObject::from([("workspace_id", id)]);
         return Err(refusal(code, why, detail));
@@ -348,7 +348,7 @@ pub fn plan(
                         .as_ref()
                         .and_then(|i| i.note.as_deref())
                         .unwrap_or("no reason was recorded"),
-                    advice::move_back_command(registry.store(), &record.name)
+                    advice::move_back_command(registry.store(), advice::selector(&record))
                 ),
                 JsonObject::from([(
                     "workspace_id",
@@ -417,9 +417,10 @@ pub fn plan(
             return Err(refusal(
                 "ws/restoring",
                 format!(
-                    "{} is being restored (`ckpt ws restore`); finish it with `ckpt ws restore {} \
-                     --yes` before reclaiming it again",
-                    record.name, record.name
+                    "{} is being restored (`ckpt ws restore`); finish it with {} before \
+                     reclaiming it again",
+                    record.name,
+                    restore_command(registry.store(), &record, &["--yes"])
                 ),
                 JsonObject::from([(
                     "workspace_id",

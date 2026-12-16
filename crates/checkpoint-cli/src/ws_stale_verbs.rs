@@ -505,7 +505,7 @@ fn judge(
                     info.map_or("", |i| i.trash_path.as_str()),
                     info.and_then(|i| i.note.as_deref())
                         .unwrap_or("no reason recorded"),
-                    reclaim::move_back_command(registry.store(), &record.name)
+                    reclaim::move_back_command(registry.store(), reclaim::selector(record))
                 ),
             ));
         } else {
@@ -604,7 +604,7 @@ fn judge(
             "stale/not-released",
             format!(
                 "it has not been released: {} approves it",
-                reclaim::release_command(registry.store(), &record.name)
+                reclaim::release_command(registry.store(), reclaim::selector(record))
             ),
         ));
     }
@@ -649,7 +649,7 @@ fn judge(
                         git.branch
                             .as_deref()
                             .map_or("its detached HEAD".to_string(), |b| format!("branch {b}")),
-                        reclaim::keep_branch_command(registry.store(), &record.name)
+                        reclaim::keep_branch_command(registry.store(), reclaim::selector(record))
                     ),
                     _ => blocker.message.clone(),
                 };

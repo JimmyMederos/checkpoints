@@ -74,6 +74,9 @@ pub(crate) struct Evidence {
     /// Is the planned commit readable (R3.3: `commit_present`, whose only
     /// answers are Yes and Unknown)?
     pub commit: Answer<()>,
+    /// Registrations of others that could not be read ([`admin::find_own`]):
+    /// told, never decided on.
+    pub unread: Vec<PathBuf>,
     /// The first file-system look that failed (not "not there": a stat or
     /// a listing that errored). Every decision stops on it.
     pub io: Option<String>,
@@ -123,16 +126,24 @@ fn exists(path: &Path, io: &mut Option<String>) -> bool {
 /// knows its marker or identity rules).
 pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evidence {
     let mut io = None;
-    let private = exists(Path::new(&planned.register.private), &mut io);
-    let staging = exists(planned.staging, &mut io);
-    let sentinel = exists(&planned.staging.join(SENTINEL), &mut io);
-    let staged_tree = exists(&planned.staging.join("tree"), &mut io);
+    // A repository that was moved or deleted has no registration to ask for.
+    let there = !admin::is_gone(planned.common);
+    let private = there && exists(Path::new(&planned.register.private), &mut io);
+    // A link or a file in its place is not S, and is not looked into.
+    let staging = exists(planned.staging, &mut io)
+        && std::fs::symlink_metadata(planned.staging).is_ok_and(|m| m.is_dir());
+    let sentinel = staging && exists(&planned.staging.join(SENTINEL), &mut io);
+    let staged_tree = staging && exists(&planned.staging.join("tree"), &mut io);
     let branch = planned.branch.map(|b| gitio::branch_tip(planned.common, b));
     let branch_lock = planned
         .branch
         .filter(|_| planned.new_branch)
         .map(|b| gitio::branch_lock(planned.common, b));
-    let admins = admin::find_by_lock(planned.common, planned.lock);
+    let (admins, unread) = if there {
+        admin::find_own(planned.common, &planned.register.wid, planned.lock)
+    } else {
+        (Answer::Yes(Vec::new()), Vec::new())
+    };
     let single = match &admins {
         Answer::Yes(found) if found.len() == 1 => Some(found[0].clone()),
         _ => None,
@@ -174,6 +185,7 @@ pub(crate) fn gather(planned: &Planned<'_>, phase: &str, target: Target) -> Evid
         staged_link,
         names_target,
         commit,
+        unread,
         io,
     }
 }

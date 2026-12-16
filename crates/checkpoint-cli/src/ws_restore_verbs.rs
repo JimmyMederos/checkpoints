@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_workspace::reclaim::restore_command;
 use checkpoint_workspace::registry::Registry;
 use checkpoint_workspace::restore::{
     self, git::GitPlan, leftover_command, RestoreOptions, RestorePlan, RestoreReport, TargetState,
@@ -61,7 +62,7 @@ pub(crate) fn cmd_ws_restore(
     let abandon = parsed.flag_bool("abandon");
     if abandon && (dry_run || parsed.flag("to").is_some() || parsed.flag("name").is_some()) {
         return Err(usage(
-            "--abandon takes no other option: it lets go of an unfinished restore",
+            "--abandon takes no --to, --name or --dry-run: it lets go of an unfinished restore",
             String::new(),
         ));
     }
@@ -84,41 +85,37 @@ pub(crate) fn cmd_ws_restore(
     // The record as it is now that no other restore can be changing it.
     let record = registry.resolve(&record.workspace_id)?;
     if abandon {
-        let record = restore::abandon(&registry, &record)?;
-        let mut doc = JsonObject::new();
-        doc.set("schema", JsonValue::Int(restore::RESTORE_SCHEMA));
-        doc.set("action", JsonValue::from("abandoned"));
-        doc.set(
-            "workspace",
-            JsonValue::Object(checkpoint_workspace::reclaim::public_record(&record)),
-        );
-        let left: Vec<String> = record
-            .restore
-            .iter()
-            .flat_map(|op| op.staging.iter())
-            .cloned()
-            .collect();
-        doc.set(
-            "leftovers",
-            JsonValue::Array(left.iter().map(|p| JsonValue::from(p.as_str())).collect()),
-        );
+        let done = restore::abandon(&registry, &record)?;
         let mut lines = vec![format!(
             "let go of the restore of {}: it is reclaimed again and its rescue is a rescue \
-             again (`ckpt ws restore {} --dry-run` shows how it comes back)",
-            record.name, record.name
+             again ({} shows how it comes back)",
+            done.record.name,
+            restore_command(registry.store(), &done.record, &["--dry-run"])
         )];
-        for path in &left {
+        lines.extend(done.notes.iter().map(|note| row("note", note.clone())));
+        // With no command that removes it.
+        lines.extend(done.kept.iter().map(|(_, why)| row("kept", why.clone())));
+        for path in &done.leftovers {
             lines.push(row(
                 "leftover",
-                format!("{path} (`{}`)", leftover_command(path)),
+                format!("{path} ({})", leftover_command(path)),
             ));
         }
-        emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+        emit(parsed, &done.to_json(), &lines, stdout)?;
         return Ok(0);
     }
+    #[cfg(not(windows))]
     let name = record.name.clone();
+    #[cfg(windows)]
+    let _progress = (!parsed.flag_bool("json")).then(crate::ws_reclaim_verbs::show_progress);
     let plan = restore::plan(&registry, record, &options)?;
-    let lines = plan_lines(&plan);
+    #[cfg(windows)]
+    let lines = plan_lines(&plan, &the_same_with_yes(registry.store(), &plan, &options));
+    #[cfg(not(windows))]
+    let lines = plan_lines(
+        &plan,
+        &format!("`ckpt ws restore {} --yes`", plan.record.name),
+    );
     let verdict_code = match plan.verdict() {
         "cannot_tell" => 3,
         "refused" => 1,
@@ -135,17 +132,24 @@ pub(crate) fn cmd_ws_restore(
             }
             return Err(refusal(blocker.code, blocker.message.clone(), JsonObject::new()).into());
         }
+        // As it can be pasted: in any folder, with every option it had.
+        #[cfg(windows)]
+        let again = the_same_with_yes(registry.store(), &plan, &options);
+        #[cfg(not(windows))]
+        let again = format!(
+            "ckpt ws restore {name} --yes{}",
+            options
+                .to
+                .as_ref()
+                .map(|to| format!(" --to {}", to.display()))
+                .unwrap_or_default()
+        );
         return Err(refusal(
             "ws/restore-needs-yes",
             format!(
                 "restore writes a whole tree at {}; read the plan above, then re-run with \
-                 --yes: ckpt ws restore {name} --yes{}",
+                 --yes: {again}",
                 plan.target.display(),
-                options
-                    .to
-                    .as_ref()
-                    .map(|to| format!(" --to {}", to.display()))
-                    .unwrap_or_default()
             ),
             JsonObject::new(),
         )
@@ -159,6 +163,29 @@ pub(crate) fn cmd_ws_restore(
     let report = restore::execute(&registry, plan)?;
     emit(parsed, &report.to_json(), &report_lines(&report), stdout)?;
     Ok(0)
+}
+
+/// The command that was given, with `--yes`, as a command between backticks.
+#[cfg(windows)]
+fn the_same_with_yes(
+    store: &std::path::Path,
+    plan: &RestorePlan,
+    options: &RestoreOptions,
+) -> String {
+    let quote = checkpoint_format::shell_quote;
+    let mut flags = Vec::new();
+    if options.to.is_some() {
+        flags.push(format!("--to={}", quote(&plan.target.to_string_lossy())));
+    }
+    if let Some(name) = &options.name {
+        flags.push(format!("--name={}", quote(name)));
+    }
+    if options.files_only {
+        flags.push("--files-only".to_string());
+    }
+    flags.push("--yes".to_string());
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    restore_command(store, &plan.record, &flags)
 }
 
 fn row(label: &str, text: String) -> String {
@@ -196,7 +223,7 @@ fn git_lines(git: &GitPlan) -> Vec<String> {
     }
 }
 
-fn plan_lines(plan: &RestorePlan) -> Vec<String> {
+fn plan_lines(plan: &RestorePlan, go_ahead: &str) -> Vec<String> {
     let record = &plan.record;
     let mut lines = vec![format!(
         "ws restore plan for {} ({})",
@@ -249,10 +276,11 @@ fn plan_lines(plan: &RestorePlan) -> Vec<String> {
     lines.push(row(
         "staging",
         format!(
-            "built in {}/.ckpt-restore-{}-*, checked against the checkpoint, then renamed \
-             into place (nothing is ever replaced)",
-            plan.staging_parent().display(),
-            record.workspace_id
+            "built in {}, checked against the checkpoint, then renamed into place (nothing is \
+             ever replaced)",
+            plan.staging_parent()
+                .join(format!(".ckpt-restore-{}-*", record.workspace_id))
+                .display()
         ),
     ));
     lines.extend(git_lines(&plan.git));
@@ -260,7 +288,7 @@ fn plan_lines(plan: &RestorePlan) -> Vec<String> {
     for path in &plan.leftovers {
         lines.push(row(
             "leftover",
-            format!("{path} (`{}`)", leftover_command(path)),
+            format!("{path} ({})", leftover_command(path)),
         ));
     }
     for note in &plan.notes {
@@ -277,10 +305,7 @@ fn plan_lines(plan: &RestorePlan) -> Vec<String> {
         ));
     }
     lines.push(match plan.verdict() {
-        "ok" => format!(
-            "this restore would go ahead; run `ckpt ws restore {} --yes`",
-            record.name
-        ),
+        "ok" => format!("this restore would go ahead; run {go_ahead}"),
         "cannot_tell" => "this restore cannot be shown safe to run (exit 3)".to_string(),
         _ => "this restore would be refused".to_string(),
     });

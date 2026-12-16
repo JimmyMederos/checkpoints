@@ -289,8 +289,8 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         };
         let whose = if crate::restore::git::is_ckpt_lock(&reason) {
             if cfg!(windows) {
-                "by an unfinished `ckpt ws new` (`ckpt ws list` shows it), which Windows cannot \
-                 finish or undo yet"
+                "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it: a \
+                 restore with how to end it; a `ws new` Windows cannot finish or undo yet)"
             } else {
                 "by an unfinished `ckpt ws new` or `ckpt ws restore` (`ckpt ws list` shows it; \
                  finish or `--abandon` it first)"

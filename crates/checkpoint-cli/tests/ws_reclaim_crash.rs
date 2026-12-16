@@ -272,9 +272,28 @@ fn intent_recorded_tree_in_place() {
     // The registry says so, and refuses to let the path be adopted afresh.
     let list = w.sb.ckpt(&["ws", "list"]);
     assert!(list.stdout.contains("RECLAIMING"), "{}", list.stdout);
-    let adopt = w.sb.ckpt(&["ws", "adopt", w.tree.to_str().unwrap()]);
-    assert_eq!(adopt.code, 1);
-    assert!(adopt.stderr.contains("ws/reclaiming"), "{}", adopt.stderr);
+    let refused = || {
+        let adopt = w.sb.ckpt(&["ws", "adopt", w.tree.to_str().unwrap()]);
+        assert_eq!(adopt.code, 1);
+        assert!(adopt.stderr.contains("ws/reclaiming"), "{}", adopt.stderr);
+        adopt.stderr
+    };
+    let by_name = format!("ws reclaim {}", w.name);
+    let said = refused();
+    assert!(said.contains(&by_name) && said.contains("--yes"), "{said}");
+    // One that `--stale` began is continued by that, or moved back: `ws
+    // reclaim <name> --yes` would refuse it.
+    let id = text(&w.sb.record(&w.id), &["workspace_id"]).to_string();
+    let file = w.sb.store().join(format!("workspaces/{id}.json"));
+    let before = std::fs::read_to_string(&file).unwrap();
+    let due = r#""reclaim":{"due_at":"2026-10-22T00:00:00.000Z","#;
+    std::fs::write(&file, before.replacen(r#""reclaim":{"#, due, 1)).unwrap();
+    let said = refused();
+    let commands: Vec<&str> = said.split('`').filter(|c| c.starts_with("ckpt ")).collect();
+    assert_eq!(commands.len(), 2, "{said}");
+    assert!(commands[0].contains("--stale"), "{said}");
+    assert!(commands[1].contains("--move-back"), "{said}");
+    std::fs::write(&file, before).unwrap();
     finish_reclaim(&w, true);
 }
 

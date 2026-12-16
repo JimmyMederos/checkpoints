@@ -10,18 +10,23 @@ use std::path::{Path, PathBuf};
 
 use super::gitio::{self, Answer, Head};
 use files::{sync_all_of, sync_dir, write_file, write_file_unsynced};
+use lock::entry_is_dir;
+#[cfg(all(test, unix))]
+pub(crate) use lock::find_by_lock;
+#[cfg(target_os = "macos")]
+pub(crate) use lock::is_lock;
+pub(crate) use lock::{find_own, release_lock, release_lock_command};
 
 #[cfg(target_os = "macos")]
 mod darwin;
 mod files;
+mod lock;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(any(test, target_os = "macos"))]
 mod worktree_config;
 #[cfg(target_os = "macos")]
-pub(crate) use darwin::{
-    build_private_on_apfs, manifest_on_apfs, publish_on_apfs, write_gitfile_on_apfs,
-};
+pub(crate) use darwin::{build_private_on_apfs, manifest_on_apfs, publish_on_apfs};
 
 /// Where P lives: `<common>/ckpt-staging/<name>`, named with the
 /// operation's staging grammar (`.ckpt-wsnew-<ws>-<op>`,
@@ -105,8 +110,19 @@ fn fail(what: &str, path: &Path, e: impl std::fmt::Display) -> String {
     format!("{what} {} failed: {e}", path.display())
 }
 
+/// The repository is not where it was: nothing is there, or a file. A look
+/// that fails is no answer, and not "gone".
+pub(crate) fn is_gone(common: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::metadata(common) {
+        Ok(meta) => !meta.is_dir(),
+        Err(err) => matches!(err.kind(), NotFound | NotADirectory),
+    }
+}
+
 /// Remove P whole. P is private: git never reads it, and nothing in it was
-/// written by anyone but this operation (section 2).
+/// written by anyone but this operation (section 2). A repository that is not
+/// there any more (moved, or deleted) has none.
 pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String> {
     use checkpoint_fs::PlatformRootedDir;
 
@@ -120,6 +136,9 @@ pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String
                 private.display()
             )
         })?;
+    if is_gone(common) {
+        return Ok(());
+    }
     let root = PlatformRootedDir::open(common).map_err(|e| e.message)?;
     if root
         .metadata("ckpt-staging")
@@ -156,7 +175,13 @@ pub(crate) fn remove_private(common: &Path, private: &Path) -> Result<(), String
 /// before P is synced, and P is complete when this returns.
 pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     let staging = b.private.parent().expect("P has a parent");
-    std::fs::create_dir_all(staging).map_err(|e| fail("creating", staging, e))?;
+    // Never the repository itself, which can be gone by now.
+    match std::fs::create_dir(staging) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(fail("creating", staging, e))
+        }
+        _ => {}
+    }
     std::fs::create_dir(b.private).map_err(|e| fail("creating", b.private, e))?;
     // Written first, then synced together (each before P's directory).
     let mut written = Vec::new();
@@ -392,86 +417,6 @@ pub(crate) fn publish(common: &Path, private: &Path, wid: &str) -> Result<bool, 
     }
 }
 
-/// Is `text` (a `locked` file's content) exactly `lock`, as ckpt writes it
-/// (`ckpt <nonce>\n`; git's `worktree lock --reason` writes no newline)?
-/// Nothing else is ckpt's: no other whitespace is forgiven.
-pub(crate) fn is_lock(text: &str, lock: &str) -> bool {
-    text.strip_suffix('\n')
-        .map(|t| t.strip_suffix('\r').unwrap_or(t))
-        .unwrap_or(text)
-        == lock
-}
-
-/// What an entry of `<common>/worktrees` is: a directory (`Yes`), anything
-/// else (`No`), or a stat that failed (`Unknown`: never taken for "not a
-/// directory").
-fn entry_is_dir(path: &Path) -> Answer<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Answer::Yes(()),
-        Ok(_) => Answer::No,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Answer::No,
-        Err(e) => Answer::Unknown(fail("looking at", path, e)),
-    }
-}
-
-/// Every entry of `<common>/worktrees` whose `locked` is exactly `lock`,
-/// whether or not its other files parse (review 2, finding 3). Unknown: the
-/// directory, an entry, or an entry's `locked`, cannot be read.
-pub(crate) fn find_by_lock(common: &Path, lock: &str) -> Answer<Vec<PathBuf>> {
-    let dir = common.join("worktrees");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Yes(Vec::new()),
-        Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
-        };
-        match entry_is_dir(&entry.path()) {
-            Answer::Yes(()) => {}
-            // A non-directory entry has no `locked`: not ours.
-            Answer::No => continue,
-            Answer::Unknown(why) => return Answer::Unknown(why),
-        }
-        match gitio::read_small(&entry.path().join("locked")) {
-            Ok(Some(text)) if is_lock(&text, lock) => out.push(entry.path()),
-            Ok(_) => {}
-            Err(why) => return Answer::Unknown(why),
-        }
-    }
-    out.sort();
-    Answer::Yes(out)
-}
-
-/// Remove `<admin>/locked` when its content is exactly `lock` (step 10, and
-/// every release). `Ok(false)`: it carries no such lock (already gone).
-pub(crate) fn release_lock(admin: &Path, lock: &str) -> Result<bool, String> {
-    let path = admin.join("locked");
-    match gitio::read_small(&path)? {
-        Some(text) if is_lock(&text, lock) => {}
-        _ => return Ok(false),
-    }
-    match checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&path)) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(fail("removing", &path, e)),
-    }
-}
-
-/// The command that removes ckpt's own lock by hand, for when ckpt could
-/// not (the only shell command any of this prints).
-pub(crate) fn release_lock_command(admin: &Path) -> String {
-    let lock = checkpoint_format::shell_quote(&admin.join("locked").to_string_lossy());
-    if cfg!(windows) {
-        format!("Remove-Item -LiteralPath {lock}")
-    } else {
-        format!("rm -- {lock}")
-    }
-}
-
 /// Is A exactly the P this operation published (R2.1, R3.2): its entries
 /// exactly the recorded manifest, every file the recorded bytes?
 pub(crate) fn pristine(admin: &Path, recorded: &Manifest) -> Answer<bool> {
@@ -570,11 +515,12 @@ pub(crate) fn branch_in_use(
 }
 
 /// The temporary [`write_gitfile`] writes beside `.git` (a commit tracking
-/// it is refused while planning: `create::plan`).
+/// it is refused while planning: `create::plan`). Not used on Windows.
 pub(crate) const GITFILE_TEMP: &str = ".git.ckpt-new";
 
 /// `S/tree/.git`: the gitfile naming `<common>/worktrees/<wid>`, written
 /// (or rewritten, R2.4) while the tree is still private.
+#[cfg(not(windows))]
 pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(), String> {
     let path = tree.join(".git");
     let text = format!(
@@ -588,6 +534,27 @@ pub(crate) fn write_gitfile(tree: &Path, common: &Path, wid: &str) -> Result<(),
         .map_err(|e| fail("writing", &path, e))?;
     sync_dir(tree);
     Ok(())
+}
+
+/// [`write_gitfile`] through the handle of `tree`, which the caller proved to
+/// be private: whatever took the place of its path meanwhile is not written in.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn write_gitfile_in(
+    tree: &checkpoint_fs::PlatformRootedDir,
+    common: &Path,
+    wid: &str,
+) -> Result<(), String> {
+    let text = format!(
+        "gitdir: {}\n",
+        git_path_text(&common.join("worktrees").join(wid))
+    );
+    tree.durable_write(
+        ".git",
+        text.as_bytes(),
+        checkpoint_fs::PublishOptions::DURABLE,
+    )
+    .map(|_| ())
+    .map_err(|err| err.message)
 }
 
 /// The admin directory a tree's `.git` gitfile names, exactly as written:

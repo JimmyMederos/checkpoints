@@ -297,9 +297,13 @@ fn plan_linked(record: &GitRecord, target: &Path) -> Result<GitPlan, CheckpointE
     if let crate::register::gitio::Answer::Unknown(why) =
         crate::register::gitio::commit_present(&common, head)
     {
+        let without = if cfg!(windows) {
+            "the same command with `--files-only`"
+        } else {
+            "`ckpt ws restore --files-only`"
+        };
         return Err(unanswered(format!(
-            "{why}. If the commit is really gone, `ckpt ws restore --files-only` restores the \
-             files without git"
+            "{why}. If the commit is really gone, {without} restores the files without git"
         )));
     }
     // What a registration ckpt makes by hand cannot serve (R2.5).
