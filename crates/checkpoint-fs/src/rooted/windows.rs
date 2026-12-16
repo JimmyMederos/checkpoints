@@ -12,8 +12,9 @@ use checkpoint_format::CheckpointError;
 
 use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
-    changes, scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions,
-    NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal, WinDir,
+    changes, scan_everything, scan_removal_blockers, survey, survey_for_adoption, AdoptionSurvey,
+    HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal,
+    WinDir,
 };
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
@@ -35,6 +36,17 @@ impl RootedDir<WinDir> {
     /// [`crate::windows_owner_is_mine`].
     pub fn owner_sid(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
         self.entry_answer(rel, "owner", WinDir::owner_sid, WinDir::entry_owner_sid)
+    }
+
+    /// Where the held root is now, in the form that [`crate::ntfs::real_path`]
+    /// gives a path.
+    pub fn real_path(&self) -> Result<std::path::PathBuf, CheckpointError> {
+        let path = self
+            .root
+            .drive_path()
+            .map_err(|e| io_err(e, "read the root's path from its handle", "<root>"))?;
+        let plain = path.to_str().and_then(crate::ntfs::plain_from_verbatim);
+        Ok(plain.map_or(path, std::path::PathBuf::from))
     }
 
     /// Which processes hold this tree (B7): every entry is asked. Costs
@@ -70,6 +82,18 @@ impl RootedDir<WinDir> {
         workers: usize,
     ) -> TreeSurvey {
         survey(&self.root, disposable, workers)
+    }
+
+    /// What speaks against making this tree a workspace: what a removal of it
+    /// would refuse, entries another account owns, and entries below the top
+    /// that `theirs` (given the path, and whether it is a folder) calls
+    /// somebody else's.
+    pub fn survey_for_adoption(
+        &self,
+        theirs: &(dyn Fn(&str, bool) -> bool + Sync),
+        workers: usize,
+    ) -> AdoptionSurvey {
+        survey_for_adoption(&self.root, theirs, workers)
     }
 
     /// When the tree last changed, and how far the volume's change journal

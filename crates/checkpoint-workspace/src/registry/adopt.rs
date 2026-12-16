@@ -1,0 +1,456 @@
+//! `ws adopt`: an existing working tree becomes a workspace.
+
+use super::*;
+
+use checkpoint_fs::ntfs::path_within;
+
+use super::ops::same_place;
+
+/// The folder to adopt, open from the last look at it to its record.
+pub(super) struct HeldTree {
+    pub(super) dir: PlatformRootedDir,
+    #[cfg(windows)]
+    pub(super) held: adopt_windows::Held,
+}
+
+#[cfg(not(windows))]
+impl HeldTree {
+    fn marker(&self) -> Result<MarkerRead, CheckpointError> {
+        read_marker(&self.dir)
+    }
+
+    fn mark(&mut self, bytes: &[u8]) -> Result<(), CheckpointError> {
+        self.dir
+            .durable_write(MARKER_FILE, bytes, PublishOptions::DURABLE)
+            .map(drop)
+    }
+}
+
+#[cfg(windows)]
+impl HeldTree {
+    fn marker(&self) -> Result<MarkerRead, CheckpointError> {
+        Ok(self.held.marker())
+    }
+
+    fn mark(&mut self, bytes: &[u8]) -> Result<(), CheckpointError> {
+        adopt_windows::mark(self, bytes)
+    }
+}
+
+/// A preserved workspace's tree is not adopted again.
+pub(super) fn preserved(record: &Record) -> CheckpointError {
+    refusal(
+        "ws/preserved",
+        "this workspace is preserved with retained artifacts; recover into a fresh workspace instead of re-adopting its identity",
+        detail([("workspace_id", JsonValue::from(record.workspace_id.as_str()))]),
+    )
+}
+
+/// The folder is registered as `here`, and the marker in it is the one of
+/// another workspace of this store: somebody moved or copied that one's tree
+/// over this one's. Writing the marker of `here` would make a reclaim of it
+/// take the other's files.
+fn no_other_workspaces_marker(
+    listing: &Listing,
+    here: &Record,
+    marker: &MarkerRead,
+    tree: &str,
+) -> Result<(), CheckpointError> {
+    let MarkerRead::Valid(marker) = marker else {
+        return Ok(());
+    };
+    let other = listing.records.iter().find(|r| {
+        r.workspace_id != here.workspace_id
+            && !is_history(&r.state)
+            && r.workspace_id == marker.workspace_id
+            && r.marker_nonce == marker.marker_nonce
+    });
+    let Some(other) = other else {
+        return Ok(());
+    };
+    Err(refusal(
+        "ws/marker-of-another",
+        format!(
+            "{tree} is registered as the workspace {} ({}), but its marker is the one of {} ({}), \
+             registered at {}. If the files are those of {}, move the folder back there, or to a \
+             new path and adopt it there. If they are those of {}, remove {} and adopt the folder \
+             again. Nothing was changed",
+            here.name,
+            here.workspace_id,
+            other.name,
+            other.workspace_id,
+            other.path,
+            other.name,
+            here.name,
+            Path::new(tree).join(MARKER_FILE).display()
+        ),
+        detail([
+            ("path", JsonValue::from(tree)),
+            ("workspace_id", JsonValue::from(here.workspace_id.as_str())),
+            ("marker_of", JsonValue::from(other.workspace_id.as_str())),
+        ]),
+    ))
+}
+
+impl Registry {
+    /// Register an existing working tree. See the module docs for what it
+    /// writes; it never moves, renames or deletes anything.
+    pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
+        if let Some(name) = request.name {
+            validate_name(name)?;
+        }
+        let tree = canonical_tree(request.tree)?;
+        let tree_text = tree
+            .to_str()
+            .ok_or_else(|| {
+                refusal(
+                    "ws/path-not-utf8",
+                    "the registry stores paths as UTF-8 text; this path is not",
+                    detail([("path", JsonValue::from(tree.to_string_lossy().as_ref()))]),
+                )
+            })?
+            .to_owned();
+        let meta = std::fs::metadata(&tree).map_err(|e| {
+            refusal(
+                "ws/path-unreadable",
+                format!("cannot inspect {tree_text}: {e}"),
+                detail([("path", JsonValue::from(tree_text.as_str()))]),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(refusal(
+                "ws/not-a-directory",
+                format!("{tree_text} is not a directory"),
+                detail([("path", JsonValue::from(tree_text.as_str()))]),
+            ));
+        }
+        let store_real =
+            checkpoint_fs::ntfs::real_path(&self.store).unwrap_or_else(|_| self.store.clone());
+        if checkpoint_fs::ntfs::path_within(&tree, &store_real) {
+            return Err(refusal(
+                "ws/inside-store",
+                "a store's own directory cannot be registered as a workspace",
+                detail([
+                    ("path", JsonValue::from(tree_text.as_str())),
+                    (
+                        "store",
+                        JsonValue::from(store_real.to_string_lossy().as_ref()),
+                    ),
+                ]),
+            ));
+        }
+
+        #[cfg(windows)]
+        let admitted = adopt_windows::admit(request.tree, &tree, &store_real)?;
+        #[cfg(windows)]
+        checkpoint_format::seam::pause_point("ws-adopt:looked-before-lock");
+        let outcome = self.locked("ws-adopt", || {
+            let hold = |_listing: &Listing| {
+                #[cfg(windows)]
+                return admitted.unclaimed(self, _listing, &tree, &store_real);
+                #[cfg(not(windows))]
+                PlatformRootedDir::open(&tree).map(|dir| HeldTree { dir })
+            };
+            self.adopt_locked(&request, hold, &tree_text, &store_real)
+        })?;
+        crash_point("ws-adopt:recorded-unexcluded");
+        let git_excluded = exclude_marker_from_git(&tree);
+        // Last: a stale reclaim can then show that nothing changed since.
+        crate::activity::journal::note(self, &tree);
+        #[cfg(windows)]
+        let named_streams = Some(StreamsFound {
+            entries: admitted.streams.entries,
+            sample: admitted.streams.sample,
+        });
+        #[cfg(not(windows))]
+        let named_streams = None;
+        #[cfg(windows)]
+        let changeable_by = Some(admitted.changeable_by);
+        #[cfg(not(windows))]
+        let changeable_by = None;
+        Ok(AdoptOutcome {
+            git_excluded,
+            named_streams,
+            changeable_by,
+            ..outcome
+        })
+    }
+
+    /// `hold` opens the tree, once the registry was read.
+    fn adopt_locked(
+        &self,
+        request: &AdoptRequest<'_>,
+        hold: impl FnOnce(&Listing) -> Result<HeldTree, CheckpointError>,
+        tree_text: &str,
+        store_real: &Path,
+    ) -> Result<AdoptOutcome, CheckpointError> {
+        let listing = self.list()?;
+        let authority = PlatformRootedDir::open(&self.store)?;
+        let mut tree = hold(&listing)?;
+        let marker = tree.marker()?;
+        let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
+            record,
+            kind,
+            git_excluded: None,
+            named_streams: None,
+            changeable_by: None,
+        };
+
+        if let Some(retained) = listing.records.iter().find(|record| {
+            record.state == STATE_PRESERVED
+                && (same_place(&record.path, tree_text)
+                    || matches!(&marker, MarkerRead::Valid(m)
+                        if m.workspace_id == record.workspace_id
+                            && m.marker_nonce == record.marker_nonce))
+        }) {
+            return Err(preserved(retained));
+        }
+
+        // A path whose workspace is being reclaimed, or one inside it, is
+        // not ours to adopt: its tree is (or is about to be) in the trash
+        // area. (A reclaim that judged the tree before this record existed
+        // refuses as its intent is written, under this same lock.)
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_RECLAIMING && path_within(Path::new(tree_text), Path::new(&r.path))
+        }) {
+            let inside = if same_place(&busy.path, tree_text) {
+                String::new()
+            } else {
+                format!(" (inside {})", busy.path)
+            };
+            return Err(refusal(
+                "ws/reclaiming",
+                format!(
+                    "{tree_text}{inside} is being reclaimed ({}); finish it with `ckpt ws \
+                     reclaim {} --yes`",
+                    busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
+        // A path a restore is bringing a workspace back to belongs to that
+        // restore: the tree there (or about to be) is that workspace's, with
+        // a marker the record takes only when the restore finishes.
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_RESTORING
+                && r.restore.as_ref().is_some_and(|op| {
+                    same_place(&op.target, tree_text) || same_place(&r.path, tree_text)
+                })
+        }) {
+            return Err(refusal(
+                "ws/restoring",
+                format!(
+                    "{} is being restored there ({}); finish it with `ckpt ws restore {} --yes`",
+                    busy.name, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
+        // A path `ws new` is creating a workspace at belongs to that run.
+        if let Some(busy) = listing.records.iter().find(|r| {
+            r.state == STATE_CREATING
+                && (same_place(&r.path, tree_text)
+                    || matches!(&marker, MarkerRead::Valid(m) if m.workspace_id == r.workspace_id))
+        }) {
+            return Err(refusal(
+                "ws/creating",
+                format!(
+                    "{} is being created there by `ckpt ws new` ({}); finish it with `ckpt ws \
+                     new {} --continue`",
+                    busy.name, busy.workspace_id, busy.name
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
+        // A tree a recycle is turning into another workspace belongs to it.
+        if let Some(busy) = listing
+            .records
+            .iter()
+            .find(|r| same_place(&r.path, tree_text) && r.state == STATE_RECYCLING)
+        {
+            return Err(refusal(
+                "ws/recycling",
+                format!(
+                    "{} is being recycled into workspace `{}` (`ckpt ws new --recycle`); finish it \
+                     with `ckpt ws new {} --continue`",
+                    tree_text,
+                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
+                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
+                ),
+                detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
+            ));
+        }
+        // 1. Already registered at this path. (A reclaimed record is
+        // history: a new tree at the same path is a new workspace.)
+        let ready_here = listing
+            .records
+            .iter()
+            .find(|r| same_place(&r.path, tree_text) && r.state == STATE_READY);
+        // The same, registered by a path that still leads here but is no
+        // longer the folder's own (a folder above it was moved, and a link
+        // left in its place): never a second workspace of one folder.
+        #[cfg(windows)]
+        let ready_here =
+            ready_here.or_else(|| adopt_windows::registered_by_another_path(&listing, &tree.dir));
+        if let Some(existing) = ready_here {
+            no_other_workspaces_marker(&listing, existing, &marker, tree_text)?;
+            let agrees = matches!(&marker, MarkerRead::Valid(m)
+                if m.workspace_id == existing.workspace_id
+                    && m.marker_nonce == existing.marker_nonce);
+            let moved = !same_place(&existing.path, tree_text);
+            if agrees && !moved {
+                return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
+            }
+            if !agrees {
+                let bytes = Marker {
+                    workspace_id: existing.workspace_id.clone(),
+                    marker_nonce: existing.marker_nonce.clone(),
+                }
+                .to_bytes(store_real)?;
+                tree.mark(&bytes)?;
+                crash_point("ws-adopt:marker-repaired-record-untouched");
+            }
+            let mut touched = existing.clone();
+            touched.last_seen_at = now_iso();
+            let mut kind = AdoptKind::MarkerRepaired;
+            if moved {
+                let from = std::mem::replace(&mut touched.path, tree_text.to_owned());
+                kind = AdoptKind::Moved { from };
+            }
+            self.record_adopted(&authority, &tree, &touched, Some(existing))?;
+            return Ok(outcome(touched, kind));
+        }
+
+        // 2. The marker names a registered workspace that lives elsewhere.
+        let mut kind = AdoptKind::Registered;
+        if let MarkerRead::Valid(m) = &marker {
+            if let Some(old) = listing.records.iter().find(|r| {
+                r.workspace_id == m.workspace_id
+                    && r.marker_nonce == m.marker_nonce
+                    && r.state == STATE_READY
+            }) {
+                if liveness(old).is_ok() {
+                    // The original still stands: this tree is a copy of it
+                    // and gets a fresh identity.
+                    kind = AdoptKind::Copied {
+                        of: old.workspace_id.clone(),
+                    };
+                } else {
+                    let from = old.path.clone();
+                    let mut moved = old.clone();
+                    moved.path = tree_text.to_owned();
+                    moved.last_seen_at = now_iso();
+                    self.record_adopted(&authority, &tree, &moved, Some(old))?;
+                    return Ok(outcome(moved, AdoptKind::Moved { from }));
+                }
+            }
+        }
+
+        // 3. New identity.
+        self.register_new(
+            request, &listing, &authority, &mut tree, tree_text, store_real, kind,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_new(
+        &self,
+        request: &AdoptRequest<'_>,
+        listing: &Listing,
+        authority: &PlatformRootedDir,
+        tree: &mut HeldTree,
+        tree_text: &str,
+        store_real: &Path,
+        kind: AdoptKind,
+    ) -> Result<AdoptOutcome, CheckpointError> {
+        // A reclaimed workspace gives its name back.
+        let taken = |name: &str| {
+            listing
+                .records
+                .iter()
+                .any(|r| r.name == name && !is_history(&r.state))
+        };
+        let name = match request.name {
+            Some(name) if taken(name) => {
+                return Err(refusal(
+                    "ws/name-taken",
+                    format!("a workspace named `{name}` is already registered"),
+                    detail([("name", JsonValue::from(name))]),
+                ));
+            }
+            Some(name) => name.to_owned(),
+            None => {
+                let base = derived_name(Path::new(tree_text));
+                let mut candidate = base.clone();
+                let mut n = 2;
+                while taken(&candidate) {
+                    candidate = format!("{base}-{n}");
+                    n += 1;
+                }
+                candidate
+            }
+        };
+        let id_bytes = random_bytes_from(&GetrandomSource, 8)?;
+        let nonce_bytes = random_bytes_from(&GetrandomSource, 16)?;
+        let now = now_iso();
+        // The effective policy: the tree's own file, else the project's.
+        let policy_hash = crate::policy::effective_hash(Path::new(tree_text), store_real);
+        let record = Record {
+            workspace_id: format!("ws-{}", hex(&id_bytes)),
+            name,
+            path: tree_text.to_owned(),
+            project_id: request.project_id.map(str::to_owned),
+            base_checkpoint: None,
+            base_vcs_rev: None,
+            policy_hash,
+            backend: BACKEND_ADOPTED.to_string(),
+            state: STATE_READY.to_string(),
+            created_at: now.clone(),
+            last_seen_at: now,
+            rescue_head: None,
+            released_at: None,
+            session: None,
+            marker_nonce: hex(&nonce_bytes),
+            reclaim: None,
+            restore: None,
+            create: None,
+            recycle: None,
+            recycled_from: None,
+        };
+        // Marker first: a crash between the two leaves an unclaimed marker,
+        // which a later adopt treats as foreign and replaces. The other
+        // order would leave a record whose tree can never agree with it.
+        let marker_bytes = Marker {
+            workspace_id: record.workspace_id.clone(),
+            marker_nonce: record.marker_nonce.clone(),
+        }
+        .to_bytes(store_real)?;
+        tree.mark(&marker_bytes)?;
+        crash_point("ws-adopt:marked-unrecorded");
+        #[cfg(windows)]
+        checkpoint_format::seam::pause_point("ws-adopt:marked-before-record");
+        self.record_adopted(authority, tree, &record, None)?;
+        Ok(AdoptOutcome {
+            record,
+            kind,
+            git_excluded: None,
+            named_streams: None,
+            changeable_by: None,
+        })
+    }
+
+    /// Write `record`, whose marker the tree has. `_previous` is the record of
+    /// the same workspace as it was, which a step that fails puts back.
+    fn record_adopted(
+        &self,
+        authority: &PlatformRootedDir,
+        _tree: &HeldTree,
+        record: &Record,
+        _previous: Option<&Record>,
+    ) -> Result<(), CheckpointError> {
+        #[cfg(windows)]
+        return adopt_windows::record(self, authority, _tree, record, _previous);
+        #[cfg(not(windows))]
+        self.write_record(authority, record)
+    }
+}

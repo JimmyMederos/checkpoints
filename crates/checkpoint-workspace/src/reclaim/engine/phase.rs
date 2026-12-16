@@ -161,7 +161,9 @@ impl Run<'_> {
     /// none in the folder the workspace was in, so no tree of this operation is
     /// in one either (another reclaim removes the trash area when it has
     /// emptied it). One that is there and cannot be opened, or is not as ckpt
-    /// makes it, is an error.
+    /// makes it, is an error. So is a folder on another disk than the tree was
+    /// on: the mount point of a disk that is not mounted says nothing about
+    /// what is on the disk.
     pub(super) fn reopen_trash(
         &self,
         record: &Record,
@@ -176,7 +178,7 @@ impl Run<'_> {
             )
         })?;
         let expect = parent_path.join(TRASH_DIR).join(&info.op);
-        if path != expect {
+        if !checkpoint_fs::ntfs::same_path(&path, &expect) {
             return Err(refusal(
                 "ws/trash-mismatch",
                 format!(
@@ -193,10 +195,34 @@ impl Run<'_> {
             .unwrap_or_default()
             .to_string();
         let parent = PlatformRootedDir::open(parent_path)?;
-        if parent.metadata(TRASH_DIR)?.is_none() {
+        let absent =
+            |gone: bool| {
+                if gone && on_another_disk(&parent, parent_path, info) {
+                    return Err(refusal(
+                        "ws/cannot-tell",
+                        format!(
+                        "{} is on another disk now than when {} was moved to {}: the disk with \
+                         the tree is most likely not mounted there. Nothing was changed; mount \
+                         it and run this again. If that disk is gone for good, its files are in \
+                         the store, as the head {} (`ckpt restore-files` writes them into the \
+                         folder that --root names, with --accept-different-root), and ckpt \
+                         forgets the workspace once {} is moved out of its folder",
+                        parent_path.display(),
+                        record.name,
+                        path.display(),
+                        record.workspace_id,
+                        self.registry.store().join(Registry::rel(&record.workspace_id)).display()
+                    ),
+                        JsonObject::new(),
+                    ));
+                }
+                Ok(gone)
+            };
+        if absent(parent.metadata(TRASH_DIR)?.is_none())? {
             return Ok(None);
         }
         let root = tree_checks::open_trash(&parent, parent_path, false)?;
+        absent(root.metadata(&info.op)?.is_none())?;
         Ok(Some(Trash {
             parent,
             name,
@@ -206,6 +232,40 @@ impl Run<'_> {
             tree: RefCell::default(),
         }))
     }
+}
+
+/// Is `parent` on another disk than the tree whose identity the record holds
+/// (`device:inode`)? The trash area is always beside the tree, on its disk.
+///
+/// The device number alone does not say so: Linux numbers btrfs, ZFS, NFS,
+/// device-mapper and USB disks as it finds them, so the same disk can have
+/// another number after a restart. When `parent` is still the folder that the
+/// record names (its inode, and when it was made where both tell that), only
+/// the number changed. A record from before that was recorded is not judged.
+/// Windows's number is the volume's own serial, which stays.
+///
+/// Not told apart: another disk mounted at `parent` itself, whose top folder
+/// has the same inode on every disk of that kind, where the filesystem does not
+/// say when the folder was made.
+fn on_another_disk(parent: &PlatformRootedDir, at: &Path, info: &ReclaimInfo) -> bool {
+    let was = info.dir_identity.as_deref().and_then(|text| {
+        let (device, _) = text.split_once(':')?;
+        device.parse::<u64>().ok()
+    });
+    let Some(recorded) = info.parent_identity.as_deref() else {
+        return false;
+    };
+    let now = crate::restore::dir_identity(at).unwrap_or_else(|| identity_text(parent.identity()));
+    was.is_some_and(|device| device != parent.identity().device)
+        && (cfg!(windows) || !renumbered(recorded, &now))
+}
+
+/// The same directory, whatever the number of its device: `device:inode[:birth
+/// ns]`, the birth compared where both have one.
+fn renumbered(was: &str, now: &str) -> bool {
+    let [was, now] = [was, now].map(|text| text.split(':').skip(1).collect::<Vec<_>>());
+    let same = was.iter().zip(&now).all(|(was, now)| was == now);
+    same && !was.is_empty() && !now.is_empty()
 }
 
 /// May a run of operation `op` put this record back to `ready`? Only while

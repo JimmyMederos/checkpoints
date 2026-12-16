@@ -396,6 +396,15 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                 }
             },
         ));
+        if let Some(grant) = report.opened_with() {
+            lines.push(row(
+                "access",
+                format!(
+                    "private to you and the system; `{grant}` lets another \
+                     account read it (its name in place of ACCOUNT)"
+                ),
+            ));
+        }
         let timing: Vec<String> = report
             .timings
             .iter()

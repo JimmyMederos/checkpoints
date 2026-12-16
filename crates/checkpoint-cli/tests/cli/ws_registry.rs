@@ -318,6 +318,62 @@ fn a_vanished_tree_stays_listed_and_a_moved_one_is_followed() {
     assert_eq!(text(&workspaces(&doc)[0], &["health"]), "ok");
 }
 
+/// The folder of one workspace has the tree, and the marker, of another: the
+/// marker is not written over, or a reclaim of the first would take the files of
+/// the second. Both ways out that the refusal gives work.
+#[test]
+fn a_tree_with_the_marker_of_another_workspace_is_not_taken_for_this_one() {
+    const MARKER: &str = ".checkpoint-workspace";
+    let sb = Sandbox::new("mixed");
+    let (a, b) = (sb.tree("a"), sb.tree("b"));
+    fs::write(b.join("b.txt"), "the work of b\n").unwrap();
+    let id = |doc: &JsonValue| text(doc, &["workspace", "workspace_id"]).to_string();
+    let (first, second) = (id(&sb.adopt(&a)), id(&sb.adopt(&b)));
+    fs::remove_dir_all(&a).unwrap();
+    fs::rename(&b, &a).unwrap();
+    let marker = fs::read(a.join(MARKER)).unwrap();
+    let records = || {
+        let registry = sb.project().join(".checkpoints/workspaces");
+        [&first, &second].map(|id| fs::read(registry.join(format!("{id}.json"))).unwrap())
+    };
+    let before = records();
+    let refused = || {
+        let out = sb.ckpt(&["ws", "adopt", a.to_str().unwrap()]);
+        assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("ws/marker-of-another")
+                && out.stderr.contains(&first)
+                && out.stderr.contains(&second),
+            "{}",
+            out.stderr
+        );
+        assert_eq!(fs::read(a.join(MARKER)).unwrap(), marker);
+        assert_eq!(records(), before);
+    };
+    refused();
+    // It is the tree of b: at a new path it is b.
+    let c = sb.0.join("c");
+    fs::rename(&a, &c).unwrap();
+    let moved = sb.adopt(&c);
+    assert_eq!(text(&moved, &["action"]), "moved");
+    assert_eq!(id(&moved), second);
+    // A copy of it at the path of a, which is to be a's.
+    let before = records();
+    fs::create_dir(&a).unwrap();
+    fs::copy(c.join(MARKER), a.join(MARKER)).unwrap();
+    let out = sb.ckpt(&["ws", "adopt", a.to_str().unwrap()]);
+    assert!(
+        out.stderr.contains("ws/marker-of-another"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(records(), before);
+    fs::remove_file(a.join(MARKER)).unwrap();
+    let repaired = sb.adopt(&a);
+    assert_eq!(text(&repaired, &["action"]), "marker_repaired");
+    assert_eq!(id(&repaired), first);
+}
+
 #[test]
 fn a_lost_marker_is_reported_and_repaired_by_adopting_again() {
     let sb = Sandbox::new("marker");

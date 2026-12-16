@@ -598,7 +598,7 @@ fn back_at_its_path(
         ))
     };
     let resolved = canonical_tree(path).map_err(unread)?;
-    if resolved.to_str() != Some(record.path.as_str()) {
+    if !checkpoint_fs::ntfs::same_path(&resolved, path) {
         return Err(refuse(format!(
             "{} leads to {}, which is not the tree that was quarantined",
             record.path,
@@ -708,25 +708,43 @@ pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, Check
 }
 
 /// The record of a tree that is at its path again: ready, and its Git
-/// registration unlocked. That may wait when nothing else may any more.
+/// registration unlocked.
+///
+/// The record may wait when nothing else may any more; the lock may not use
+/// that time up, so it is first removed without it (a program on Windows may
+/// have the lock's file open and never answer). Not the other way round: a run
+/// killed between the two would leave a ready workspace that Git calls locked.
 pub(super) fn called_back(
     registry: &Registry,
     record: &Record,
     info: &ReclaimInfo,
 ) -> Result<MovedBack, CheckpointError> {
-    wait_limit::with_reserve(|| called_back_now(registry, record, info))
+    let unlock = || {
+        let cleanup = info.vcs_cleanup.as_ref();
+        cleanup.is_some_and(|cleanup| {
+            super::super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op)
+        })
+    };
+    let had_time = !wait_limit::next_wait().is_zero();
+    let mut left = unlock();
+    wait_limit::with_reserve(|| {
+        let record = called_back_record(registry, record, info)?;
+        if left && !had_time {
+            left = unlock();
+        }
+        let note = info.vcs_cleanup.as_ref().filter(|_| left);
+        Ok(MovedBack {
+            record,
+            note: note.and_then(lock_left),
+        })
+    })
 }
 
-fn called_back_now(
+fn called_back_record(
     registry: &Registry,
     record: &Record,
     info: &ReclaimInfo,
-) -> Result<MovedBack, CheckpointError> {
-    let mut note = None;
-    if let Some(cleanup) = &info.vcs_cleanup {
-        super::super::cleanup::quarantine_unlock(cleanup, &record.workspace_id, &info.op);
-        note = lock_left(cleanup, &record.workspace_id, &info.op);
-    }
+) -> Result<Record, CheckpointError> {
     let now = now_iso();
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
         if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {
@@ -739,14 +757,14 @@ fn called_back_now(
         }
         Ok(())
     })?;
-    Ok(MovedBack { record, note })
+    Ok(record)
 }
 
 /// Windows: the lock of the quarantine could not be removed, because a program
 /// has it open. Git refuses to remove or prune the worktree while it is there.
-fn lock_left(cleanup: &VcsCleanup, workspace_id: &str, op: &str) -> Option<String> {
+fn lock_left(cleanup: &VcsCleanup) -> Option<String> {
     let admin = Path::new(&cleanup.admin_dir);
-    if !cfg!(windows) || !super::super::cleanup::is_lock_of(admin, workspace_id, op) {
+    if !cfg!(windows) {
         return None;
     }
     let dotgit = Path::new(&cleanup.gitdir_expect);

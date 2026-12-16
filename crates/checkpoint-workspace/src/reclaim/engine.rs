@@ -468,10 +468,10 @@ impl<'a> Run<'a> {
         self.keep_branch = plan.keep_branch;
         let record = plan.record.clone();
         let canonical = canonical_tree(Path::new(&record.path))?;
-        if canonical.to_str() != Some(record.path.as_str()) {
+        if !checkpoint_fs::ntfs::same_path(&canonical, Path::new(&record.path)) {
             return Err(refusal(
                 "ws/path-moved",
-                advice::path_resolves_elsewhere(&record.path, &canonical),
+                advice::path_resolves_elsewhere(&self.store, &record.path, &canonical),
                 JsonObject::new(),
             ));
         }
@@ -571,9 +571,7 @@ impl<'a> Run<'a> {
         // move, so git never sees it prunable while it waits (H114).
         if self.stale.is_some() {
             if let Some(cleanup) = self.current().reclaim.and_then(|i| i.vcs_cleanup) {
-                if let Err(why) =
-                    super::cleanup::quarantine_lock(&cleanup, &record.workspace_id, &self.op)
-                {
+                if let Err(why) = super::cleanup::quarantine_lock(&cleanup, &record, &self.op) {
                     let _ = self.rollback_intent();
                     return Err(refusal(
                         "ws/worktree-locked",

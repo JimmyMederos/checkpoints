@@ -40,6 +40,9 @@ use super::SHARE_ALL;
 
 /// `FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_ALL`.
 const RENAME_RIGHTS: u32 = 0x40 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000;
+/// [`RENAME_RIGHTS`], and those that add, write or delete what is below:
+/// `FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | GENERIC_WRITE`.
+const CHANGE_RIGHTS: u32 = RENAME_RIGHTS | 0x2 | 0x4 | 0x0001_0000 | 0x4000_0000;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 /// The deny types (plain, object, callback, callback object): they only
 /// take rights away, so they never make a directory shared.
@@ -121,6 +124,24 @@ fn display(sid: &str) -> String {
 /// How the directory at `path` lets someone other than the current user
 /// rename or delete its entries, or `None` when nobody else can.
 pub fn directory_shared_with(path: &Path) -> io::Result<Option<String>> {
+    with_access_list(path, verdict)
+}
+
+/// The accounts other than the current user, the administrators and the
+/// system that the access list of the directory at `path` lets change what is
+/// in it, what is made there later included. Deny entries are not taken off:
+/// these accounts MAY be able to. The owner counts, who can give itself any
+/// right.
+pub fn directory_changeable_by(path: &Path) -> io::Result<Vec<String>> {
+    with_access_list(path, changeable_by)
+}
+
+/// `judge` the owner and the access list of the directory at `path`, for the
+/// current user.
+fn with_access_list<T>(
+    path: &Path,
+    judge: impl FnOnce(&str, Option<&[u8]>, &str) -> io::Result<T>,
+) -> io::Result<T> {
     // No lease on a folder makes this wait, but one on a file does, and the
     // path may lead to one.
     let dir = super::wait_limit::bounded(|| {
@@ -161,7 +182,7 @@ pub fn directory_shared_with(path: &Path) -> io::Result<Option<String>> {
             let size = usize::from(unsafe { (*dacl).AclSize });
             Some(unsafe { std::slice::from_raw_parts(dacl.cast::<u8>().cast_const(), size) })
         };
-        verdict(&owner, dacl, &me)
+        judge(&owner, dacl, &me)
     })();
     // Safety: allocated by GetSecurityInfo; the borrows above are done.
     unsafe { LocalFree(descriptor.cast()) };
@@ -178,8 +199,55 @@ fn verdict(owner: &str, dacl: Option<&[u8]>, me: &str) -> io::Result<Option<Stri
     let Some(acl) = dacl else {
         return Ok(Some("open to everyone (it has no access list)".to_string()));
     };
+    let others = others_with(RENAME_RIGHTS, acl, me)?;
+    Ok(others.first().map(|who| match who {
+        Grantee::Account(sid) => format!(
+            "shared: {} may delete or rename entries in it, or change who may",
+            display(sid)
+        ),
+        Grantee::Unread(kind) => format!(
+            "shared: an access entry of type {kind} that ckpt does not read grants rights to \
+             delete or rename entries in it"
+        ),
+    }))
+}
+
+/// The answer of [`directory_changeable_by`], as [`verdict`] is given it.
+fn changeable_by(owner: &str, dacl: Option<&[u8]>, me: &str) -> io::Result<Vec<String>> {
+    let Some(acl) = dacl else {
+        return Ok(vec![display("S-1-1-0")]);
+    };
+    let mut who: Vec<String> = Vec::new();
+    if owner != me && !TRUSTED_OWNERS.contains(&owner) {
+        who.push(display(owner));
+    }
+    for grantee in others_with(CHANGE_RIGHTS, acl, me)? {
+        let name = match grantee {
+            Grantee::Account(sid) => display(&sid),
+            Grantee::Unread(kind) => format!("an access entry of type {kind}"),
+        };
+        if !who.contains(&name) {
+            who.push(name);
+        }
+    }
+    Ok(who)
+}
+
+/// Who an allow entry is for.
+enum Grantee {
+    Account(String),
+    /// An allow entry of a kind not read here (object or callback ACEs): it
+    /// might grant the rights, so it counts.
+    Unread(u8),
+}
+
+/// The allow entries of the list `acl` that give any of `rights` to anyone but
+/// the user `me`, the administrators and the system. Every entry is read, so a
+/// malformed one never passes.
+fn others_with(rights: u32, acl: &[u8], me: &str) -> io::Result<Vec<Grantee>> {
     let trusted =
         |sid: &str| sid == me || TRUSTED_OWNERS.contains(&sid) || OWNER_PLACEHOLDERS.contains(&sid);
+    let mut others = Vec::new();
     // ACL: revision, padding, AclSize (u16), AceCount (u16), padding.
     if acl.len() < 8 {
         return Err(malformed("an access list shorter than its header"));
@@ -209,22 +277,14 @@ fn verdict(owner: &str, dacl: Option<&[u8]>, me: &str) -> io::Result<Option<Stri
         if kind == ACCESS_ALLOWED_ACE_TYPE {
             // Read every allow entry's SID, so a malformed one never passes.
             let sid = parse_sid(&ace[8..])?;
-            if mask & RENAME_RIGHTS != 0 && !trusted(&sid) {
-                return Ok(Some(format!(
-                    "shared: {} may delete or rename entries in it, or change who may",
-                    display(&sid)
-                )));
+            if mask & rights != 0 && !trusted(&sid) {
+                others.push(Grantee::Account(sid));
             }
-        } else if !DENY_ACE_TYPES.contains(&kind) && mask & RENAME_RIGHTS != 0 {
-            // An allow entry of a kind not read here (object or callback
-            // ACEs): it might grant the rights, so the answer is no.
-            return Ok(Some(format!(
-                "shared: an access entry of type {kind} that ckpt does not read grants rights to \
-                 delete or rename entries in it"
-            )));
+        } else if !DENY_ACE_TYPES.contains(&kind) && mask & rights != 0 {
+            others.push(Grantee::Unread(kind));
         }
     }
-    Ok(None)
+    Ok(others)
 }
 
 #[cfg(test)]
@@ -325,6 +385,33 @@ mod tests {
                 .unwrap();
             assert!(how.contains(&format!("type {kind}")), "{how}");
         }
+    }
+
+    #[test]
+    fn everyone_who_may_change_a_folder_is_named_once() {
+        let users: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
+        let who = |list: Option<&[u8]>| changeable_by(ME, list, ME).unwrap();
+        let list = acl(&[
+            ace(0, 0, FULL, &SYSTEM),
+            ace(0, 0, MODIFY, &users),
+            ace(0, OI_CI_IO, 0x4000_0000, &users),
+            // Reading, and a deny entry, let nobody change anything.
+            ace(0, 0, 0x0012_00a9, &EVERYONE),
+            ace(1, 0, FULL, &EVERYONE),
+        ]);
+        assert_eq!(who(Some(&list)), ["Authenticated Users (S-1-5-11)"]);
+        // Modify is not what `ws new` refuses a parent for.
+        assert_eq!(check(&list).unwrap(), None);
+        for right in [0x2, 0x4, 0x40, 0x0001_0000, 0x0004_0000, 0x0008_0000] {
+            let list = acl(&[ace(0, 0, right, &EVERYONE)]);
+            assert_eq!(who(Some(&list)), ["Everyone (S-1-1-0)"], "{right:#x}");
+        }
+        assert_eq!(who(Some(&acl(&[]))), Vec::<String>::new());
+        assert_eq!(who(None), ["Everyone (S-1-1-0)"]);
+        let owned = changeable_by("S-1-5-21-9-9-9-1002", Some(&acl(&[])), ME);
+        assert_eq!(owned.unwrap(), ["S-1-5-21-9-9-9-1002"]);
+        let callback = acl(&[ace(9, 0, FULL, &EVERYONE)]);
+        assert_eq!(who(Some(&callback)), ["an access entry of type 9"]);
     }
 
     #[test]

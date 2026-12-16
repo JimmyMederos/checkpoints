@@ -487,10 +487,7 @@ fn save_root(
         (Some(raw), _) => lexical_root(raw),
         (None, Origin::Found(found)) => found.holder.clone(),
         (None, _) => match location.path.parent() {
-            Some(parent)
-                if location.path.file_name().and_then(|n| n.to_str())
-                    == Some(DEFAULT_STORE_DIR) =>
-            {
+            Some(parent) if has_default_name(&location.path) => {
                 lexical_root(&parent.to_string_lossy())
             }
             _ => {
@@ -519,7 +516,7 @@ fn save_root(
     let project_dir = location
         .path
         .parent()
-        .filter(|_| location.path.file_name().and_then(|n| n.to_str()) == Some(DEFAULT_STORE_DIR))
+        .filter(|_| has_default_name(&location.path))
         .and_then(|parent| real_path(parent).ok());
     let same_dir = |tree: &Path| {
         project_dir
@@ -534,13 +531,23 @@ fn save_root(
                 .map(|_| root.clone())
         })
         .or_else(|| registered_workspace(opened, &root, found, project_dir.as_deref()))
-        .filter(|tree| !same_dir(tree));
+        .filter(|tree| !same_dir(tree))
+        .or_else(|| workspace_above(opened, &root, project_dir.as_deref()));
     if let Some(tree) = marked {
         let guidance = if cfg!(target_os = "macos") {
-            "Saving to a workspace's own head is unavailable on macOS."
+            "Saving to a workspace's own head is unavailable on macOS.".to_string()
+        } else if cfg!(windows) {
+            // Of the store the tree belongs to, which this one need not be.
+            let store = checkpoint_workspace::workspace_store(&tree).ok().flatten();
+            let command = checkpoint_workspace::reclaim::save_command(
+                store.as_deref().unwrap_or(&opened.root),
+                &tree.to_string_lossy(),
+            );
+            format!("{command} saves the tree onto the workspace's own head.")
         } else {
             "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
              it saves the tree onto the workspace's own head."
+                .to_string()
         };
         return Err(refusal(
             "save/workspace-tree",
@@ -614,6 +621,14 @@ fn save_root(
     Ok(root)
 }
 
+/// Is the store called `.checkpoints` (in any letter case on Windows)? Then the
+/// folder it is in is its project.
+fn has_default_name(store: &Path) -> bool {
+    store
+        .file_name()
+        .is_some_and(|name| same_path(Path::new(name), Path::new(DEFAULT_STORE_DIR)))
+}
+
 /// A workspace the registry knows by path, whether or not its marker file is
 /// still there (a deleted marker does not make a tree stop being a workspace):
 /// the tree being saved, or, when the root was worked out from the working
@@ -631,7 +646,11 @@ fn registered_workspace(
     let cwd = found
         .and(std::env::current_dir().ok())
         .and_then(|cwd| real_path(&cwd).ok());
-    listing.records.iter().find_map(|record| {
+    let mut live = listing
+        .records
+        .iter()
+        .filter(|record| !checkpoint_workspace::registry::is_history(&record.state));
+    live.find_map(|record| {
         let tree = real_path(Path::new(&record.path)).ok()?;
         if project_dir.is_some_and(|dir| same_path(&tree, dir)) {
             return None;
@@ -640,6 +659,45 @@ fn registered_workspace(
         let inside = cwd.as_deref().is_some_and(|cwd| path_within(cwd, &tree));
         (is_root || inside).then_some(tree)
     })
+}
+
+/// The workspace of this store that `root` is a folder of, by the registry or
+/// by the marker of a folder above it: its files belong on the workspace's
+/// head (HAZARDS H64). Not for a project whose own directory is inside a
+/// workspace, or for a folder of that project. A workspace of another store is
+/// no business of this one: whoever names the root and the store said so.
+fn workspace_above(
+    opened: &OpenedStore,
+    root: &Path,
+    project_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let root = real_path(root).ok()?;
+    let above = |tree: &Path| {
+        path_within(&root, tree)
+            && !same_path(&root, tree)
+            && !project_dir.is_some_and(|dir| path_within(&root, dir) && path_within(dir, tree))
+    };
+    let store = real_path(&opened.root).unwrap_or_else(|_| opened.root.clone());
+    // A marker that is there and cannot be read may be this store's.
+    let marked = |tree: &Path| {
+        std::fs::symlink_metadata(tree.join(WORKSPACE_MARKER)).is_ok()
+            && match checkpoint_workspace::workspace_store(tree) {
+                Ok(named) => named
+                    .is_some_and(|named| same_path(&real_path(&named).unwrap_or(named), &store)),
+                Err(err) => err.code != "ws/status-identity",
+            }
+    };
+    if let Some(tree) = root.ancestors().find(|at| above(at) && marked(at)) {
+        return Some(tree.to_path_buf());
+    }
+    let registry = checkpoint_workspace::registry::Registry::open(&opened.root);
+    let listing = registry.list().ok()?;
+    listing
+        .records
+        .iter()
+        .filter(|record| !checkpoint_workspace::registry::is_history(&record.state))
+        .filter_map(|record| real_path(Path::new(&record.path)).ok())
+        .find(|tree| above(tree))
 }
 
 /// The root identity the current head's latest checkpoint was captured

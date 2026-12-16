@@ -204,12 +204,17 @@ pub type CapRootedDir = RootedDir<backend::cap_impl::CapDir>;
 /// store lock's liveness check. It lives in the Windows backend.
 #[cfg(windows)]
 pub use backend::windows_impl::{
-    directory_shared_with as windows_directory_shared_with, owner_is_mine as windows_owner_is_mine,
-    process_probe as windows_process_probe, volume_facts as windows_volume_facts,
+    directory_changeable_by as windows_directory_changeable_by,
+    directory_shared_with as windows_directory_shared_with, file_links as windows_file_links,
+    is_volume_root as windows_is_volume_root,
+    no_bind_link_on_the_way as windows_no_bind_link_on_the_way,
+    owner_is_mine as windows_owner_is_mine, process_probe as windows_process_probe,
+    system_folders as windows_system_folders, volume_facts as windows_volume_facts,
     windows_boot_time, windows_boot_time_ms, windows_machine_guid, windows_uptime_ms,
-    workspace_admission as windows_workspace_admission, HeldAs, Holder, HolderAnswer,
-    HolderOptions, Newest, NtfsFacts, ProcessProbe, RemovalCheck, Sampled, TreeChanges, TreeSurvey,
-    Unadmitted, Unanswered, UsnJournal, VolumeFacts, STREAM_MARKS,
+    workspace_admission as windows_workspace_admission, AdoptionSurvey, HeldAs, Holder,
+    HolderAnswer, HolderOptions, Newest, NtfsFacts, ProcessProbe, RemovalCheck, Sampled,
+    SystemFolders, TreeChanges, TreeSurvey, Unadmitted, Unanswered, UsnJournal, VolumeFacts,
+    STREAM_MARKS,
 };
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).

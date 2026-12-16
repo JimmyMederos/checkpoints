@@ -204,3 +204,63 @@ fn streams_are_counted_with_the_first_few_by_path() {
     assert_eq!(found.streams.sample[0].1, ["of-the-top"]);
     assert_eq!(found.streams.sample[2].1, ["one", "two"]);
 }
+
+/// Before a folder is adopted: the same refusals over the whole tree, also in
+/// what a removal would call disposable, with whose each entry is. A name that
+/// no checkpoint can spell is for a save to refuse.
+#[test]
+fn an_adoption_asks_whose_each_entry_is() {
+    let (_tmp, tree) = tree("survey-adoption");
+    std::fs::create_dir_all(tree.join("build/out/.checkpoints")).unwrap();
+    std::fs::write(verbatim(&tree).join("build").join("odd."), "x").unwrap();
+    let theirs = |path: &str, folder: bool| folder && path.ends_with("/.checkpoints");
+    let look = || {
+        let root = WinRootedDir::open(&tree).unwrap();
+        root.survey_for_adoption(&theirs, 4)
+    };
+    let found = look();
+    assert_eq!(refused(&found.tree), []);
+    assert_eq!(found.tree.unread.entries, 0);
+    assert_eq!(found.foreign.entries, 0, "{:?}", found.foreign);
+    assert_eq!(found.theirs.entries, 1);
+    assert_eq!(found.theirs.sample[0].0, "build/out/.checkpoints");
+
+    for path in [tree.join("build/out/d.o"), tree.clone()] {
+        let set = Command::new("icacls")
+            .arg(&path)
+            .args(["/setowner", "*S-1-5-18"])
+            .output()
+            .unwrap();
+        assert!(set.status.success(), "{set:?}");
+    }
+    let point = ForeignPoint::set(&tree.join("build/out/d.o"));
+    let found = look();
+    let system = |path: &str| (path.to_string(), "S-1-5-18".to_string());
+    assert_eq!(found.foreign.sample, [system("."), system("build/out/d.o")]);
+    assert_eq!(
+        refused(&found.tree),
+        [("build/out/d.o", "fs/reparse-point-refused")]
+    );
+    drop(point);
+}
+
+#[test]
+fn a_bind_link_anywhere_on_the_way_is_found() {
+    let (tmp, tree) = tree("survey-way");
+    let way = |path: &Path| checkpoint_fs::windows_no_bind_link_on_the_way(path);
+    way(&tree.join("src").join("deep")).unwrap();
+    let at = tmp.path().join("bound");
+    std::fs::create_dir(&at).unwrap();
+    let Some(link) = bind_or_skip(&at, &tree, false) else {
+        return;
+    };
+    for path in [at.clone(), at.join("src"), at.join("src").join("deep")] {
+        assert_eq!(
+            way(&path).unwrap_err().code,
+            "fs/mount-boundary",
+            "{path:?}"
+        );
+    }
+    drop(link);
+    way(&at).unwrap();
+}

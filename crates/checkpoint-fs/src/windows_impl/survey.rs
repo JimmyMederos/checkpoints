@@ -7,18 +7,28 @@
 //! is whole, so this asks every entry first, with the removal's own checks.
 //! It opens each for its attributes only, so it disturbs no program and reads
 //! no file.
+//!
+//! [`survey_for_adoption`] is the same look for a folder that ckpt did not
+//! make, before it is registered (PR 6): it also asks who owns each entry, for
+//! which a program with a lease on a file is waited for within the command's
+//! limit, and has the caller say which entries are somebody else's.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex};
 
 use checkpoint_format::CheckpointError;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
+use super::changes::ACCESS;
+use super::owner::Owners;
 use super::pool::{drain, lock};
 use super::workspace::{self, Kind};
-use super::{nt_open_reparse, Reparse, WinDir, FILE_OPEN};
+use super::{
+    nt_open_reparse, nt_open_self, Reparse, WinDir, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT,
+};
 use crate::backend::{DirHandle, NameCrossing, WorkspaceRefusal};
 use crate::path::validate_rel_path;
 
@@ -79,6 +89,28 @@ pub struct TreeSurvey {
     pub stream_marks: BTreeSet<u64>,
 }
 
+/// What [`survey_for_adoption`] found.
+#[derive(Debug, Default)]
+pub struct AdoptionSurvey {
+    pub tree: TreeSurvey,
+    /// Entries another account owns, the top included, with the owner.
+    pub foreign: Sampled<String>,
+    /// Entries below the top that the caller called somebody else's.
+    pub theirs: Sampled<()>,
+}
+
+/// Says of an entry below the top, by its path and whether it is a folder,
+/// that it is somebody else's.
+type Theirs<'a> = &'a (dyn Fn(&str, bool) -> bool + Sync);
+
+/// What only an adoption asks.
+struct Adopting<'a> {
+    theirs: Theirs<'a>,
+    owners: Owners,
+    foreign: Mutex<Sampled<String>>,
+    inside: Mutex<Sampled<()>>,
+}
+
 struct Node {
     dir: WinDir,
     /// Relative to the tree, `/`-separated; empty for its top.
@@ -95,6 +127,7 @@ enum Job {
 struct Survey<'a> {
     disposable: &'a (dyn Fn(&str) -> bool + Sync),
     found: Mutex<TreeSurvey>,
+    adopting: Option<Adopting<'a>>,
 }
 
 /// Look at every entry of the tree `root`. `disposable` says whether a path
@@ -108,10 +141,55 @@ pub(crate) fn survey(
     let survey = Survey {
         disposable,
         found: Mutex::default(),
+        adopting: None,
     };
+    walk(&survey, root, workers);
+    survey.found.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Look at every entry of the tree `root`, which may become a workspace. A
+/// name that no checkpoint can spell is not refused: which part of the tree is
+/// saved is not known here, and a save says it.
+pub(crate) fn survey_for_adoption(
+    root: &WinDir,
+    theirs: Theirs<'_>,
+    workers: usize,
+) -> AdoptionSurvey {
+    let survey = Survey {
+        disposable: &|_| true,
+        found: Mutex::default(),
+        adopting: Some(Adopting {
+            theirs,
+            owners: Owners::default(),
+            foreign: Mutex::default(),
+            inside: Mutex::default(),
+        }),
+    };
+    walk(&survey, root, workers);
+    let mut found = AdoptionSurvey {
+        tree: survey.found.into_inner().unwrap_or_else(|e| e.into_inner()),
+        ..AdoptionSurvey::default()
+    };
+    if let Some(asked) = survey.adopting {
+        found.foreign = asked
+            .foreign
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        found.theirs = asked.inside.into_inner().unwrap_or_else(|e| e.into_inner());
+    }
+    found
+}
+
+fn walk(survey: &Survey<'_>, root: &WinDir, workers: usize) {
     let top = root.try_clone().and_then(|dir| {
         // This has the process shown placeholders, before any entry is opened.
         workspace::check_root(&dir)?;
+        if survey.adopting.is_some() {
+            survey.owner(
+                ".",
+                &nt_open_self(dir.raw(), ACCESS, FILE_SYNCHRONOUS_IO_NONALERT)?,
+            )?;
+        }
         let streams = workspace::named_streams(&dir.file)?;
         Ok((dir, streams))
     });
@@ -130,7 +208,6 @@ pub(crate) fn survey(
             });
         }
     }
-    survey.found.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 impl Survey<'_> {
@@ -178,7 +255,7 @@ impl Survey<'_> {
             lock(&self.found).refused.add(&path, error);
             return Vec::new();
         }
-        match look(&parent.dir, name) {
+        match self.look(&parent.dir, name, &path) {
             Ok(None) => Vec::new(),
             Ok(Some((streams, folder))) => {
                 self.streams(&path, streams);
@@ -242,28 +319,52 @@ impl Survey<'_> {
             found.unread.add(path, error);
         }
     }
+
+    /// Whose the open entry is, for an adoption.
+    fn owner(&self, path: &str, file: &File) -> io::Result<()> {
+        if let Some(asked) = &self.adopting {
+            if let Some(owner) = asked.owners.foreign(file)? {
+                lock(&asked.foreign).add(path, owner);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entry's streams, and the folder to go on in; none for a link.
+    fn look(&self, dir: &WinDir, name: &OsStr, path: &str) -> io::Result<Looked> {
+        let (access, options) = match self.adopting {
+            Some(_) => (ACCESS, FILE_SYNCHRONOUS_IO_NONALERT),
+            None => (FILE_READ_ATTRIBUTES, 0),
+        };
+        let file = nt_open_reparse(
+            dir.raw(),
+            name,
+            access,
+            FILE_OPEN,
+            options,
+            Reparse::OpenTheLink,
+        )?;
+        self.owner(path, &file)?;
+        let (attributes, tag) = workspace::attribute_tag(&file)?;
+        let kind = workspace::kind_from(attributes, tag)?;
+        if let Some(asked) = &self.adopting {
+            if (asked.theirs)(path, kind == Kind::Directory) {
+                lock(&asked.inside).add(path, ());
+            }
+        }
+        if kind == Kind::Link {
+            return Ok(None);
+        }
+        let streams = workspace::named_streams(&file)?;
+        if kind == Kind::File {
+            return Ok(Some((streams, None)));
+        }
+        drop(file);
+        let folder = dir.open_subdir_read(name)?;
+        workspace::check_dir(&folder)?;
+        Ok(Some((streams, Some(folder))))
+    }
 }
 
-/// The entry's streams, and the folder to go on in; none for a link.
-fn look(dir: &WinDir, name: &OsStr) -> io::Result<Option<(Vec<String>, Option<WinDir>)>> {
-    let file = nt_open_reparse(
-        dir.raw(),
-        name,
-        FILE_READ_ATTRIBUTES,
-        FILE_OPEN,
-        0,
-        Reparse::OpenTheLink,
-    )?;
-    let (attributes, tag) = workspace::attribute_tag(&file)?;
-    let kind = workspace::kind_from(attributes, tag)?;
-    if kind == Kind::Link {
-        return Ok(None);
-    }
-    let streams = workspace::named_streams(&file)?;
-    if kind == Kind::File {
-        return Ok(Some((streams, None)));
-    }
-    let folder = dir.open_subdir_read(name)?;
-    workspace::check_dir(&folder)?;
-    Ok(Some((streams, Some(folder))))
-}
+/// The streams of an entry that is not a link, and the folder to go on in.
+type Looked = Option<(Vec<String>, Option<WinDir>)>;

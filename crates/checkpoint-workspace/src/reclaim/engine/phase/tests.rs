@@ -23,12 +23,19 @@ impl Sandbox {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::create_dir_all(dir.join("project/.checkpoints")).unwrap();
         Sandbox(dir)
     }
 
     fn registry(&self) -> Registry {
-        Registry::open(self.0.join("store"))
+        Registry::open(self.0.join("project/.checkpoints"))
+    }
+
+    /// A path under the sandbox as the registry spells it.
+    fn registry_path(&self, below: &[&str]) -> String {
+        let mut path = crate::registry::canonical_tree(&self.0).unwrap();
+        path.extend(below);
+        path.to_str().unwrap().to_string()
     }
 
     /// A registered workspace whose record says `state` with a reclaim of
@@ -467,7 +474,7 @@ fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
     let (registry, record) = sb.workspace(STATE_RECLAIMING, Some(info(OP, PHASE_INTENT, false)));
     let run = Run::new(&registry, &ident, &record, OP);
     let file =
-        sb.0.join("store")
+        sb.0.join("project/.checkpoints")
             .join("workspaces")
             .join(format!("{}.json", record.workspace_id));
     fs::write(&file, "{ not json").unwrap();
@@ -490,6 +497,139 @@ fn a_record_that_cannot_be_read_is_unreadable_not_missing() {
     // A missing record is still "gone from the registry".
     fs::remove_file(&file).unwrap();
     assert!(run.reread().unwrap().is_none());
+}
+
+/// The folder a disk was mounted on, with the disk away, has no trash area
+/// either. That says nothing about the tree on the disk: no purge holds it and
+/// no move back gives up on it. A disk that only got another number at a restart
+/// is still that disk, and so is one that an old record says too little about.
+#[test]
+fn the_folder_of_a_disk_that_is_away_is_not_an_empty_trash_area() {
+    let ident = identity();
+    let here = |dir: &Path| {
+        let found = PlatformRootedDir::open(dir).unwrap().identity();
+        (found.device, found.inode)
+    };
+    /// What the record says of the disk, against the folder that is there.
+    type Recorded = fn(u64, u128, &str) -> (String, Option<String>);
+    let cases: [(&str, bool, Recorded); 7] = [
+        ("the same disk", false, |device, _, now| {
+            (format!("{device}:1234"), Some(now.to_string()))
+        }),
+        (
+            "another folder on the same disk",
+            false,
+            |device, inode, _| {
+                (
+                    format!("{device}:1234"),
+                    Some(format!("{device}:{}", inode + 1)),
+                )
+            },
+        ),
+        ("another disk", true, |device, inode, _| {
+            let other = device + 1;
+            (
+                format!("{other}:1234"),
+                Some(format!("{other}:{}", inode + 1)),
+            )
+        }),
+        (
+            "a disk with another number",
+            cfg!(windows),
+            |device, inode, _| {
+                let other = device + 1;
+                (format!("{other}:1234"), Some(format!("{other}:{inode}")))
+            },
+        ),
+        (
+            "the same, and it says when",
+            cfg!(windows),
+            |device, _, now| {
+                let (_, rest) = now.split_once(':').unwrap();
+                let other = device + 1;
+                (format!("{other}:1234"), Some(format!("{other}:{rest}")))
+            },
+        ),
+        // Every ext4 disk's top folder has the same inode.
+        ("another disk's top folder", true, |device, inode, _| {
+            let other = device + 1;
+            (
+                format!("{other}:1234"),
+                Some(format!("{other}:{inode}:12345")),
+            )
+        }),
+        (
+            "a record from before the parent was in it",
+            false,
+            |device, _, _| (format!("{}:1234", device + 1), None),
+        ),
+    ];
+    for (what, away, recorded) in cases {
+        let sb = Sandbox::new("disk-away");
+        let (device, inode) = here(&sb.0);
+        let now = crate::restore::dir_identity(&sb.0).unwrap();
+        let dated = now.split(':').count() == 3;
+        if what == "another disk's top folder" && !dated && !cfg!(windows) {
+            eprintln!("SKIP-LOUD: {what}: this filesystem does not say when a folder was made");
+            continue;
+        }
+        let mut info = info(OP, PHASE_QUARANTINED, false);
+        info.trash_path = sb.registry_path(&[TRASH_DIR, OP]);
+        let (dir_identity, parent_identity) = recorded(device, inode, &now);
+        info.dir_identity = Some(dir_identity);
+        info.parent_identity = parent_identity;
+        info.due_at = Some("2026-12-06T00:00:00.000Z".into());
+        let (registry, record) = sb.workspace(STATE_QUARANTINED, Some(info.clone()));
+        let run = Run::new(&registry, &ident, &record, OP);
+        let expect = |found: Result<Option<Trash>, CheckpointError>| match found {
+            Ok(None) => assert!(!away, "{what}"),
+            Ok(Some(_)) => panic!("there is none"),
+            Err(err) => {
+                assert!(away, "{what}: {}", err.message);
+                assert_eq!(err.code, "ws/cannot-tell");
+                let file = format!("{}.json", record.workspace_id);
+                for said in ["mount it", "gone for good", "ckpt restore-files", &file] {
+                    assert!(err.message.contains(said), "{}", err.message);
+                }
+            }
+        };
+        expect(run.reopen_trash(&record, &info));
+        // One of another workspace there changes nothing.
+        let trash = sb.0.join(TRASH_DIR);
+        let dir = PlatformRootedDir::open(&sb.0).unwrap();
+        drop(tree_checks::open_trash(&dir, &sb.0, true).unwrap());
+        match run.reopen_trash(&record, &info) {
+            Ok(Some(_)) => assert!(!away, "{what}"),
+            other => {
+                assert!(away, "{what}");
+                expect(other);
+            }
+        }
+        fs::remove_dir(&trash).unwrap();
+
+        let stale = StaleOptions {
+            idle: std::time::Duration::ZERO,
+            grace: std::time::Duration::ZERO,
+            released_only: false,
+            sudo_scan: false,
+        };
+        let purge = stale::purge(&registry, &ident, record.clone(), &stale).unwrap_err();
+        let state = registry.resolve("alpha").unwrap().state;
+        if away {
+            assert_eq!(purge.code, "ws/cannot-tell");
+            assert_eq!(state, STATE_QUARANTINED);
+            let back = stale::move_back(&registry, record.clone()).unwrap_err();
+            assert_eq!(back.code, "ws/cannot-tell");
+            // As the message says, for a disk that does not come back.
+            let store = registry.store();
+            let file = store.join(Registry::rel(&record.workspace_id));
+            fs::rename(file, sb.0.join("aside.json")).unwrap();
+            assert!(registry.list().unwrap().records.is_empty());
+        } else {
+            assert_eq!(state, STATE_HELD, "{what}");
+        }
+        assert!(Path::new(&record.path).join("file.txt").exists());
+    }
 }
 
 /// A command that has used up the time it may wait still leaves things whole:
@@ -525,7 +665,7 @@ fn what_leaves_things_whole_is_done_with_no_time_left() {
             state: "pending".into(),
             detail: None,
         };
-        super::super::super::cleanup::quarantine_lock(&cleanup, &record.workspace_id, OP).unwrap();
+        super::super::super::cleanup::quarantine_lock(&cleanup, &record, OP).unwrap();
 
         let dir = PlatformRootedDir::open(&parent).unwrap();
         let root = tree_checks::open_trash(&dir, &parent, true).unwrap();

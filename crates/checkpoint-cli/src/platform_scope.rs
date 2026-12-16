@@ -22,8 +22,13 @@
 //!   that `--stale` took. Every flag it has on Linux is taken; `--sudo-scan`
 //!   does nothing.
 //!
-//! Everything else is refused, so a verb or a `ws reclaim` flag added later is
-//! refused on Windows until it is listed here. So
+//! - `ws adopt`, which registers a folder that a reclaim may delete later: it
+//!   refuses one that a reclaim must not touch or could not remove (W47), and
+//!   changes nothing but its marker, its record and Git's exclude file;
+//! - `ws save`, which reads the tree and writes the workspace's own head.
+//!
+//! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`
+//! or `ws save` added later is refused on Windows until it is listed here. So
 //! are the `ws new` flags that recycle a tree, that resume or undo an
 //! interrupted run (`--continue`, `--abandon`: they remove staging found by
 //! name, and on Windows a directory's ACL is inherited, so the private
@@ -145,22 +150,30 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
 
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
-    "new", "list", "status", "path", "release", "verify", "reclaim",
+    "new", "list", "status", "path", "release", "verify", "reclaim", "adopt", "save",
 ];
 
-/// The `ws reclaim` flags Windows runs, besides the common ones: an allow
-/// list, because what is not on it may choose, move or delete a tree.
-const WINDOWS_RECLAIM_FLAGS: &[&str] = &[
-    "dry-run",
-    "yes",
-    "keep-branch",
-    "stale",
-    "idle",
-    "grace",
-    "released-only",
-    "sudo-scan",
-    "purge-only",
-    "move-back",
+/// The flags Windows runs, besides the common ones, of the subcommands that
+/// choose, register, save or delete a tree: an allow list, because what is not
+/// on it may do that in another way.
+const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
+    (
+        "reclaim",
+        &[
+            "dry-run",
+            "yes",
+            "keep-branch",
+            "stale",
+            "idle",
+            "grace",
+            "released-only",
+            "sudo-scan",
+            "purge-only",
+            "move-back",
+        ],
+    ),
+    ("adopt", &["name"]),
+    ("save", &[]),
 ];
 
 /// The `ws new` flags Windows refuses, each with why.
@@ -292,26 +305,25 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 None => return Ok(()),
             }
         }
-        Some("reclaim") => {
-            let refused = parsed
-                .flags
-                .iter()
-                .map(|(flag, _)| flag.as_str())
-                .find(|flag| {
+        Some(sub) => {
+            let runs = WINDOWS_FLAGS.iter().find(|(name, _)| *name == sub);
+            let refused = runs.and_then(|(_, runs)| {
+                let mut flags = parsed.flags.iter().map(|(flag, _)| flag.as_str());
+                flags.find(|flag| {
                     !crate::help::COMMON_FLAGS.contains(flag)
                         && *flag != "help"
-                        && !WINDOWS_RECLAIM_FLAGS.contains(flag)
-                });
+                        && !runs.contains(flag)
+                })
+            });
             match refused {
                 Some(flag) => (
-                    format!("`ckpt ws reclaim --{flag}`"),
+                    format!("`ckpt ws {sub} --{flag}`"),
                     "this flag of it was not reviewed there",
                     Some(flag),
                 ),
                 None => return Ok(()),
             }
         }
-        Some(_) => return Ok(()),
     };
     Err(refusal(
         UNSUPPORTED_ON_PLATFORM,
@@ -325,10 +337,10 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 "hint",
                 JsonValue::from(
                     "on Windows, `ckpt ws new` (without --recycle, --continue, --abandon or \
-                     --sync), `list`, `status`, `path`, `release`, `verify` and \
-                     `reclaim` (of one workspace, or --stale, and --move-back) run; save and \
-                     restore the project with `ckpt save`, `ckpt load` and `ckpt restore-files`; run \
-                     the other workspace verbs on Linux",
+                     --sync), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify` \
+                     and `reclaim` (of one workspace, or --stale, and --move-back) run; what a \
+                     reclaimed workspace held comes back with `ckpt restore-files`; run the \
+                     other workspace verbs on Linux",
                 ),
             ),
         ]),
@@ -349,8 +361,7 @@ mod tests {
     fn verbs_that_delete_or_replace_trees_are_refused_on_windows() {
         for words in [
             &["ws"][..],
-            &["ws", "adopt", "some-dir"],
-            &["ws", "save", "name"],
+            &["ws", "setup-holder-scan"],
             &["ws", "run", "name", "--", "true"],
             &["ws", "restore", "name"],
             &["ws", "restore", "name", "--dry-run"],
@@ -402,40 +413,44 @@ mod tests {
         }
     }
 
-    /// Every flag `ws reclaim` takes, each alone: exactly the listed ones
-    /// and the common ones run on Windows, also one added later.
+    /// Every flag of these three, each alone: exactly the listed ones and the
+    /// common ones run on Windows, also one added later.
     #[test]
-    fn every_flag_of_ws_reclaim_runs_on_windows_and_no_other() {
-        let spec = crate::help::VERBS
-            .iter()
-            .find(|verb| verb.name == "ws reclaim")
-            .unwrap();
-        for (left, _) in spec.flags {
-            let (name, value) = left.split_once(' ').unwrap_or((left, ""));
-            let name = name.trim_start_matches('-');
-            let mut words = vec!["ws".to_string(), "reclaim".into(), "a".into()];
-            words.push(format!("--{name}"));
-            if !value.is_empty() {
-                words.push("1h".into());
+    fn every_flag_of_reclaim_adopt_and_save_runs_on_windows_and_no_other() {
+        for (sub, runs) in WINDOWS_FLAGS {
+            let verb = format!("ws {sub}");
+            let spec = crate::help::VERBS.iter().find(|v| v.name == verb).unwrap();
+            let mut known = 0;
+            for (left, _) in spec.flags {
+                let (name, value) = left.split_once(' ').unwrap_or((left, ""));
+                let name = name.trim_start_matches('-');
+                known += usize::from(runs.contains(&name));
+                let mut words = vec!["ws".to_string(), sub.to_string(), "a".into()];
+                words.push(format!("--{name}"));
+                if !value.is_empty() {
+                    words.push("1h".into());
+                }
+                let answer =
+                    refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
+                assert!(answer.is_ok(), "{sub} {name}");
             }
-            let answer =
-                refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
-            assert!(answer.is_ok(), "{name}");
+            assert_eq!(known, runs.len(), "{sub}: a listed flag it does not have");
+            // One of another verb, as one added later would be.
+            let mut words = parsed(&["ws", sub, "a"]);
+            words
+                .flags
+                .push(("recycle".into(), crate::args::FlagValue::Bare));
+            let error = refuse_unsupported_verbs_on(Platform::Windows, &words).unwrap_err();
+            assert_eq!(error.code, UNSUPPORTED_ON_PLATFORM);
+            let said = format!("`ckpt ws {sub} --recycle`");
+            assert!(error.message.contains(&said), "{}", error.message);
+            let flag = error.detail.get("flag").and_then(JsonValue::as_str);
+            assert_eq!(flag, Some("recycle"));
         }
-        // One of another verb, as one added later would be.
-        let mut words = parsed(&["ws", "reclaim", "a"]);
-        words
-            .flags
-            .push(("recycle".into(), crate::args::FlagValue::Bare));
-        let error = refuse_unsupported_verbs_on(Platform::Windows, &words).unwrap_err();
-        assert_eq!(error.code, UNSUPPORTED_ON_PLATFORM);
-        assert!(error.message.contains("`ckpt ws reclaim --recycle`"));
-        let flag = error.detail.get("flag").and_then(JsonValue::as_str);
-        assert_eq!(flag, Some("recycle"));
     }
 
     #[test]
-    fn create_only_verbs_and_reclaim_run_on_windows() {
+    fn the_listed_verbs_run_on_windows() {
         for words in [
             &["ws", "reclaim", "agent-1"][..],
             &["ws", "reclaim", "agent-1", "--dry-run", "--json"],
@@ -461,6 +476,11 @@ mod tests {
                 "--purge-only",
             ],
             &["ws", "reclaim", "--stale", "--yes", "--sudo-scan"],
+            &["ws", "adopt", "some-dir"],
+            &["ws", "adopt", "some-dir", "--name", "agent-1", "--json"],
+            &["ws", "adopt", "some-dir", "--store", "s"],
+            &["ws", "save", "agent-1"],
+            &["ws", "save", "agent-1", "--store=s", "--json"],
             &["ws", "new", "agent-1"],
             &["ws", "new", "agent-1", "--rev", "HEAD~1", "--detach"],
             &["ws", "new", "agent-1", "--branch", "b", "--path", "p"],

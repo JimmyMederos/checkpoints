@@ -118,7 +118,8 @@ mod changes;
 mod crossing;
 #[path = "windows_impl/disposition.rs"]
 mod disposition;
-pub use acl::directory_shared_with;
+pub use acl::{directory_changeable_by, directory_shared_with};
+pub use crossing::{is_volume_root, no_bind_link_on_the_way};
 use disposition::{extended_unsupported, forced_win32_error, mark_deleted, set_readonly_on_handle};
 #[path = "windows_impl/directory_entries.rs"]
 mod directory_entries;
@@ -143,6 +144,8 @@ mod root;
 mod survey;
 #[path = "windows_impl/sync_roots.rs"]
 mod sync_roots;
+#[path = "windows_impl/system_folders.rs"]
+mod system_folders;
 #[path = "windows_impl/volume.rs"]
 mod volume;
 #[path = "windows_impl/wait_limit.rs"]
@@ -151,7 +154,7 @@ mod wait_limit;
 mod workspace;
 pub(crate) use changes::changes;
 pub use changes::{Newest, TreeChanges};
-pub use facts::{NtfsFacts, UsnJournal};
+pub use facts::{file_links, NtfsFacts, UsnJournal};
 pub(crate) use holders::{scan_everything, scan_removal_blockers};
 pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, RemovalCheck, Unanswered};
 pub use owner::owner_is_mine;
@@ -159,8 +162,9 @@ pub use process::{
     process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
     windows_uptime_ms, ProcessProbe,
 };
-pub(crate) use survey::survey;
-pub use survey::{Sampled, TreeSurvey, STREAM_MARKS};
+pub(crate) use survey::{survey, survey_for_adoption};
+pub use survey::{AdoptionSurvey, Sampled, TreeSurvey, STREAM_MARKS};
+pub use system_folders::{system_folders, SystemFolders};
 pub use volume::{volume_facts, workspace_admission, Unadmitted, VolumeFacts};
 pub(crate) use wait_limit::{bounded, charge_wait, next_wait, with_reserve, within_limits};
 

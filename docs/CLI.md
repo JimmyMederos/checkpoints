@@ -56,8 +56,8 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws verify` and `ws reclaim` (with every flag; `--sudo-scan`
-does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
+`ws release`, `ws verify`, `ws adopt`, `ws save` and `ws reclaim` (with every
+flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
@@ -128,15 +128,17 @@ it is placed: on Windows a new workspace is yours and the system's only
 (`icacls <workspace>` shows it), where on Linux it gets your usual
 permissions.
 
-To let another account or a service (a web server, a build agent) read a
-workspace, add it to that list:
+`ws new` says so in its `access` line, and in `--json` as `access`: `private`, and
+`grant`, the command below with `ACCOUNT` in it (only for a workspace that this
+run made). To let another account or a service (a web server, a build agent) read
+a workspace, add it to that list:
 
 ```
-icacls <workspace> /grant "<account>:(OI)(CI)(RX)"
+icacls '<workspace>' /grant '<account>:(OI)(CI)(RX)'
 ```
 
 It reaches everything in the workspace, what is made later included, and
-gives nobody else anything; `icacls <workspace> /remove:g "<account>"` takes it
+gives nobody else anything; `icacls '<workspace>' /remove:g '<account>'` takes it
 back. `(M)` instead of `(RX)` also lets the account change, rename and delete
 what is there. Do not use `icacls <workspace> /inheritance:e` for this: it adds
 every entry of the parent folder, which on a secondary drive lets every
@@ -253,6 +255,79 @@ The commands that ckpt prints on Windows are for PowerShell, with paths in
 single quotes (an apostrophe is doubled: `'C:\Users\O''Brien\x'`). **Never
 paste them into `cmd.exe`.** It ignores single quotes: in a path with an `&`,
 what follows the `&` runs as a command of its own, and `%NAME%` is replaced.
+
+### `ws adopt` and `ws save` on Windows
+
+`ckpt ws adopt <path>` makes a folder that ckpt did not make a workspace, and a
+reclaim may delete that folder later. So on Windows it looks at the place and at
+every entry first, and refuses what a reclaim must not touch or could not
+remove. A refusal leaves the folder as it was and registers nothing.
+
+| Code | What is refused |
+|---|---|
+| `ws/adopt-project-root`, `ws/adopt-project-folder` | the project itself, and a folder of it without a `.git` (or `.jj`, `.sl`) of its own |
+| `ws/adopt-submodule` | a folder that Git calls a submodule of a working tree above it. A clone or a worktree that only lies in one, in an ignored folder say, is adopted |
+| `ws/inside-store`, `ws/store-inside-tree` | a folder in the store; one that holds the store or the project |
+| `ws/adopt-home`, `ws/adopt-drive-root` | your home folder or a folder that holds it; the root of a volume: a drive, or a folder that a volume is mounted in |
+| `ws/adopt-system-folder` | the Windows folder, both Program Files, `ProgramData` and the public profile, anything in them or that holds them, and the folder of all users' profiles |
+| `ws/adopt-link` | a junction or symbolic link named as the folder. The message has the command for the folder itself |
+| `ws/adopt-ckpt-folder` | a folder in `.ckpt-trash` or a staging folder of ckpt |
+| `ws/contains-workspace`, `ws/inside-workspace` | a folder that holds another workspace (of any store) or a store, at any depth; one inside a workspace |
+| `ws/other-store` | a workspace of another store. The message says how to take it over when that store is gone |
+| `ws/marker-of-another` | (every system) a folder registered as one workspace that carries the marker of another one of this store, whose tree was moved or copied there. The message has the way out for either case |
+| `ws/marker-locked` | a marker that is read-only (the message has the `attrib` command) or that another program has open |
+| `ws/busy` | the folder was moved or replaced, or another store adopted it, while the command ran. No folder becomes the workspace of two stores |
+| `ws/adopt-foreign-owner` | any entry that another account owns. The message names the first few, and the `takeown` command |
+| `ws/adopt-parent-unsafe` | a parent folder that others can rename entries in, by the rule of `ws/new-parent-unsafe` above |
+| `ws/adopt-volume-unsupported`, `ws/adopt-case-sensitive`, `ws/adopt-cloud-sync` | the places that `ws new` refuses, for the folder and for its parent |
+| `ws/path-invalid` | a path that only the `\\?\` form can write |
+| `fs/mount-boundary` | a bind link at the folder, below it, or on the way to it |
+| `fs/reparse-point-refused`, `fs/case-sensitive-directory` and the other codes of a delete above | entries that a reclaim would stop at, ignored folders included: cloud placeholders, unknown reparse points, case-sensitive folders |
+| `ws/quarantined`, `ws/stale-held`, `ws/reclaiming`, `ws/creating` | the tree of a workspace that another command has in hand, wherever it was moved |
+| `ws/cannot-tell` (exit 3) | an entry that cannot be read, or a question that got no answer. Also a workspace record that cannot be read, which may be of this folder, and a store outside its project that nothing was saved to yet, which does not say where the project is: save the project first |
+
+Links below the top do not refuse: a reclaim removes a link, not what it leads
+to. Nor do named data streams. No checkpoint holds them, so `ws adopt` says how
+many files and folders have them (`named_streams` in `--json`, with the first few
+in `sample`); `ws reclaim <workspace>` counts them again in its plan, and a stale
+reclaim leaves such a workspace alone.
+
+The access lists of the folder are not changed. A folder that `ws new` makes is
+yours and the system's only; an adopted one keeps what it has, which on a second
+drive often lets every account that signs in change the files in it. Then `ws
+adopt` says so in one line, with the accounts and the `icacls` command that shows
+the list. In `--json` that is `changeable_by`: `accounts`, empty when nobody else
+may, and `command`.
+
+One folder is one workspace, however its path is written: in other letter case,
+with `/`, by an 8.3 name, with `\\?\` in front, through a `subst` drive or a
+junction further up. The record has the folder's own path. When a folder above it
+was moved and a junction left in its place, `ws adopt` of either path follows the
+workspace to its new path.
+
+The marker goes in under a temporary name and takes its place in one step. It
+replaces only what ckpt read there. A marker that is a link or a folder is
+refused, and so is a read-only one. The line in Git's `info/exclude` is added at
+the end of that file, in one write and under the file's lock. An exclude file that
+is a link, is reached through one (a `.git` that is a junction, or a `.git` file
+whose path has one in it), has a second hard link, or is held by another program
+is left alone, and a note says that Git will show the marker. If
+the record cannot be written, the marker is taken out again; if that fails as
+well, the message says so, and the next `ws adopt` replaces it.
+
+Adopting writes down how far the volume's change journal is, as `ws new` does, so a
+stale reclaim can tell later that nothing changed since. On Linux the marker's own
+write does not count as activity; on Windows it does, so an adopted workspace is
+never idle sooner than `--idle` after it was adopted.
+
+`ckpt ws save <workspace>` does on Windows what it does on Linux, with the limits
+of `ckpt save` there: a junction or symbolic link that is not ignored refuses
+(`fs/link-unsupported`), a bind link is left out and reported
+(`files/mount-point-skipped`), and a file that another program has open without
+sharing its reads refuses, with nothing saved. Named data streams are not saved,
+and `ws save` does not say so; `ws adopt` of the same path does. `ckpt save` of a
+workspace's folder, or of a folder in it, refuses `save/workspace-tree` by every
+way to write the path, and prints the `ckpt ws save` command to run.
 
 Write a path with a space in it without a `\` at its end. Windows PowerShell 5.1
 passes `--root='C:\a b\'` to a program with the closing quote inside the path and
@@ -374,8 +449,11 @@ make the next `load` delete what is not in it.
   `save/no-root`.
 - A workspace tree (one carrying the `.checkpoint-workspace` marker, or
   registered by path) is never saved onto the project's head:
-  `save/workspace-tree`, which names `ckpt ws save <name>`. The project directory
-  itself may carry the marker and still saves.
+  `save/workspace-tree`, which names `ckpt ws save <name>`. Nor is a folder
+  inside a workspace of this store, also when `--root` and `--store` are both
+  given. The project directory itself may carry the marker and still saves; so do
+  a project that has its own store inside a workspace, and a folder of another
+  store's workspace when `--root` and `--store` state the pairing.
 
 **It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
 leaves out is skipped; anything else it cannot record refuses the save, naming
@@ -452,7 +530,12 @@ and `ckpt show`.
   damage, unless a live record still reaches them.
 - **`ws adopt <path>`** requires the path (`cli/usage`, exit 2, when it is
   missing) and refuses the project directory itself, `ws/adopt-project-root`,
-  and a workspace being reclaimed or any path inside one, `ws/reclaiming`.
+  and a workspace being reclaimed or any path inside one, `ws/reclaiming`. A
+  folder that is registered as one workspace and carries the marker of another
+  refuses `ws/marker-of-another`. A
+  name that reads as a flag (`--foo`, `-m`) is refused, `ws/bad-name`, by
+  `ws new` too; a folder called that gets the name without the dashes. On
+  Windows it refuses more: see [below](#ws-adopt-and-ws-save-on-windows).
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
   `--dry-run` explicitly requests that preview. When GC (or a save that
@@ -1170,8 +1253,9 @@ released.
 A linked git worktree's registration is locked for the quarantine, before
 the move, with the reason `ckpt-quarantine <workspace> <op>`, so `git
 worktree prune` keeps it while it waits; the purge removes the registration,
-and moving the tree back removes that lock (only that one). A worktree the
-user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
+and moving the tree back removes that lock (only that one). One that a killed
+`--move-back` left on a workspace that is ready again is taken over by that
+workspace's next quarantine. A worktree the user locked is never quarantined (`ws/worktree-locked`). `ckpt ws list`
 shows `QUARANTINED` (until when, and where) and `HELD` (and why), and
 `--json` reports `health` as `quarantined` and `held`.
 
@@ -1228,8 +1312,9 @@ On Windows `--stale` and `--move-back` do the same, with these differences
   `named_streams_deleted_at_least` in the action).
 - **A purge that cannot be sure waits**: with an entry that gives no answer, a
   question to git that gets none, or a program whose owner is another account
-  or not known, the tree stays in quarantine, whole, and the next run looks
-  again. A program of yours in it holds it, as on Linux. Where a refused action
+  or not known, the tree stays in the trash area, whole, and the next run looks
+  again. (If the purge had got as far as its last look, the workspace is
+  `RECLAIMING` by then, and `ws list` says that a purge stopped part way.) A program of yours in it holds it, as on Linux. Where a refused action
   has a way out, `recover` and the line give it.
 - **The 120 seconds** that a command waits for programs which do not let go are
   for all its workspaces together. Once they are used up it begins no other

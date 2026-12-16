@@ -307,9 +307,16 @@ fn ws_new_builds_the_tree_in_private_staging() {
     let scratch = Scratch::new("ws-private");
     let project = git_project(&scratch);
     let tree = scratch.path("w1");
-    must_succeed(ckpt(
+    let made = must_succeed(ckpt(
         &project,
-        &["ws", "new", "w1", "--path", tree.to_str().unwrap()],
+        &[
+            "ws",
+            "new",
+            "w1",
+            "--path",
+            tree.to_str().unwrap(),
+            "--json",
+        ],
     ));
     assert!(tree.join("a.txt").is_file(), "{}", tree.display());
     let ps = |script: String| {
@@ -356,13 +363,23 @@ fn ws_new_builds_the_tree_in_private_staging() {
         want.sort();
         assert_eq!(sids, want, "{}: {sddl}", path.display());
     }
-    // Local Service may read it now, below the top too, and nobody else.
-    let out = Command::new("icacls")
-        .arg(&tree)
-        .args(["/grant", "*S-1-5-19:(OI)(CI)(RX)"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
+    // The command the output gives: Local Service may read it now, below the
+    // top too, and nobody else.
+    let made = parse_json(&made.stdout).unwrap();
+    assert_eq!(get(&made, &["access", "private"]).as_bool(), Some(true));
+    let grant = get(&made, &["access", "grant"]).as_str().unwrap();
+    assert!(grant.contains("ACCOUNT"), "{grant}");
+    ps(format!(
+        "{}; exit $LASTEXITCODE",
+        grant.replace("ACCOUNT", "*S-1-5-19")
+    ));
+    let other = scratch.path("w2");
+    let args = ["ws", "new", "w2", "--path", other.to_str().unwrap()];
+    let said = must_succeed(ckpt(&project, &args)).stdout;
+    assert!(
+        said.contains("private to you and the system") && said.contains("/grant 'ACCOUNT:"),
+        "{said}"
+    );
     for path in [tree.clone(), tree.join("a.txt")] {
         let sddl = ps(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()));
         let dacl = sddl.split_once("D:").map(|(_, d)| d.to_string()).unwrap();

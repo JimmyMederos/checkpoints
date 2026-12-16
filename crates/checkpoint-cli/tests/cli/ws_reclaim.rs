@@ -4,8 +4,7 @@
 //! and will not delete. Crash windows are in `ws_reclaim_crash.rs`.
 //!
 //! Linux and Windows, whose rooted filesystem authorities are certified for
-//! reclaim (macOS refuses at run time until its own is). What Windows still
-//! refuses (`ws save`) is tested on Linux only.
+//! reclaim (macOS refuses at run time until its own is).
 #![cfg(any(target_os = "linux", windows))]
 
 use std::fs;
@@ -14,8 +13,8 @@ use std::path::Path;
 use checkpoint_format::JsonValue;
 
 use super::ws_sandbox::{
-    dirty, files_under, get, git, git_available, int, json, link_dir, repo, text, unreadable,
-    with_origin, write, Sandbox,
+    dirty, files_under, get, git, git_available, int, json, link_dir, repo, snapshot, text,
+    unreadable, with_origin, write, Sandbox,
 };
 
 #[path = "ws_reclaim/interrupted_restore.rs"]
@@ -54,7 +53,6 @@ fn count_files(dir: &Path) -> usize {
     walk(dir)
 }
 
-#[cfg(not(windows))]
 fn names(files: &[(String, String)]) -> Vec<&str> {
     files.iter().map(|(name, _)| name.as_str()).collect()
 }
@@ -63,8 +61,6 @@ fn names(files: &[(String, String)]) -> Vec<&str> {
 // ws save
 // ---------------------------------------------------------------------
 
-// Linux: `ws save` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn save_captures_the_tree_onto_its_own_head_and_an_unchanged_tree_writes_nothing() {
     let sb = Sandbox::new("save");
@@ -125,8 +121,30 @@ fn save_captures_the_tree_onto_its_own_head_and_an_unchanged_tree_writes_nothing
     );
 }
 
-// Linux: `ws save` is refused on Windows.
-#[cfg(not(windows))]
+/// The plan says that nothing can be saved yet, not the run that has been told
+/// to go on. (`ws_stale.rs` has the same of a stale run.)
+#[test]
+fn a_plan_says_that_the_project_was_never_saved() {
+    let sb = Sandbox::bare("plan-no-head");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let before = snapshot(&tree);
+    for flag in ["--dry-run", "--yes"] {
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", flag]);
+        assert_eq!(out.code, 1, "{flag}: {}{}", out.stdout, out.stderr);
+        let said = format!("{}{}", out.stdout, out.stderr);
+        assert!(said.contains("ws/no-project-head"), "{flag}: {said}");
+        assert!(said.contains("ckpt save"), "{flag}: {said}");
+    }
+    assert_eq!(snapshot(&tree), before);
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+    assert!(sb.head(&id).is_none());
+    let out = sb.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let out = sb.ckpt(&["ws", "reclaim", "alpha", "--dry-run"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
 #[test]
 fn save_refuses_a_store_with_no_project_head_and_unknown_or_unready_workspaces() {
     let sb = Sandbox::bare("save-refusals");
@@ -539,7 +557,23 @@ fn a_nested_repository_a_store_inside_the_tree_and_an_inner_workspace_all_refuse
     let inner = outer.join("inner");
     write(&inner, "a.txt", "a\n");
     sb.adopt(&outer);
-    sb.adopt(&inner);
+    if cfg!(windows) {
+        // `ws adopt` makes none there; a store can hold such records all the
+        // same (`ws new --path`).
+        let elsewhere = sb.tree("inner");
+        let id = sb.adopt(&elsewhere);
+        fs::remove_dir_all(&inner).unwrap();
+        fs::rename(&elsewhere, &inner).unwrap();
+        write(&inner, "a.txt", "a\n");
+        let file = sb.store().join("workspaces").join(format!("{id}.json"));
+        let json = |path: &Path| path.to_str().unwrap().replace('\\', "\\\\");
+        let record = fs::read_to_string(&file).unwrap();
+        let moved = record.replace(&json(&elsewhere), &json(&inner));
+        assert_ne!(moved, record);
+        fs::write(&file, moved).unwrap();
+    } else {
+        sb.adopt(&inner);
+    }
     let doc = json(&sb.ckpt(&["ws", "reclaim", "outer", "--dry-run", "--json"]));
     assert!(
         blocker_codes(&doc).contains(&"ws/contains-workspace".to_string()),

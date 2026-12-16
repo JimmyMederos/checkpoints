@@ -140,8 +140,6 @@ fn an_empty_own_policy_is_a_decision_not_an_absence() {
     assert_eq!(ignored_bytes(&doc), 0);
 }
 
-// Linux: `ws save` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn ws_save_keeps_build_output_out_of_the_store_and_records_the_effective_hash() {
     let w = World::new("policy-save");

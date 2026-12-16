@@ -1,12 +1,12 @@
-//! The `ckpt ws ...` verbs that replace trees, every way to delete one but
-//! `ws reclaim <name>`, and the `ws new` flags that recycle, resume, undo or
-//! `--sync`, refuse on Windows, early and without touching anything.
+//! The `ckpt ws ...` verbs that replace trees or run programs in them, and the
+//! `ws new` flags that recycle, resume, undo or `--sync`, refuse on Windows,
+//! early and without touching anything.
 //!
 //! Those verbs' safeguards are proven on Linux only (see
-//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). The create-only
-//! verbs (a plain `ws new`, `list`, `status`, `path`, `release`) and a plain
-//! `ws reclaim <name>` (`ws_reclaim_windows.rs`) are not refused. These run the real binary and prove, for every refused
-//! subcommand, that:
+//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). What runs there (a plain
+//! `ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`,
+//! `reclaim`) is in the `ws_*_windows.rs` suites. These run the real binary and
+//! prove, for every refused subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
 //!   text and as the `--json` envelope;
@@ -92,8 +92,7 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 
 const WS_COMMANDS: &[&[&str]] = &[
     &["ws"],
-    &["ws", "adopt", "some-dir"],
-    &["ws", "adopt", "some-dir", "--name", "agent"],
+    &["ws", "setup-holder-scan"],
     &["ws", "new", "agent", "--recycle"],
     &["ws", "new", "agent", "--recycle-from", "some-dir", "--json"],
     &["ws", "new", "agent", "--sudo-scan"],
@@ -101,13 +100,18 @@ const WS_COMMANDS: &[&[&str]] = &[
     &["ws", "new", "agent", "--continue"],
     &["ws", "new", "agent", "--abandon", "--json"],
     &["ws", "new", "agent", "--sync"],
-    &["ws", "save", "agent"],
     &["ws", "run", "agent", "--", "cmd"],
     &["ws", "restore", "agent"],
+    &["ws", "restore", "agent", "--dry-run", "--json"],
+    &["ws", "restore", "agent", "--yes"],
 ];
 
 const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "new", "agent", "--dry-run"],
+    &["ws", "adopt", "some-dir"],
+    &["ws", "adopt", "some-dir", "--name", "agent", "--json"],
+    &["ws", "save", "agent"],
+    &["ws", "save", "agent", "--json"],
     &["ws", "list"],
     &["ws", "status"],
     &["ws", "status", "some-dir"],
@@ -190,7 +194,7 @@ fn the_refusal_does_not_depend_on_a_store_existing_or_on_flags() {
         &scratch.0,
         &[
             "ws",
-            "save",
+            "restore",
             "agent",
             "--store",
             "no-such-store",

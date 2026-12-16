@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use checkpoint_fs::PlatformRootedDir;
 
 use super::delete::remove_contents;
-use crate::registry::VcsCleanup;
+use crate::registry::{Record, VcsCleanup, STATE_READY};
 
 fn finished(cleanup: &VcsCleanup, state: &str, detail: impl Into<String>) -> VcsCleanup {
     VcsCleanup {
@@ -106,19 +106,46 @@ fn proven_entry(cleanup: &VcsCleanup) -> Result<PathBuf, String> {
 /// file only when there is none (`create_new`): a lock of the user's makes
 /// this an error (the plan refuses a locked worktree before it gets here),
 /// and an existing quarantine lock of this operation is kept (a resumed run).
+/// When the workspace was ready before this operation, as `record` has it, no
+/// other quarantine of it is under way, and a lock of one was left by a move
+/// back that was killed before it could take it off. That one, and no other,
+/// is replaced.
 pub(crate) fn quarantine_lock(
+    cleanup: &VcsCleanup,
+    record: &Record,
+    op: &str,
+) -> Result<(), String> {
+    lock_for(
+        cleanup,
+        &record.workspace_id,
+        op,
+        record.state == STATE_READY,
+    )
+}
+
+fn lock_for(
     cleanup: &VcsCleanup,
     workspace_id: &str,
     op: &str,
+    was_ready: bool,
 ) -> Result<(), String> {
     let admin = proven_entry(cleanup)?;
     let reason = lock_reason(workspace_id, op);
+    let lock = admin.join("locked");
+    let left = format!("{QUARANTINE_LOCK} {workspace_id} ");
+    if was_ready
+        && checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock))
+            .is_ok_and(|text| text.starts_with(&left) && text != reason)
+    {
+        checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock))
+            .map_err(|err| format!("an older lock of ckpt's could not be removed: {err}"))?;
+    }
     // It may be there, with a lease on it: `create_new` waits for that too.
     match checkpoint_fs::wait_limit::bounded(|| {
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(admin.join("locked"))
+            .open(&lock)
     }) {
         Ok(mut file) => {
             use std::io::Write as _;
@@ -127,9 +154,7 @@ pub(crate) fn quarantine_lock(
                 .map_err(|err| format!("the lock could not be written: {err}"))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            match checkpoint_fs::wait_limit::bounded(|| {
-                std::fs::read_to_string(admin.join("locked"))
-            }) {
+            match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock)) {
                 Ok(text) if text == reason => Ok(()),
                 _ => {
                     Err("the worktree is locked by someone else (`git worktree lock`)".to_string())
@@ -142,15 +167,19 @@ pub(crate) fn quarantine_lock(
 
 /// Remove this operation's quarantine lock, and only it. Best effort: a
 /// registration that is gone or locked by someone else is left as it is.
-pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &str) {
-    let Ok(admin) = proven_entry(cleanup) else {
-        return;
-    };
+/// Returns whether this operation's lock may still be there.
+pub(crate) fn quarantine_unlock(cleanup: &VcsCleanup, workspace_id: &str, op: &str) -> bool {
+    let admin = Path::new(&cleanup.admin_dir);
+    if proven_entry(cleanup).is_err() {
+        return is_lock_of(admin, workspace_id, op);
+    }
     let lock = admin.join("locked");
-    if checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock))
-        .is_ok_and(|text| text == lock_reason(workspace_id, op))
-    {
-        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock));
+    match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&lock)) {
+        Ok(text) if text == lock_reason(workspace_id, op) => {
+            checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(&lock)).is_err()
+        }
+        Ok(_) => false,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -299,7 +328,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -350,6 +379,42 @@ mod tests {
         // Idempotent: running it again is still done.
         let again = run(&pending(&admin, &common, &expect));
         assert_eq!(again.state, "done");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A move back that was killed before it took its lock off leaves a ready
+    /// workspace that Git calls locked. The next quarantine of that workspace
+    /// takes the lock over; nobody else's is touched.
+    #[test]
+    fn only_a_lock_that_ckpt_left_on_this_ready_workspace_is_taken_over() {
+        let (base, common, admin) = setup("left-lock");
+        let expect = base.join("ws/w1/.git").to_string_lossy().into_owned();
+        let cleanup = pending(&admin, &common, &expect);
+        let lock = admin.join("locked");
+        let left = lock_reason("ws-01", "op-old");
+        let others = [
+            lock_reason("ws-02", "op-old"),
+            lock_reason("ws-011", "op-old"),
+            "ckpt 0123\n".to_string(),
+            String::new(),
+        ];
+        for (text, ready) in others
+            .iter()
+            .map(|text| (text, true))
+            .chain([(&left, false)])
+        {
+            std::fs::write(&lock, text).unwrap();
+            let refused = lock_for(&cleanup, "ws-01", "op-new", ready);
+            assert!(refused.is_err(), "{text:?}");
+            assert_eq!(&std::fs::read_to_string(&lock).unwrap(), text);
+        }
+        for _ in 0..2 {
+            lock_for(&cleanup, "ws-01", "op-new", true).unwrap();
+            let now = std::fs::read_to_string(&lock).unwrap();
+            assert_eq!(now, lock_reason("ws-01", "op-new"));
+        }
+        assert!(!quarantine_unlock(&cleanup, "ws-01", "op-new"));
+        assert!(!lock.exists());
         let _ = std::fs::remove_dir_all(base);
     }
 

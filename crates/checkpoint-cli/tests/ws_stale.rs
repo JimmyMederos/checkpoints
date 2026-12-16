@@ -343,6 +343,29 @@ fn a_fresh_tree_is_too_recent_and_an_idle_one_is_a_candidate_with_its_sizes() {
     assert_eq!(int(&doc, &["totals", "frees_bytes"]), 250_000);
 }
 
+/// Nothing can be saved into a store whose project never was: the report says
+/// so, and `--yes` then has nothing to take.
+#[test]
+fn nothing_is_a_candidate_before_the_project_is_saved() {
+    let sb = Sandbox::bare("stale-no-head");
+    let id = sb.adopt(&sb.tree("w1"));
+    let (_, doc) = stale(&sb, &["--idle", "0s"]);
+    let w1 = row(&doc, "w1");
+    assert_eq!(codes(w1), ["ws/no-project-head"]);
+    assert_eq!(verdict(w1), "skip");
+    let mut args = vec!["ws", "reclaim", "--stale", "--yes", "--idle", "0s"];
+    args.extend(sudo_ok().then_some("--sudo-scan"));
+    let out = sb.ckpt(&args);
+    assert!(out.stdout.contains("ws/no-project-head"), "{}", out.stdout);
+    assert!(out.stdout.contains("Nothing to do."), "{}", out.stdout);
+    assert_eq!(text(&sb.record(&id), &["state"]), "ready");
+
+    let out = sb.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let (_, doc) = stale(&sb, &["--idle", "0s"]);
+    assert_eq!(verdict(row(&doc, "w1")), "candidate");
+}
+
 #[test]
 fn a_process_in_the_tree_or_holding_a_file_keeps_it_out() {
     let sb = Sandbox::new("stale-held");

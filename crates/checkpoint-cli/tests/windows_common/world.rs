@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::finish;
@@ -25,6 +25,19 @@ pub struct World {
     pub sb: Sandbox,
     pub tree: PathBuf,
     pub id: String,
+}
+
+/// A run that waits at its seam. It is ended when the test fails meanwhile: it
+/// would wait on, with the folder open and the store locked.
+struct Paused(Option<Child>);
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 /// An entry as it stands: what it is, its attributes, when it was written, and
@@ -165,7 +178,7 @@ impl World {
         let release = self.sb.0.join("pause.release");
         let _ = std::fs::remove_file(&signal);
         let _ = std::fs::remove_file(&release);
-        let mut child = Command::new(super::ws_sandbox::BIN)
+        let child = Command::new(super::ws_sandbox::BIN)
             .current_dir(self.sb.project())
             .args(args)
             .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
@@ -177,10 +190,12 @@ impl World {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        let mut child = Paused(Some(child));
         let deadline = Instant::now() + Duration::from_secs(60);
         while !signal.exists() {
-            let ended = child.try_wait().unwrap().is_some() && !signal.exists();
-            if ended || Instant::now() >= deadline {
+            let ended = child.0.as_mut().unwrap().try_wait().unwrap().is_some();
+            if (ended && !signal.exists()) || Instant::now() >= deadline {
+                let mut child = child.0.take().unwrap();
                 let _ = child.kill();
                 panic!("{seam} never engaged: {:?}", child.wait_with_output());
             }
@@ -188,7 +203,7 @@ impl World {
         }
         during();
         std::fs::write(&release, b"go\n").unwrap();
-        let output = finish::finish(child, ENDS, seam);
+        let output = finish::finish(child.0.take().unwrap(), ENDS, seam);
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

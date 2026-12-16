@@ -71,8 +71,12 @@ use checkpoint_format::{
     canonical_bytes, parse_json_bytes, CheckpointError, JsonObject, JsonValue,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
+use checkpoint_store::seam::crash_point;
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
+mod adopt;
+#[cfg(windows)]
+mod adopt_windows;
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]
@@ -86,7 +90,7 @@ mod state;
 mod streams;
 
 pub use state::RecordState;
-pub use streams::StreamRecord;
+pub use streams::{StreamRecord, StreamsFound};
 
 use records::*;
 
@@ -757,6 +761,12 @@ pub struct AdoptOutcome {
     /// local exclude file. `Some(false)`: the exclusion could not be confirmed.
     /// `None`: not a git tree.
     pub git_excluded: Option<bool>,
+    /// `None` where there are none to look for (every platform but Windows).
+    pub named_streams: Option<StreamsFound>,
+    /// The accounts that may change what is in the folder, besides this user,
+    /// the administrators and the system. `None` where it is not looked at
+    /// (every platform but Windows).
+    pub changeable_by: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -819,6 +829,12 @@ pub fn canonical_tree(path: &Path) -> Result<PathBuf, CheckpointError> {
     Ok(canonical)
 }
 
+/// Would the command line take `name` for a flag, wherever it is given? (A
+/// flag is `-m`, or begins with `--`.) No command could name the workspace.
+fn reads_as_a_flag(name: &str) -> bool {
+    name == "-m" || name.starts_with("--")
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME_BYTES
@@ -829,6 +845,16 @@ pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
         return Err(refusal(
             "ws/bad-name",
             "a workspace name is 1-128 characters with no slashes or control characters",
+            detail([("name", JsonValue::from(name))]),
+        ));
+    }
+    if reads_as_a_flag(name) {
+        return Err(refusal(
+            "ws/bad-name",
+            format!(
+                "`{name}` reads as a flag, so no command could name the workspace; choose one that \
+                 is not `-m` and does not begin with `--`"
+            ),
             detail([("name", JsonValue::from(name))]),
         ));
     }
@@ -845,10 +871,15 @@ fn derived_name(tree: &Path) -> String {
         .map(|c| if c.is_control() { '_' } else { c })
         .take(MAX_NAME_BYTES - 8)
         .collect();
-    if cleaned.is_empty() {
+    let name = if reads_as_a_flag(&cleaned) {
+        cleaned.trim_start_matches('-')
+    } else {
+        &cleaned
+    };
+    if name.is_empty() {
         "workspace".to_string()
     } else {
-        cleaned
+        name.to_string()
     }
 }
 

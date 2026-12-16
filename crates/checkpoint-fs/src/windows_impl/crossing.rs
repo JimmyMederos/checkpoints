@@ -413,6 +413,33 @@ pub(super) fn check_root(root: &File) -> io::Result<()> {
     }
 }
 
+/// Refuse a path that a bind link is on the way of, at any folder down to
+/// `path` itself: what is there has another path too.
+pub fn no_bind_link_on_the_way(path: &Path) -> Result<(), checkpoint_format::CheckpointError> {
+    for at in path.ancestors().filter(|at| at.file_name().is_some()) {
+        open_parent(at)
+            .and_then(|folder| check_root(&folder))
+            .map_err(|e| {
+                crate::error::io(e, "look for a bind link on the way", &at.to_string_lossy())
+            })?;
+    }
+    Ok(())
+}
+
+impl super::WinDir {
+    /// The folder's path now, by its drive's letter.
+    pub(crate) fn drive_path(&self) -> io::Result<std::path::PathBuf> {
+        super::handle_path(&self.file)
+    }
+}
+
+/// Is the folder at `path` the root of a volume, by whatever path it is
+/// reached: a drive, a folder a volume is mounted in, a `subst` drive of one?
+pub fn is_volume_root(path: &Path) -> io::Result<bool> {
+    let path = super::handle_path_as(&open_parent(path)?, super::VOLUME_NAME_GUID)?;
+    Ok(path.file_name().is_none())
+}
+
 fn open_parent(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -444,6 +471,21 @@ mod tests {
         }
         out.resize(padded, 0);
         out
+    }
+
+    /// The volume that holds the temporary folder, opened for its attributes.
+    #[test]
+    fn only_the_root_of_a_volume_is_one() {
+        let folder = std::env::temp_dir();
+        assert!(!is_volume_root(&folder).unwrap());
+        let drive = folder.ancestors().last().unwrap();
+        assert!(is_volume_root(drive).unwrap());
+        // The volume by its own name, as a folder it is mounted in leads to it.
+        let by_name = super::super::handle_path_as(
+            &open_parent(drive).unwrap(),
+            super::super::VOLUME_NAME_GUID,
+        );
+        assert!(is_volume_root(&by_name.unwrap()).unwrap());
     }
 
     #[test]

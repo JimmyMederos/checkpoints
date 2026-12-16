@@ -164,25 +164,7 @@ impl Sandbox {
         }
     }
 
-    /// Adopt `tree` and return its workspace id. On Windows `ws adopt` is
-    /// still refused, so the registry (what the verb calls) is used directly.
-    #[cfg(windows)]
-    pub fn adopt(&self, tree: &Path) -> String {
-        use checkpoint_workspace::registry::{AdoptRequest, Registry};
-        let config = fs::read_to_string(self.store().join("store.json")).unwrap();
-        let config = checkpoint_format::parse_json(&config).unwrap();
-        let adopted = Registry::open(self.store())
-            .adopt(AdoptRequest {
-                tree,
-                name: None,
-                project_id: get(&config, &["project_id"]).as_str(),
-            })
-            .unwrap_or_else(|err| panic!("adopt {}: {err:?}", tree.display()));
-        adopted.record.workspace_id.to_string()
-    }
-
     /// Adopt `tree` and return its workspace id.
-    #[cfg(not(windows))]
     pub fn adopt(&self, tree: &Path) -> String {
         let out = self.ckpt(&["ws", "adopt", tree.to_str().unwrap(), "--json"]);
         assert_eq!(out.code, 0, "{}", out.stderr);

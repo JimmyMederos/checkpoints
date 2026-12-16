@@ -142,7 +142,7 @@ fn a_registered_path_is_claimed_however_it_is_spelled() {
     use crate::registry::{AdoptRequest, Registry, STATE_CREATING, STATE_RECLAIMING};
 
     let scratch = Scratch::new("claimed");
-    let store = scratch.0.join("store");
+    let store = scratch.0.join("project/.checkpoints");
     std::fs::create_dir_all(&store).unwrap();
     let tree = scratch.0.join("Foo");
     std::fs::create_dir_all(tree.join("inner")).unwrap();
@@ -196,7 +196,7 @@ fn a_held_slot_is_skipped_however_it_is_spelled() {
     let scratch = Scratch::new("slot");
     let project = scratch.0.join("Proj");
     let slot = scratch.0.join("Proj.ws").join("slot-01");
-    let store = scratch.0.join("store");
+    let store = scratch.0.join("project/.checkpoints");
     for dir in [&project, &slot, &store] {
         std::fs::create_dir_all(dir).unwrap();
     }

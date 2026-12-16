@@ -49,13 +49,7 @@ fn the_files_come_back_with_the_command_the_output_gives() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!w.tree.exists() && !w.trash().exists());
     assert_eq!(w.state(), "reclaimed");
-    for refused in [
-        "ws restore",
-        "ws adopt",
-        "ws save",
-        "--stale",
-        "--move-back",
-    ] {
+    for refused in ["ws restore", "--stale", "--move-back"] {
         assert!(!out.stdout.contains(refused), "{refused}: {}", out.stdout);
     }
 

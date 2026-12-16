@@ -284,10 +284,10 @@ fn a_purge_that_git_gives_no_answer_waits() {
         let purge = [&STALE[..], &["--yes", "--purge-only"]].concat();
         let index = ws_sandbox::only_entry(&w.sb.project().join(".git/worktrees")).join("index");
         let good = std::fs::read(&index).unwrap();
+        let bin = hangs.then(|| ws_sandbox::fake_git(&w.sb, ws_sandbox::FakeGit::Hangs));
         for _ in 0..2 {
-            let out = if hangs {
-                let bin = ws_sandbox::fake_git(&w.sb, ws_sandbox::FakeGit::Hangs);
-                let path = ws_sandbox::path_with(&bin);
+            let out = if let Some(bin) = &bin {
+                let path = ws_sandbox::path_with(bin);
                 let env = [
                     ("PATH", path.to_str().unwrap()),
                     ("CKPT_GIT_TIMEOUT_SECS", "2"),

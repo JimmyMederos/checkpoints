@@ -59,7 +59,7 @@ pub fn age_blocker(seen: &Activity, idle: Duration, now: SystemTime) -> Option<B
         }
     }
     let again =
-        "Every `ckpt ws new`, `ckpt ws release` and `ckpt ws reclaim --stale --yes` writes \
+        "Every `ckpt ws new`, `ws adopt`, `ws release` and `ws reclaim --stale --yes` writes \
                  down how far the journal is, so a later run can tell; `ckpt ws reclaim <name>` \
                  takes a workspace by its name, whatever its age";
     let why = match (journal.since, &journal.why) {

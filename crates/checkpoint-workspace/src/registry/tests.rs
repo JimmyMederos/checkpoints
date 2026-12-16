@@ -19,12 +19,12 @@ impl Sandbox {
             NEXT.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::create_dir_all(dir.join("project/.checkpoints")).unwrap();
         Sandbox(dir)
     }
 
     fn registry(&self) -> Registry {
-        Registry::open(self.0.join("store"))
+        Registry::open(self.0.join("project/.checkpoints"))
     }
 
     fn tree(&self, name: &str) -> PathBuf {
@@ -49,6 +49,14 @@ fn adopt(registry: &Registry, tree: &Path) -> AdoptOutcome {
             project_id: Some("demo"),
         })
         .unwrap()
+}
+
+/// The registry's files, without the change-journal samples of Windows.
+fn registry_files(sb: &Sandbox) -> Vec<String> {
+    let files = fs::read_dir(sb.0.join("project/.checkpoints").join(REGISTRY_DIR)).unwrap();
+    let names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let samples = cfg!(windows).then_some("change-journal.json");
+    names.filter(|n| Some(n.as_str()) != samples).collect()
 }
 
 #[test]
@@ -118,7 +126,7 @@ fn git_exclude_uses_the_shared_directory_for_worktrees_and_the_submodules_own_di
         ],
     );
     let sub = main.join("sub");
-    assert_eq!(adopt(&sb.registry(), &sub).git_excluded, Some(true));
+    assert_eq!(exclude_marker_from_git(&sub), Some(true));
     git(&sub, &["check-ignore", MARKER_FILE]);
     assert!(fs::read(main.join(".git/modules/sub/info/exclude"))
         .unwrap()
@@ -486,10 +494,7 @@ fn adopt_registers_and_lists_and_writes_only_the_marker() {
     assert!(listing.damaged.is_empty());
     assert!(liveness(&out.record).is_ok());
     // Only the record is in the registry directory: staging left no litter.
-    let files: Vec<_> = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
+    let files = registry_files(&sb);
     assert_eq!(files, [format!("{}.json", out.record.workspace_id)]);
 }
 
@@ -529,7 +534,18 @@ fn names_are_derived_numbered_or_refused() {
         })
     };
     assert_eq!(named(&c, "repo").unwrap_err().code, "ws/name-taken");
-    assert_eq!(named(&c, "a/b").unwrap_err().code, "ws/bad-name");
+    // No command could name one that reads as a flag.
+    for bad in ["a/b", "--foo", "-m", "--"] {
+        assert_eq!(named(&c, bad).unwrap_err().code, "ws/bad-name", "{bad}");
+    }
+    for (folder, name) in [
+        ("--foo", "foo"),
+        ("-m", "m"),
+        ("--", "workspace"),
+        ("-x", "-x"),
+    ] {
+        assert_eq!(adopt(&reg, &sb.tree(folder)).record.name, name);
+    }
     assert_eq!(named(&c, "mine").unwrap().record.name, "mine");
     // A refusal wrote nothing into the tree it refused.
     let d = sb.tree("four/repo");
@@ -558,7 +574,7 @@ fn refuses_missing_files_and_the_store_itself() {
         reg.adopt(request(&file)).unwrap_err().code,
         "ws/not-a-directory"
     );
-    let inside = sb.0.join("store").join("sub");
+    let inside = sb.0.join("project/.checkpoints").join("sub");
     fs::create_dir_all(&inside).unwrap();
     assert_eq!(
         reg.adopt(request(&inside)).unwrap_err().code,
@@ -652,7 +668,7 @@ fn marker_mismatch_and_damaged_records_are_reported() {
     fs::write(tree.join(MARKER_FILE), "not json").unwrap();
     assert_eq!(liveness(&first.record).marker, MarkerState::Mismatch);
 
-    let dir = sb.0.join("store").join(REGISTRY_DIR);
+    let dir = sb.0.join("project/.checkpoints").join(REGISTRY_DIR);
     fs::write(dir.join("ws-deadbeef.json"), "{ torn").unwrap();
     fs::write(dir.join("notes.txt"), "ignored").unwrap();
     let listing = reg.list().unwrap();
@@ -673,10 +689,7 @@ fn rewriting_a_record_replaces_it_atomically() {
     reg.write_record(&authority, &changed).unwrap();
     let listing = reg.list().unwrap();
     assert_eq!(listing.records, vec![changed]);
-    let count = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR))
-        .unwrap()
-        .count();
-    assert_eq!(count, 1);
+    assert_eq!(registry_files(&sb).len(), 1);
 }
 
 #[test]
@@ -975,7 +988,13 @@ fn a_tree_inside_one_being_reclaimed_is_not_adopted() {
     assert_eq!(err.code, "ws/reclaiming", "{}", err.message);
     assert_eq!(reg.list().unwrap().records.len(), 1, "nothing was written");
     assert!(!inner.join(MARKER_FILE).exists(), "no marker was written");
-    // Not being reclaimed, a workspace inside another is allowed.
+    // Not being reclaimed, a workspace inside another is allowed, but not on
+    // Windows.
     reg.write_locked(&outer).unwrap();
-    reg.adopt(request()).unwrap();
+    let inside = reg.adopt(request()).map_err(|err| err.code);
+    if cfg!(windows) {
+        assert_eq!(inside.unwrap_err(), "ws/inside-workspace");
+    } else {
+        inside.unwrap();
+    }
 }

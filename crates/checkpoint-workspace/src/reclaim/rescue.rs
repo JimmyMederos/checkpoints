@@ -107,8 +107,11 @@ pub(crate) fn require_project_head(store: &Path) -> Result<(), CheckpointError> 
     } else {
         Err(refusal(
             "ws/no-project-head",
-            "this store has no current head yet; save the project first (run `ckpt save` in the \
-             project directory) so a workspace's save line never becomes the project's",
+            format!(
+                "this store has no current head yet; save the project first ({}) so a \
+                 workspace's save line never becomes the project's",
+                super::advice::first_project_save(store)
+            ),
             JsonObject::from([("store", JsonValue::from(store.display().to_string()))]),
         ))
     }
@@ -218,7 +221,7 @@ fn save_and_tag_with_transaction(
 }
 
 /// Why a record cannot be acted on at its registered path.
-pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
+pub(crate) fn require_live(store: &Path, record: &Record) -> Result<(), CheckpointError> {
     let live = liveness(record);
     let details = |extra: &[(&'static str, JsonValue)]| {
         let mut o = JsonObject::from([
@@ -262,7 +265,7 @@ pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
                  means; {}",
                 record.path,
                 crate::registry::MARKER_FILE,
-                super::advice::marker_missing(&record.path)
+                super::advice::marker_missing(store, &record.path)
             ),
             details(&[]),
         )),
@@ -322,7 +325,7 @@ pub fn save_workspace(
             JsonObject::from([("state", JsonValue::from(record.state.as_str()))]),
         ));
     }
-    require_live(record)?;
+    require_live(registry.store(), record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;
     let receipt = save_and_tag_with_transaction(
@@ -601,7 +604,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(base.join("project")).unwrap();
-            let store = base.join("store");
+            let store = base.join("project/.checkpoints");
             checkpoint_store::init_store(&store, "demo", "demo", now_epoch_ms).unwrap();
             // A project save, so the store has the current head ws save needs.
             std::fs::write(base.join("project/README.md"), "the project\n").unwrap();
@@ -643,7 +646,7 @@ mod tests {
         }
 
         fn store(&self) -> PathBuf {
-            self.base.join("store")
+            self.base.join("project/.checkpoints")
         }
 
         fn workspace(&self, name: &str) -> (Record, PathBuf) {
