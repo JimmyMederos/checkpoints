@@ -98,11 +98,14 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
         .into());
     }
     let registry = Registry::open(&opened.root);
-    let outcome = registry.adopt(AdoptRequest {
-        tree: &tree,
-        name: parsed.flag("name"),
-        project_id: opened.config.project_id(),
-    })?;
+    let outcome = match registry.claim(&tree)? {
+        Some(claimed) => claimed,
+        None => registry.adopt(AdoptRequest {
+            tree: &tree,
+            name: parsed.flag("name"),
+            project_id: opened.config.project_id(),
+        })?,
+    };
     emit(
         parsed,
         &adopt_json(&outcome),
@@ -117,7 +120,7 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
 /// ```text
 /// { "schema": 1,
 ///   "action": "registered" | "already_registered" | "marker_repaired"
-///           | "moved" | "copied",
+///           | "moved" | "copied" | "claimed",
 ///   "from": "<old path>"?,   // moved
 ///   "of": "<workspace_id>"?, // copied
 ///   "workspace": { <registry record without marker_nonce> },
@@ -136,6 +139,7 @@ pub(crate) fn adopt_json(outcome: &AdoptOutcome) -> JsonValue {
         AdoptKind::MarkerRepaired => "marker_repaired",
         AdoptKind::Moved { .. } => "moved",
         AdoptKind::Copied { .. } => "copied",
+        AdoptKind::Claimed => "claimed",
     };
     doc.set("action", JsonValue::from(action));
     match &outcome.kind {
@@ -220,9 +224,16 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
             "registered {} ({}) as a new workspace: its marker belonged to {of}, which still exists",
             record.name, record.workspace_id
         ),
+        AdoptKind::Claimed => format!(
+            "{} ({}) is this project's; it is {}, and nothing but its record was changed",
+            record.name, record.workspace_id, record.state
+        ),
     };
     let mut lines = vec![head, format!("  path   {}", record.path)];
-    if outcome.kind != AdoptKind::AlreadyRegistered {
+    if !matches!(
+        outcome.kind,
+        AdoptKind::AlreadyRegistered | AdoptKind::Claimed
+    ) {
         lines.push(format!("  marker {MARKER_FILE} written in the tree"));
     }
     if outcome.git_excluded == Some(false) {
@@ -324,6 +335,8 @@ fn path_state_text(state: &PathState) -> &'static str {
 pub(crate) struct Row {
     record: Record,
     live: Liveness,
+    /// The store of the project it is of, when that is another one.
+    other_store: Option<std::path::PathBuf>,
     status: Option<Result<WorkspaceStatus, JsonObject>>,
 }
 
@@ -376,12 +389,15 @@ pub(crate) fn cmd_ws_list(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let listing = registry.list()?;
+    let others = registry.other_stores(&listing.records);
     let mut rows: Vec<Row> = listing
         .records
         .iter()
-        .map(|record| Row {
+        .zip(others)
+        .map(|(record, other_store)| Row {
             live: liveness(record),
             record: record.clone(),
+            other_store,
             status: None,
         })
         .collect();
@@ -419,8 +435,12 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
                 let Some(slot) = slots.get(index) else { break };
                 let Ok(mut row) = slot.lock() else { break };
                 // Only a live tree has a status: a reclaimed or reclaiming
-                // one is in the trash area or gone.
-                if row.live.path != PathState::Ok || row.record.state != STATE_READY {
+                // one is in the trash area or gone. Another project's is that
+                // one's to compare.
+                if row.live.path != PathState::Ok
+                    || row.record.state != STATE_READY
+                    || row.other_store.is_some()
+                {
                     continue;
                 }
                 let result = workspace_status(std::path::Path::new(&row.record.path), store)
@@ -447,6 +467,8 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
 ///               | "creating" | "reclaiming" | "reclaimed" | "quarantined"
 ///               | "held" | "restoring" | "recycling" | "recycled"
 ///               | "preserved" | "damaged",
+///       "other_store": null | "<store dir>",  // the project it is of, when
+///                                // that is another one than this store's
 ///       "torn_risk": null | "restarted" | "restart_unknown",  // see `ws verify`
 ///       "live": { "path": "ok"|"missing"|"not_a_directory"|"unreadable",
 ///                 "marker": "ok"|"missing"|"mismatch"|"unreadable"|"not_checked" },
@@ -467,6 +489,12 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
                 object.set("session_state", JsonValue::from("unknown"));
             }
             object.set("health", JsonValue::from(row_health(row)));
+            object.set(
+                "other_store",
+                row.other_store.as_ref().map_or(JsonValue::Null, |other| {
+                    JsonValue::from(other.to_string_lossy().as_ref())
+                }),
+            );
             object.set(
                 "torn_risk",
                 row.record
@@ -570,6 +598,10 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
             row.record.name, row.record.path
         );
         lines.push(line);
+        if let Some(other) = &row.other_store {
+            lines.push(format!("      {}", another_projects(other)));
+            continue;
+        }
         if let Some(note) = crate::ws_reclaim_verbs::state_note(store, &row.record) {
             lines.push(format!("      {note}"));
         }
@@ -683,6 +715,15 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
     lines
 }
 
+/// What is said of the record of a workspace that is another project's.
+fn another_projects(store: &std::path::Path) -> String {
+    format!(
+        "a workspace of another project, whose store is {}: this project is a copy of that one, \
+         or its store is. No command here changes it",
+        store.display()
+    )
+}
+
 /// `ckpt ws path <workspace> [--json]`: the folder a workspace lives in
 /// (`ws new` puts new ones in neutral `slot-NN` folders; the name lives in
 /// the registry). By name, id or path; a name shared with history (a
@@ -706,6 +747,11 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         ("path", JsonValue::from(record.path.as_str())),
         ("state", JsonValue::from(record.state.as_str())),
     ]));
+    // Beside the answer: a script that goes there would work in the tree of
+    // the other project.
+    if let Some(other) = registry.other_store(&record) {
+        eprintln!("ckpt: {} is {}", record.name, another_projects(&other));
+    }
     emit(parsed, &doc, std::slice::from_ref(&record.path), stdout)?;
     Ok(0)
 }
@@ -921,80 +967,4 @@ pub(crate) fn cmd_ws_verify(parsed: &ParsedArgs, stdout: &mut impl Write) -> Res
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn row_with_state(state: &str, live: Liveness) -> Row {
-        Row {
-            record: Record {
-                workspace_id: "ws-0123456789abcdef".to_string(),
-                name: "w1".to_string(),
-                path: "/tmp/w1".to_string(),
-                project_id: Some("demo".to_string()),
-                base_checkpoint: None,
-                base_vcs_rev: None,
-                policy_hash: None,
-                backend: "adopted".to_string(),
-                state: state.to_string(),
-                created_at: "2026-11-01T00:00:00.000Z".to_string(),
-                last_seen_at: "2026-11-01T00:00:00.000Z".to_string(),
-                rescue_head: None,
-                released_at: None,
-                session: None,
-                marker_nonce: "nonce".to_string(),
-                reclaim: None,
-                restore: None,
-                create: None,
-                recycle: None,
-                recycled_from: None,
-            },
-            live,
-            status: None,
-        }
-    }
-
-    #[test]
-    fn row_health_and_text_word_cover_every_registry_state() {
-        let missing = Liveness {
-            path: PathState::Missing,
-            marker: MarkerState::NotChecked,
-        };
-        let listing = Listing {
-            records: Vec::new(),
-            damaged: Vec::new(),
-        };
-        for state in RecordState::ALL {
-            let row = row_with_state(state.as_str(), missing.clone());
-            let expected_json = if state == RecordState::Ready {
-                "missing"
-            } else {
-                state.as_str()
-            };
-            assert_eq!(row_health(&row), expected_json, "{state:?}");
-
-            let store = std::path::Path::new("/tmp/store");
-            let lines = list_lines(store, &listing, std::slice::from_ref(&row), true);
-            let expected_word = expected_json.to_ascii_uppercase();
-            assert!(
-                lines[1].contains(&expected_word),
-                "{state:?}: expected {expected_word} in {:?}",
-                lines[1]
-            );
-            // Without --all only reclaimed and recycled are hidden, and counted.
-            let short = list_lines(store, &listing, &[row], false);
-            let hidden = matches!(state, RecordState::Reclaimed | RecordState::Recycled);
-            if hidden {
-                assert_eq!(short.len(), 2, "{state:?}: {short:?}");
-                assert_eq!(
-                    short[1],
-                    "1 finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
-                );
-            } else {
-                assert_eq!(short, lines, "{state:?}");
-            }
-        }
-
-        let unknown = row_with_state("future-state", missing);
-        assert_eq!(row_health(&unknown), "missing");
-    }
-}
+mod tests;

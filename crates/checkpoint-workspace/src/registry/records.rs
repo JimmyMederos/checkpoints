@@ -264,6 +264,9 @@ impl Record {
                 ])),
             );
         }
+        if let Some(store) = &self.store {
+            o.set("store", JsonValue::from(store.as_str()));
+        }
         JsonValue::Object(o)
     }
 
@@ -325,6 +328,7 @@ impl Record {
                 }
             },
             marker_nonce: req("marker_nonce")?,
+            store: maybe("store"),
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(ReclaimInfo::from_json(value)?),

@@ -15,6 +15,7 @@ use crate::reclaim::advice;
 use crate::register::admin;
 use crate::register::engine::{self, Verb};
 use crate::register::gitio::{self, Answer};
+use crate::registry::owner::{self, Named as Beginner};
 
 /// What the record says cannot be gone on with from here.
 pub(super) const RESUME_CHANGED: &str = "ws/new-resume-changed";
@@ -36,49 +37,15 @@ pub(crate) enum Reach {
     Elsewhere(String, Option<PathBuf>),
 }
 
+/// Equal is not enough where it cannot be told ([`owner::same_directory`]).
 fn same_directory(a: &Path, b: &Path) -> bool {
-    ntfs::same_path(a, b)
-        || match (PlatformRootedDir::open(a), PlatformRootedDir::open(b)) {
-            (Ok(a), Ok(b)) => a.identity() == b.identity(),
-            _ => false,
-        }
+    owner::same_directory(a, b) == Some(true)
 }
 
 /// What the store that began a run is to the one that has its record here: a
 /// workspace is another's while that one's store is there and has it.
-enum Beginner {
-    This,
-    Another,
-    /// One is there that has no record of the run: a project that was made where
-    /// this one was before it was moved, or the one that this is a copy of, which
-    /// has ended the run. Either way nobody but this project has it.
-    Unaware,
-    /// It is not there.
-    Gone,
-    Unknown(String),
-}
-
 fn beginner(store: &Path, request: &NewRequest, id: &str) -> Beginner {
-    // As text first: a path that is not UTF-8 was written down as it is shown.
-    let here = execute::real_store(&request.store);
-    if ntfs::same_path(Path::new(&here), store) || same_directory(store, &request.store) {
-        return Beginner::This;
-    }
-    let cannot =
-        |why: &str| Beginner::Unknown(format!("{} cannot be read ({why})", store.display()));
-    match std::fs::metadata(store) {
-        Ok(meta) if !meta.is_dir() => return Beginner::Gone,
-        Ok(_) => {}
-        Err(err) if staging::is_gone(&err) => return Beginner::Gone,
-        Err(err) => return cannot(&err.to_string()),
-    }
-    let has = PlatformRootedDir::open(store).and_then(|dir| dir.metadata(&Registry::rel(id)));
-    match has {
-        Ok(Some(_)) => Beginner::Another,
-        Ok(None) => Beginner::Unaware,
-        Err(err) if matches!(err.code, "ENOENT" | "ENOTDIR") => Beginner::Unaware,
-        Err(err) => cannot(&err.message),
-    }
+    Registry::open(&request.store).ask(store, id)
 }
 
 /// Another store is there where this run began, and does not know it

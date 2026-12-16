@@ -533,6 +533,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-git-standing",
     "ws-reclaim:intent-recorded-before-rename",
     "ws-reclaim:locked-before-plan",
+    "ws-owner:before-gate",
     "ws-reclaim:moved-before-second-look",
     "ws-reclaim:move-back-before-rename",
     // `ws new --recycle`: the tree is proven and staged; the last checks and
@@ -701,6 +702,11 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // second reclaim, a stale reclaim or a `--move-back` here proves each
     // refuses `ws/busy` and changes nothing (docs/HAZARDS.md H170).
     "ws-reclaim:locked-before-plan",
+    // A verb that deletes or moves a workspace is planned, and has changed
+    // nothing; whose the workspace is will be asked once more, under the store
+    // lock. `ws_copied_project.rs` lets another project turn out to own it here
+    // (docs/HAZARDS.md H199).
+    "ws-owner:before-gate",
 ];
 
 /// The stale reclaim's pause-seam slice of [`PAUSE_POINTS`], proven through

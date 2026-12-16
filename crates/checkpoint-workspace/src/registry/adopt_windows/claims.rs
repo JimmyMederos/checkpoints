@@ -265,10 +265,7 @@ pub(super) fn of_another_store(
         Some(PathBuf::from(store))
     });
     let shown = tree.display();
-    let remove = format!(
-        "[IO.File]::Delete({})",
-        advice::quoted(&tree.join(MARKER_FILE).to_string_lossy())
-    );
+    let remove = advice::remove_file(&tree.join(MARKER_FILE).to_string_lossy());
     let remove = advice::code(&remove);
     let gone = |why: String| {
         no(
@@ -284,22 +281,33 @@ pub(super) fn of_another_store(
     let Some(other) = named.filter(|other| other.is_absolute()) else {
         return Err(gone("which the marker does not name".to_string()));
     };
-    let real = real_path(&other)
-        .map_err(|err| gone(format!("{}, which cannot be read ({err})", other.display())))?;
-    if same_path(&real, store) {
-        return Ok(());
+    // As on the other systems: not there is not the same as not to be told.
+    match Registry::open(store).ask(&other, &marker.workspace_id) {
+        owner::Named::This => return Ok(()),
+        owner::Named::Unknown(why) => return Err(owner::unknown_tree(marker, tree, &other, &why)),
+        _ => {}
     }
-    let listing = Registry::open(&real).list().map_err(|err| {
-        gone(format!(
-            "{}, which cannot be read ({})",
-            real.display(),
-            err.message
-        ))
+    let asked = other.clone();
+    let looked = owner::in_time(move || {
+        let real = real_path(&asked).map_err(|err| err.to_string())?;
+        let listing = Registry::open(&real).list().map_err(|err| err.message)?;
+        Ok((real, listing))
+    });
+    let Some(looked) = looked else {
+        let why = "it did not answer in time";
+        return Err(owner::unknown_tree(marker, tree, &other, why));
+    };
+    let (real, listing) = looked.map_err(|err: String| {
+        gone(format!("{}, which cannot be read ({err})", other.display()))
     })?;
     // Also one that an unfinished restore there gave its tree.
     let mut live = listing.records.iter().filter(|r| !is_history(&r.state));
     let record = live.find(|r| names(r, marker));
     let its_own = |r: &Record| r.marker_nonce == marker.marker_nonce;
+    let stands = |r: &Record| {
+        let r = r.clone();
+        owner::in_time(move || liveness(&r).is_ok()) == Some(true)
+    };
     match record {
         None if listing.damaged.is_empty() => Ok(()),
         None => Err(gone(format!(
@@ -308,9 +316,7 @@ pub(super) fn of_another_store(
         ))),
         // The folder is a copy of it, which the workspace does not need.
         Some(record)
-            if its_own(record)
-                && liveness(record).is_ok()
-                && !same_path(Path::new(&record.path), tree) =>
+            if its_own(record) && stands(record) && !same_path(Path::new(&record.path), tree) =>
         {
             Ok(())
         }
@@ -362,6 +368,7 @@ mod tests {
             create: None,
             recycle: None,
             recycled_from: None,
+            store: None,
         }
     }
 

@@ -49,6 +49,10 @@ fn execute_plan(
                     ),
                 )
             })?;
+        // Another project's is only dropped from this store.
+        if !matches!(plan.reach, reach::Reach::Elsewhere(..)) {
+            registry.gate_new(&stale.workspace_id)?;
+        }
         // A resume keeps the mode the run was recorded with, whatever its
         // own flags: the record's `tree_synced` must stay true of every
         // tree the run builds (a record from before the field keeps the
@@ -287,6 +291,7 @@ pub(super) fn new_record(
         restore: None,
         recycle: None,
         recycled_from: None,
+        store: Some(real_store(&plan.request.store)),
         create: Some(CreateInfo {
             op,
             phase: CREATE_INTENT.to_string(),

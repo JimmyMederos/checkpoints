@@ -111,6 +111,22 @@ pub fn parse_mountinfo(table: &[u8]) -> Result<Vec<PathBuf>, MountTableError> {
     Ok(points)
 }
 
+/// Where the directory `path` (canonical), reached through the mount `id`, is
+/// in the file system itself: the device, and the path from the top of that file
+/// system. Two bind mounts of one directory lead to one such place; one device
+/// and inode number may be two directories (overlayfs without `xino`). `None`:
+/// the table does not say.
+pub fn place_in(table: &[u8], id: u64, path: &Path) -> Option<(Vec<u8>, PathBuf)> {
+    let id = id.to_string();
+    let mut lines = table.split(|b| *b == b'\n');
+    let line = lines.find(|line| line.split(|b| *b == b' ').next() == Some(id.as_bytes()))?;
+    let fields: Vec<&[u8]> = line.split(|b| *b == b' ').collect();
+    let (device, root, point) = (fields.get(2)?, fields.get(3)?, fields.get(4)?);
+    let below = path.strip_prefix(path_from_bytes(unescape_mount_field(point)));
+    let root = path_from_bytes(unescape_mount_field(root));
+    Some((device.to_vec(), root.join(below.ok()?)))
+}
+
 /// The mount points strictly beneath `root` (the root's own mount point, when
 /// it has one, is not nested), from a parsed table. `root` must already be
 /// canonical. Returned as `/`-separated paths relative to `root`, sorted.
@@ -274,6 +290,26 @@ mod tests {
         // a sibling that merely shares a string prefix.
         assert_eq!(nested, ["back\\slash", "deep/er/mnt", "with space\ttab"]);
         assert!(nested_in(&points, Path::new("/nowhere")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_bind_mount_leads_to_the_place_it_was_made_of() {
+        let table = b"21 1 8:1 / / rw - ext4 /dev/a rw\n\
+            30 21 8:1 /home/me/a\\040b /srv/x rw - ext4 /dev/a rw\n\
+            31 21 0:50 / /merged rw - overlay overlay rw\n";
+        let place = |id, path: &str| place_in(table, id, Path::new(path));
+        let first = place(21, "/home/me/a b/.checkpoints");
+        assert_eq!(
+            first,
+            Some((b"8:1".to_vec(), "/home/me/a b/.checkpoints".into()))
+        );
+        assert_eq!(place(30, "/srv/x/.checkpoints"), first);
+        assert_eq!(place(30, "/srv/x"), place(21, "/home/me/a b"));
+        assert_ne!(place(31, "/merged/a"), place(31, "/merged/b"));
+        // The table does not say: no such mount, or not a path in it.
+        assert_eq!(place(32, "/srv/x"), None);
+        assert_eq!(place(30, "/srv/y"), None);
     }
 
     #[test]

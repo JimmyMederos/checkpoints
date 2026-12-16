@@ -64,6 +64,8 @@ pub fn resume(
         .as_ref()
         .map(|c| c.op.clone())
         .unwrap_or_default();
+    // Going on and undoing both take files out of the tree.
+    registry.gate(&[&new.workspace_id, &from.workspace_id])?;
     let ours = |r: &Record| r.recycle.as_ref().is_some_and(|i| i.op == op);
     // Matched by the operation whatever its state now (a restore of a
     // recycled record may have made it ready again since).

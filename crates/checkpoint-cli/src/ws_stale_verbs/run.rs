@@ -42,6 +42,7 @@ pub(crate) fn cmd_ws_run(parsed: &ParsedArgs) -> Result<i32, CliError> {
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
+    registry.refuse_anothers(&record)?;
     // The tree must still be this workspace's (PR #37 review, finding 6).
     // (A workspace that is not ready is refused below, naming its way out.)
     if record.state == STATE_READY && !liveness(&record).is_ok() {

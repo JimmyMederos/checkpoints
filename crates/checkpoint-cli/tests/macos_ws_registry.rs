@@ -157,6 +157,46 @@ fn release_uses_exact_name_or_id_like_path() {
     assert_eq!(registry.resolve(&row.workspace_id).unwrap(), row);
 }
 
+/// A copy of the project has the record, but the workspace is the first
+/// project's as long as that is there (HAZARDS H199).
+#[test]
+fn a_copied_project_does_not_release_the_workspace_of_the_first() {
+    let (scratch, store) = sandbox("ws-copied");
+    let row = legacy(&store, "ws-ab", "agent", "slot-one");
+    marker(Path::new(&row.path), &store, &row, &row.marker_nonce);
+    let copy = Scratch::new("ws-copied-copy");
+    let copied = Command::new("cp")
+        .args(["-R"])
+        .args([&store, &copy.0.join(".checkpoints")])
+        .status();
+    assert!(copied.unwrap().success());
+    let before = listing(&scratch.0);
+    for undo in [&["--json"][..], &["--undo", "--json"]] {
+        let release = [&["ws", "release", "agent"], undo].concat();
+        let out = ckpt(&copy.0, &release);
+        assert_refusal(&out, 1, "ws/other-store");
+    }
+    let listed = json(&ok(&copy.0, &["ws", "list", "--json"]));
+    let agent = &field(&listed, "workspaces").as_array().unwrap()[0];
+    assert_eq!(field(agent, "other_store").as_str(), store.to_str());
+    assert_eq!(listing(&scratch.0), before);
+    ok(&scratch.0, &["ws", "release", "agent"]);
+
+    // Once the first store is gone, the project was moved.
+    fs::rename(&store, scratch.0.join("aside")).unwrap();
+    let compared = ckpt(&copy.0, &["ws", "list", "--status", "--json"]);
+    assert!(
+        !compared.stdout.contains("ws/status-identity"),
+        "{}",
+        compared.stdout
+    );
+    ok(&copy.0, &["ws", "release", "agent"]);
+    // The marker names the store that the project has now.
+    let now = copy.0.join(".checkpoints").canonicalize().unwrap();
+    let healed = fs::read_to_string(Path::new(&row.path).join(MARKER_FILE)).unwrap();
+    assert!(healed.contains(now.to_str().unwrap()), "{healed}");
+}
+
 #[test]
 fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let (scratch, store) = sandbox("ws-release");

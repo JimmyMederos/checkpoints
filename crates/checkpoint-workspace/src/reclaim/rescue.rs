@@ -326,6 +326,7 @@ pub fn save_workspace(
         ));
     }
     require_live(registry.store(), record)?;
+    registry.refuse_anothers(record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;
     let receipt = save_and_tag_with_transaction(

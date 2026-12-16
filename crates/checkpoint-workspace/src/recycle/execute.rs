@@ -13,6 +13,7 @@ pub fn execute(
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
+    registry.gate(&[&plan.old.workspace_id])?;
     // A lock the old workspace's own run left (stopped between its ready
     // record and its unlock) goes before the recycle acts (review round 9).
     let _ = crate::restore::git::clear_own_ready_lock(&plan.old);
@@ -176,6 +177,7 @@ pub(super) fn let_go_untouched(run: &Run<'_>) -> Result<(), CheckpointError> {
             .find(|r| r.workspace_id == run.old.workspace_id)
             .cloned()
         {
+            run.registry.settle_owner(&mut old)?;
             if old.state == STATE_RECYCLING && old.recycle.as_ref().map(|i| &i.op) == Some(&op) {
                 old.state = STATE_READY.to_string();
                 if let Some(info) = old.recycle.as_mut() {
@@ -270,6 +272,8 @@ pub(super) fn begin(
                 ),
             ));
         }
+        registry.refuse_unless_ours(&now)?;
+        registry.settle_owner(&mut now)?;
         now.state = STATE_RECYCLING.to_string();
         now.recycle = Some(info.clone());
         now.last_seen_at = now_iso();

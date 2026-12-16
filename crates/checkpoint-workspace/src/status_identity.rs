@@ -8,7 +8,9 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
-use crate::registry::{canonical_tree, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY};
+use crate::registry::{
+    canonical_tree, Record, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY,
+};
 
 struct StatusMarker {
     workspace_id: String,
@@ -73,21 +75,26 @@ pub fn workspace_store(root: &Path) -> Result<Option<PathBuf>, CheckpointError> 
 /// Registered workspaces always return their own head name, even when that
 /// head does not yet exist; absence must never fall back to the project head.
 /// The record is returned whole (its id is the head name).
-pub(crate) fn registered(
-    root: &Path,
-    store: &Path,
-) -> Result<Option<crate::registry::Record>, CheckpointError> {
+pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, CheckpointError> {
     let tree = PlatformRootedDir::open(root)?;
     let marker = marker(&tree)?;
     let canonical_root = canonical_tree(root)?;
+    let registry = Registry::open(store);
+    let listing = registry.list()?;
     if let Some(marker) = &marker {
-        if canonical_tree(&marker.store)? != canonical_tree(store)? {
+        // The store that the project had before it was moved, or this one by
+        // another path (HAZARDS H199). A look changes nothing, so one that cannot
+        // be told is answered too.
+        let its_own = |record: &&Record| {
+            record.workspace_id == marker.workspace_id && registry.other_store(record).is_none()
+        };
+        if !registry.is_at(&marker.store) && !listing.records.iter().any(|record| its_own(&record))
+        {
             return Err(invalid(
                 "the workspace marker names another store; use its project store for status",
             ));
         }
     }
-    let listing = Registry::open(store).list()?;
     let at_path: Vec<_> = listing
         .records
         .iter()

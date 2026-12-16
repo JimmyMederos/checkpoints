@@ -283,7 +283,7 @@ remove. A refusal leaves the folder as it was and registers nothing.
 | `fs/mount-boundary` | a bind link at the folder, below it, or on the way to it |
 | `fs/reparse-point-refused`, `fs/case-sensitive-directory` and the other codes of a delete above | entries that a reclaim would stop at, ignored folders included: cloud placeholders, unknown reparse points, case-sensitive folders |
 | `ws/quarantined`, `ws/stale-held`, `ws/reclaiming`, `ws/creating` | the tree of a workspace that another command has in hand, wherever it was moved |
-| `ws/cannot-tell` (exit 3) | an entry that cannot be read, or a question that got no answer. Also a workspace record that cannot be read, which may be of this folder, and a store outside its project that nothing was saved to yet, which does not say where the project is: save the project first |
+| `ws/cannot-tell` (exit 3) | an entry that cannot be read, or a question that got no answer. Also the marker of another store that cannot be looked at now (see "A copied or moved project"). Also a workspace record that cannot be read, which may be of this folder, and a store outside its project that nothing was saved to yet, which does not say where the project is: save the project first |
 
 Links below the top do not refuse: a reclaim removes a link, not what it leads
 to. Nor do named data streams. No checkpoint holds them, so `ws adopt` says how
@@ -1231,6 +1231,74 @@ one-word summary shown in text listings and UI views):
   calling the moved or absent path `missing`: `creating`, `reclaiming`,
   `reclaimed`, `quarantined`, `held`, `restoring`, `recycling`, `recycled`,
   `preserved`, or `damaged`.
+
+`other_store` is `null`, or the store of the project that the workspace belongs
+to when that is another one (below); the text listing says it under the entry.
+
+## A copied or moved project
+
+A workspace belongs to the project it was made in. The marker in its tree and its
+record in the registry name that project's store (`.checkpoints`).
+
+**Copied.** In a copy of a project, or of its `.checkpoints` alone, the records
+still lead to the first project's workspaces. While that project is there and has
+the workspace, every command in the copy that would change it or run in it refuses
+`ws/other-store` and names the first project's store: `ws save`, `release`,
+`verify`, `adopt`, `run`, `reclaim`, `restore`. `ws new --recycle-from` does not take
+one either. An unfinished `ws new` of the first project is not continued in the copy
+(`ws/new-resume-changed`), and `--abandon` there drops only the copy's own record of
+it. `ws reclaim --stale` passes such workspaces over with that reason, an automatic
+`--recycle` too, and `ws path` prints the path with a note on stderr. Work on them from the first project. In the copy, `ws new` with
+another name makes one of its own. What was saved before the copy was made is in
+both stores; the refusal has the command that gets the files of a workspace that is
+reclaimed, in quarantine, held or being restored.
+
+**Moved.** When the store that the workspace names is gone, or is there without
+the workspace (a new clone in the old place), the project was moved, and its
+commands go on. What is left to do by hand:
+
+- `git worktree repair <workspace>...` in the project, as after every such move.
+- The marker in the tree names the old place until the next command that writes
+  the workspace's record (`ws save`, `ws release`, `ws run`, `ws adopt`,
+  `ws reclaim --move-back`). Run that one from the project: until then `ckpt ws`
+  inside the workspace does not find the store, or, where a new project is in the
+  old place, goes to the store of that one.
+- A `ws new` that was interrupted before the move can only be let go of there
+  (`--abandon`) and begun again, and so can a `ws restore`; `ws reclaim` of one that
+  was interrupted puts the tree back, because Git cannot read it: repair it and
+  reclaim again.
+
+**Cannot be told.** When that store cannot be read, does not answer within ten
+seconds, or was on a disk or drive that is not attached, what deletes or moves
+something refuses `ws/cannot-tell` (exit 3) and says why: `ws reclaim`, also with
+`--move-back`, `ws restore` and `ws new --recycle`. So does the restore of a
+workspace that ckpt 0.1.0 reclaimed when two projects of one repository have its
+record. Attach the disk and run it again; or, when this is the project that it was
+made in, the `ckpt ws adopt` in the message says so. That works in every state. Where
+no folder is left to adopt only the record changes (`"action": "claimed"` in
+`--json`), and one that is reclaimed is named by its id, since another folder can be
+at its path. Do not run it in a copy: both would have the workspace then. In a
+project that has no record of the workspace `ws adopt` refuses its folder the same
+way: that marker may be a live one. The message has the command that removes it, for
+when the project it names is gone for good.
+
+**In containers.** A project that a container mounts under `/mnt`, `/media`,
+`/run/media` or `/Volumes`, where the host's path of it is not seen, is used there
+through a path that looks like a disk's. Outside the container that path is a disk
+that is not attached. What deletes then refuses `ws/cannot-tell` for a workspace
+that was made in the container, or that was adopted and used there since: ckpt
+cannot tell this from a copy whose first project is on a disk that was unplugged.
+The `ckpt ws adopt` in the message settles it until the container is used again.
+Mount the project elsewhere, at `/work` say, and it does not come up.
+
+**Both in use.** A workspace has one owner. When the first project was moved and a
+copy (a backup, say) put where it was, the workspaces go with the place that they
+name: the copy there has them, and the moved project is refused. Move the copy away
+and the moved project has them again. A copy of a project that was moved is told
+apart by the records, which name the new place from the next command that writes
+them (`ws release`, `ws save`). One that was made before any such command is not,
+and both have the workspaces: run `ckpt ws adopt <workspace's folder>` in the one
+that keeps them before you use the other.
 
 ## Workspace status and historical stat hints
 

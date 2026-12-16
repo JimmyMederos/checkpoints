@@ -467,6 +467,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
             name: plan.old.name.clone(),
             op: op.clone(),
         }),
+        store: Some(crate::create::real_store(&request.store)),
     };
     let info = RecycleInfo {
         op,

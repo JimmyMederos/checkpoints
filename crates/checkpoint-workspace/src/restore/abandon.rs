@@ -74,6 +74,7 @@ fn let_go_now(
     {
         return Ok(Some(record));
     }
+    registry.settle_owner(&mut record)?;
     if let Some(head) = &record.rescue_head {
         let publisher = Publisher::open(registry.store())?;
         let heads = HeadStore::new(&publisher);
@@ -154,6 +155,7 @@ pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, Checkp
             record,
         ));
     }
+    registry.gate(&[&record.workspace_id])?;
     let mut notes = Vec::new();
     let (mut leftovers, mut kept) = (Vec::new(), Vec::new());
     if let Some(op) = record.restore.as_ref().filter(|op| op.in_progress()) {

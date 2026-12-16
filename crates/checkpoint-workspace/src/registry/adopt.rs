@@ -257,6 +257,15 @@ impl Registry {
         let authority = PlatformRootedDir::open(&self.store)?;
         let mut tree = hold(&listing)?;
         let marker = tree.marker()?;
+        let named = match &marker {
+            MarkerRead::Valid(_) => owner::marker_store(&tree.dir)?.and_then(|(_, store)| store),
+            _ => None,
+        };
+        if let (MarkerRead::Valid(marker), Some(named)) = (&marker, &named) {
+            let known = |r: &Record| r.workspace_id == marker.workspace_id;
+            let known = listing.records.iter().any(known);
+            self.refuse_anothers_tree(marker, named, tree_text, known)?;
+        }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
             kind,
@@ -362,15 +371,20 @@ impl Registry {
         // longer the folder's own: never a second workspace of one folder.
         let ready_here = ready_here.or_else(|| registered_by_another_path(&listing, &tree.dir));
         if let Some(existing) = ready_here {
+            self.refuse_anothers(existing)?;
             no_other_workspaces_marker(&listing, existing, &marker, tree_text)?;
             let agrees = matches!(&marker, MarkerRead::Valid(m)
                 if m.workspace_id == existing.workspace_id
                     && m.marker_nonce == existing.marker_nonce);
             let moved = !same_place(&existing.path, tree_text);
-            if agrees && !moved {
+            // The marker names the store the project had before it was moved:
+            // who adopts the tree says that the workspace is this one's.
+            // So where it names none, and the record one that cannot be looked at.
+            let named_here = named.as_deref().is_some_and(|named| self.is_at(named));
+            if agrees && !moved && named_here {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
             }
-            if !agrees {
+            if !agrees || !named_here {
                 let bytes = Marker {
                     workspace_id: existing.workspace_id.clone(),
                     marker_nonce: existing.marker_nonce.clone(),
@@ -380,6 +394,7 @@ impl Registry {
                 crash_point("ws-adopt:marker-repaired-record-untouched");
             }
             let mut touched = existing.clone();
+            self.name_store(&mut touched);
             touched.last_seen_at = now_iso();
             let mut kind = AdoptKind::MarkerRepaired;
             if moved {
@@ -405,10 +420,18 @@ impl Registry {
                         of: old.workspace_id.clone(),
                     };
                 } else {
+                    self.refuse_anothers(old)?;
                     does_not_hold_it(old, tree_text)?;
+                    if named
+                        .as_deref()
+                        .is_none_or(|named| !same_path(named, store_real))
+                    {
+                        tree.mark(&m.to_bytes(store_real)?)?;
+                    }
                     let from = old.path.clone();
                     let mut moved = old.clone();
                     moved.path = tree_text.to_owned();
+                    self.name_store(&mut moved);
                     moved.last_seen_at = now_iso();
                     self.record_adopted(&authority, &tree, &moved, Some(old))?;
                     return Ok(outcome(moved, AdoptKind::Moved { from }));
@@ -486,6 +509,7 @@ impl Registry {
             create: None,
             recycle: None,
             recycled_from: None,
+            store: Some(store_real.to_string_lossy().into_owned()),
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other

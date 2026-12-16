@@ -81,7 +81,7 @@ fn plan_inner(
             refusal: None,
             uninspectable: Vec::new(),
         };
-        if let Err(err) = quick_check(record, &source, &project_real) {
+        if let Err(err) = quick_check(registry, record, &source, &project_real) {
             if named {
                 return Err(err);
             }
@@ -205,6 +205,7 @@ pub(super) fn resolve_named(
 /// The checks that read only the record, the marker and git's
 /// registration: anything that fails here is never looked at further.
 pub(super) fn quick_check(
+    registry: &Registry,
     record: &Record,
     source: &NewPlan,
     project_real: &Path,
@@ -263,6 +264,7 @@ pub(super) fn quick_check(
         }
     }
     crate::reclaim::require_live(&source.request.store, record)?;
+    registry.refuse_unless_ours(record)?;
     let tree = Path::new(&record.path);
     let real = checkpoint_fs::ntfs::real_path(tree).unwrap_or_else(|_| tree.to_path_buf());
     if checkpoint_fs::ntfs::same_path(&real, project_real) {

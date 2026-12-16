@@ -50,6 +50,7 @@ fn sample_record(state: &str, due_at: Option<&str>) -> Record {
         create: None,
         recycle: None,
         recycled_from: None,
+        store: None,
     }
 }
 

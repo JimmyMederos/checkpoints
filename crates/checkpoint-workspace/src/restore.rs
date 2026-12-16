@@ -891,6 +891,7 @@ fn run_plan(registry: &Registry, plan: RestorePlan) -> Result<RestoreReport, Che
         staging: None,
         made_shared: false,
     };
+    registry.gate(&[&run.plan.record.workspace_id])?;
     run.drop_unused_registration();
     run.claim(placed)?;
     crash_point("ws-restore:intent-recorded-nothing-staged");
