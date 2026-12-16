@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Data loss fixed: in a copy of a project, ckpt acted on the first project's
+  workspaces** (HAZARDS H199, every system; in 0.1.0). Records have absolute paths,
+  so after `cp -a proj copy` a `ckpt ws reclaim` in the copy deleted the workspace
+  of `proj`, with the only rescue in the copy. `ws reclaim --stale`, `ws restore`,
+  `ws new --recycle`, `--continue` and `--abandon`, `--move-back` and `ws run` acted
+  on it too. Now such a command refuses `ws/other-store`, changes nothing and names
+  the project to go to. A project that was moved keeps its workspaces. Where the
+  other project cannot be looked at, its disk not attached say, what deletes refuses
+  `ws/cannot-tell`, until `ws adopt` of the workspace's folder says that it is this
+  project's (also while it is being reclaimed or restored, `"action": "claimed"`).
+  `ws list --json` has `other_store`, and records have an optional
+  `store` that 0.1.0 ignores. With 0.1.0, do not run `ws reclaim` or `ws restore`
+  in a copy of a project.
+- **`ws adopt` takes no workspace from another project** (H199, Linux and macOS;
+  Windows did not). It wrote its own marker over the other's.
+- **A reclaim that stopped is not finished as done when its trash area cannot be
+  looked into** (H200, Linux), and `ws reclaim --stale` says so (exit 3).
 - **Windows: `ckpt ws new --continue`, `--abandon` and `--sync` run** (HAZARDS
   W54-W57). A `ws new` that stopped is finished as the same workspace, or let go of,
   at every step it can stop at. Before anything in the hidden folder of the run is

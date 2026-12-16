@@ -1232,6 +1232,48 @@ one-word summary shown in text listings and UI views):
   `reclaimed`, `quarantined`, `held`, `restoring`, `recycling`, `recycled`,
   `preserved`, or `damaged`.
 
+`other_store` is `null`, or the store of the project that the workspace belongs
+to when that is another one (below); the text listing says it under the entry.
+
+## A copied or moved project
+
+A workspace belongs to the project it was made in. The marker in its tree and its
+record in the registry name that project's store (`.checkpoints`).
+
+**Copied.** In a copy of a project, or of its `.checkpoints` alone, the records
+still lead to the first project's workspaces. While that project is there and has
+the workspace, every command in the copy that would change it or run in it refuses
+`ws/other-store` and names the first project's store: `ws save`, `release`,
+`verify`, `adopt`, `run`, `reclaim`, `restore`, and `ws new` with `--continue`,
+`--abandon` or `--recycle-from`. (On Windows `ws new --abandon` drops the copy's
+own record, and nothing else.) `ws reclaim --stale` passes such workspaces over
+with that reason, an automatic `--recycle` too, and `ws path` prints the path with
+a note on stderr. Work on them from the first project. In the copy, `ws new` with
+another name makes one of its own. What was saved before the copy was made is in
+both stores; the refusal of `ws restore` has the command that gets the files.
+
+**Moved.** When the store that the workspace names is gone, or is there without
+the workspace (a new clone in the old place), the project was moved. Every command
+goes on. After a move Git needs `git worktree repair <workspace>...` in the
+project, as always.
+
+**Cannot be told.** When that store cannot be read, or was on a disk or drive that
+is not attached, what deletes refuses `ws/cannot-tell` (exit 3) and says why:
+`ws reclaim`, `ws restore --abandon` and `ws new --recycle`. Attach the disk and
+run it again; or, when the project was moved from there, `ckpt ws adopt
+<workspace's folder>` in the project says that the workspace is this one's now. That
+also works while the workspace is being reclaimed, restored or recycled and has no
+folder there: then only its record changes (`"action": "claimed"` in `--json`).
+
+**Both in use.** A workspace has one owner. When the first project was moved and a
+copy (a backup, say) put where it was, the workspaces go with the place that they
+name: the copy there has them, and the moved project is refused. Move the copy away
+and the moved project has them again. A copy of a project that was moved is told
+apart by the records, which name the new place from the next command that writes
+them (`ws release`, `ws save`). One that was made before any such command is not,
+and both have the workspaces: run `ckpt ws adopt <workspace's folder>` in the one
+that keeps them before you use the other.
+
 ## Workspace status and historical stat hints
 
 `ws status` and `ws list --status` compare current file bytes without loading,

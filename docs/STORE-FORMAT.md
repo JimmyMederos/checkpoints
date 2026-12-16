@@ -1058,7 +1058,22 @@ record, the marker and the live directory all agree.
 Record (schema 1): `{schema: 1, workspace_id: "ws-<16 hex>", name, path
 (canonical, symlinks resolved), project_id | null, base: {checkpoint | null,
 vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
-last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?}`.
+last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?, store?}`.
+
+`store` is the real path of the store that the record belongs to: written with
+every new record, and with every change that this store's ckpt makes. The records
+in a copy of the project still name the first one's store, and are not changed
+there (HAZARDS.md H199). The marker in the tree names the store too, and is
+believed first, unless the store it names cannot be looked at and the record
+names this one. A path that is not UTF-8 is written lossily, as in the marker.
+
+`create.store` (below) is the store that began the `ws new` which made the
+workspace, and is never changed. `store` starts as the same, follows a project
+that was moved, and is there for every workspace, adopted ones too. Where both
+are there, `store` is asked first. Both are optional: ckpt 0.1.0 ignores them, and
+a record that it wrote again has neither. Such a record is judged by the marker,
+and where there is no tree by the projects of the repository it is registered
+in; the next change by a ckpt that knows `store` writes it again.
 
 `ws restore` adds the state `restoring` and the `restore` object `{op, phase
 (intent | staged | placed | attaching | done | abandoned), target, name,

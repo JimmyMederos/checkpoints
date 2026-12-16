@@ -23,6 +23,7 @@ pub fn plan(
     if let Some((code, why)) = advice::elsewhere_only(registry.store(), &record) {
         return Err(fail(code, why, &record));
     }
+    registry.refuse_anothers(&record)?;
     let resume =
         match record.state.as_str() {
             STATE_RECLAIMED | crate::registry::STATE_RECYCLED => None,

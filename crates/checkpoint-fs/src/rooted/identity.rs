@@ -155,6 +155,15 @@ impl<D: DirHandle> RootedDir<D> {
         self.identity
     }
 
+    /// The id of the mount that this directory was reached through, as the
+    /// mount table has it. `Ok(None)` where the system does not say.
+    #[cfg(target_os = "linux")]
+    pub fn mount_id(&self) -> Result<Option<u64>, CheckpointError> {
+        let tag = self.root.mount_tag();
+        let tag = tag.map_err(|e| io_err(e, "witness the root's mount", "<root>"))?;
+        Ok(tag.and_then(|tag| Some(u64::from_le_bytes(tag.try_into().ok()?))))
+    }
+
     /// Clone this already-opened authority without resolving its ambient
     /// pathname again. The clone names the same directory inode/handle and
     /// carries the same forbidden identities; only the original pathname-

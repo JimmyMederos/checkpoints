@@ -413,6 +413,7 @@ pub fn purge(
             JsonObject::new(),
         ));
     };
+    registry.refuse_unless_ours(&record)?;
     let due = info
         .due_at
         .as_deref()
@@ -506,6 +507,7 @@ pub fn purge(
     // the instant since the comparison is the accepted H108 window.
     let now = now_iso();
     let (updated, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
+        registry.refuse_unless_ours(r)?;
         match r.reclaim.as_mut() {
             Some(i)
                 if i.op == info.op
@@ -628,6 +630,7 @@ fn back_at_its_path(
 /// Return a quarantined or held tree to its own path, as a ready workspace.
 /// Its ignored output, freed when it was quarantined, does not come back.
 pub fn move_back(registry: &Registry, record: Record) -> Result<MovedBack, CheckpointError> {
+    registry.refuse_anothers(&record)?;
     let interrupted = record.state == STATE_RECLAIMING
         && record
             .reclaim

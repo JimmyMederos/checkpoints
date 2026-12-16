@@ -87,6 +87,7 @@ impl Run<'_> {
                         JsonObject::new(),
                     )
                 })?;
+            self.registry.settle_owner(&mut record)?;
             let same = match &resume {
                 None => crate::registry::is_history(&record.state),
                 Some(earlier) => {

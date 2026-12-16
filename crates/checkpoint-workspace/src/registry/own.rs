@@ -125,6 +125,7 @@ impl Registry {
             // alone, and a change is refused.
             let own_creating = record.state == STATE_CREATING && record.recycled_from.is_none();
             if own_creating && command != "ws-new" {
+                self.refuse_anothers(&record)?;
                 let before = record.clone();
                 let value = f(&mut record, &listing)?;
                 if record != before {
@@ -148,6 +149,7 @@ impl Registry {
                 }
                 return Ok((record, value));
             }
+            self.settle_owner(&mut record)?;
             let value = f(&mut record, &listing)?;
             match held {
                 Some(authority) => {

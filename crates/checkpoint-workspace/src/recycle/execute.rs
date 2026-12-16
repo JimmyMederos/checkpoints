@@ -176,6 +176,7 @@ pub(super) fn let_go_untouched(run: &Run<'_>) -> Result<(), CheckpointError> {
             .find(|r| r.workspace_id == run.old.workspace_id)
             .cloned()
         {
+            run.registry.settle_owner(&mut old)?;
             if old.state == STATE_RECYCLING && old.recycle.as_ref().map(|i| &i.op) == Some(&op) {
                 old.state = STATE_READY.to_string();
                 if let Some(info) = old.recycle.as_mut() {
@@ -270,6 +271,8 @@ pub(super) fn begin(
                 ),
             ));
         }
+        registry.refuse_unless_ours(&now)?;
+        registry.settle_owner(&mut now)?;
         now.state = STATE_RECYCLING.to_string();
         now.recycle = Some(info.clone());
         now.last_seen_at = now_iso();

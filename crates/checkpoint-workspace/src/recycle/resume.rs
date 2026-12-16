@@ -64,6 +64,10 @@ pub fn resume(
         .as_ref()
         .map(|c| c.op.clone())
         .unwrap_or_default();
+    // Going on and undoing both take files out of the tree.
+    for record in old.iter().chain([&new]) {
+        registry.refuse_unless_ours(record)?;
+    }
     let ours = |r: &Record| r.recycle.as_ref().is_some_and(|i| i.op == op);
     // Matched by the operation whatever its state now (a restore of a
     // recycled record may have made it ready again since).

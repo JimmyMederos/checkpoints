@@ -85,12 +85,14 @@ mod ops;
 pub(crate) use git_exclude::append_marker_at;
 pub(crate) use git_exclude::exclude_marker_from_git;
 mod own;
+mod owner;
 mod reclaim_lock;
 mod records;
 mod release;
 mod state;
 mod streams;
 
+pub use owner::Owner;
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
 
@@ -275,6 +277,11 @@ pub struct Record {
     /// On a workspace `ws new --recycle` made: the released workspace whose
     /// tree it took over.
     pub recycled_from: Option<RecycledFrom>,
+    /// The real path of the store this record was last written in: a record
+    /// that names another one, which is there and has it, is a copy
+    /// ([`Registry::owner`]). `None` in a record of ckpt 0.1.0, and after that
+    /// ckpt rewrote it: the marker in the tree names the store too.
+    pub store: Option<String>,
 }
 
 /// Which workspace a recycled one took its tree from.
@@ -781,6 +788,8 @@ pub enum AdoptKind {
     /// The marker named a workspace that still exists elsewhere (a copied
     /// tree): this tree got a new identity.
     Copied { of: String },
+    /// [`Registry::claim`].
+    Claimed,
 }
 
 #[derive(Debug, Clone)]

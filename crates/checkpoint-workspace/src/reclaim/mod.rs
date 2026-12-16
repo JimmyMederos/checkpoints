@@ -273,7 +273,9 @@ impl Registry {
         workspace_id: &str,
         mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
+        checkpoint_format::seam::pause_point("ws-reclaim:planned-before-intent");
         self.update_seeing("ws-reclaim", workspace_id, |r, listing| {
+            self.refuse_unless_ours(r)?;
             if let Some(blocker) = contains_workspace(listing, r, Path::new(&r.path)) {
                 return Err(refusal(
                     blocker.code,
@@ -307,6 +309,10 @@ pub fn plan(
         let id = JsonValue::from(record.workspace_id.as_str());
         let detail = JsonObject::from([("workspace_id", id)]);
         return Err(refusal(code, why, detail));
+    }
+    // What is already reclaimed is only reported.
+    if !crate::registry::is_history(&record.state) {
+        registry.refuse_unless_ours(&record)?;
     }
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
@@ -812,7 +818,6 @@ fn inside_a_repository(tree: &Path) -> bool {
 }
 
 /// `Err`, unless `error` says that nothing is at `path`.
-#[cfg(windows)]
 fn unless_gone(record: &Record, path: &str, error: &std::io::Error) -> Result<(), CheckpointError> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     if matches!(error.kind(), NotFound | NotADirectory) {
@@ -821,7 +826,6 @@ fn unless_gone(record: &Record, path: &str, error: &std::io::Error) -> Result<()
     Err(cannot_find(record, path, &error.to_string()))
 }
 
-#[cfg(windows)]
 fn cannot_find(record: &Record, path: &str, why: &str) -> CheckpointError {
     refusal(
         "ws/cannot-tell",
@@ -841,9 +845,8 @@ fn resume_location(record: &Record) -> Result<Option<ResumePlan>, CheckpointErro
         return Ok(None);
     };
     let looked = std::fs::symlink_metadata(&info.trash_path);
-    // Windows: "it is there and I may not look" is not "it is gone", which
-    // would finish the record over a tree nobody deleted.
-    #[cfg(windows)]
+    // "It is there and I may not look" is not "it is gone", which would finish
+    // the record over a tree nobody deleted.
     if let Err(error) = &looked {
         unless_gone(record, &info.trash_path, error)?;
     }
@@ -862,14 +865,12 @@ fn resume_location(record: &Record) -> Result<Option<ResumePlan>, CheckpointErro
     // started with?
     let original = Path::new(&record.path);
     let looked = std::fs::symlink_metadata(original);
-    #[cfg(windows)]
     if let Err(error) = &looked {
         unless_gone(record, &record.path, error)?;
     }
     if let Ok(meta) = looked {
         if meta.is_dir() {
             let opened = PlatformRootedDir::open(original);
-            #[cfg(windows)]
             if let Err(error) = &opened {
                 if error.code != "ENOENT" {
                     return Err(cannot_find(record, &record.path, &error.message));

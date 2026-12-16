@@ -22,11 +22,12 @@ const PAUSE_BEFORE_RENAME: &str = "ws-reclaim:intent-recorded-before-rename";
 const PAUSE_LOCKED: &str = "ws-reclaim:locked-before-plan";
 
 /// The pause register law, with `ws_reclaim_safety.rs`: that suite arms the
-/// first three declared `ws reclaim` pause points, this one the last.
+/// first three declared `ws reclaim` pause points, this one the fourth, and
+/// `ws_copied_project.rs` the last.
 #[test]
-fn the_lock_seam_is_the_last_declared_ws_reclaim_pause_point() {
+fn the_lock_seam_is_the_fourth_declared_ws_reclaim_pause_point() {
     assert_eq!(
-        &checkpoint_format::seam::WS_PAUSE_POINTS[3..],
+        &checkpoint_format::seam::WS_PAUSE_POINTS[3..4],
         &[PAUSE_LOCKED]
     );
     assert!(checkpoint_format::seam::PAUSE_POINTS.contains(&PAUSE_LOCKED));

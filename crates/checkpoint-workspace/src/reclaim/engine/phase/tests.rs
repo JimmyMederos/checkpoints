@@ -121,6 +121,7 @@ fn record(state: &str, info: Option<ReclaimInfo>) -> Record {
         create: None,
         recycle: None,
         recycled_from: None,
+        store: None,
     }
 }
 
@@ -630,6 +631,34 @@ fn the_folder_of_a_disk_that_is_away_is_not_an_empty_trash_area() {
         }
         assert!(Path::new(&record.path).join("file.txt").exists());
     }
+}
+
+/// What is due is not purged where it may be another project's (HAZARDS H199).
+#[test]
+fn a_purge_asks_whose_the_tree_is() {
+    let sb = Sandbox::new("purge-whose");
+    let mut info = info(OP, PHASE_QUARANTINED, false);
+    info.trash_path = sb.registry_path(&[TRASH_DIR, OP]);
+    info.due_at = Some("2026-12-06T00:00:00.000Z".into());
+    let (registry, mut record) = sb.workspace(STATE_QUARANTINED, Some(info));
+    let marker = Path::new(&record.path).join(crate::registry::MARKER_FILE);
+    fs::remove_file(marker).unwrap();
+    let away = if cfg!(windows) {
+        r"\\ckpt-no-such-host.invalid\share\proj\.checkpoints"
+    } else {
+        "/run/media/nobody/ckpt-no-such-disk/proj/.checkpoints"
+    };
+    record.store = Some(away.into());
+    let stale = StaleOptions {
+        idle: std::time::Duration::ZERO,
+        grace: std::time::Duration::ZERO,
+        released_only: false,
+        sudo_scan: false,
+    };
+    let refused = stale::purge(&registry, &identity(), record, &stale).unwrap_err();
+    assert_eq!(refused.code, "ws/cannot-tell");
+    assert!(refused.message.contains(away), "{}", refused.message);
+    assert_eq!(registry.resolve("alpha").unwrap().state, STATE_QUARANTINED);
 }
 
 /// A command that has used up the time it may wait still leaves things whole:

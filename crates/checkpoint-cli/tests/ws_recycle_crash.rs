@@ -27,6 +27,8 @@ use std::time::Duration;
 
 use support::{snapshot, text, write, Entry, Out, World};
 
+#[path = "ws_recycle_crash/copied.rs"]
+mod copied;
 #[path = "ws_recycle_crash/review.rs"]
 mod review;
 #[path = "ws_recycle_crash/review_r4.rs"]

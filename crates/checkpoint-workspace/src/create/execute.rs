@@ -287,6 +287,7 @@ pub(super) fn new_record(
         restore: None,
         recycle: None,
         recycled_from: None,
+        store: Some(real_store(&plan.request.store)),
         create: Some(CreateInfo {
             op,
             phase: CREATE_INTENT.to_string(),

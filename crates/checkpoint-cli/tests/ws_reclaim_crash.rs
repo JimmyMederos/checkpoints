@@ -621,3 +621,55 @@ fn an_unarmed_run_completes_through_every_seam() {
     assert!(!w.tree.exists());
     let _ = files_under(&w.sb.0);
 }
+
+/// A trash area that cannot be looked at may hold the tree: the reclaim that
+/// stopped is not finished as if the tree were gone, and the sweep does not
+/// take it for one that never moved it.
+#[cfg(unix)]
+#[test]
+fn a_trash_area_that_cannot_be_looked_at_is_not_an_empty_one() {
+    let w = plain_world("k-trash-unread");
+    let seam = "ws-reclaim:renamed-to-trash-unverified";
+    let out = w.sb.ckpt_crash(seam, &reclaim_args(&w));
+    assert!(out.stdout.contains("CRASH-POINT"), "{}", out.stderr);
+    let trash = w.tree.parent().unwrap().join(".ckpt-trash");
+    let moved = ws_sandbox::only_entry(&trash);
+    let Some(shut) = ws_sandbox::unreadable(&trash) else {
+        eprintln!("SKIPPED a_trash_area_that_cannot_be_looked_at_is_not_an_empty_one: root");
+        return;
+    };
+    let before = w.sb.record(&w.id);
+    let out = w.sb.ckpt(&reclaim_args(&w));
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("ws/cannot-tell"), "{}", out.stderr);
+    assert_eq!(w.sb.record(&w.id), before);
+
+    // The same, where it was a stale reclaim that stopped.
+    let file = w.sb.store().join(format!("workspaces/{}.json", w.id));
+    let ordinary = fs::read_to_string(&file).unwrap();
+    let mut stale = before.as_object().unwrap().clone();
+    let mut info = get(&before, &["reclaim"]).as_object().unwrap().clone();
+    info.set("due_at", "2999-01-01T00:00:00.000Z".into());
+    stale.set("reclaim", info.into());
+    let stale = checkpoint_format::canonical_bytes(&stale.into()).unwrap();
+    fs::write(&file, stale).unwrap();
+    let sweep = ["ws", "reclaim", "--stale", "--dry-run", "--json"];
+    let verdict = |code: i32| {
+        let out = w.sb.ckpt(&sweep);
+        assert_eq!(out.code, code, "{}{}", out.stdout, out.stderr);
+        let row = get(&json(&out), &["workspaces"]).as_array().unwrap()[0].clone();
+        let reason = get(&row, &["reasons"]).as_array().unwrap()[0].clone();
+        let verdict = text(&row, &["verdict"]).to_string();
+        (verdict, text(&reason, &["code"]).to_string())
+    };
+    let cannot_tell = ("cannot_tell".to_string(), "ws/cannot-tell".to_string());
+    assert_eq!(verdict(3), cannot_tell);
+    drop(shut);
+    assert_eq!(verdict(0).0, "interrupted");
+
+    fs::write(&file, ordinary).unwrap();
+    assert!(moved.join("src/lib.rs").exists());
+    let out = w.sb.ckpt(&reclaim_args(&w));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!moved.exists());
+}

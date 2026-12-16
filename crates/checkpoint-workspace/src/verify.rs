@@ -228,6 +228,7 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
             record,
         ));
     }
+    registry.refuse_anothers(record)?;
     let needs = record.create.as_ref().is_some_and(|create| {
         create.tree_synced == Some(false) && create.tree_verified_at.is_none()
     });

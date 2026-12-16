@@ -362,6 +362,7 @@ mod tests {
             create: None,
             recycle: None,
             recycled_from: None,
+            store: None,
         }
     }
 
