@@ -105,10 +105,13 @@ pub(super) fn build_slow(run: &mut Run<'_>) -> Result<(), CheckpointError> {
             } else {
                 format!(
                     "git's checkout of {} into this run's private staging failed ({why}); \
-                     nothing was published. `ckpt ws new {} --continue` builds it again, \
-                     `--abandon` removes it",
+                     nothing was published. {} builds it again, `--abandon` removes it",
                     short(&run.plan.commit),
-                    run.record.name
+                    crate::reclaim::new_command(
+                        run.registry.store(),
+                        &run.record.name,
+                        "--continue"
+                    )
                 )
             },
         )

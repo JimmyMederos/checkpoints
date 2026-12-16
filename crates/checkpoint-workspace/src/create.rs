@@ -97,16 +97,20 @@ use crate::restore::git::GitOutcome;
 use crate::staging;
 use import::{GitTree, TreeVerdict};
 
+mod abandon;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod execute;
 mod fast;
 mod flow;
+mod held;
 mod plan;
+mod reach;
 mod slow;
 mod target;
 #[cfg(windows)]
 mod windows;
+mod work;
 
 const INTERRUPTED_ON_MACOS: &str =
     "Workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name.";
@@ -207,8 +211,7 @@ pub struct NewPlan {
     /// An interrupted `ws new` of this name being resumed.
     pub resume: Option<Record>,
     /// Of a resume: where its repository is now.
-    #[cfg(windows)]
-    pub(crate) reach: windows::Reach,
+    pub(crate) reach: reach::Reach,
     pub notes: Vec<String>,
     /// Milliseconds spent planning (revision, tree, attributes, cache).
     pub plan_ms: u64,
@@ -501,8 +504,9 @@ impl Run<'_> {
             ));
         }
         // Private since it was made (B5): a container whose owner or access
-        // list changed since is reported, never emptied.
-        let container = staging::reopen(&parent, &self.parent_path(), &name)?;
+        // list changed since is reported, never emptied, and so is one that
+        // something was mounted on.
+        let container = staging::reopen_to_empty(&parent, &self.parent_path(), &name)?;
         crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
         drop(container);
         staging::remove_emptied(&parent, &name)?;

@@ -1,18 +1,22 @@
-//! `ws new --abandon` on Windows: the state table's answer
+//! `ws new --abandon`: the state table's answer
 //! ([`crate::register::resume::abandon`]) carried out, with everything that is
 //! not proven to be ckpt's kept and listed. In this order, so that a kill
 //! between any two leaves what the next run can read: the mark that a tree may
 //! have been public, its placement, the registration and its locks, the private
-//! folders, the marker, and the record last. The branch stays, and is named.
+//! folders, the marker, and the record last. (The marker of a tree that is kept
+//! in its hidden folder goes after the record: the next run judges by it.) The
+//! branch stays, and is named.
 //!
 //! It always ends the run: what cannot be looked at, or has something else in
 //! its place, is left as it is and told. Only a lock of the run that cannot be
 //! taken away, or a registration that cannot be asked for one, keeps the record
 //! that names it.
 
+use super::reach::{discard, not_a_registration, some, Reach};
 use super::*;
 use checkpoint_fs::wait_limit::with_reserve;
 
+use crate::reclaim::advice;
 use crate::register::admin;
 use crate::register::engine::{self, Verb};
 use crate::register::evidence::SENTINEL;
@@ -26,19 +30,27 @@ fn left(note: String, notes: &mut Vec<String>) {
 }
 
 /// See the module's documentation. What was kept and what is left, in words.
-pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
+pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
     if let Reach::Elsewhere(why, common) = &run.plan.reach {
-        return leave(run, why, common.as_deref());
+        return reach::leave(run, why, common.as_deref());
     }
     let (mut ev, info, unread) = flow::judge_to_let_go(run);
     let staging = run.staging_path();
     let private = Path::new(&info.private);
     // What is not ckpt's to use any more stays, so nothing about it is asked.
-    let lost = staging::lost(&staging);
+    let lost = staging::lost(&staging).or_else(|| {
+        let name = run.staging_name()?;
+        let parent = PlatformRootedDir::open(&run.parent_path()).ok()?;
+        let why = match parent.open_child_root(&name) {
+            Ok(container) => staging::open_to_others(&container)?,
+            Err(_) => staging::shared(&staging)?,
+        };
+        Some(staging::not_placed_from(&staging, &why).message)
+    });
     if lost.is_some() {
         ev.leave_staging();
     }
-    let odd = work::not_a_registration(private);
+    let odd = not_a_registration(private);
     if odd.is_some() {
         ev.io = None;
     }
@@ -71,7 +83,7 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
                  it was left whole, with what was written of the workspace. Move what you need \
                  out of it before you remove it",
                 staging.display(),
-                work::some(&found)
+                some(&found)
             )),
             Err(why) => Some(format!(
                 "whether {} holds anything but files of the commit cannot be told ({}), so it \
@@ -145,13 +157,17 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
         None => with_reserve(|| admin::remove_private(common, private)).map_err(failed)?,
     }
     let mut removed = false;
+    // A tree that nobody but ckpt saw, and that is kept: its marker says that
+    // the checkout was whole, which decided it. A run of this that is stopped
+    // is judged again, so the marker goes last.
+    let hidden = (kept.is_some() && lost.is_none() && !once_public).then(|| staging.join("tree"));
     match kept {
         Some(why) => left(why, &mut notes),
         None if once_public => with_reserve(|| clear(run, &staging, &mut notes)),
         None => removed = with_reserve(|| run.remove_staging())?,
     }
     crash_point("ws-new:abandon-cleared");
-    let staged = lost.is_none().then(|| staging.join("tree"));
+    let staged = (lost.is_none() && hidden.is_none()).then(|| staging.join("tree"));
     with_reserve(|| forget_the_tree(run, staged, unread, &mut notes));
     // What was asked of a repository that is gone says nothing.
     notes.extend(plan.describe.into_iter().filter(|_| !gone || once_public));
@@ -160,10 +176,11 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
         // Git would refuse it while a worktree has it; then it is in use.
         let free = admin::branch_in_use(common, branch, None) == Answer::Yes(None);
         let command = free.then(|| target::remove_branch(&run.plan.request.project_root, branch));
-        notes.push(match command.flatten() {
-            Some(command) => format!(
+        notes.push(match command {
+            Some(Some(command)) => format!(
                 "{kept}; {command} removes it, unless it has commits by then that are nowhere else"
             ),
+            Some(None) => format!("{kept}: remove it yourself if you do not want it"),
             None => kept,
         });
     }
@@ -172,16 +189,12 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
         notes.push("removed the staging directory the interrupted run left".to_string());
     }
     discard(run)?;
+    if let Some(tree) = hidden {
+        if with_reserve(|| without_marker(run, &tree, &mut notes)) {
+            notes.push(holds(run, &tree));
+        }
+    }
     Ok(notes)
-}
-
-/// The record goes: the last step, with what is kept back of the time for it.
-fn discard(run: &Run<'_>) -> Result<(), CheckpointError> {
-    let drop = || {
-        run.registry
-            .discard_create(&run.record.workspace_id, &run.create().op)
-    };
-    with_reserve(drop)
 }
 
 /// Finish the placement an earlier run began, out of the container itself and
@@ -190,7 +203,8 @@ fn discard(run: &Run<'_>) -> Result<(), CheckpointError> {
 fn place(run: &Run<'_>, notes: &mut Vec<String>) -> Result<(), CheckpointError> {
     let staged = run.staging_path().join("tree");
     let target = &run.plan.target;
-    if let Err(why) = check_place(run) {
+    #[cfg(windows)]
+    if let Err(why) = windows::check_place(run) {
         notes.push(format!(
             "the tree was not put at {} ({}): it is kept in {}",
             target.display(),
@@ -203,6 +217,10 @@ fn place(run: &Run<'_>, notes: &mut Vec<String>) -> Result<(), CheckpointError> 
     let parent = PlatformRootedDir::open(&parent_path)?;
     let name = run.staging_name().unwrap_or_default();
     let container = staging::reopen(&parent, &parent_path, &name)?;
+    if let Some(why) = staging::open_to_others(&container) {
+        notes.push(staging::not_placed_from(&run.staging_path(), &why).message);
+        return Ok(());
+    }
     if let Err(err) = container.rename_noreplace_into("tree", &parent, &run.target_name()) {
         if !staging::gone(target) {
             notes.push(format!(
@@ -264,24 +282,9 @@ fn forget_the_tree(
     let target = run.plan.target.clone();
     let mut found = None;
     for tree in std::iter::once(target.clone()).chain(staged) {
-        let Ok(dir) = PlatformRootedDir::open(&tree) else {
-            continue;
-        };
-        if !matches!(read_marker_at(&dir), Ok(Some(m))
-            if m.workspace_id == run.record.workspace_id
-                && m.marker_nonce == run.create().marker_nonce)
-        {
-            continue;
+        if without_marker(run, &tree, notes) {
+            found.get_or_insert(tree);
         }
-        if !remove_own_marker(run, &dir) {
-            notes.push(format!(
-                "ckpt could not remove its marker {} from {}: a program has it open, or it \
-                 changed. It names no workspace any more",
-                MARKER_FILE,
-                tree.display()
-            ));
-        }
-        found.get_or_insert(tree);
     }
     let shown = target.display();
     match found {
@@ -291,19 +294,45 @@ fn forget_the_tree(
             run.plan.rev,
             unsaved(run)
         )),
-        Some(tree) => notes.push(format!(
-            "{} holds the files of {}; nothing in it was removed but ckpt's own marker. No \
-             checkpoint holds what was changed or added in it: copy out what you want before you \
-             remove it",
-            tree.display(),
-            run.plan.rev
-        )),
+        Some(tree) => notes.push(holds(run, &tree)),
         None if unread.is_none() && !staging::gone(&target) => notes.push(format!(
             "{shown} is kept as it is (it holds no marker of this run); nothing in it was touched"
         )),
         None => {}
     }
     notes.extend(unread);
+}
+
+/// Take ckpt's own marker out of `tree`. `false`: it has none of this run.
+fn without_marker(run: &Run<'_>, tree: &Path, notes: &mut Vec<String>) -> bool {
+    let Ok(dir) = PlatformRootedDir::open(tree) else {
+        return false;
+    };
+    if !matches!(read_marker_at(&dir), Ok(Some(m))
+        if m.workspace_id == run.record.workspace_id
+            && m.marker_nonce == run.create().marker_nonce)
+    {
+        return false;
+    }
+    if !remove_own_marker(run, &dir) {
+        notes.push(format!(
+            "ckpt could not remove its marker {} from {}: a program has it open, or it changed. \
+             It names no workspace any more",
+            MARKER_FILE,
+            tree.display()
+        ));
+    }
+    true
+}
+
+/// What is said of a `tree` that stays in the folder it was built in.
+fn holds(run: &Run<'_>, tree: &Path) -> String {
+    format!(
+        "{} holds the files of {}; nothing in it was removed but ckpt's own marker. No checkpoint \
+         holds what was changed or added in it: copy out what you want before you remove it",
+        tree.display(),
+        run.plan.rev
+    )
 }
 
 /// What to do with a tree that `--abandon` left at the target.
@@ -316,51 +345,21 @@ fn unsaved(run: &Run<'_>) -> String {
     )
 }
 
-/// The run is another project's, or began on another system: nothing but this
-/// store's record of it, and what the project's own repository has of it (a copy
-/// of both), is let go of.
-fn leave(run: &Run<'_>, why: &str, common: Option<&Path>) -> Result<Vec<String>, CheckpointError> {
-    let create = run.create();
-    let mut notes = vec![format!(
-        "{why}. So only this store's record of the run was dropped, and nothing that it names \
-         was looked at or changed: the workspace {}, the folder {} it was being built in, and \
-         its registration in {}",
-        run.record.path,
-        create.staging.as_deref().unwrap_or("(none)"),
-        create.common_dir
-    )];
-    if let Some(common) = common {
-        let info = run.register_info();
-        let (found, unread) = admin::find_own(common, &info.wid, &run.lock());
-        let found = match found {
-            Answer::Yes(found) => found,
-            Answer::No => Vec::new(),
-            Answer::Unknown(why) => return Err(engine::unanswered(Verb::New, &why)),
-        };
-        for admin_dir in &found {
-            with_reserve(|| admin::release_lock(admin_dir, &run.lock()))
-                .map_err(|why| fail("ws/new-register-failed", why))?;
-            notes.push(format!(
-                "this project's repository has a worktree registration of the run, {}; ckpt \
-                 removed its own lock from it and left it registered",
-                admin_dir.display()
-            ));
-        }
-        for other in unread {
-            notes.push(format!(
-                "the worktree registration {} could not be read, so ckpt cannot say whether it \
-                 carries a lock of this run; it was left as it is",
-                other.display()
-            ));
-        }
-        let op = format!("{STAGING_PREFIX}{}-{}", run.record.workspace_id, create.op);
-        let private = admin::private_path(common, &op);
-        match work::not_a_registration(&private) {
-            Some(why) => notes.push(why),
-            None => with_reserve(|| admin::remove_private(common, &private))
-                .map_err(|why| fail("ws/new-register-failed", why))?,
-        }
+/// Say of the folder that the tree was built in, when it is still there, why.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn tell_what_is_left(run: &mut Run<'_>, staging: &Path) {
+    let shown = staging.display().to_string();
+    if let Some(why) = staging::lost(staging) {
+        run.notes.push(why);
+    } else if !staging::gone(staging) && !run.notes.iter().any(|note| note.contains(&shown)) {
+        run.notes.push(not_removed(staging));
     }
-    discard(run)?;
-    Ok(notes)
+}
+
+fn not_removed(staging: &Path) -> String {
+    format!(
+        "{} could not be removed: something is in it that this run did not put there, or a \
+         program has it open. Look at what is in it before you remove it",
+        staging.display()
+    )
 }

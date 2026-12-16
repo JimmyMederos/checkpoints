@@ -1114,7 +1114,8 @@ recycle's record) is the real path of the store that began the operation: a copy
 of the project has the record, but the run is the first project's. A ckpt from
 before the field ignores it, and drops it when it writes the record again. Where
 it is missing, the repository alone says whose the run is, so a copy of a project
-that is a linked worktree is then taken for the project itself.
+whose repository is not in it (a linked worktree, a `--separate-git-dir`, a folder
+of a larger repository) is then taken for the project itself.
 
 `ws new --recycle` adds two states and two fields (HAZARDS.md H150-H154).
 The OLD workspace, whose tree is taken over in place, becomes `recycling`,

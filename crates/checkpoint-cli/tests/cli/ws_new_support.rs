@@ -31,7 +31,7 @@ impl Out {
     /// JSON).
     pub fn code_word(&self) -> String {
         let all = format!("{}\n{}", self.stdout, self.stderr);
-        for open in ["[ws/", "[cli/", "[materialize/", "[cas/"] {
+        for open in ["[ws/", "[cli/", "[materialize/", "[cas/", "[fs/"] {
             if let Some(start) = all.find(open) {
                 let rest = &all[start + 1..];
                 if let Some(end) = rest.find(']') {

@@ -508,12 +508,13 @@ pub fn act(
                 None => {
                     let s = staging?.to_path_buf();
                     fs::create_dir(&s).ok()?;
-                    // Whatever the umask: nothing is placed from one that a
-                    // group can write in either (H197).
+                    // As private as ckpt makes it, whatever the umask: nothing is
+                    // placed from one that others can write in, or get through
+                    // to a tree that they can write in (H165, H197).
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt as _;
-                        fs::set_permissions(&s, fs::Permissions::from_mode(0o755)).ok()?;
+                        fs::set_permissions(&s, fs::Permissions::from_mode(0o700)).ok()?;
                     }
                     // On Windows a folder the owner made is not private, so
                     // nothing in it is placed: only `--abandon` goes on.
@@ -693,7 +694,7 @@ pub fn code_word(said: &str) -> String {
 pub fn check_label(label: Label, verb: &str, code: i32, said: &str, cell: &str) -> Vec<String> {
     let word = code_word(said);
     let fine = match label {
-        Label::H165 => code == 0 || (cfg!(windows) && word == "ws/new-staging-changed"),
+        Label::H165 => code == 0 || word == "ws/new-staging-changed",
         Label::H162 => {
             code != 0
                 && (word == format!("{verb}-not-ours") || word == format!("{verb}-target-exists"))

@@ -365,6 +365,19 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
         }
     }
 
+    // No command that deletes files is told with a hidden folder of `ws new`:
+    // what is left in one is what ckpt could not call its own (H197).
+    for out in &said {
+        for command in follow::printed_commands(out) {
+            let deletes = command.starts_with("rm -rf") || command.contains("-Recurse");
+            if deletes && command.contains(".ckpt-wsnew-") {
+                broken.push(format!(
+                    "{name}: offers to delete a hidden folder: {command}"
+                ));
+            }
+        }
+    }
+
     // R6: every printed command, followed as printed.
     broken.extend(follow::follow(
         &git,

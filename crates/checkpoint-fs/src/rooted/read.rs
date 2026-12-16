@@ -582,10 +582,23 @@ impl<D: DirHandle> RootedDir<D> {
             Some(pair) => pair,
             None => return Ok(None),
         };
+        self.stream_child(&dir, OsStr::new(last), rel, budget, sink)
+    }
+
+    /// [`Self::stream`] of the child `name` of the held `dir`. `rel` is said
+    /// in errors.
+    pub(super) fn stream_child(
+        &self,
+        dir: &D,
+        name: &OsStr,
+        rel: &str,
+        budget: ByteBudget,
+        sink: &mut dyn Write,
+    ) -> Result<Option<StreamOutcome>, CheckpointError> {
         // Classify from lstat first so a FIFO/socket gets `fs/type-mismatch`
         // instead of a raw ENXIO; the open below re-verifies on the handle,
         // closing the check-to-use window (A3).
-        match dir.symlink_metadata(OsStr::new(last)) {
+        match dir.symlink_metadata(name) {
             Ok(meta) => {
                 if meta.kind != EntryKind::File {
                     return Err(type_mismatch(rel, "regular file", meta.kind.describe()));
@@ -594,7 +607,7 @@ impl<D: DirHandle> RootedDir<D> {
             Err(e) if is_absent(&e) => return Ok(None),
             Err(e) => return Err(io_err(e, "inspect", rel)),
         }
-        let mut file = match dir.open_file(OsStr::new(last)) {
+        let mut file = match dir.open_file(name) {
             Ok(file) => file,
             Err(e) if is_absent(&e) => return Ok(None), // vanished since lstat (R3)
             Err(e) if nofollow_refused(&e) => {

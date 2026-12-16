@@ -17,6 +17,32 @@
   The tree was synced, but the output and `synced` in `--json` said no. A run that
   an older ckpt began without recording whether it synced, and that is continued
   with `--sync`, is no longer called synced: a note says that it cannot be told.
+- **A copy of a project leaves the first project's unfinished `ws new` alone**
+  (Linux, H198). `ckpt ws new <name> --abandon` in the copy undid the first
+  project's run, and `--continue` finished it there. `--continue` refuses
+  `ws/new-resume-changed` now, and `--abandon` drops only the copy's record. A
+  project that was moved can let go of its run.
+- **Files that somebody put or changed in the hidden folder of a stopped `ws new`
+  are kept** (Linux, H165), as on Windows. They were built over or deleted.
+  `--continue` refuses `ws/new-staging-changed` when it would have to build the tree
+  again, and `--abandon` leaves the folder whole. Nothing is placed from a folder
+  that others can write in by then.
+- **What is put in the folder of a submodule of a stopped `ws new` is kept**, too
+  (every system, H165), and so is a file that somebody cut short when `--abandon`
+  was itself killed and run again. Both were deleted.
+- **A stopped `ws new` of a commit with names that are not UTF-8 ends** (Linux):
+  `--abandon` failed half way through removing it.
+- **`ws new --abandon` ends a run while Git refuses the repository** of a linked
+  worktree or of a separate Git directory: its settings are broken, or it is
+  another account's.
+- **`ws new` prints its commands quoted, with the `--store` it was given** (Linux).
+- **`ws new` prints no `rm -rf` for a hidden folder any more** (Linux, H197), as on
+  Windows. `--abandon` removes what it can prove to be ckpt's, so what is left can be
+  somebody's: it is named, with the reason, and whether it goes is yours to decide.
+- **`ws new --continue --sync` refuses a run that began without `--sync`** (Linux:
+  `ws/new-sync-not-begun`). It went on without.
+- **`ws new --abandon` prints the command that removes the branch it keeps**, and is
+  no longer stopped by a file in the place of the private registration (Linux).
 - **`ws new` tells a target that cannot be read from an empty place** (Linux).
   `--continue` refuses `ws/cannot-tell` where it said that something else is there,
   and `--abandon` ends a run whose hidden folder or target cannot be read, which it
@@ -63,7 +89,7 @@
 - **`ws restore` brings an untracked `.git.ckpt-new` back** (H196, Linux). ckpt used
   that name itself, and the file was silently missing.
 - **`rm -rf` is printed only for a container that ckpt can see is its own and holds
-  nothing else** (H197), by `ws restore` and by `ws new`. It was printed for one that
+  nothing else** (H197), by `ws restore`. It was printed for one that
   could not be read, that had been opened to others, or that somebody had put files
   in. Such a one is kept and named, and no longer keeps `--abandon` from letting go.
   The command is told with "look first" for every container that is left. On Linux

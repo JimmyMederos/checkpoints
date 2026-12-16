@@ -40,6 +40,53 @@ fn a_project_that_was_moved_lets_go_where_it_is() {
     }
 }
 
+/// A new project was made where the moved one was: it has a store and a
+/// repository there, and does not know the run.
+#[test]
+fn a_new_project_in_the_old_place_does_not_take_the_run() {
+    for linked in [false, true] {
+        for seam in ["staged-private", "published", "placed-recorded"] {
+            for flag in ["--continue", "--abandon"] {
+                let at = format!("linked {linked}, {seam}, {flag}");
+                let (first, w) = match linked {
+                    false => (None, World::new("project-new")),
+                    true => {
+                        let (first, w) = linked_project("project-new");
+                        (Some(first), w)
+                    }
+                };
+                let s = Stopped::in_world(w, seam, &[]);
+                let now = moved(&s);
+                if linked {
+                    s.w.git(&now, &["worktree", "repair"]);
+                }
+                let root = s.w.proj();
+                write(&root, "new.txt", "new\n");
+                s.w.git(&root, &["init", "-q"]);
+                let init = ["init", "--project", "new", "--root", root.to_str().unwrap()];
+                let out = s.w.ckpt(&init);
+                assert_eq!(out.code, 0, "{at}: {}", said(&out));
+                let new = everything(&root);
+                let out = s.w.ckpt_in(&now, &["ws", "new", "agent", flag]);
+                let all = said(&out);
+                if flag == "--continue" && !linked {
+                    assert_eq!(out.code_word(), "ws/new-resume-changed", "{at}: {all}");
+                    assert!(!all.contains("not this project's"), "{at}: {all}");
+                } else {
+                    assert_eq!(out.code, 0, "{at}: {all}");
+                    assert!(!s.container.exists(), "{at}: {all}");
+                    let list = s.w.git(&now, &["worktree", "list", "--porcelain"]);
+                    assert!(!list.contains("locked"), "{at}: {list}");
+                    let listed = s.w.ckpt_in(&now, &["ws", "list"]);
+                    assert!(!listed.stdout.contains("CREATING"), "{}", said(&listed));
+                }
+                assert!(everything(&root) == new, "{at}: {all}");
+                drop(first);
+            }
+        }
+    }
+}
+
 /// Every byte below `dir`, the store and the repository included.
 fn everything(dir: &Path) -> Vec<(String, support::Entry)> {
     let mut all = snapshot(dir);

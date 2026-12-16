@@ -239,7 +239,7 @@ fn read_only_directories_are_made_writable_and_removed() {
 }
 
 #[test]
-fn a_name_that_is_not_utf8_fails_loudly_and_removes_nothing_else_silently() {
+fn a_name_that_is_not_utf8_goes_only_where_nothing_is_rescued() {
     use std::os::unix::ffi::OsStrExt;
     let temp = Temp::new("nonutf8");
     let root = temp.path().join("tree");
@@ -247,9 +247,16 @@ fn a_name_that_is_not_utf8_fails_loudly_and_removes_nothing_else_silently() {
     let odd = std::ffi::OsStr::from_bytes(b"bad-\xff-name");
     std::fs::write(root.join(odd), b"x").unwrap();
     let dir = PlatformRootedDir::open(&root).unwrap();
-    let err = remove_contents(&dir, &mut |_| {}).unwrap_err();
+    // Project data is compared by its name, which a rescue cannot hold.
+    let err = remove_known(&dir, &Known::default(), &mut |_| {}).unwrap_err();
     assert_eq!(err.code, "ws/delete-failed");
     assert!(root.join(odd).exists(), "it is still there, not skipped");
+    // A folder of ckpt's own is emptied whole, whatever the names in it: a
+    // commit can have such a one.
+    std::fs::create_dir(root.join(std::ffi::OsStr::from_bytes(b"d\xe9"))).unwrap();
+    let removed = remove_contents(&dir, &mut |_| {}).unwrap();
+    assert_eq!((removed.files, removed.dirs), (1, 1));
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
 }
 
 #[test]

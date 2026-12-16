@@ -343,15 +343,17 @@ fn use_or_remove(_: &Path, _: &str) -> &'static str {
 
 /// What removes `branch` of the repository of `project`, as a command between
 /// backticks: one that Git refuses while a worktree has it, or while it has
-/// commits that the project has nowhere else. `None`: no command can say it, as
-/// Windows PowerShell 5.1 passes no `"` on to a program.
-#[cfg(windows)]
+/// commits that the project has nowhere else. `None`: no command can say it. A
+/// control character is not shown as it is, a path that is not UTF-8 cannot be,
+/// and Windows PowerShell 5.1 passes no `"` on to a program.
 pub(super) fn remove_branch(project: &Path, branch: &str) -> Option<String> {
     use crate::reclaim::advice::{code, quoted};
-    (!branch.contains('"')).then(|| {
+    let project = project.to_str()?;
+    let shown = !project.chars().chain(branch.chars()).any(char::is_control);
+    (shown && !(cfg!(windows) && branch.contains('"'))).then(|| {
         code(&format!(
             "git -C {} branch -d {}",
-            quoted(&project.to_string_lossy()),
+            quoted(project),
             quoted(branch)
         ))
     })

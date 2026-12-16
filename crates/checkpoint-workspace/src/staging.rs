@@ -30,6 +30,39 @@ pub(crate) fn reopen(
     Ok(container)
 }
 
+/// [`reopen`] to remove what is in it: one that something was mounted on is
+/// refused.
+pub(crate) fn reopen_to_empty(
+    parent: &PlatformRootedDir,
+    parent_path: &Path,
+    name: &str,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    let at = parent_path.join(name);
+    let container = parent
+        .open_private_child_root_no_xdev(name)
+        .map_err(|err| explain(err, &at))?;
+    #[cfg(windows)]
+    private_tree(&container, &at)?;
+    Ok(container)
+}
+
+/// The private folder `name` in `parent`, to look at what is in it: a container,
+/// or the tree in one. One that something was mounted on is refused, where the
+/// system can say so.
+pub(crate) fn reopen_to_look(
+    parent: &PlatformRootedDir,
+    parent_path: &Path,
+    name: &str,
+) -> Result<PlatformRootedDir, CheckpointError> {
+    let opened = match parent.open_private_child_root_no_xdev(name) {
+        Err(err) if err.code == "fs/mount-guard-unavailable" => {
+            parent.open_private_child_root(name)
+        }
+        opened => opened,
+    };
+    opened.map_err(|err| explain(err, &parent_path.join(name)))
+}
+
 /// The folder `tree` in `container` (at `at`), held open, only while it is as
 /// private as ckpt made it. `None`: there is none.
 #[cfg(windows)]
@@ -265,6 +298,59 @@ pub(crate) fn shared(_: &Path) -> Option<String> {
     None
 }
 
+/// [`shared`] of the container that is held open, and whether others can get
+/// through it into a tree that they can write in. A tree alone can be such a one
+/// from the beginning: a umask like 002 makes it so, in a container that lets
+/// nobody in.
+#[cfg(not(windows))]
+pub(crate) fn open_to_others(container: &PlatformRootedDir) -> Option<String> {
+    let asked = |dir: &PlatformRootedDir| {
+        let answer = dir.owner_and_mode();
+        answer.map_err(|err| format!("cannot be asked whose it is ({})", err.message))
+    };
+    let me = checkpoint_fs::account::effective_uid();
+    let (owner, mode) = match asked(container) {
+        Ok(answer) => answer,
+        Err(why) => return Some(why),
+    };
+    if Some(owner) != me {
+        return Some("belongs to another account".to_string());
+    }
+    let mode = mode & 0o777;
+    if mode & 0o022 != 0 {
+        return Some(format!(
+            "can be written in by others (its mode is {mode:03o})"
+        ));
+    }
+    let tree = match container.look_into("tree".as_ref()) {
+        Ok(Some(tree)) => tree,
+        Ok(None) => return None,
+        Err(err) => {
+            return Some(format!(
+                "holds a `tree` that cannot be read ({})",
+                err.message
+            ))
+        }
+    };
+    match asked(&tree) {
+        Err(why) => Some(format!("holds a `tree` that {why}")),
+        Ok((owner, _)) if Some(owner) != me => {
+            Some("holds a `tree` that belongs to another account".to_string())
+        }
+        Ok((_, tree)) if mode & 0o011 != 0 && tree & 0o022 != 0 => Some(format!(
+            "lets others into its folder `tree`, which they can write in (the modes are \
+             {mode:03o} and {:03o})",
+            tree & 0o777
+        )),
+        Ok(_) => None,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_to_others(_: &PlatformRootedDir) -> Option<String> {
+    None
+}
+
 /// The refusal to place anything from the container at `path` ([`shared`]).
 pub(crate) fn not_placed_from(path: &Path, why: &str) -> CheckpointError {
     checkpoint_format::error::refusal(
@@ -323,7 +409,7 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
 
 /// Does the container at `path`, which holds no tree any more, or its mark
 /// carry what a removal would lose: a named stream that somebody wrote? One that
-/// cannot be asked does, so that it stays.
+/// cannot be asked does, so that it stays. (Only Windows has them.)
 #[cfg(windows)]
 pub(crate) fn carries_streams(path: &Path) -> bool {
     let Ok(container) = PlatformRootedDir::open(path) else {
@@ -331,6 +417,11 @@ pub(crate) fn carries_streams(path: &Path) -> bool {
     };
     let found = container.survey_for_removal(&|_| false, 1);
     !found.streams.sample.is_empty() || !found.unread.sample.is_empty()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn carries_streams(_: &Path) -> bool {
+    false
 }
 
 /// What to add to "could not rename the staged tree".

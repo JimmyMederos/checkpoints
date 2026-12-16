@@ -1,12 +1,12 @@
 //! Planning `ws new`: the source commit, the target, the checkout's
 //! attributes and the manifest a checkout would write.
 
+use super::reach::Reach;
 use super::*;
 use crate::reclaim::advice;
 
 /// Plan `ws new`, using a temporary Git index to check checkout attributes.
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
-    #[cfg(windows)]
     if request.resume != Resume::No {
         let name = request.name.clone();
         return plan_inner(registry, request, true, false).map_err(|err| {
@@ -15,7 +15,7 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             let stopped = |r: &Record| r.name == name && r.state == STATE_CREATING;
             let record = listed.and_then(|all| all.records.into_iter().find(stopped));
             match record {
-                Some(record) => windows::with_the_way_on(registry, &record.workspace_id, err),
+                Some(record) => reach::with_the_way_on(registry, &record.workspace_id, err),
                 None => err,
             }
         });
@@ -92,9 +92,12 @@ fn plan_inner(
                 )
             } else {
                 format!(
-                    "an earlier `ws new {}` (into {}) did not finish. Run `ckpt ws new {} \
-                     --continue` to finish it, or `ckpt ws new {} --abandon` to undo it",
-                    record.name, record.path, record.name, record.name
+                    "an earlier `ws new {}` (into {}) did not finish. Run {} to finish it, or {} \
+                     to undo it",
+                    record.name,
+                    record.path,
+                    advice::new_command(registry.store(), &record.name, "--continue"),
+                    advice::new_command(registry.store(), &record.name, "--abandon")
                 )
             };
             return Err(refusal(
@@ -127,17 +130,12 @@ fn plan_inner(
         &interrupted,
         interrupted.as_ref().and_then(|r| r.create.clone()),
     ) {
-        #[cfg(windows)]
-        let reach = windows::reach(&request, &create)?;
-        #[cfg(windows)]
+        let reach = reach::reach(&request, &create, &record.workspace_id)?;
         if request.resume == Resume::Continue {
-            windows::refuse_unreachable(&reach, &create)?;
+            reach::refuse_unreachable(&reach, &create)?;
         }
         // Another project's paths are not looked at, so they need not be right.
-        #[cfg(windows)]
-        let checked = !matches!(reach, windows::Reach::Elsewhere(..));
-        #[cfg(not(windows))]
-        let checked = true;
+        let checked = !matches!(reach, Reach::Elsewhere(..));
         let common = Path::new(&create.common_dir);
         if !crate::register::admin::is_attempt_id(&create.op) {
             return Err(fail(
@@ -185,13 +183,10 @@ fn plan_inner(
         #[cfg(windows)]
         let make_parent =
             make_parent && windows::may_make_parent(&request, Path::new(&record.path));
-        #[cfg(windows)]
         let common_dir = match &reach {
-            windows::Reach::Moved(now, _) => now.clone(),
+            Reach::Moved(now, _) => now.clone(),
             _ => PathBuf::from(&create.common_dir),
         };
-        #[cfg(not(windows))]
-        let common_dir = PathBuf::from(&create.common_dir);
         let mut plan = NewPlan {
             rev: create.rev.clone(),
             commit: create.commit.clone(),
@@ -207,7 +202,6 @@ fn plan_inner(
             cached: None,
             repo: None,
             resume: Some(record.clone()),
-            #[cfg(windows)]
             reach,
             notes: Vec::new(),
             plan_ms: 0,
@@ -256,8 +250,12 @@ fn plan_inner(
                                 "ws/new-resume-changed",
                                 format!(
                                     "a checkout of this commit would now be converted ({why}); \
-                                     `ckpt ws new {} --abandon`, then run ws new again",
-                                    record.name
+                                     {}, then run ws new again",
+                                    advice::new_command(
+                                        registry.store(),
+                                        &record.name,
+                                        "--abandon"
+                                    )
                                 ),
                             ));
                         }
@@ -686,8 +684,7 @@ pub(super) fn finish_plan(
         cached,
         repo,
         resume: None,
-        #[cfg(windows)]
-        reach: windows::Reach::Here,
+        reach: Reach::Here,
         notes,
         plan_ms,
         plan_steps: steps,
@@ -712,10 +709,11 @@ pub(crate) fn manifest_for_checkout(
 }
 
 /// What to say of `<parent>/<name>` when it is a `ws new` or `ws restore`
-/// staging directory: what it holds, whose it may be, and, only for a `ws
-/// new` container of files no live record of this project names, how to
-/// remove it. A git scratch (`-git`) holds a registration's `.git`: it is
-/// described, never given a command (review round 9).
+/// staging directory: what it holds, and whose it may be. No command that
+/// deletes files is ever told with it, because what ckpt can prove to be its own
+/// it has removed itself; only an empty one gets a `rmdir`. A git scratch
+/// (`-git`) holds a registration's `.git`: it is described, never given a command
+/// (review round 9).
 fn staging_note(
     store: &Path,
     parent: &Path,
@@ -822,24 +820,14 @@ fn staging_note(
             path.display()
         ));
     }
-    // Only what is as ckpt made it, and holds nothing else, is told with the
-    // command that deletes it.
     if let crate::staging::Left::Kept(why) = crate::staging::look(&path, false) {
         return kept(why);
     }
-    // Nothing compares it with the commit any more, so no command is told.
-    if cfg!(windows) {
-        return Some(format!(
-            "{} holds a tree an interrupted `ws new` wrote and never placed, and perhaps files \
-             that were put in it since; {whose}",
-            path.display()
-        ));
-    }
     Some(format!(
-        "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
-         {}",
-        path.display(),
-        crate::staging::look_then(&advice::code(&advice::remove_folder(&shown)))
+        "{} holds a tree that an interrupted `ws new` wrote and never placed, and perhaps files \
+         that somebody put or changed in it since; {whose}. Nothing compares it with its commit \
+         any more, so ckpt keeps it: whether it goes is yours to decide",
+        path.display()
     ))
 }
 
