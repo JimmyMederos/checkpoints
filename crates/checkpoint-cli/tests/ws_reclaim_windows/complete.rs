@@ -20,8 +20,8 @@ fn powershell(dir: &Path, script: &str) -> Out {
 }
 
 /// The whole way round: reclaim, then get the files back with the very
-/// command the output gives, in a new folder, and compare every byte. (`ws
-/// restore` does not run on Windows yet, so nothing may advise it.) The store
+/// command the output gives, in a new folder, and compare every byte. (What `ws
+/// restore` brings back is tested in `ws_restore_windows.rs`.) The store
 /// and the folder have an apostrophe and a space in their paths, as under
 /// `C:\Users\O'Brien`.
 #[test]
@@ -49,9 +49,21 @@ fn the_files_come_back_with_the_command_the_output_gives() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!w.tree.exists() && !w.trash().exists());
     assert_eq!(w.state(), "reclaimed");
-    for refused in ["ws restore", "--stale", "--move-back"] {
-        assert!(!out.stdout.contains(refused), "{refused}: {}", out.stdout);
+    for wrong in ["--stale", "--move-back"] {
+        assert!(!out.stdout.contains(wrong), "{wrong}: {}", out.stdout);
     }
+    // The first way back that it names is the whole workspace.
+    let whole = out
+        .stdout
+        .split("ckpt ws restore ")
+        .nth(1)
+        .and_then(|rest| rest.split(" --dry-run").next())
+        .unwrap_or_else(|| panic!("no `ws restore` in:\n{}", out.stdout));
+    let whole = format!("ckpt ws restore {whole} --dry-run");
+    let ckpt = format!("& '{}'", ws_sandbox::BIN.replace('\'', "''"));
+    let script = whole.replacen("ckpt", &ckpt, 1);
+    let plan = powershell(&w.sb.0, &format!("{script}; exit $LASTEXITCODE"));
+    assert_eq!(plan.code, 0, "{whole}: {}{}", plan.stdout, plan.stderr);
 
     let command = out
         .stdout
@@ -117,7 +129,7 @@ fn the_files_come_back_with_the_command_the_output_gives() {
     // `ws list --all` and a second reclaim still lead to it.
     let again = w.reclaim(&["--yes"]);
     assert_eq!(again.code, 0, "{}{}", again.stdout, again.stderr);
-    assert!(!again.stdout.contains("ws restore"), "{}", again.stdout);
+    assert!(again.stdout.contains("ws restore"), "{}", again.stdout);
 }
 
 /// The ignored part of a tree as build tools leave it on Windows. Every link
