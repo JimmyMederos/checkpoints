@@ -21,8 +21,8 @@
   `--continue` refuses `ws/cannot-tell` where it said that something else is there,
   and `--abandon` ends a run whose hidden folder or target cannot be read, which it
   refused before. It leaves that as it is and names it.
-- **The commands that finish or undo a `ws new` are named again** (every system)
-  when an older, reclaimed workspace had the same name.
+- **Windows: the commands that finish or undo a `ws new` are named** also when an
+  older, reclaimed workspace had the same name.
 - **Windows: printed commands hold for every path**: `icacls` and `fsutil` in the
   refusals of a folder, and `ckpt ws verify` and `ckpt ws status` in `ws list`, `ws
   status` and `ws verify`, are quoted for PowerShell and name the store.

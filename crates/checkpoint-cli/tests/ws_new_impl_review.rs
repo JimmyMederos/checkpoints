@@ -245,7 +245,8 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
 
 /// The staging of a run that no record names is offered for removal while it is
 /// as ckpt made it, and not once it holds something else, others can use it, or
-/// it cannot be read (H197).
+/// it cannot be read (H197). (On Windows it never is: W54.)
+#[cfg(unix)]
 #[test]
 fn a_staging_directory_that_is_not_as_ckpt_made_it_is_never_offered_for_removal() {
     let root = checkpoint_fs::account::effective_uid() == Some(0);

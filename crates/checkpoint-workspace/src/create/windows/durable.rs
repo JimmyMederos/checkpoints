@@ -70,8 +70,9 @@ fn flush_flat(path: &Path) -> Result<(), String> {
     flush_folder(path)
 }
 
+/// One that cannot be looked at is there, so its flush is asked for and fails.
 fn is_there(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
+    !staging::gone(path)
 }
 
 /// The folders from the top of `common` down to a file of `branch` below it, the

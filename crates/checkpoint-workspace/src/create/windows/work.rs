@@ -42,6 +42,8 @@ impl Work {
 /// How much of the commit is asked for at once, and for how long in all. What is
 /// left then is not compared, so it cannot be told.
 const AT_ONCE: u64 = 64 << 20;
+/// No file larger than this is read to be compared.
+const MOST: u64 = 256 << 20;
 const COMPARING: Duration = Duration::from_secs(300);
 
 /// The first few of `paths`, and how many more there are.
@@ -194,6 +196,9 @@ impl Asked<'_> {
         } else {
             self.sizes(&ids)?
         };
+        if let Some(((path, ..), _)) = files.iter().zip(&sizes).find(|(_, size)| **size > MOST) {
+            return Err(format!("{path} is too large in the commit to compare"));
+        }
         let mut cut = BTreeSet::new();
         let mut rest = files.iter().zip(&sizes).peekable();
         while rest.peek().is_some() {
@@ -542,7 +547,6 @@ pub(in crate::create) fn look(run: &Run<'_>, common: &Path) -> Result<Work, Stri
 /// The bytes of the regular file at `path`. `None`: it is none. `Err` also: it is
 /// too large to compare.
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    const MOST: u64 = 256 << 20;
     let meta =
         std::fs::symlink_metadata(path).map_err(|err| format!("{}: {err}", path.display()))?;
     if !meta.is_file() {

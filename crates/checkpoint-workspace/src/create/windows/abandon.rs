@@ -142,13 +142,13 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     crash_point("ws-new:abandon-unregistered");
     match odd {
         Some(why) => left(why, &mut notes),
-        None => admin::remove_private(common, private).map_err(failed)?,
+        None => with_reserve(|| admin::remove_private(common, private)).map_err(failed)?,
     }
     let mut removed = false;
     match kept {
         Some(why) => left(why, &mut notes),
-        None if once_public => clear(run, &staging, &mut notes),
-        None => removed = run.remove_staging()?,
+        None if once_public => with_reserve(|| clear(run, &staging, &mut notes)),
+        None => removed = with_reserve(|| run.remove_staging())?,
     }
     crash_point("ws-new:abandon-cleared");
     let staged = lost.is_none().then(|| staging.join("tree"));
@@ -338,7 +338,7 @@ fn leave(run: &Run<'_>, why: &str, common: Option<&Path>) -> Result<Vec<String>,
             Answer::Unknown(why) => return Err(engine::unanswered(Verb::New, &why)),
         };
         for admin_dir in &found {
-            admin::release_lock(admin_dir, &run.lock())
+            with_reserve(|| admin::release_lock(admin_dir, &run.lock()))
                 .map_err(|why| fail("ws/new-register-failed", why))?;
             notes.push(format!(
                 "this project's repository has a worktree registration of the run, {}; ckpt \
@@ -357,7 +357,7 @@ fn leave(run: &Run<'_>, why: &str, common: Option<&Path>) -> Result<Vec<String>,
         let private = admin::private_path(common, &op);
         match work::not_a_registration(&private) {
             Some(why) => notes.push(why),
-            None => admin::remove_private(common, &private)
+            None => with_reserve(|| admin::remove_private(common, &private))
                 .map_err(|why| fail("ws/new-register-failed", why))?,
         }
     }

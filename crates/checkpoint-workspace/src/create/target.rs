@@ -321,13 +321,18 @@ pub(crate) fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, Checkp
 /// it is most often the one that a `ws new --abandon` kept.
 #[cfg(windows)]
 fn use_or_remove(project: &Path, branch: &str) -> String {
-    let shown = crate::reclaim::advice::quoted(branch);
-    let remove = remove_branch(project, branch)
-        .map(|command| format!(". {command} removes it, unless Git finds commits in it alone"));
+    use crate::reclaim::advice::{code, quoted};
+    let Some(remove) = remove_branch(project, branch) else {
+        return ". No command here can name it, because Windows PowerShell 5.1 passes no double \
+                quote on to a program"
+            .to_string();
+    };
+    let shown = quoted(branch);
     format!(
-        ". To work on the one that is there, make the workspace with `--detach --rev {shown}`, \
-         then run `git switch {shown}` in it{}",
-        remove.unwrap_or_default()
+        ". To work on the one that is there, make the workspace with {}, then run {} in it. \
+         {remove} removes it, unless Git finds commits in it alone",
+        code(&format!("--detach --rev {shown}")),
+        code(&format!("git switch {shown}"))
     )
 }
 

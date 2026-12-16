@@ -181,4 +181,19 @@ fn registrations_that_cannot_be_listed_are_not_none() {
     drop(denied);
     s.lets_go();
     s.nothing_left();
+    // A file in its place is named too.
+    let s = Stopped::at("unread-worktrees-file", "staged-private", &[]);
+    let there = s.w.proj().join(".git").join("worktrees");
+    let _ = std::fs::remove_dir_all(&there);
+    std::fs::write(&there, "mine\n").unwrap();
+    for flag in ["--continue", "--abandon"] {
+        let out = s.run(flag);
+        let all = said(&out);
+        assert_eq!(out.code_word(), "ws/new-git-unanswered", "{flag}: {all}");
+        assert!(all.contains(there.to_str().unwrap()), "{flag}: {all}");
+    }
+    assert_eq!(std::fs::read(&there).unwrap(), b"mine\n");
+    std::fs::remove_file(&there).unwrap();
+    s.lets_go();
+    s.nothing_left();
 }
