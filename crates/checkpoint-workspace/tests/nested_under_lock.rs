@@ -82,6 +82,27 @@ fn adopt(registry: &Registry, tree: &Path) -> Record {
         .record
 }
 
+/// Windows adopts nothing inside a workspace. One that got there all the same
+/// (moved in by hand, or registered by an older ckpt) is made beside it.
+fn adopt_inside(fx: &Fixture, inner: &Path) -> Record {
+    if !cfg!(windows) {
+        return adopt(&fx.registry, inner);
+    }
+    let beside = fx.base.join("inner");
+    std::fs::rename(inner, &beside).unwrap();
+    let record = adopt(&fx.registry, &beside);
+    std::fs::rename(&beside, inner).unwrap();
+    let file = fx.base.join("project/.checkpoints/workspaces");
+    let file = file.join(format!("{}.json", record.workspace_id));
+    let json = |path: &str| path.replace('\\', "\\\\");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let moved = Path::new(&record.path).with_file_name("parent");
+    let moved = moved.join("tree").join("inner");
+    let text = text.replace(&json(&record.path), &json(moved.to_str().unwrap()));
+    std::fs::write(&file, text).unwrap();
+    record
+}
+
 fn fresh_plan(registry: &Registry, record: Record) -> Box<reclaim::ReclaimPlan> {
     let Plan::Fresh(plan) = reclaim::plan(registry, record, &ReclaimOptions::default()).unwrap()
     else {
@@ -107,7 +128,7 @@ fn a_workspace_registered_inside_the_tree_after_the_plan_stops_the_reclaim() {
     // Registered after the plan looked: the plan's read cannot have seen it.
     std::fs::create_dir_all(tree.join("inner")).unwrap();
     std::fs::write(tree.join("inner/b.rs"), "fn b() {}\n").unwrap();
-    let inner = adopt(&fx.registry, &tree.join("inner"));
+    let inner = adopt_inside(&fx, &tree.join("inner"));
 
     let err = reclaim::execute(&fx.registry, &ident(), Plan::Fresh(plan)).unwrap_err();
     assert_eq!(err.code, "ws/contains-workspace", "{}", err.message);

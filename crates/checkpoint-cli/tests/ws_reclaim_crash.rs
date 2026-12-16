@@ -12,8 +12,7 @@
 //! The executed set is asserted equal to the declared slice, so a seam that
 //! is declared but not killed here, or killed here but not declared, fails.
 //!
-//! Linux and Windows. `ws save` and `ws adopt` are refused on Windows, so
-//! the two `ws-save` seams and the adopt check are Linux only.
+//! Linux and Windows.
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
@@ -520,7 +519,6 @@ fn save_tagged_record_unwritten() {
 }
 
 /// Focused save qualification without executing the aggregate reclaim cases.
-#[cfg(not(windows))]
 #[test]
 fn workspace_save_transaction_crash_seams_resume() {
     save_saved_head_untagged();
@@ -528,9 +526,7 @@ fn workspace_save_transaction_crash_seams_resume() {
 }
 
 const CASES: &[(&str, fn())] = &[
-    #[cfg(not(windows))]
     ("ws-save:saved-head-untagged", save_saved_head_untagged),
-    #[cfg(not(windows))]
     (
         "ws-save:tagged-record-unwritten",
         save_tagged_record_unwritten,
@@ -579,8 +575,7 @@ const CASES: &[(&str, fn())] = &[
 ];
 
 /// Every declared seam is killed and recovered here, and nothing else is
-/// claimed: the executed names equal `WS_CRASH_POINTS` exactly (on Windows,
-/// those of `ws reclaim`).
+/// claimed: the executed names equal `WS_CRASH_POINTS` exactly.
 #[test]
 fn every_ws_seam_is_killed_and_recovered() {
     let mut executed: Vec<&str> = Vec::new();
@@ -591,9 +586,6 @@ fn every_ws_seam_is_killed_and_recovered() {
     }
     executed.sort_unstable();
     let mut declared: Vec<&str> = checkpoint_store::seam::WS_CRASH_POINTS.to_vec();
-    if cfg!(windows) {
-        declared.retain(|seam| !seam.starts_with("ws-save:"));
-    }
     declared.sort_unstable();
     assert_eq!(executed, declared);
 }

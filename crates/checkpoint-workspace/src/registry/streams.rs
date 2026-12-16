@@ -220,3 +220,12 @@ mod tests {
         assert!(StreamRecord::from_json(&JsonValue::from("3:ab")).is_err());
     }
 }
+
+/// The entries of an adopted tree with named data streams, which no checkpoint
+/// holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamsFound {
+    pub entries: u64,
+    /// The first few, with the names of their streams.
+    pub sample: Vec<(String, Vec<String>)>,
+}

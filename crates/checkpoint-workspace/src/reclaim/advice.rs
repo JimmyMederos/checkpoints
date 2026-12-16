@@ -46,36 +46,41 @@ pub(crate) fn remove_folder(path: &str) -> String {
 /// The tree is not where its record says.
 pub(super) fn tree_moved(recorded: &str) -> String {
     if cfg!(windows) {
-        format!("if it moved, move it back to {recorded}")
+        format!("if it moved, move it back to {recorded}, or run `ws adopt` with its new path")
     } else {
         "if it moved, `ckpt ws adopt <new path>` follows it".to_string()
     }
 }
 
 /// The recorded path leads to a tree at `now`.
-pub(super) fn path_resolves_elsewhere(recorded: &str, now: &Path) -> String {
-    let now = now.display();
+pub(super) fn path_resolves_elsewhere(store: &Path, recorded: &str, now: &Path) -> String {
+    let shown = now.display();
     if cfg!(windows) {
         format!(
-            "{recorded} now resolves to {now} (a link or a moved folder on the way to it), so \
-             nothing was changed; put the workspace back at its registered path first"
+            "{recorded} now resolves to {shown} (a link or a moved folder on the way to it), so \
+             nothing was changed; put the workspace back at its registered path first, or \
+             register where it is now with {}",
+            adopt_command(store, &now.to_string_lossy())
         )
     } else {
         format!(
-            "{recorded} now resolves to {now}, not the registered {recorded}; `ckpt ws adopt` \
+            "{recorded} now resolves to {shown}, not the registered {recorded}; `ckpt ws adopt` \
              the new location first"
         )
     }
 }
 
 /// The tree at `path` has lost its marker.
-pub(super) fn marker_missing(path: &str) -> String {
+pub(super) fn marker_missing(store: &Path, path: &str) -> String {
+    format!("{} repairs it", adopt_command(store, path))
+}
+
+/// What registers the folder at `path`, as a command between backticks.
+pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
     if cfg!(windows) {
-        "Windows cannot repair that yet (`ws adopt` runs on Linux only): save what you need \
-         from it and remove the folder yourself"
-            .to_string()
+        command(store, "ws adopt", Some(path), &[])
     } else {
-        format!("`ckpt ws adopt {path}` repairs it")
+        format!("`ckpt ws adopt {path}`")
     }
 }
 
@@ -131,6 +136,16 @@ pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
         command(store, "ws reclaim", Some(name), &[flag])
     } else {
         format!("`ckpt ws reclaim {name} {flag}`")
+    }
+}
+
+/// What saves the workspace `selector` onto its own head, as a command between
+/// backticks.
+pub fn save_command(store: &Path, selector: &str) -> String {
+    if cfg!(windows) {
+        command(store, "ws save", Some(selector), &[])
+    } else {
+        format!("`ckpt ws save {selector}`")
     }
 }
 
@@ -217,18 +232,22 @@ mod tests {
                 format!(r"`ckpt ws reclaim {word} --store='C:\s' --yes`")
             );
         }
+        assert_eq!(
+            marker_missing(store, r"C:\it's"),
+            r"`ckpt ws adopt 'C:\it''s' --store='C:\my store'` repairs it"
+        );
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),
             remove_empty_folder(r"C:\a b"),
             tree_moved(r"C:\a"),
-            path_resolves_elsewhere(r"C:\a", Path::new(r"C:\b")),
-            marker_missing(r"C:\a"),
+            path_resolves_elsewhere(store, r"C:\a", Path::new(r"C:\b")),
+            marker_missing(store, r"C:\a"),
             unfinished_new("w"),
         ];
         for text in all {
             for refused in [
-                "`ckpt ws adopt",
+                "adopt <",
                 "`ckpt ws new",
                 "`ckpt ws restore",
                 "mv ",
@@ -257,7 +276,11 @@ mod tests {
         assert_eq!(remove_folder("/a b"), "rm -rf -- '/a b'");
         assert_eq!(remove_empty_folder("/a'b"), r"rmdir -- '/a'\''b'");
         assert_eq!(
-            path_resolves_elsewhere("/a", Path::new("/b")),
+            marker_missing(store, "/a b"),
+            "`ckpt ws adopt /a b` repairs it"
+        );
+        assert_eq!(
+            path_resolves_elsewhere(store, "/a", Path::new("/b")),
             "/a now resolves to /b, not the registered /a; `ckpt ws adopt` the new location first"
         );
     }

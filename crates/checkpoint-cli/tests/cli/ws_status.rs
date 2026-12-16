@@ -25,7 +25,9 @@ impl Project {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        Project(dir)
+        // The documents name a workspace's store by its real path, and the
+        // temporary folder may have a short name (`RUNNER~1`).
+        Project(checkpoint_fs::ntfs::real_path(&dir).unwrap())
     }
 
     fn path(&self) -> &Path {
@@ -152,6 +154,12 @@ fn ws_needs_a_known_subcommand() {
     let project = Project::new("usage");
     for args in [&["ws"][..], &["ws", "frobnicate"][..]] {
         let out = project.ckpt(args);
+        if cfg!(windows) {
+            // What is not known to run there is refused first.
+            assert_eq!(out.code, 1, "{}", out.stdout);
+            assert!(out.stderr.contains("cli/unsupported-on-windows"));
+            continue;
+        }
         assert_eq!(out.code, 2, "{}", out.stdout);
         assert!(out.stderr.contains("REFUSED [cli/usage]"), "{}", out.stderr);
         assert!(out.stderr.contains("ws status"), "{}", out.stderr);

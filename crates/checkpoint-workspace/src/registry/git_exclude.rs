@@ -93,13 +93,15 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     }) {
         return Ok(());
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
         let links = file
             .metadata()
-            .map_err(|err| format!("reading {EXCLUDE}: {err}"))?
-            .nlink();
+            .map(|meta| std::os::unix::fs::MetadataExt::nlink(&meta));
+        #[cfg(windows)]
+        let links = checkpoint_fs::windows_file_links(&file);
+        let links = links.map_err(|err| format!("reading {EXCLUDE}: {err}"))?;
         if links != 1 {
             return Err(format!("{EXCLUDE} has {links} links"));
         }

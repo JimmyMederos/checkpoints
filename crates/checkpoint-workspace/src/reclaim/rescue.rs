@@ -221,7 +221,7 @@ fn save_and_tag_with_transaction(
 }
 
 /// Why a record cannot be acted on at its registered path.
-pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
+pub(crate) fn require_live(store: &Path, record: &Record) -> Result<(), CheckpointError> {
     let live = liveness(record);
     let details = |extra: &[(&'static str, JsonValue)]| {
         let mut o = JsonObject::from([
@@ -265,7 +265,7 @@ pub(crate) fn require_live(record: &Record) -> Result<(), CheckpointError> {
                  means; {}",
                 record.path,
                 crate::registry::MARKER_FILE,
-                super::advice::marker_missing(&record.path)
+                super::advice::marker_missing(store, &record.path)
             ),
             details(&[]),
         )),
@@ -325,7 +325,7 @@ pub fn save_workspace(
             JsonObject::from([("state", JsonValue::from(record.state.as_str()))]),
         ));
     }
-    require_live(record)?;
+    require_live(registry.store(), record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;
     let receipt = save_and_tag_with_transaction(

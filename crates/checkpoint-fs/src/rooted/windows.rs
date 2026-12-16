@@ -12,8 +12,9 @@ use checkpoint_format::CheckpointError;
 
 use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
-    changes, scan_everything, scan_removal_blockers, survey, HolderAnswer, HolderOptions,
-    NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal, WinDir,
+    changes, scan_everything, scan_removal_blockers, survey, survey_for_adoption, AdoptionSurvey,
+    HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal,
+    WinDir,
 };
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
@@ -70,6 +71,18 @@ impl RootedDir<WinDir> {
         workers: usize,
     ) -> TreeSurvey {
         survey(&self.root, disposable, workers)
+    }
+
+    /// What speaks against making this tree a workspace: what a removal of it
+    /// would refuse, entries another account owns, and entries below the top
+    /// that `theirs` (given the path, and whether it is a folder) calls
+    /// somebody else's.
+    pub fn survey_for_adoption(
+        &self,
+        theirs: &(dyn Fn(&str, bool) -> bool + Sync),
+        workers: usize,
+    ) -> AdoptionSurvey {
+        survey_for_adoption(&self.root, theirs, workers)
     }
 
     /// When the tree last changed, and how far the volume's change journal

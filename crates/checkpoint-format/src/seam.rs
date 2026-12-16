@@ -113,6 +113,12 @@ pub const CRASH_POINTS: &[&str] = &[
     "upgrade:verified-loose-present",
     "upgrade:loose-mid-removal",
     "upgrade:loose-removed-dirs-unsynced",
+    // `ws adopt`: the marker, the record, and the line in Git's exclude file.
+    // Proven in checkpoint-cli's `ws_adopt_crash.rs` (see
+    // WS_ADOPT_CRASH_POINTS).
+    "ws-adopt:marked-unrecorded",
+    "ws-adopt:marker-repaired-record-untouched",
+    "ws-adopt:recorded-unexcluded",
     // Workspaces: `ws save` and the eleven windows of `ws reclaim`. Proven
     // in checkpoint-cli's `ws_reclaim_crash.rs` (see WS_CRASH_POINTS).
     "ws-save:saved-head-untagged",
@@ -293,6 +299,15 @@ pub const WS_CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
+];
+
+/// The `ws adopt` slice of [`CRASH_POINTS`], proven through the compiled
+/// binary in `crates/checkpoint-cli/tests/ws_adopt_crash.rs`: the next
+/// `ws adopt` of the folder finishes, and there is one workspace.
+pub const WS_ADOPT_CRASH_POINTS: &[&str] = &[
+    "ws-adopt:marked-unrecorded",
+    "ws-adopt:marker-repaired-record-untouched",
+    "ws-adopt:recorded-unexcluded",
 ];
 
 /// The slice of [`CRASH_POINTS`] that only a stale reclaim and its
@@ -480,6 +495,11 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-new:darwin-private-made",
     "ws-new:darwin-before-checkout",
     "ws-new:darwin-staged-before-publication",
+    // `ws adopt` on Windows: the folder was looked at, the store's lock is
+    // next; and the marker is written, the record is next (see
+    // WS_ADOPT_PAUSE_POINTS).
+    "ws-adopt:looked-before-lock",
+    "ws-adopt:marked-before-record",
     // Workspaces: a reclaim has recorded `phase: deleting` and not yet
     // removed anything. The tree is in the trash area, verified; a harness
     // that wants to play a writer (or a mount) arriving AFTER the last
@@ -660,6 +680,15 @@ pub const WS_STALE_PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:moved-before-second-look",
     // `--move-back` has checked the tree and its path, and moves it next.
     "ws-reclaim:move-back-before-rename",
+];
+
+/// The `ws adopt` pause-seam slice of [`PAUSE_POINTS`]: a folder that is
+/// replaced, or claimed by another workspace, once it was looked at; and a
+/// registry that takes no record once the marker is written. Proven through
+/// the compiled CLI in `crates/checkpoint-cli/tests/ws_adopt_windows/marker.rs`.
+pub const WS_ADOPT_PAUSE_POINTS: &[&str] = &[
+    "ws-adopt:looked-before-lock",
+    "ws-adopt:marked-before-record",
 ];
 
 /// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file

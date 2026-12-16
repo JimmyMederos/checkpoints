@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws adopt` and `ckpt ws save` run** (HAZARDS W47-W50). `ws
+  adopt` makes a folder that ckpt did not make (a `git worktree add`, a clone, a
+  plain folder) a workspace. A reclaim may delete that folder later, so it first
+  looks at every entry and refuses what a reclaim must not touch or could not
+  remove: the project, a home folder, a drive, a folder that holds a store or
+  another workspace, entries of another account, a synced or network folder, a
+  link. A refusal changes nothing. One folder is one workspace by whatever path it
+  is named. `ws save` saves a workspace onto its own head; `ckpt save` of its
+  folder refuses and prints that command.
 - **`ws reclaim` says in its plan that the project was never saved**
   (`ws/no-project-head`), as do the reports and dry runs of `--stale`. They
   said that the workspace would go, and `--yes` then refused.

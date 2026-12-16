@@ -2241,8 +2241,6 @@ fn a_restore_interrupted_in_the_workspace_after_the_plan_stops_the_reclaim_befor
 
 /// R8 for `ws save`: a restore that starts while a workspace is being saved is
 /// refused (the save holds the restore guard for its whole run).
-// Linux: `ws save` is refused on Windows.
-#[cfg(not(windows))]
 #[test]
 fn a_restore_cannot_begin_while_a_workspace_is_being_saved() {
     let sb = Sandbox::new("ws-save-guard");

@@ -471,7 +471,7 @@ impl<'a> Run<'a> {
         if !checkpoint_fs::ntfs::same_path(&canonical, Path::new(&record.path)) {
             return Err(refusal(
                 "ws/path-moved",
-                advice::path_resolves_elsewhere(&record.path, &canonical),
+                advice::path_resolves_elsewhere(&self.store, &record.path, &canonical),
                 JsonObject::new(),
             ));
         }

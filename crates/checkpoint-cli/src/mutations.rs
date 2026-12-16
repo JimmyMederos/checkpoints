@@ -537,10 +537,19 @@ fn save_root(
         .filter(|tree| !same_dir(tree));
     if let Some(tree) = marked {
         let guidance = if cfg!(target_os = "macos") {
-            "Saving to a workspace's own head is unavailable on macOS."
+            "Saving to a workspace's own head is unavailable on macOS.".to_string()
+        } else if cfg!(windows) {
+            // Of the store the tree belongs to, which this one need not be.
+            let store = checkpoint_workspace::workspace_store(&tree).ok().flatten();
+            let command = checkpoint_workspace::reclaim::save_command(
+                store.as_deref().unwrap_or(&opened.root),
+                &tree.to_string_lossy(),
+            );
+            format!("{command} saves the tree onto the workspace's own head.")
         } else {
             "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
              it saves the tree onto the workspace's own head."
+                .to_string()
         };
         return Err(refusal(
             "save/workspace-tree",

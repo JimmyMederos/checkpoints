@@ -58,7 +58,7 @@ use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
     elsewhere_only, keep_branch_command, move_back_command, named_command, release_command,
-    sweep_command,
+    save_command, sweep_command,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -67,6 +67,8 @@ pub use engine::{
 pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
 #[cfg(windows)]
 pub(crate) use progress::step as progress_step;
+#[cfg(windows)]
+pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
     check_tree, marker_agrees, require_live, require_project_head, save_and_tag, verify_objects,
 };
@@ -471,7 +473,7 @@ pub fn plan(
         record: record.clone(),
     };
 
-    if let Err(err) = rescue::require_live(&record) {
+    if let Err(err) = rescue::require_live(registry.store(), &record) {
         blockers.push(Blocker::from_code(err.code, err.message));
         plan.blockers = blockers;
         return Ok(Plan::Fresh(Box::new(plan)));

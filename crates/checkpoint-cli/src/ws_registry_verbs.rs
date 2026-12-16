@@ -78,7 +78,10 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
         .parent()
         .filter(|_| opened.root.file_name().and_then(|n| n.to_str()) == Some(".checkpoints"))
         .and_then(|parent| checkpoint_fs::ntfs::real_path(parent).ok());
-    let tree_real = checkpoint_fs::ntfs::real_path(&tree).ok();
+    // On Windows the registry looks itself, at more than this.
+    let tree_real = checkpoint_fs::ntfs::real_path(&tree)
+        .ok()
+        .filter(|_| !cfg!(windows));
     if matches!((&project_dir, &tree_real), (Some(dir), Some(real)) if checkpoint_fs::ntfs::same_path(dir, real))
     {
         return Err(refusal(
@@ -118,7 +121,9 @@ pub(crate) fn cmd_ws_adopt(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
 ///   "of": "<workspace_id>"?, // copied
 ///   "workspace": { <registry record without marker_nonce> },
 ///   "marker": "<path of the marker written or checked>",
-///   "git_excluded": true | false | null }  // false: exclusion could not be confirmed
+///   "git_excluded": true | false | null,  // false: exclusion could not be confirmed
+///   "named_streams": { "entries": n,
+///     "sample": [ { "path": "...", "streams": ["..."] } ] }? }  // Windows
 /// ```
 pub(crate) fn adopt_json(outcome: &AdoptOutcome) -> JsonValue {
     let mut doc = JsonObject::new();
@@ -155,6 +160,25 @@ pub(crate) fn adopt_json(outcome: &AdoptOutcome) -> JsonValue {
             .git_excluded
             .map_or(JsonValue::Null, JsonValue::Bool),
     );
+    if let Some(found) = &outcome.named_streams {
+        let sample = found.sample.iter().map(|(path, streams)| {
+            let streams = streams.iter().map(|name| JsonValue::from(name.as_str()));
+            JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(path.as_str())),
+                ("streams", JsonValue::Array(streams.collect())),
+            ]))
+        });
+        doc.set(
+            "named_streams",
+            JsonValue::Object(JsonObject::from([
+                (
+                    "entries",
+                    JsonValue::Int(i64::try_from(found.entries).unwrap_or(i64::MAX)),
+                ),
+                ("sample", JsonValue::Array(sample.collect())),
+            ])),
+        );
+    }
     JsonValue::Object(doc)
 }
 
@@ -189,6 +213,19 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
              git may show it as untracked"
                 .to_string(),
         );
+    }
+    if let Some(found) = outcome.named_streams.as_ref().filter(|f| f.entries > 0) {
+        let first = found
+            .sample
+            .first()
+            .map_or(String::new(), |(path, streams)| {
+                format!(" ({path}: {})", streams.join(", "))
+            });
+        lines.push(format!(
+            "  note   {} file(s) or folder(s) have named data streams{first}; `ws save` \
+             does not save those, and a stale reclaim leaves the workspace alone",
+            found.entries
+        ));
     }
     lines
 }

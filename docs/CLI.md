@@ -56,8 +56,8 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws verify` and `ws reclaim` (with every flag; `--sudo-scan`
-does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
+`ws release`, `ws verify`, `ws adopt`, `ws save` and `ws reclaim` (with every
+flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
 `--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
@@ -253,6 +253,68 @@ The commands that ckpt prints on Windows are for PowerShell, with paths in
 single quotes (an apostrophe is doubled: `'C:\Users\O''Brien\x'`). **Never
 paste them into `cmd.exe`.** It ignores single quotes: in a path with an `&`,
 what follows the `&` runs as a command of its own, and `%NAME%` is replaced.
+
+### `ws adopt` and `ws save` on Windows
+
+`ckpt ws adopt <path>` makes a folder that ckpt did not make a workspace, and a
+reclaim may delete that folder later. So on Windows it looks at the place and at
+every entry first, and refuses what a reclaim must not touch or could not
+remove. A refusal leaves the folder as it was and registers nothing.
+
+| Code | What is refused |
+|---|---|
+| `ws/adopt-project-root`, `ws/adopt-project-folder` | the project itself, and a folder of it without a `.git` (or `.jj`, `.sl`) of its own |
+| `ws/inside-store`, `ws/store-inside-tree` | a folder in the store; one that holds the store or the project |
+| `ws/adopt-home`, `ws/adopt-drive-root` | your home folder or a folder that holds it; the root of a drive |
+| `ws/adopt-link` | a junction or symbolic link named as the folder. The message has the command for the folder itself |
+| `ws/adopt-ckpt-folder` | a folder in `.ckpt-trash` or a staging folder of ckpt |
+| `ws/contains-workspace`, `ws/inside-workspace` | a folder that holds another workspace (of any store) or a store, at any depth; one inside a workspace |
+| `ws/other-store` | a workspace of another store. The message says how to take it over when that store is gone |
+| `ws/adopt-foreign-owner` | any entry that another account owns. The message names the first few, and the `takeown` command |
+| `ws/adopt-parent-unsafe` | a parent folder that others can rename entries in, by the rule of `ws/new-parent-unsafe` above |
+| `ws/adopt-volume-unsupported`, `ws/adopt-case-sensitive`, `ws/adopt-cloud-sync` | the places that `ws new` refuses, for the folder and for its parent |
+| `ws/path-invalid` | a path that only the `\\?\` form can write |
+| `fs/mount-boundary` | a bind link at the folder, below it, or on the way to it |
+| `fs/reparse-point-refused`, `fs/case-sensitive-directory` and the other codes of a delete above | entries that a reclaim would stop at, ignored folders included: cloud placeholders, unknown reparse points, case-sensitive folders |
+| `ws/quarantined`, `ws/stale-held`, `ws/reclaiming`, `ws/creating` | the tree of a workspace that another command has in hand, wherever it was moved |
+| `ws/cannot-tell` (exit 3) | an entry that cannot be read, or a question that got no answer |
+
+Links below the top do not refuse: a reclaim removes a link, not what it leads
+to. Nor do named data streams. No checkpoint holds them, so `ws adopt` says how
+many files and folders have them (`named_streams` in `--json`, with the first few
+in `sample`); `ws reclaim <workspace>` counts them again in its plan, and a stale
+reclaim leaves such a workspace alone.
+
+The access lists of the folder are not changed. A folder that `ws new` makes is
+yours and the system's only; an adopted one keeps what it has, which on a second
+drive often lets every account that signs in change the files in it.
+
+One folder is one workspace, however its path is written: in other letter case,
+with `/`, by an 8.3 name, with `\\?\` in front, through a `subst` drive or a
+junction further up. The record has the folder's own path. When a folder above it
+was moved and a junction left in its place, `ws adopt` of either path follows the
+workspace to its new path.
+
+The marker goes in under a temporary name and takes its place in one step, and
+so does the line in Git's `info/exclude`. A marker that is a link or a folder is
+refused. A read-only one is refused too, with the `attrib` command. An exclude
+file that is a link, is reached through one, has a second hard link, or is held by
+another program is left alone, and a note says that Git will show the marker. If
+the record cannot be written, the marker is taken out again; if that fails as
+well, the message says so, and the next `ws adopt` replaces it.
+
+Adopting writes down how far the volume's change journal is, as `ws new` does, so a
+stale reclaim can tell later that nothing changed since. On Linux the marker's own
+write does not count as activity; on Windows it does, so an adopted workspace is
+never idle sooner than `--idle` after it was adopted.
+
+`ckpt ws save <workspace>` does on Windows what it does on Linux, with the limits
+of `ckpt save` there: a junction or symbolic link that is not ignored refuses
+(`fs/link-unsupported`), a bind link is left out and reported
+(`files/mount-point-skipped`), and a file that another program has open without
+sharing its reads refuses, with nothing saved. `ckpt save` of a workspace's folder
+refuses `save/workspace-tree` by every way to write the path, and prints the `ckpt
+ws save` command to run.
 
 Write a path with a space in it without a `\` at its end. Windows PowerShell 5.1
 passes `--root='C:\a b\'` to a program with the closing quote inside the path and
@@ -454,7 +516,8 @@ and `ckpt show`.
   missing) and refuses the project directory itself, `ws/adopt-project-root`,
   and a workspace being reclaimed or any path inside one, `ws/reclaiming`. A
   name that reads as a flag (`--foo`, `-m`) is refused, `ws/bad-name`, by
-  `ws new` too; a folder called that gets the name without the dashes.
+  `ws new` too; a folder called that gets the name without the dashes. On
+  Windows it refuses more: see [below](#ws-adopt-and-ws-save-on-windows).
 - **`gc`** without `--yes` is a preview: its first line says so, it deletes
   nothing, and its last lines say how much `ckpt gc --yes` would free.
   `--dry-run` explicitly requests that preview. When GC (or a save that

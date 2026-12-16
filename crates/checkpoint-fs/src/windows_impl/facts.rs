@@ -81,6 +81,11 @@ pub struct NtfsFacts {
     pub journal: Option<UsnJournal>,
 }
 
+/// How many names the open `file` has (hard links).
+pub fn file_links(file: &File) -> io::Result<u32> {
+    Ok(facts_of(file)?.links)
+}
+
 impl NtfsFacts {
     /// Is the entry `earlier` described the same entry, not changed since?
     /// Same volume, same id, same journal, same USN. `None` (cannot tell)

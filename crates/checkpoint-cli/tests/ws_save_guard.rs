@@ -1,8 +1,8 @@
 //! `ckpt ws save` refuses while a restore is interrupted (docs/HAZARDS.md R7):
 //! a workspace may be the very tree the restore was into, and saving it would
-//! record a half-switched tree on the workspace's line. Linux only, like every
-//! `ws` command (Windows refuses the whole family: W12).
-#![cfg(target_os = "linux")]
+//! record a half-switched tree on the workspace's line. (macOS does not run
+//! `ws save` yet.)
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_sandbox.rs"]
@@ -212,6 +212,8 @@ fn ws_reclaim_refuses_a_torn_restore_record() {
 /// in it) and a clean, empty `restore/` put in its place. A read by path finds
 /// nothing there and lets the rename through; the read through the hold finds
 /// the torn record and refuses.
+// Windows: the held directory cannot be renamed, so it cannot be swapped.
+#[cfg(not(windows))]
 #[test]
 fn ws_reclaim_reads_the_held_restore_directory_after_a_swap() {
     let sb = Sandbox::new("reclaim-record-swapped");

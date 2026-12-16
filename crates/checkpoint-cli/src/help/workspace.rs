@@ -111,3 +111,27 @@ default for recycle and stale reclaim.",
     exit: "3 when the helper setup could not be confirmed.",
     examples: &["ckpt ws setup-holder-scan"],
 };
+
+pub(super) const ADOPT_ABOUT: &str = if cfg!(windows) {
+    "\
+Registers an existing working tree in the store's workspace registry.
+Nothing is moved or changed except one marker file, .checkpoint-workspace,
+written in the tree (and named in Git's info/exclude). Running it again is
+safe; a tree that moved is followed, a copied one gets its own identity.
+The path is required.
+
+A reclaim may delete the folder later, so one that it must not touch is
+refused, with the folder left as it is: the project itself, a home folder,
+the root of a drive, one with a store or another workspace in it, a link,
+one with entries of another account, or in a folder that others can change,
+or that is not on a local NTFS volume or is kept by OneDrive or another
+sync client."
+} else {
+    "\
+Registers an existing working tree in the store's workspace registry.
+Nothing is moved or changed except one marker file, .checkpoint-workspace,
+written in the tree. Running it again is safe; a tree that moved is
+followed, a copied one gets its own identity. The path is required, and
+the project directory itself is refused: a workspace is another working
+tree."
+};

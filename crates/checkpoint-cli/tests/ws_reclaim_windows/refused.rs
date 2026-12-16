@@ -193,8 +193,6 @@ fn the_other_verbs_that_change_a_tree_are_still_refused() {
     for args in [
         &["ws", "restore", "alpha", "--yes"][..],
         &["ws", "new", "beta", "--recycle"],
-        &["ws", "save", "alpha"],
-        &["ws", "adopt", "."],
         &["ws", "run", "alpha", "--", "cmd"],
     ] {
         let out = w.sb.ckpt(args);

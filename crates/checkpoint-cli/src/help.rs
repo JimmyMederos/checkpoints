@@ -679,13 +679,7 @@ A command the journal marks (not reversible) cannot be undone.",
         group: Group::Workspaces,
         summary: "register a working tree (a git worktree, an agent's clone)",
         usage: &["ckpt ws adopt <path> [--name <name>] [--store <dir>] [--json]"],
-        about: "\
-Registers an existing working tree in the store's workspace registry.
-Nothing is moved or changed except one marker file, .checkpoint-workspace,
-written in the tree. Running it again is safe; a tree that moved is
-followed, a copied one gets its own identity. The path is required, and
-the project directory itself is refused: a workspace is another working
-tree.",
+        about: workspace::ADOPT_ABOUT,
         flags: &[(
             "--name <name>",
             "the workspace's name (default: the directory's name)",

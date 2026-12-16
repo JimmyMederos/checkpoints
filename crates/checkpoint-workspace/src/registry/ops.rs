@@ -683,12 +683,32 @@ impl Registry {
             ));
         }
 
+        #[cfg(windows)]
+        let admitted = adopt_windows::admit(request.tree, &tree, &store_real)?;
+        #[cfg(windows)]
+        checkpoint_format::seam::pause_point("ws-adopt:looked-before-lock");
         let outcome = self.locked("ws-adopt", || {
-            self.adopt_locked(&request, &tree, &tree_text, &store_real)
+            #[cfg(windows)]
+            admitted.unclaimed(self, &tree, &store_real)?;
+            let done = self.adopt_locked(&request, &tree, &tree_text, &store_real);
+            #[cfg(windows)]
+            let done = done.map_err(|err| adopt_windows::unmarked(&tree, err));
+            done
         })?;
+        crash_point("ws-adopt:recorded-unexcluded");
         let git_excluded = exclude_marker_from_git(&tree);
+        // Last: a stale reclaim can then show that nothing changed since.
+        crate::activity::journal::note(self, &tree);
+        #[cfg(windows)]
+        let named_streams = Some(StreamsFound {
+            entries: admitted.streams.entries,
+            sample: admitted.streams.sample,
+        });
+        #[cfg(not(windows))]
+        let named_streams = None;
         Ok(AdoptOutcome {
             git_excluded,
+            named_streams,
             ..outcome
         })
     }
@@ -708,6 +728,7 @@ impl Registry {
             record,
             kind,
             git_excluded: None,
+            named_streams: None,
         };
 
         if let Some(retained) = listing.records.iter().find(|record| {
@@ -817,10 +838,30 @@ impl Registry {
             }
             .to_bytes(store_real)?;
             tree_dir.durable_write(MARKER_FILE, &bytes, PublishOptions::DURABLE)?;
+            crash_point("ws-adopt:marker-repaired-record-untouched");
             let mut touched = existing.clone();
             touched.last_seen_at = now_iso();
             self.write_record(&authority, &touched)?;
             return Ok(outcome(touched, AdoptKind::MarkerRepaired));
+        }
+
+        // The same, registered by a path that still leads here but is no
+        // longer the folder's own (a folder above it was moved, and a link
+        // left in its place): never a second workspace of one folder.
+        #[cfg(windows)]
+        if let Some(old) = adopt_windows::registered_by_another_path(&listing, &tree_dir) {
+            let bytes = Marker {
+                workspace_id: old.workspace_id.clone(),
+                marker_nonce: old.marker_nonce.clone(),
+            }
+            .to_bytes(store_real)?;
+            tree_dir.durable_write(MARKER_FILE, &bytes, PublishOptions::DURABLE)?;
+            let from = old.path.clone();
+            let mut moved = old.clone();
+            moved.path = tree_text.to_owned();
+            moved.last_seen_at = now_iso();
+            self.write_record(&authority, &moved)?;
+            return Ok(outcome(moved, AdoptKind::Moved { from }));
         }
 
         // 2. The marker names a registered workspace that lives elsewhere.
@@ -927,12 +968,23 @@ impl Registry {
             marker_nonce: record.marker_nonce.clone(),
         }
         .to_bytes(store_real)?;
+        #[cfg(windows)]
+        let before = tree_dir.read_file_bounded(MARKER_FILE, MARKER_BUDGET)?;
         tree_dir.durable_write(MARKER_FILE, &marker_bytes, PublishOptions::DURABLE)?;
-        self.write_record(authority, &record)?;
+        crash_point("ws-adopt:marked-unrecorded");
+        #[cfg(windows)]
+        checkpoint_format::seam::pause_point("ws-adopt:marked-before-record");
+        let written = self.write_record(authority, &record);
+        #[cfg(windows)]
+        let written = written.map_err(|err| {
+            adopt_windows::put_back(self, tree_dir, &record, &marker_bytes, before, err)
+        });
+        written?;
         Ok(AdoptOutcome {
             record,
             kind,
             git_excluded: None,
+            named_streams: None,
         })
     }
 }

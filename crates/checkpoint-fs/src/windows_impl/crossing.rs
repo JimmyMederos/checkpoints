@@ -413,6 +413,19 @@ pub(super) fn check_root(root: &File) -> io::Result<()> {
     }
 }
 
+/// Refuse a path that a bind link is on the way of, at any folder down to
+/// `path` itself: what is there has another path too.
+pub fn no_bind_link_on_the_way(path: &Path) -> Result<(), checkpoint_format::CheckpointError> {
+    for at in path.ancestors().filter(|at| at.file_name().is_some()) {
+        open_parent(at)
+            .and_then(|folder| check_root(&folder))
+            .map_err(|e| {
+                crate::error::io(e, "look for a bind link on the way", &at.to_string_lossy())
+            })?;
+    }
+    Ok(())
+}
+
 fn open_parent(path: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{

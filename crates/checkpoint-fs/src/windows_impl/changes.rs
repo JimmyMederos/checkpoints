@@ -17,7 +17,6 @@
 //! no program. One that has a lease on a file is asked to let go of it, and
 //! waited for within the command's limit; after that the file is unread.
 
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -28,6 +27,7 @@ use checkpoint_format::CheckpointError;
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, READ_CONTROL, SYNCHRONIZE};
 
 use super::facts::facts_of;
+use super::owner::Owners;
 use super::pool::{drain, lock};
 use super::survey::Sampled;
 use super::workspace;
@@ -39,7 +39,7 @@ use crate::backend::DirHandle;
 
 /// What an entry is opened for: its attributes, and its owner, for which a
 /// program with a lease on the file may be waited for (`wait_limit::open`).
-const ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+pub(super) const ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
 /// 1601 to 1970, in the 100 ns ticks of a FILETIME.
 const UNIX_TICKS: i64 = 116_444_736_000_000_000;
@@ -122,8 +122,7 @@ enum Job {
 struct Walk {
     volume: u64,
     found: Mutex<TreeChanges>,
-    /// Whether each owner met is this user.
-    owners: Mutex<BTreeMap<String, bool>>,
+    owners: Owners,
 }
 
 /// Ask every entry of the tree `root`.
@@ -152,7 +151,7 @@ pub(crate) fn changes(root: &WinDir, workers: usize) -> TreeChanges {
             top_written: Some(system_time(facts.last_write_time)),
             ..TreeChanges::default()
         }),
-        owners: Mutex::default(),
+        owners: Owners::default(),
     };
     walk.note(".", &file, &facts);
     let node = Node {
@@ -265,15 +264,7 @@ impl Walk {
     }
 
     fn note(&self, path: &str, file: &File, facts: &NtfsFacts) {
-        let owner = super::owner::owner_of(file).and_then(|owner| {
-            let mut owners = lock(&self.owners);
-            if let Some(mine) = owners.get(&owner) {
-                return Ok((!*mine).then_some(owner));
-            }
-            let mine = super::owner::owner_is_mine(&owner)?;
-            owners.insert(owner.clone(), mine);
-            Ok((!mine).then_some(owner))
-        });
+        let owner = self.owners.foreign(file);
         let mut found = lock(&self.found);
         if path == "." {
             found.top.add(path, facts);
@@ -317,7 +308,7 @@ mod tests {
         let walk = Walk {
             volume: 0,
             found: Mutex::default(),
-            owners: Mutex::default(),
+            owners: Owners::default(),
         };
         let parent = Node {
             dir: WinDir::open_root(&std::env::temp_dir()).unwrap(),

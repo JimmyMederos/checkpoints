@@ -19,11 +19,13 @@
 //! Administrators, deny-only, counts it as its own too. Windows records
 //! nothing that says which administrator made it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
 use std::ptr;
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
@@ -91,6 +93,28 @@ pub(super) fn owner_of(file: &File) -> io::Result<String> {
     // Safety: allocated by GetSecurityInfo; `owner` is not used after this.
     unsafe { LocalFree(descriptor.cast()) };
     answer
+}
+
+/// Whether each owner met in a tree is this user, asked once for each.
+#[derive(Debug, Default)]
+pub(super) struct Owners(Mutex<BTreeMap<String, bool>>);
+
+impl Owners {
+    /// The owner of the open `file` (which holds `READ_CONTROL`) when that is
+    /// another account.
+    pub(super) fn foreign(&self, file: &File) -> io::Result<Option<String>> {
+        let owner = owner_of(file)?;
+        let mut known = super::pool::lock(&self.0);
+        let mine = match known.get(&owner) {
+            Some(mine) => *mine,
+            None => {
+                let mine = owner_is_mine(&owner)?;
+                known.insert(owner.clone(), mine);
+                mine
+            }
+        };
+        Ok((!mine).then_some(owner))
+    }
 }
 
 /// The bytes `GetTokenInformation` answers for `class`, 8-aligned.

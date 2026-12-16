@@ -71,8 +71,11 @@ use checkpoint_format::{
     canonical_bytes, parse_json_bytes, CheckpointError, JsonObject, JsonValue,
 };
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
+use checkpoint_store::seam::crash_point;
 use checkpoint_store::{iso_ms_utc, random_bytes_from, with_lock_waiting, GetrandomSource};
 
+#[cfg(windows)]
+mod adopt_windows;
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]
@@ -86,7 +89,7 @@ mod state;
 mod streams;
 
 pub use state::RecordState;
-pub use streams::StreamRecord;
+pub use streams::{StreamRecord, StreamsFound};
 
 use records::*;
 
@@ -757,6 +760,8 @@ pub struct AdoptOutcome {
     /// local exclude file. `Some(false)`: the exclusion could not be confirmed.
     /// `None`: not a git tree.
     pub git_excluded: Option<bool>,
+    /// `None` where there are none to look for (every platform but Windows).
+    pub named_streams: Option<StreamsFound>,
 }
 
 #[derive(Debug, Clone, Copy)]

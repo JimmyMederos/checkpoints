@@ -262,7 +262,7 @@ pub(super) fn quick_check(
             }
         }
     }
-    crate::reclaim::require_live(record)?;
+    crate::reclaim::require_live(&source.request.store, record)?;
     let tree = Path::new(&record.path);
     let real = checkpoint_fs::ntfs::real_path(tree).unwrap_or_else(|_| tree.to_path_buf());
     if checkpoint_fs::ntfs::same_path(&real, project_real) {

@@ -19,6 +19,8 @@ mod bindlink;
 mod finish;
 #[path = "../../checkpoint-fs/tests/support/holder.rs"]
 mod holder;
+#[path = "windows_common/shell.rs"]
+mod shell;
 #[path = "windows_common/world.rs"]
 mod world;
 #[path = "cli/ws_sandbox.rs"]

@@ -53,6 +53,9 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
         invalid(if cfg!(target_os = "macos") {
             "the workspace marker is invalid. Supply the intended store's absolute path with \
              --store to inspect the registry. Repairing the marker requires a platform that supports workspace adoption."
+        } else if cfg!(windows) {
+            "the workspace marker is invalid; `ws adopt` with this folder's path and, as --store, \
+             the store of its project repairs it"
         } else {
             "the workspace marker is invalid; use `ckpt ws adopt <path>` with its project store to repair the registration"
         })
@@ -115,6 +118,11 @@ pub(crate) fn registered(
         (None, None) => Err(invalid(
             "the workspace registry is damaged, so this tree's saved head cannot be established",
         )),
+        _ if cfg!(windows) => Err(invalid(format!(
+            "the workspace marker and ready registry record do not agree on this tree; {} repairs \
+             the registration",
+            crate::reclaim::advice::adopt_command(store, &canonical_root.to_string_lossy())
+        ))),
         _ => Err(invalid(if cfg!(target_os = "macos") {
             "the workspace marker and ready registry record do not agree on this tree. Use `ckpt ws list --store <dir>` with the project store to inspect the registration."
         } else {

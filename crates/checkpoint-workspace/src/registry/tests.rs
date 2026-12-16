@@ -51,6 +51,14 @@ fn adopt(registry: &Registry, tree: &Path) -> AdoptOutcome {
         .unwrap()
 }
 
+/// The registry's files, without the change-journal samples of Windows.
+fn registry_files(sb: &Sandbox) -> Vec<String> {
+    let files = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR)).unwrap();
+    let names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let samples = cfg!(windows).then_some("change-journal.json");
+    names.filter(|n| Some(n.as_str()) != samples).collect()
+}
+
 #[test]
 fn git_exclude_keeps_existing_bytes_and_line_endings() {
     let sb = Sandbox::new("git-exclude-bytes");
@@ -486,10 +494,7 @@ fn adopt_registers_and_lists_and_writes_only_the_marker() {
     assert!(listing.damaged.is_empty());
     assert!(liveness(&out.record).is_ok());
     // Only the record is in the registry directory: staging left no litter.
-    let files: Vec<_> = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
+    let files = registry_files(&sb);
     assert_eq!(files, [format!("{}.json", out.record.workspace_id)]);
 }
 
@@ -684,10 +689,7 @@ fn rewriting_a_record_replaces_it_atomically() {
     reg.write_record(&authority, &changed).unwrap();
     let listing = reg.list().unwrap();
     assert_eq!(listing.records, vec![changed]);
-    let count = fs::read_dir(sb.0.join("store").join(REGISTRY_DIR))
-        .unwrap()
-        .count();
-    assert_eq!(count, 1);
+    assert_eq!(registry_files(&sb).len(), 1);
 }
 
 #[test]
@@ -986,7 +988,13 @@ fn a_tree_inside_one_being_reclaimed_is_not_adopted() {
     assert_eq!(err.code, "ws/reclaiming", "{}", err.message);
     assert_eq!(reg.list().unwrap().records.len(), 1, "nothing was written");
     assert!(!inner.join(MARKER_FILE).exists(), "no marker was written");
-    // Not being reclaimed, a workspace inside another is allowed.
+    // Not being reclaimed, a workspace inside another is allowed, but not on
+    // Windows.
     reg.write_locked(&outer).unwrap();
-    reg.adopt(request()).unwrap();
+    let inside = reg.adopt(request()).map_err(|err| err.code);
+    if cfg!(windows) {
+        assert_eq!(inside.unwrap_err(), "ws/inside-workspace");
+    } else {
+        inside.unwrap();
+    }
 }
