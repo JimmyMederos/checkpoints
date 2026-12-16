@@ -693,7 +693,7 @@ pub fn code_word(said: &str) -> String {
 pub fn check_label(label: Label, verb: &str, code: i32, said: &str, cell: &str) -> Vec<String> {
     let word = code_word(said);
     let fine = match label {
-        Label::H165 => code == 0 || (cfg!(windows) && word == "ws/new-staging-changed"),
+        Label::H165 => code == 0 || word == "ws/new-staging-changed",
         Label::H162 => {
             code != 0
                 && (word == format!("{verb}-not-ours") || word == format!("{verb}-target-exists"))

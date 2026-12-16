@@ -1,12 +1,12 @@
 //! Planning `ws new`: the source commit, the target, the checkout's
 //! attributes and the manifest a checkout would write.
 
+use super::reach::Reach;
 use super::*;
 use crate::reclaim::advice;
 
 /// Plan `ws new`, using a temporary Git index to check checkout attributes.
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
-    #[cfg(windows)]
     if request.resume != Resume::No {
         let name = request.name.clone();
         return plan_inner(registry, request, true, false).map_err(|err| {
@@ -15,7 +15,7 @@ pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, Checkpo
             let stopped = |r: &Record| r.name == name && r.state == STATE_CREATING;
             let record = listed.and_then(|all| all.records.into_iter().find(stopped));
             match record {
-                Some(record) => windows::with_the_way_on(registry, &record.workspace_id, err),
+                Some(record) => reach::with_the_way_on(registry, &record.workspace_id, err),
                 None => err,
             }
         });
@@ -127,17 +127,12 @@ fn plan_inner(
         &interrupted,
         interrupted.as_ref().and_then(|r| r.create.clone()),
     ) {
-        #[cfg(windows)]
-        let reach = windows::reach(&request, &create)?;
-        #[cfg(windows)]
+        let reach = reach::reach(&request, &create)?;
         if request.resume == Resume::Continue {
-            windows::refuse_unreachable(&reach, &create)?;
+            reach::refuse_unreachable(&reach, &create)?;
         }
         // Another project's paths are not looked at, so they need not be right.
-        #[cfg(windows)]
-        let checked = !matches!(reach, windows::Reach::Elsewhere(..));
-        #[cfg(not(windows))]
-        let checked = true;
+        let checked = !matches!(reach, Reach::Elsewhere(..));
         let common = Path::new(&create.common_dir);
         if !crate::register::admin::is_attempt_id(&create.op) {
             return Err(fail(
@@ -185,13 +180,10 @@ fn plan_inner(
         #[cfg(windows)]
         let make_parent =
             make_parent && windows::may_make_parent(&request, Path::new(&record.path));
-        #[cfg(windows)]
         let common_dir = match &reach {
-            windows::Reach::Moved(now, _) => now.clone(),
+            Reach::Moved(now, _) => now.clone(),
             _ => PathBuf::from(&create.common_dir),
         };
-        #[cfg(not(windows))]
-        let common_dir = PathBuf::from(&create.common_dir);
         let mut plan = NewPlan {
             rev: create.rev.clone(),
             commit: create.commit.clone(),
@@ -207,7 +199,6 @@ fn plan_inner(
             cached: None,
             repo: None,
             resume: Some(record.clone()),
-            #[cfg(windows)]
             reach,
             notes: Vec::new(),
             plan_ms: 0,
@@ -686,8 +677,7 @@ pub(super) fn finish_plan(
         cached,
         repo,
         resume: None,
-        #[cfg(windows)]
-        reach: windows::Reach::Here,
+        reach: Reach::Here,
         notes,
         plan_ms,
         plan_steps: steps,

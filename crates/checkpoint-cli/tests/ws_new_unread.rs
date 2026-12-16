@@ -78,7 +78,7 @@ fn a_container_that_cannot_be_read_is_let_go_of() {
         let Some(denied) = Denied::new(&container) else {
             return;
         };
-        let all = only_lets_go(&w, seam, "ws/new-git-unanswered");
+        let all = only_lets_go(&w, seam, "ws/new-staging-changed");
         assert!(all.contains(container.to_str().unwrap()), "{seam}: {all}");
         drop(denied);
         // The mark that the tree may have been public can be in there, so what

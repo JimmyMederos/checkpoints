@@ -757,7 +757,6 @@ impl Marker {
 
     /// The bytes ckpt writes for this marker, with the store that `found` names:
     /// the store of a project that was moved since is not at that path now.
-    #[cfg(windows)]
     pub(crate) fn rewritten(&self, found: &[u8]) -> Option<Vec<u8>> {
         let value = parse_json_bytes(found).ok()?;
         let store = value.as_object()?.get("store")?.as_str()?.to_owned();

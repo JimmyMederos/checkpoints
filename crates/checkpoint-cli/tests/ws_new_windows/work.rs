@@ -83,6 +83,7 @@ const CHANGES: &[Change] = &[
         |s| std::fs::create_dir_all(s.tree().join("mine/empty")).unwrap(),
         "mine",
     ),
+    #[cfg(windows)]
     (
         "a named stream of the folder itself",
         |s| {
@@ -92,6 +93,7 @@ const CHANGES: &[Change] = &[
         },
         "mine",
     ),
+    #[cfg(windows)]
     (
         "a named stream",
         |s| std::fs::write(s.tree().join("two.txt:mine"), "hidden\n").unwrap(),
@@ -302,6 +304,7 @@ fn a_whole_file_without_its_name_is_not_in_the_workspace() {
 }
 
 /// A named stream on what is left of the folder after the tree has gone.
+#[cfg(windows)]
 #[test]
 fn a_stream_on_the_mark_is_not_removed_with_it() {
     for flag in ["--continue", "--abandon"] {

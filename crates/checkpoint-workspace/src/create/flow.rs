@@ -62,6 +62,10 @@ impl Journal for Run<'_> {
     fn check_place(&self) -> Result<(), CheckpointError> {
         windows::check_place(self)
     }
+    #[cfg(target_os = "linux")]
+    fn check_place(&self) -> Result<(), CheckpointError> {
+        self.unshared()
+    }
 
     #[cfg(windows)]
     fn not_flushed(&mut self, folder: &Path) -> Result<(), CheckpointError> {
@@ -174,6 +178,16 @@ impl Run<'_> {
     pub(super) fn staging_path(&self) -> PathBuf {
         self.parent_path()
             .join(self.staging_name().unwrap_or_default())
+    }
+
+    /// Nobody else can write in the folder that a resume takes the tree from. A
+    /// fresh run made it just now, as private as its file system lets it.
+    fn unshared(&self) -> Result<(), CheckpointError> {
+        let staging = self.staging_path();
+        match staging::shared(&staging).filter(|_| self.plan.resume.is_some()) {
+            Some(why) => Err(staging::not_placed_from(&staging, &why)),
+            None => Ok(()),
+        }
     }
 
     fn head_spec(&self) -> HeadSpec {
@@ -528,14 +542,8 @@ fn prepare_tree(run: &Run<'_>) -> Result<(), CheckpointError> {
 /// Ask the decider ([`resume::next`]) about the run as it is now; its
 /// stops and not-ours answers are refusals.
 fn decide(run: &Run<'_>) -> Result<(Next, evidence::Evidence, RegisterInfo), CheckpointError> {
-    #[cfg(not(windows))]
-    let (ev, info) = judge(run)?;
-    #[cfg(windows)]
-    let (ev, info) = {
-        let (mut ev, info) = judge(run)?;
-        windows::without_what_changed(run, &mut ev)?;
-        (ev, info)
-    };
+    let (mut ev, info) = judge(run)?;
+    work::without_what_changed(run, &mut ev)?;
     Ok((decide_on(run, &ev)?, ev, info))
 }
 
@@ -562,12 +570,13 @@ pub(super) fn run_new(
     let durable = run.plan.request.durability == Durability::Durable;
     let mut tree_synced = run.create().tree_synced == Some(true);
     let mut next = if resumed {
-        let (next, ev, info) = decide(run)?;
+        let (next, mut ev, info) = decide(run)?;
         #[cfg(windows)]
-        let (next, ev) = {
-            let mut ev = ev;
-            (windows::go_on(run, next, &mut ev)?, ev)
-        };
+        windows::may_go_on(run, &ev)?;
+        if !matches!(next, Next::Finish(_)) {
+            run.unshared()?;
+        }
+        let next = work::go_on(run, next, &mut ev)?;
         if next == Next::Restart {
             restart(run, &ev, &info)?;
         } else {
@@ -768,137 +777,4 @@ pub(super) fn run_new(
 /// (anything else, swapped in meanwhile, is put back untouched).
 pub(super) fn remove_own_marker(run: &Run<'_>, tree: &PlatformRootedDir) -> bool {
     engine::remove_own_marker(tree, &run.record.workspace_id, &run.create().marker_nonce)
-}
-
-/// What to do with a tree ws new let go of. No checkpoint holds what was
-/// changed or added in it, so removing it is said to be for good.
-#[cfg(not(windows))]
-pub(super) const UNSAVED_TREE: &str =
-    "No checkpoint holds it as it is now (anything changed or added in \
-     it is nowhere else), so removing it cannot be undone: copy out what you want, or `ckpt ws \
-     adopt` it and `ckpt ws save` it, before you remove it. Or keep it.";
-
-/// `--abandon` (design section 4, R3.1): before anything may have been
-/// public, everything private and a pristine published admin directory go;
-/// after, nothing is deleted: the staged tree is placed if the target is
-/// free, ckpt's own lock and marker are removed, the rest is described.
-/// A branch this run made is kept and named. The record goes last. (Windows:
-/// [`windows::abandon_run`].)
-#[cfg(not(windows))]
-pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
-    let (mut ev, info, unread) = judge_to_let_go(run);
-    let staging = run.staging_path();
-    // A container that is not ckpt's to use any more, or cannot be read, stays
-    // as it is, and does not keep the run from ending.
-    let lost = staging::lost(&staging);
-    if lost.is_some() {
-        ev.leave_staging();
-    }
-    let lock = run.lock();
-    let p = planned(run, &staging, &lock, &info);
-    let plan = resume::abandon(&ev, &p);
-    if let Some(why) = plan.stop {
-        return Err(engine::unanswered(engine::Verb::New, &why));
-    }
-    let mut notes: Vec<String> = lost.iter().cloned().collect();
-    let failed = |why: String| fail("ws/new-register-failed", why);
-    if plan.place_staged && lost.is_none() {
-        let parent = PlatformRootedDir::open(&run.parent_path())?;
-        let sname = run.staging_name().unwrap_or_default();
-        parent.rename_noreplace(&format!("{sname}/tree"), &run.target_name())?;
-        let _ = parent.sync_directory("");
-        notes.push(format!(
-            "the placement an earlier run began was finished: the tree is at {}",
-            run.plan.target.display()
-        ));
-    }
-    if let Some(found) = &plan.unpublish {
-        if !admin::unpublish(
-            &run.plan.common_dir,
-            found,
-            Path::new(&info.private),
-            &info.manifest,
-        )
-        .map_err(failed)?
-        {
-            // Changed since the decision: kept, and only ckpt's lock goes.
-            admin::release_lock(found, &lock).map_err(failed)?;
-        }
-    }
-    let mut left = Vec::new();
-    for found in &plan.release {
-        if let Err(why) = admin::release_lock(found, &lock) {
-            left.push(format!(
-                "ckpt could not remove its own lock from {} ({why}): {} removes it",
-                found.display(),
-                checkpoint_reconcile::restore_command::fenced(&admin::release_lock_command(found))
-            ));
-        }
-    }
-    if !left.is_empty() {
-        // No lock outlives the record that names it (review round 9).
-        return Err(fail(
-            "ws/new-git-failed",
-            format!(
-                "{}; the run is kept `creating`: remove the lock, then `ckpt ws new {} \
-                 --abandon` again. Nothing was removed",
-                left.join("; "),
-                run.record.name
-            ),
-        ));
-    }
-    if plan.remove_private {
-        admin::remove_private(&run.plan.common_dir, Path::new(&info.private)).map_err(failed)?;
-    }
-    let removed = plan.remove_staging && lost.is_none() && run.remove_staging()?;
-    if ev.may_have_been_public() {
-        // A tree kept in S may have been public: S keeps that in itself
-        // before the record that says so is dropped (finding 3).
-        engine::keep_public_mark(&staging)?;
-    }
-    if !plan.remove_staging && lost.is_none() {
-        let spec_parent = run.parent_path();
-        if let Ok(parent) = PlatformRootedDir::open(&spec_parent) {
-            let sname = run.staging_name().unwrap_or_default();
-            if matches!(parent.metadata(&format!("{sname}/tree")), Ok(None)) {
-                let _ = parent.remove_entry(&format!("{sname}/{}", evidence::SENTINEL));
-                let _ = staging::remove_emptied(&parent, &sname);
-            }
-        }
-    }
-    // ckpt's own marker, wherever the tree is now.
-    let mut where_kept = None;
-    let staged = lost.is_none().then(|| staging.join("tree"));
-    for tree in std::iter::once(run.plan.target.clone()).chain(staged) {
-        if let Ok(dir) = PlatformRootedDir::open(&tree) {
-            if matches!(read_marker_at(&dir), Ok(Some(m)) if m.workspace_id == run.record.workspace_id)
-            {
-                remove_own_marker(run, &dir);
-                where_kept.get_or_insert(tree);
-            }
-        }
-    }
-    if let Some(tree) = where_kept {
-        notes.push(format!(
-            "{} holds the files of {}; nothing in it was removed but ckpt's own marker, and it \
-             is not a registered workspace. {UNSAVED_TREE}",
-            tree.display(),
-            run.plan.rev
-        ));
-    } else if unread.is_none() && !staging::gone(&run.plan.target) {
-        notes.push(format!(
-            "{} is kept as it is (it holds no marker of this run); nothing in it was touched. \
-             {UNSAVED_TREE}",
-            run.plan.target.display()
-        ));
-    }
-    notes.extend(unread);
-    notes.extend(plan.describe);
-    notes.extend(plan.branch);
-    if removed {
-        notes.push("removed the staging directory the interrupted run left".to_string());
-    }
-    let op = run.create().op.clone();
-    run.registry.discard_create(&run.record.workspace_id, &op)?;
-    Ok(notes)
 }

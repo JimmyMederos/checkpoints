@@ -345,10 +345,9 @@ fn use_or_remove(_: &Path, _: &str) -> &'static str {
 /// backticks: one that Git refuses while a worktree has it, or while it has
 /// commits that the project has nowhere else. `None`: no command can say it, as
 /// Windows PowerShell 5.1 passes no `"` on to a program.
-#[cfg(windows)]
 pub(super) fn remove_branch(project: &Path, branch: &str) -> Option<String> {
     use crate::reclaim::advice::{code, quoted};
-    (!branch.contains('"')).then(|| {
+    (!(cfg!(windows) && branch.contains('"'))).then(|| {
         code(&format!(
             "git -C {} branch -d {}",
             quoted(&project.to_string_lossy()),

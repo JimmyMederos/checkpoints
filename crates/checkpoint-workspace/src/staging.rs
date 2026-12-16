@@ -32,7 +32,6 @@ pub(crate) fn reopen(
 
 /// The folder `tree` in `container` (at `at`), held open, only while it is as
 /// private as ckpt made it. `None`: there is none.
-#[cfg(windows)]
 pub(crate) fn private_tree(
     container: &PlatformRootedDir,
     at: &Path,
@@ -323,7 +322,7 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
 
 /// Does the container at `path`, which holds no tree any more, or its mark
 /// carry what a removal would lose: a named stream that somebody wrote? One that
-/// cannot be asked does, so that it stays.
+/// cannot be asked does, so that it stays. (Only Windows has them.)
 #[cfg(windows)]
 pub(crate) fn carries_streams(path: &Path) -> bool {
     let Ok(container) = PlatformRootedDir::open(path) else {
@@ -331,6 +330,11 @@ pub(crate) fn carries_streams(path: &Path) -> bool {
     };
     let found = container.survey_for_removal(&|_| false, 1);
     !found.streams.sample.is_empty() || !found.unread.sample.is_empty()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn carries_streams(_: &Path) -> bool {
+    false
 }
 
 /// What to add to "could not rename the staged tree".

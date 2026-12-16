@@ -1,4 +1,4 @@
-//! `ws new --abandon` on Windows: the state table's answer
+//! `ws new --abandon`: the state table's answer
 //! ([`crate::register::resume::abandon`]) carried out, with everything that is
 //! not proven to be ckpt's kept and listed. In this order, so that a kill
 //! between any two leaves what the next run can read: the mark that a tree may
@@ -10,9 +10,11 @@
 //! taken away, or a registration that cannot be asked for one, keeps the record
 //! that names it.
 
+use super::reach::{discard, not_a_registration, some, Reach};
 use super::*;
 use checkpoint_fs::wait_limit::with_reserve;
 
+use crate::reclaim::advice;
 use crate::register::admin;
 use crate::register::engine::{self, Verb};
 use crate::register::evidence::SENTINEL;
@@ -26,19 +28,22 @@ fn left(note: String, notes: &mut Vec<String>) {
 }
 
 /// See the module's documentation. What was kept and what is left, in words.
-pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
+pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError> {
     if let Reach::Elsewhere(why, common) = &run.plan.reach {
-        return leave(run, why, common.as_deref());
+        return reach::leave(run, why, common.as_deref());
     }
     let (mut ev, info, unread) = flow::judge_to_let_go(run);
     let staging = run.staging_path();
     let private = Path::new(&info.private);
     // What is not ckpt's to use any more stays, so nothing about it is asked.
-    let lost = staging::lost(&staging);
+    let lost = staging::lost(&staging).or_else(|| {
+        let why = staging::shared(&staging)?;
+        Some(staging::not_placed_from(&staging, &why).message)
+    });
     if lost.is_some() {
         ev.leave_staging();
     }
-    let odd = work::not_a_registration(private);
+    let odd = not_a_registration(private);
     if odd.is_some() {
         ev.io = None;
     }
@@ -71,7 +76,7 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
                  it was left whole, with what was written of the workspace. Move what you need \
                  out of it before you remove it",
                 staging.display(),
-                work::some(&found)
+                some(&found)
             )),
             Err(why) => Some(format!(
                 "whether {} holds anything but files of the commit cannot be told ({}), so it \
@@ -175,22 +180,14 @@ pub(in crate::create) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, Check
     Ok(notes)
 }
 
-/// The record goes: the last step, with what is kept back of the time for it.
-fn discard(run: &Run<'_>) -> Result<(), CheckpointError> {
-    let drop = || {
-        run.registry
-            .discard_create(&run.record.workspace_id, &run.create().op)
-    };
-    with_reserve(drop)
-}
-
 /// Finish the placement an earlier run began, out of the container itself and
 /// only while that is ckpt's alone (B5). Where the place is not what it was,
 /// the tree stays where it is.
 fn place(run: &Run<'_>, notes: &mut Vec<String>) -> Result<(), CheckpointError> {
     let staged = run.staging_path().join("tree");
     let target = &run.plan.target;
-    if let Err(why) = check_place(run) {
+    #[cfg(windows)]
+    if let Err(why) = windows::check_place(run) {
         notes.push(format!(
             "the tree was not put at {} ({}): it is kept in {}",
             target.display(),
@@ -316,51 +313,10 @@ fn unsaved(run: &Run<'_>) -> String {
     )
 }
 
-/// The run is another project's, or began on another system: nothing but this
-/// store's record of it, and what the project's own repository has of it (a copy
-/// of both), is let go of.
-fn leave(run: &Run<'_>, why: &str, common: Option<&Path>) -> Result<Vec<String>, CheckpointError> {
-    let create = run.create();
-    let mut notes = vec![format!(
-        "{why}. So only this store's record of the run was dropped, and nothing that it names \
-         was looked at or changed: the workspace {}, the folder {} it was being built in, and \
-         its registration in {}",
-        run.record.path,
-        create.staging.as_deref().unwrap_or("(none)"),
-        create.common_dir
-    )];
-    if let Some(common) = common {
-        let info = run.register_info();
-        let (found, unread) = admin::find_own(common, &info.wid, &run.lock());
-        let found = match found {
-            Answer::Yes(found) => found,
-            Answer::No => Vec::new(),
-            Answer::Unknown(why) => return Err(engine::unanswered(Verb::New, &why)),
-        };
-        for admin_dir in &found {
-            with_reserve(|| admin::release_lock(admin_dir, &run.lock()))
-                .map_err(|why| fail("ws/new-register-failed", why))?;
-            notes.push(format!(
-                "this project's repository has a worktree registration of the run, {}; ckpt \
-                 removed its own lock from it and left it registered",
-                admin_dir.display()
-            ));
-        }
-        for other in unread {
-            notes.push(format!(
-                "the worktree registration {} could not be read, so ckpt cannot say whether it \
-                 carries a lock of this run; it was left as it is",
-                other.display()
-            ));
-        }
-        let op = format!("{STAGING_PREFIX}{}-{}", run.record.workspace_id, create.op);
-        let private = admin::private_path(common, &op);
-        match work::not_a_registration(&private) {
-            Some(why) => notes.push(why),
-            None => with_reserve(|| admin::remove_private(common, &private))
-                .map_err(|why| fail("ws/new-register-failed", why))?,
-        }
-    }
-    discard(run)?;
-    Ok(notes)
+pub(super) fn not_removed(staging: &Path) -> String {
+    format!(
+        "{} could not be removed: something is in it that this run did not put there, or a \
+         program has it open. Look at what is in it before you remove it",
+        staging.display()
+    )
 }

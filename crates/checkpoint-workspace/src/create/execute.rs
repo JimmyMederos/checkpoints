@@ -4,17 +4,12 @@ use super::*;
 
 /// Run a planned `ws new`. See the module docs.
 pub fn execute(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointError> {
-    #[cfg(windows)]
-    {
-        let mut id = plan.resume.as_ref().map(|r| r.workspace_id.clone());
-        let done = execute_plan(registry, plan, &mut id);
-        done.map_err(|err| match &id {
-            Some(id) => windows::with_the_way_on(registry, id, err),
-            None => err,
-        })
-    }
-    #[cfg(not(windows))]
-    execute_plan(registry, plan, &mut None)
+    let mut id = plan.resume.as_ref().map(|r| r.workspace_id.clone());
+    let done = execute_plan(registry, plan, &mut id);
+    done.map_err(|err| match &id {
+        Some(id) => reach::with_the_way_on(registry, id, err),
+        None => err,
+    })
 }
 
 /// [`execute`]; `id` is set to the workspace's once it has one.
@@ -62,8 +57,7 @@ fn execute_plan(
             Some(true) => plan.request.durability = Durability::Durable,
             // Never taken for a promise that the run then keeps silent about.
             Some(false)
-                if cfg!(windows)
-                    && plan.request.resume == Resume::Continue
+                if plan.request.resume == Resume::Continue
                     && plan.request.durability == Durability::Durable =>
             {
                 return Err(fail(
@@ -75,8 +69,7 @@ fn execute_plan(
             Some(false) => plan.request.durability = Durability::Recreatable,
             None => {}
         }
-        #[cfg(windows)]
-        let now = windows::follow(now, &plan.reach);
+        let now = reach::follow(now, &plan.reach);
         plan.resume = Some(now);
     }
     if plan.request.resume == Resume::Abandon {
@@ -323,7 +316,7 @@ pub(super) fn new_record(
 
 /// `--abandon`: undo an interrupted `ws new` (design section 4, R3.1).
 /// Before anything may have been public, everything private goes; after,
-/// nothing is deleted. See [`abandon_run`].
+/// nothing is deleted. See [`abandon::abandon_run`].
 pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointError> {
     let record = plan.resume.clone().expect("abandon plans carry the record");
     let run = Run {
@@ -338,10 +331,7 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         parent: None,
     };
     let create = run.create().clone();
-    #[cfg(windows)]
-    let notes = windows::abandon_run(&run)?;
-    #[cfg(not(windows))]
-    let notes = abandon_run(&run)?;
+    let notes = abandon::abandon_run(&run)?;
     let mut record = run.record.clone();
     record.state = "abandoned".to_string();
     Ok(NewReport {

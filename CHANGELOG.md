@@ -17,6 +17,20 @@
   The tree was synced, but the output and `synced` in `--json` said no. A run that
   an older ckpt began without recording whether it synced, and that is continued
   with `--sync`, is no longer called synced: a note says that it cannot be told.
+- **A copy of a project leaves the first project's unfinished `ws new` alone**
+  (Linux, H198). `ckpt ws new <name> --abandon` in the copy undid the first
+  project's run, and `--continue` finished it there. `--continue` refuses
+  `ws/new-resume-changed` now, and `--abandon` drops only the copy's record. A
+  project that was moved can let go of its run.
+- **Files that somebody put or changed in the hidden folder of a stopped `ws new`
+  are kept** (Linux, H165), as on Windows. They were built over or deleted.
+  `--continue` refuses `ws/new-staging-changed` when it would have to build the tree
+  again, and `--abandon` leaves the folder whole. Nothing is placed from a folder
+  that others can write in by then.
+- **`ws new --continue --sync` refuses a run that began without `--sync`** (Linux:
+  `ws/new-sync-not-begun`). It went on without.
+- **`ws new --abandon` prints the command that removes the branch it keeps**, and is
+  no longer stopped by a file in the place of the private registration (Linux).
 - **`ws new` tells a target that cannot be read from an empty place** (Linux).
   `--continue` refuses `ws/cannot-tell` where it said that something else is there,
   and `--abandon` ends a run whose hidden folder or target cannot be read, which it

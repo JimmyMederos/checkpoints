@@ -9,16 +9,23 @@
 //! somebody changes a file. Everything else is somebody's, whatever it is
 //! called; and what cannot be compared is not told to be either.
 
+use super::reach::{not_a_registration, some, Reach};
 use super::*;
-use crate::register::evidence::SENTINEL;
+use crate::register::engine;
+use crate::register::evidence::{Evidence, Target, SENTINEL};
+use crate::register::resume::Next;
 use crate::registry::{Marker, MARKER_FILE};
 use checkpoint_fs::ntfs::fold_for_ntfs;
 use checkpoint_fs::EntryKind;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The run's private folder cannot be used: what is in it, or who may use it,
+/// is not what ckpt left.
+pub(super) const CHANGED: &str = "ws/new-staging-changed";
+
 /// What [`look`] found.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(in crate::create) struct Work {
+pub(super) struct Work {
     /// Entries of the tree that are not proven to be ckpt's, as paths in it.
     pub others: Vec<String>,
     /// The same beside the tree, in its folder. They never come to be in the
@@ -45,19 +52,6 @@ const AT_ONCE: u64 = 64 << 20;
 /// No file larger than this is read to be compared.
 const MOST: u64 = 256 << 20;
 const COMPARING: Duration = Duration::from_secs(300);
-
-/// The first few of `paths`, and how many more there are.
-pub(super) fn some(paths: &[String]) -> String {
-    let mut shown: Vec<String> = paths
-        .iter()
-        .take(5)
-        .map(|path| path.escape_debug().to_string())
-        .collect();
-    if paths.len() > shown.len() {
-        shown.push(format!("and {} more", paths.len() - shown.len()));
-    }
-    shown.join(", ")
-}
 
 /// Is `found` what is left of `whole` when writing it was cut short? It may end
 /// early, and a page that never reached the disk is zeros. Nothing in it is
@@ -359,18 +353,10 @@ fn above(path: &str) -> impl Iterator<Item = &str> {
     path.rmatch_indices('/').map(|(at, _)| &path[..at])
 }
 
-/// Look at the container of `run`, which is ckpt's alone (the caller asked
-/// [`staging::lost`]). `common`: the repository the commit is read from. `Err`:
-/// it could not be told.
-pub(in crate::create) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
-    let mut work = Work::default();
-    let staging = run.staging_path();
-    let said = |err: CheckpointError| err.message;
-    let parent_path = run.parent_path();
-    let parent = PlatformRootedDir::open(&parent_path).map_err(said)?;
-    let name = run.staging_name().unwrap_or_default();
-    let container = staging::reopen(&parent, &parent_path, &name).map_err(said)?;
-    // What no commit holds: named streams, and entries that a removal refuses.
+/// What no commit holds and no listing shows, with what to say of it: named
+/// streams, and entries that a removal refuses. Only Windows has them.
+#[cfg(windows)]
+fn hidden(container: &PlatformRootedDir) -> Result<Vec<(String, String)>, String> {
     let survey = container.survey_for_removal(
         &|_| false,
         std::thread::available_parallelism().map_or(4, |n| n.get().min(16)),
@@ -378,19 +364,39 @@ pub(in crate::create) fn look(run: &Run<'_>, common: &Path) -> Result<Work, Stri
     if let Some((path, why)) = survey.unread.sample.first() {
         return Err(format!("{path}: {}", why.message));
     }
-    let mut told = |path: &str, more: String| match path.strip_prefix("tree") {
-        Some("") => work.others.push(format!("the folder itself{more}")),
-        Some(inside) if inside.starts_with('/') => {
-            work.others.push(format!("{}{more}", &inside[1..]));
-        }
-        _ if path == "." => work.beside.push(format!("the folder itself{more}")),
-        _ => work.beside.push(format!("{path}{more}")),
-    };
-    for (path, _) in &survey.refused.sample {
-        told(path, String::new());
+    let refused = survey.refused.sample.into_iter();
+    let mut found: Vec<_> = refused.map(|(path, _)| (path, String::new())).collect();
+    for (path, streams) in survey.streams.sample {
+        found.push((path, format!(" ({})", streams.join(", "))));
     }
-    for (path, streams) in &survey.streams.sample {
-        told(path, format!(" ({})", streams.join(", ")));
+    Ok(found)
+}
+
+#[cfg(not(windows))]
+fn hidden(_: &PlatformRootedDir) -> Result<Vec<(String, String)>, String> {
+    Ok(Vec::new())
+}
+
+/// Look at the container of `run`, which is ckpt's alone (the caller asked
+/// [`staging::lost`]). `common`: the repository the commit is read from. `Err`:
+/// it could not be told.
+pub(super) fn look(run: &Run<'_>, common: &Path) -> Result<Work, String> {
+    let mut work = Work::default();
+    let staging = run.staging_path();
+    let said = |err: CheckpointError| err.message;
+    let parent_path = run.parent_path();
+    let parent = PlatformRootedDir::open(&parent_path).map_err(said)?;
+    let name = run.staging_name().unwrap_or_default();
+    let container = staging::reopen(&parent, &parent_path, &name).map_err(said)?;
+    for (path, more) in hidden(&container)? {
+        match path.strip_prefix("tree") {
+            Some("") => work.others.push(format!("the folder itself{more}")),
+            Some(inside) if inside.starts_with('/') => {
+                work.others.push(format!("{}{more}", &inside[1..]));
+            }
+            _ if path == "." => work.beside.push(format!("the folder itself{more}")),
+            _ => work.beside.push(format!("{path}{more}")),
+        }
     }
 
     let mut has_tree = false;
@@ -437,7 +443,9 @@ pub(in crate::create) fn look(run: &Run<'_>, common: &Path) -> Result<Work, Stri
     let can_be_cut = !whole || run.create().tree_possibly_torn();
 
     let private = PathBuf::from(&run.register_info().private);
-    let git_dir = if private.join("index").is_file() && private.join("commondir").is_file() {
+    // (One that is not ckpt's any more is not followed.)
+    let built = ["index", "commondir"].map(|name| private.join(name).is_file());
+    let git_dir = if built == [true, true] && not_a_registration(&private).is_none() {
         private
     } else {
         common.to_path_buf()
@@ -544,6 +552,100 @@ pub(in crate::create) fn look(run: &Run<'_>, common: &Path) -> Result<Work, Stri
     Ok(work)
 }
 
+/// What is in the place of this run's private folders and is not ckpt's, or
+/// cannot be read, is found before anything is decided on it.
+///
+/// While nothing was public the run cannot go on with it: it stops here. A tree
+/// that is in its place needs neither folder any more, so a look at one that
+/// failed then stops nothing.
+pub(super) fn without_what_changed(
+    run: &Run<'_>,
+    ev: &mut Evidence,
+) -> Result<(), CheckpointError> {
+    let placed = ev.may_have_been_public() && ev.target == Target::Ours;
+    let unread = ev.staging_io.is_some();
+    if let Some(why) = staging::lost(&run.staging_path()) {
+        if !ev.may_have_been_public() || (unread && !placed) {
+            return Err(fail(CHANGED, why));
+        }
+        ev.leave_staging();
+    }
+    if let Some(why) = not_a_registration(Path::new(&run.register_info().private)) {
+        if !ev.may_have_been_public() {
+            return Err(fail(CHANGED, why));
+        }
+        ev.io = None;
+    }
+    Ok(())
+}
+
+/// What a resume asks of the private folder before it goes on with what
+/// [`resume::next`] answered, while nothing was public: the next step, or why
+/// there is none. What ckpt cannot prove to be its own is never built over.
+///
+/// [`resume::next`]: crate::register::resume::next
+pub(super) fn go_on(
+    run: &mut Run<'_>,
+    next: Next,
+    ev: &mut Evidence,
+) -> Result<Next, CheckpointError> {
+    if ev.may_have_been_public() {
+        return Ok(next);
+    }
+    let staging = run.staging_path();
+    if !ev.staging {
+        return Ok(next);
+    }
+    let mut found = look(run, &run.plan.common_dir)
+        .map_err(|why| engine::unanswered(engine::Verb::New, &why))?;
+    let rebuild = next == Next::Restart || found.damaged;
+    // The folder itself is made again then, so what is beside the tree counts.
+    if rebuild {
+        found.others.append(&mut found.beside);
+    }
+    if !found.others.is_empty() {
+        let named = some(&found.others);
+        if rebuild {
+            return Err(fail(
+                CHANGED,
+                format!(
+                    "this run stopped before its tree was whole, and the private folder {} holds \
+                     files that ckpt did not put there, or that were changed since ({named}). \
+                     Building the tree again would remove them, so nothing was changed. Move \
+                     them out of it, then go on",
+                    staging.display()
+                ),
+            ));
+        }
+        run.notes.push(format!(
+            "while the run was stopped, files were put or changed in the folder it was building \
+             the workspace in; they are in the workspace as they were: {named}"
+        ));
+    }
+    if !found.beside.is_empty() {
+        run.notes.push(format!(
+            "while the run was stopped, something was put beside the tree, in the folder {}: {}. \
+             It is not in the workspace: it stays there",
+            staging.display(),
+            some(&found.beside)
+        ));
+    }
+    if !rebuild && !found.unfinished.is_empty() {
+        // A kill came before these got their names; nobody else's are in there.
+        let parent = PlatformRootedDir::open(&run.parent_path())?;
+        for path in &found.unfinished {
+            let name = run.staging_name().unwrap_or_default();
+            let _ = parent.remove_entry(&format!("{name}/{path}"));
+        }
+    }
+    if found.damaged {
+        // Not whole any more: built again, as a torn one is (H168).
+        ev.staged_torn = true;
+        return flow::decide_on(run, ev);
+    }
+    Ok(next)
+}
+
 /// The bytes of the regular file at `path`. `None`: it is none. `Err` also: it is
 /// too large to compare.
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -558,67 +660,6 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     checkpoint_fs::wait_limit::bounded(|| std::fs::read(path))
         .map(Some)
         .map_err(|err| format!("{}: {err}", path.display()))
-}
-
-/// Why the private registration at `private` is not the one this run made, when
-/// something is there: a link or a file in its place, or an entry that neither
-/// ckpt nor Git writes in one.
-pub(super) fn not_a_registration(private: &Path) -> Option<String> {
-    let instead = |path: &Path| {
-        format!(
-            "something else is in the place of the folder that ckpt made at {}: it was not \
-             followed, changed or removed",
-            path.display()
-        )
-    };
-    // The folder above it first, where ckpt makes them: without it nothing can
-    // be said of this one, or done with it.
-    let above = private.parent()?;
-    match std::fs::symlink_metadata(above) {
-        Err(err) if staging::is_gone(&err) => return None,
-        Ok(meta) if !meta.is_dir() => return Some(instead(above)),
-        _ => {}
-    }
-    if let Err(err) = staging::listed(above) {
-        return Some(format!(
-            "{} cannot be listed ({err}): nothing in it was used or removed",
-            above.display()
-        ));
-    }
-    let shown = private.display();
-    match std::fs::symlink_metadata(private) {
-        Err(err) if staging::is_gone(&err) => return None,
-        Err(err) => return Some(format!("{shown} cannot be looked at ({err})")),
-        Ok(meta) if !meta.is_dir() => return Some(instead(private)),
-        Ok(_) => {}
-    }
-    let names = match staging::listed(private) {
-        Ok(names) => names.unwrap_or_default(),
-        Err(err) => return Some(format!("{shown} cannot be listed ({err})")),
-    };
-    const WRITTEN: [&str; 6] = [
-        "commondir",
-        "gitdir",
-        "HEAD",
-        "locked",
-        "index",
-        "config.worktree",
-    ];
-    let others: Vec<String> = names
-        .into_iter()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| {
-            let plain = name.strip_suffix(".lock").unwrap_or(name);
-            !(WRITTEN.contains(&plain) || name.starts_with("sharedindex"))
-        })
-        .collect();
-    (!others.is_empty()).then(|| {
-        format!(
-            "{shown} holds what neither ckpt nor Git puts there ({}): nothing in it was used or \
-             removed",
-            some(&others)
-        )
-    })
 }
 
 #[cfg(test)]
