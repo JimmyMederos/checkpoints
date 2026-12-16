@@ -61,7 +61,7 @@ Both installers check the download against the release's `SHA256SUMS`, and
 run the new `ckpt` once before replacing an installed one. They
 put `ckpt` and `checkpoint-recover` in `~/.local/bin` (Windows:
 `%LOCALAPPDATA%\Programs\ckpt\bin`, added to your user PATH), and need no
-root or administrator rights. Set `CKPT_VERSION=0.1.0` to pin a release, or
+root or administrator rights. Set `CKPT_VERSION=0.1.1` to pin a release, or
 `CKPT_INSTALL_DIR` to choose the folder. The binaries are not code-signed yet.
 `ckpt --version` names the build you have. Each release also has the archives
 for a manual install.
