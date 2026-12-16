@@ -200,7 +200,12 @@ fn review_r6_fast_commit_after_attach_is_stuck_both_ways() {
     assert!(w.records().is_empty(), "the run is let go of");
     let list = w.git(&w.proj(), &["worktree", "list", "--porcelain"]);
     assert!(
-        list.contains(&format!("worktree {}", ws.display())),
+        list.contains(&format!(
+            "worktree {}",
+            ws.display()
+                .to_string()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        )),
         "{list}"
     );
     assert!(!list.contains("locked"), "{list}");

@@ -961,9 +961,9 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             ))
         }
         STATE_CREATING if cfg!(windows) => Some(format!(
-            "CREATING at {}: a `ws new` stopped part way; Windows cannot resume or undo it yet \
-             (`--continue` and `--abandon` are Linux only); the name {} stays taken",
-            record.path, record.name
+            "CREATING at {}: a `ws new` stopped part way; {}",
+            record.path,
+            reclaim::unfinished_new(store, record)
         )),
         STATE_CREATING => Some(format!(
             "CREATING at {}: a `ws new` stopped part way; `ckpt ws new {} --continue` finishes \

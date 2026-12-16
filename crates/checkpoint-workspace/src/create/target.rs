@@ -126,9 +126,9 @@ pub(crate) fn refuse_unsafe_parent(parent: &Path) -> Result<(), CheckpointError>
                 format!(
                     "{} is {how}, so another user could rename the new tree or its staging \
                      directory while it is written; choose a directory only you control \
-                     (`icacls \"{}\"` lists who may change it)",
+                     ({} lists who may change it)",
                     parent.display(),
-                    parent.display()
+                    shown_by("icacls", parent)
                 ),
             ));
         }
@@ -155,6 +155,13 @@ pub(crate) fn refuse_unadmitted_volume(parent: &Path) -> Result<(), CheckpointEr
     unadmitted(parent, checkpoint_fs::windows_workspace_admission(parent))
 }
 
+/// `command` about the folder `path`, between backticks.
+#[cfg(windows)]
+fn shown_by(command: &str, path: &Path) -> String {
+    let path = checkpoint_format::shell_quote(&path.to_string_lossy());
+    crate::reclaim::advice::code(&format!("{command} {path}"))
+}
+
 /// The refusal for what [`checkpoint_fs::windows_workspace_admission`]
 /// answered about `parent`.
 #[cfg(windows)]
@@ -178,7 +185,8 @@ fn unadmitted(
             format!(
                 "{shown} is a case-sensitive folder, and a workspace made in it would be one \
                  too; workspaces assume NTFS's case-insensitive names. Choose another folder \
-                 with --path (`fsutil file queryCaseSensitiveInfo \"{shown}\"` shows the flag)"
+                 with --path ({} shows the flag)",
+                shown_by("fsutil file queryCaseSensitiveInfo", parent)
             ),
         )),
         Ok(Some(Unadmitted::CloudSync(how))) => Err(fail(
@@ -309,6 +317,46 @@ pub(crate) fn rev_parse(root: &Path, rev: &str) -> Result<Option<String>, Checkp
     }
 }
 
+/// What to do with a branch that has the name of the new one: on Windows, where
+/// it is most often the one that a `ws new --abandon` kept.
+#[cfg(windows)]
+fn use_or_remove(project: &Path, branch: &str) -> String {
+    use crate::reclaim::advice::{code, quoted};
+    let Some(remove) = remove_branch(project, branch) else {
+        return ". No command here can name it, because Windows PowerShell 5.1 passes no double \
+                quote on to a program"
+            .to_string();
+    };
+    let shown = quoted(branch);
+    format!(
+        ". To work on the one that is there, make the workspace with {}, then run {} in it. \
+         {remove} removes it, unless Git finds commits in it alone",
+        code(&format!("--detach --rev {shown}")),
+        code(&format!("git switch {shown}"))
+    )
+}
+
+#[cfg(not(windows))]
+fn use_or_remove(_: &Path, _: &str) -> &'static str {
+    ""
+}
+
+/// What removes `branch` of the repository of `project`, as a command between
+/// backticks: one that Git refuses while a worktree has it, or while it has
+/// commits that the project has nowhere else. `None`: no command can say it, as
+/// Windows PowerShell 5.1 passes no `"` on to a program.
+#[cfg(windows)]
+pub(super) fn remove_branch(project: &Path, branch: &str) -> Option<String> {
+    use crate::reclaim::advice::{code, quoted};
+    (!branch.contains('"')).then(|| {
+        code(&format!(
+            "git -C {} branch -d {}",
+            quoted(&project.to_string_lossy()),
+            quoted(branch)
+        ))
+    })
+}
+
 /// Refuse a new branch `git worktree add -b` would refuse; see the plan.
 pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), CheckpointError> {
     let refuse = |code: &'static str, why: String| {
@@ -362,7 +410,8 @@ pub(crate) fn check_new_branch(project: &Path, branch: &str) -> Result<(), Check
                 "ws/new-branch-exists",
                 format!(
                     "branch {branch} already exists; name a new one with --branch <name>, or \
-                     use --detach"
+                     use --detach{}",
+                    use_or_remove(project, branch)
                 ),
             ));
         }

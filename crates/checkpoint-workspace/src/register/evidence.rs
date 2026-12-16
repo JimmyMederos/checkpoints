@@ -98,6 +98,17 @@ impl Evidence {
         may_have_been_public(&self.phase, self.sentinel)
     }
 
+    /// `--abandon` leaves S as it is, because it is not ckpt's to use any more
+    /// ([`staging::lost`]): a look at it that failed then stops nothing. It can
+    /// hold the mark that a tree may have been public, so it counts as one that
+    /// does, and no registration that such a tree needs is taken back.
+    pub(crate) fn leave_staging(&mut self) {
+        if self.staging_io.take().is_some() {
+            self.sentinel = true;
+            self.staged_tree = false;
+        }
+    }
+
     /// The one published admin directory, when exactly one was found.
     pub(crate) fn admin(&self) -> Option<&Path> {
         match &self.admins {

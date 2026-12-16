@@ -214,6 +214,18 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         ));
     }
     let interrupted = resume != Resume::No && recycle::is_interrupted(&registry, &request.name)?;
+    if interrupted && cfg!(windows) {
+        return Err(refusal(
+            "ws/recycling",
+            format!(
+                "the unfinished `ws new {}` is a recycle: {}. Nothing was changed",
+                request.name,
+                checkpoint_workspace::reclaim::RECYCLE_ELSEWHERE
+            ),
+            JsonObject::from([("name", JsonValue::from(request.name.as_str()))]),
+        )
+        .into());
+    }
     // Only a recycle, or the --continue of one, scans processes, so only
     // they read CKPT_SUDO_SCAN (--abandon does not).
     let sudo_scan = if recycle || (interrupted && resume == Resume::Continue) {
@@ -392,7 +404,10 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     format!("private Git checkout, because {reason}")
                 }
                 Method::Git { reason } => {
-                    format!("git worktree add (the slow path), because {reason}")
+                    format!(
+                        "git worktree add (the slow path){}, because {reason}",
+                        if report.synced { ", synced" } else { "" }
+                    )
                 }
             },
         ));
@@ -403,6 +418,18 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     "private to you and the system; {} lets another account read it (its name \
                      in place of ACCOUNT)",
                     checkpoint_reconcile::restore_command::fenced(&grant)
+                ),
+            ));
+        } else if let Some(why) = report.access_changed() {
+            lines.push(row(
+                "access",
+                format!(
+                    "not private to you any more, as `ws new` makes it ({why}): whoever was let \
+                     in can still get in. {} lists who may use it",
+                    checkpoint_reconcile::restore_command::fenced(&format!(
+                        "icacls {}",
+                        checkpoint_format::shell_quote(&report.record.path)
+                    ))
                 ),
             ));
         }

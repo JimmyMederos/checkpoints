@@ -10,7 +10,6 @@ use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::{ChildName, PlatformRootedDir};
 
 use crate::register::evidence::SENTINEL;
-use crate::restore::STAGING_PREFIX;
 
 /// Reopen the private container `name` in `parent` (the directory at
 /// `parent_path`). One whose owner or access list is not what ckpt gave it,
@@ -112,6 +111,33 @@ pub(crate) fn there(path: &Path) -> std::io::Result<bool> {
 /// Nothing is at `path`. One that cannot be looked at is not gone.
 pub(crate) fn gone(path: &Path) -> bool {
     matches!(there(path), Ok(false))
+}
+
+/// The names in the folder `path`. `None`: nothing is there.
+///
+/// Through a handle on Windows: `std::fs::read_dir` says of a folder that a
+/// program has open, and shares with nobody, that it is empty.
+pub(crate) fn listed(path: &Path) -> std::io::Result<Option<Vec<std::ffi::OsString>>> {
+    #[cfg(windows)]
+    {
+        let cannot = |err: CheckpointError| std::io::Error::other(err.message);
+        let dir = match PlatformRootedDir::open(path) {
+            Ok(dir) => dir,
+            Err(_) if gone(path) => return Ok(None),
+            Err(err) => return Err(cannot(err)),
+        };
+        let entries = dir.root_entries().map_err(cannot)?;
+        Ok(Some(entries.into_iter().map(|entry| entry.name).collect()))
+    }
+    #[cfg(not(windows))]
+    match std::fs::read_dir(path) {
+        Ok(entries) => {
+            let names = entries.map(|entry| Ok(entry?.file_name()));
+            names.collect::<std::io::Result<_>>().map(Some)
+        }
+        Err(err) if is_gone(&err) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Nothing is there, or the folder above it is gone.
@@ -279,18 +305,11 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
         .unwrap_or("its owner or access list changed")
         .to_string();
     // `--abandon` only: `--continue` cannot go on once the tree was about to
-    // be placed and is gone, and `ws restore` has none.
-    let restoring = path.components().rev().take(2).any(|name| {
-        name.as_os_str()
-            .to_string_lossy()
-            .starts_with(STAGING_PREFIX)
-    });
+    // be placed and is gone, and `ws restore` has none. On Windows the verb
+    // adds its own command.
     let path = path.display().to_string();
-    let finish = if cfg!(windows) && restoring {
+    let finish = if cfg!(windows) {
         "What is in it can be your files"
-    } else if cfg!(windows) {
-        "Look at it, then remove it yourself. Windows cannot resume or undo the command yet \
-         (`--continue` and `--abandon` run on Linux only), so the workspace name stays taken"
     } else {
         "Look at it, remove it yourself, then run the command again with `--abandon`"
     };
@@ -300,6 +319,18 @@ fn explain(mut err: CheckpointError, path: &Path) -> CheckpointError {
     );
     err.detail.set("path", JsonValue::from(path));
     err
+}
+
+/// Does the container at `path`, which holds no tree any more, or its mark
+/// carry what a removal would lose: a named stream that somebody wrote? One that
+/// cannot be asked does, so that it stays.
+#[cfg(windows)]
+pub(crate) fn carries_streams(path: &Path) -> bool {
+    let Ok(container) = PlatformRootedDir::open(path) else {
+        return !gone(path);
+    };
+    let found = container.survey_for_removal(&|_| false, 1);
+    !found.streams.sample.is_empty() || !found.unread.sample.is_empty()
 }
 
 /// What to add to "could not rename the staged tree".
@@ -342,7 +373,12 @@ mod tests {
         assert_eq!(said.code, "fs/private-dir-changed");
         assert!(said.message.contains(&full), "{}", said.message);
         assert!(said.message.contains("S-1-5-32-544"), "{}", said.message);
-        assert!(said.message.contains("--abandon"), "{}", said.message);
+        let way = if cfg!(windows) {
+            "can be your files"
+        } else {
+            "--abandon"
+        };
+        assert!(said.message.contains(way), "{}", said.message);
         assert_eq!(
             said.detail.get("path").and_then(JsonValue::as_str),
             Some(full.as_str())

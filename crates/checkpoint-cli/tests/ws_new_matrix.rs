@@ -6,8 +6,11 @@
 //! `--abandon` if that refused, `ws release` if a workspace is ready, and
 //! every shell command ckpt printed, followed as printed. Each cell keeps
 //! the rules R1–R6 in `cli/resume_matrix.rs`, or (a labelled cell: H162,
-//! H165, H166) its own asserted outcome.
-#![cfg(target_os = "linux")]
+//! H165, H166) its own asserted outcome. On Windows git makes every checkout,
+//! so there is one path; no workspace goes under a `.ckpt-*` folder, so the
+//! second location is an ordinary one; and what is printed is followed in
+//! PowerShell.
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_new_support.rs"]
@@ -21,6 +24,10 @@ mod follow;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(windows)]
+#[path = "cli/ws_sandbox.rs"]
+mod ws_sandbox;
 
 use matrix::{code_word, Action, Label, ACTIONS};
 use support::{snapshot, text, write, World};
@@ -83,7 +90,8 @@ fn cell(path: Path_, dotted: bool, seam: &str, action: Action) -> Option<Vec<Str
     let before = refs(&w);
     // The second location: a target whose parent is named like ckpt's own
     // staging (`.ckpt-*`), which nothing may take for a scratch.
-    let at = w.base.join(".ckpt-mine").join("wt");
+    let other = if cfg!(windows) { "other" } else { ".ckpt-mine" };
+    let at = w.base.join(other).join("wt");
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();
     let mut args = vec!["ws", "new", "agent"];
     if dotted {
@@ -384,13 +392,23 @@ fn run_seam(seam: &str) {
     let mut broken = Vec::new();
     let mut reached = false;
     let mut reached_at: Vec<(Path_, bool)> = Vec::new();
-    for (path, dotted) in [
-        (Path_::Fast, false),
-        (Path_::Slow, false),
-        (Path_::Fast, true),
-        (Path_::Slow, true),
-    ] {
+    let all: &[(Path_, bool)] = if cfg!(windows) {
+        &[(Path_::Slow, false), (Path_::Slow, true)]
+    } else {
+        &[
+            (Path_::Fast, false),
+            (Path_::Slow, false),
+            (Path_::Fast, true),
+            (Path_::Slow, true),
+        ]
+    };
+    // What the place can matter to; a process costs more on Windows.
+    let moves = [Action::Nothing, Action::MoveTree, Action::RmStaging];
+    for (path, dotted) in all.iter().copied() {
         for action in ACTIONS {
+            if cfg!(windows) && dotted && !moves.contains(action) {
+                continue;
+            }
             if let Some(b) = cell(path, dotted, seam, *action) {
                 reached = true;
                 if !reached_at.contains(&(path, dotted)) {

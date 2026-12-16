@@ -75,7 +75,8 @@ pub enum Label {
     /// unmarked target, `ws/restore-target-exists`), everything kept.
     H162,
     /// H165: an edit inside the hidden staging before placement may be
-    /// rebuilt over or carried into the tree; the run still finishes.
+    /// rebuilt over or carried into the tree; the run still finishes. `ws
+    /// new` on Windows refuses to build over it (`ws/new-staging-changed`).
     H165,
     /// H166: a ref lock on the branch the run creates: refused with the
     /// named reason (`<verb>-branch-locked`, or git's failure to create the
@@ -373,6 +374,9 @@ pub fn act(
                 .iter()
                 .any(|s| s.join("placing").exists() && s.join("tree").exists());
             for dir in staging {
+                // (Not on Windows, where a `chmod` from Git's tools would
+                // change who may use the folder.)
+                #[cfg(unix)]
                 let _ = Command::new("chmod")
                     .arg("-R")
                     .arg("u+rwx")
@@ -475,8 +479,18 @@ pub fn act(
                 .into_iter()
                 .find(|s| !s.join("placing").exists() && s.join("tree").is_dir())?
                 .join("tree");
+            #[cfg(unix)]
             let _ = Command::new("chmod").arg("u+rwx").arg(&tree).output();
-            write(&tree, "owner-in-staging.txt", "edited inside the staging\n");
+            let wrote = write(&tree, "owner-in-staging.txt", "edited inside the staging\n");
+            // On Windows `ws new` keeps it: in the container, or where the
+            // tree went with it.
+            let container = tree.parent().and_then(Path::file_name);
+            if cfg!(windows)
+                && container.is_some_and(|c| c.to_string_lossy().starts_with(".ckpt-wsnew-"))
+            {
+                owner.files.push(wrote);
+                owner.moved_back = Some((tree, target.to_path_buf()));
+            }
             owner.loose.push("owner-in-staging.txt".to_string());
             owner.label = Some(Label::H165);
         }
@@ -679,7 +693,7 @@ pub fn code_word(said: &str) -> String {
 pub fn check_label(label: Label, verb: &str, code: i32, said: &str, cell: &str) -> Vec<String> {
     let word = code_word(said);
     let fine = match label {
-        Label::H165 => code == 0,
+        Label::H165 => code == 0 || (cfg!(windows) && word == "ws/new-staging-changed"),
         Label::H162 => {
             code != 0
                 && (word == format!("{verb}-not-ours") || word == format!("{verb}-target-exists"))

@@ -35,7 +35,7 @@ pub(crate) fn find_by_lock(common: &Path, lock: &str) -> Answer<Vec<PathBuf>> {
     let dir = common.join("worktrees");
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Yes(Vec::new()),
+        Err(e) if crate::staging::is_gone(&e) => return Answer::Yes(Vec::new()),
         Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
     };
     let mut out = Vec::new();
@@ -76,20 +76,13 @@ pub(crate) fn find_own(
         return (find_by_lock(common, lock), Vec::new());
     }
     let dir = common.join("worktrees");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (Answer::Yes(Vec::new()), Vec::new())
-        }
+    let names = match crate::staging::listed(&dir) {
+        Ok(names) => names.unwrap_or_default(),
         Err(e) => return (Answer::Unknown(fail("listing", &dir, e)), Vec::new()),
     };
     let own = dir.join(wid);
     let (mut found, mut unread) = (Vec::new(), Vec::new());
-    for entry in entries {
-        let path = match entry {
-            Ok(entry) => entry.path(),
-            Err(e) => return (Answer::Unknown(fail("listing", &dir, e)), unread),
-        };
+    for path in names.into_iter().map(|name| dir.join(name)) {
         let mine = checkpoint_fs::ntfs::same_path(&path, &own);
         match entry_is_dir(&path) {
             Answer::Yes(()) => {}

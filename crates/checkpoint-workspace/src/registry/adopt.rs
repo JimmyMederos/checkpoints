@@ -326,9 +326,10 @@ impl Registry {
             return Err(refusal(
                 "ws/creating",
                 format!(
-                    "{} is being created there by `ckpt ws new` ({}); finish it with `ckpt ws \
-                     new {} --continue`",
-                    busy.name, busy.workspace_id, busy.name
+                    "{} is being created there by `ckpt ws new` ({}); finish it with {}",
+                    busy.name,
+                    busy.workspace_id,
+                    advice::new_command(&self.store, &busy.name, "--continue")
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));

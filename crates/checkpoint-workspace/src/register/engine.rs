@@ -41,6 +41,12 @@ pub(crate) trait Journal {
     fn check_place(&self) -> Result<(), CheckpointError> {
         Ok(())
     }
+    /// The tree is in its place, but the folder at the path given could not be
+    /// flushed to the disk (Windows: no right to add files to it). Told, or an
+    /// error where the operation promised to be durable.
+    fn not_flushed(&mut self, _folder: &Path) -> Result<(), CheckpointError> {
+        Ok(())
+    }
     /// The plan of this run saw an empty folder at the target and said that
     /// the tree takes its place.
     fn replaces_an_empty_folder(&self) -> bool {
@@ -191,8 +197,7 @@ pub(crate) fn make_branch(
         let advice = if cfg!(target_os = "macos") {
             "workspace recovery is unavailable on macOS. Keep the artifacts and use another workspace name"
         } else if cfg!(windows) {
-            "Windows cannot resume or undo it yet (`--continue` and `--abandon` run on Linux \
-             only)"
+            "what Git said is usually gone when the command runs again"
         } else {
             "run the command again with `--continue`, or `--abandon`"
         };
@@ -397,8 +402,9 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
     #[cfg(target_os = "macos")]
     journal.check_authorities(false)?;
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
-        if spec.verb == Verb::Restore {
-            pause_point("ws-restore:placing-before-rename");
+        match spec.verb {
+            Verb::Restore => pause_point("ws-restore:placing-before-rename"),
+            Verb::New => pause_point("ws-new:placing-before-rename"),
         }
         journal.check_place()?;
         let over_empty = journal.replaces_an_empty_folder();
@@ -435,7 +441,7 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
         }
         #[cfg(target_os = "macos")]
         container.sync_directory("")?;
-        parent.sync_directory("").map_err(|err| {
+        let flushed = parent.sync_directory("").map_err(|err| {
             fail(
                 spec.verb.code("placed-not-durable"),
                 format!(
@@ -445,6 +451,9 @@ pub(crate) fn place(spec: &Spec<'_>, journal: &mut dyn Journal) -> Result<(), Ch
                 ),
             )
         })?;
+        if !flushed {
+            journal.not_flushed(parent_path)?;
+        }
         crash_point(spec.seams.renamed);
     }
     journal.record(PHASE_PLACED, None)?;
@@ -594,6 +603,10 @@ pub(crate) fn clear_staging(spec: &Spec<'_>) -> Result<(), CheckpointError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     if parent.metadata(&format!("{sname}/tree"))?.is_some() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if staging::carries_streams(spec.staging) {
         return Ok(());
     }
     if parent.metadata(&format!("{sname}/{SENTINEL}"))?.is_some() {

@@ -58,11 +58,11 @@ Every other refusal exits 1.
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
 `ws release`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and `ws reclaim`
 (with every flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
-`--recycle`, `--recycle-from`, `--continue`, `--abandon` or `--sync`, refuses
+`--recycle` or `--recycle-from`, refuses
 `cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
 lock or reads a tree. `ws new` there always checks out with git (the slower
-path), and a run that stops part way stays `creating` until it can be
-resumed on Windows.
+path); what differs when one stopped part way, and for `--sync`, is
+[below](#ws-new---continue---abandon-and---sync-on-windows).
 
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc` and the reading commands (`heads`,
@@ -188,8 +188,8 @@ than deletes:
   one, because it was changed or an older ckpt made it
   (`fs/private-dir-changed`): nothing in it is removed, nor placed as a
   workspace. The message gives its full path; look at it, then remove it
-  yourself. `--abandon`, which then frees the workspace's name, does not run on
-  Windows yet.
+  yourself. `ckpt ws new <name> --abandon` frees the workspace's name and leaves
+  the folder as it is.
 
 Under an ignored folder, names a checkpoint path cannot hold (`CON`,
 `trail.`) are deleted by the name Windows lists.
@@ -327,6 +327,86 @@ sharing its reads refuses, with nothing saved. Named data streams are not saved,
 and `ws save` does not say so; `ws adopt` of the same path does. `ckpt save` of a
 workspace's folder, or of a folder in it, refuses `save/workspace-tree` by every
 way to write the path, and prints the `ckpt ws save` command to run.
+
+### `ws new --continue`, `--abandon` and `--sync` on Windows
+
+They do what [they do on Linux](#a-new-workspace-ws-new), with these differences.
+Every refusal of a run that is not finished ends with the commands that end it,
+for PowerShell and with the store filled in.
+
+- **Work that somebody put in the hidden folder is kept.** On Linux the folder a
+  run builds in (`.ckpt-wsnew-...`) is the run's own until the tree is placed. On
+  Windows ckpt compares it with the commit first. A file is ckpt's when it has the
+  commit's bytes. While the checkout was under way, or after a restart of the
+  machine, it is also ckpt's when it has them up to where the kill or the power
+  loss cut it short. All else is somebody's: another file (ignored ones too),
+  another content, an empty folder, a named stream, a link, a file beside the tree.
+  When the tree has to be built again, `--continue` refuses
+  `ws/new-staging-changed` and names it, and `--abandon` leaves the folder whole
+  and says where it is. When the tree was whole already, `--continue` goes on: what
+  was changed in it is in the workspace as it was put there, what was put beside it
+  stays in that folder, and a note names both. When the files cannot be compared
+  (Git fails or takes too long, or a file is over 256 MiB), `--continue` refuses
+  `ws/new-git-unanswered`, and `--abandon` leaves the folder whole.
+- **What is in the place of the folder, or of the private registration, is not
+  followed or removed** when it is a link or a file, or when its owner or access
+  list is not what ckpt gave it (`ws/new-staging-changed`).
+- **The place is asked again**, when the run goes on, before Git hears of it and
+  right before the tree is renamed into it: `ws/new-parent-moved` when the folder
+  above the target is not the one it was, or a link is on the way to it, and the
+  refusals of a plain `ws new` when others may now change it or it is in a synced
+  folder. The default `<project>.ws` folder is made again when it is gone; one
+  given with `--path` is yours (`ws/new-no-parent`).
+- **The project may have moved.** When the repository is not where the run began
+  in it, is gone, or is another project's (the project was copied, or the record
+  is from another system), `--continue` refuses `ws/new-resume-changed`.
+  `--abandon` lets go of a moved project's run where it is now. Of a copied one it
+  drops only the copy's record and the copy's registration: the first project's
+  run stays as it is, and can go on there. The record names the store that began
+  the run, because a copy of a project that is itself a linked worktree has the
+  same repository; a run that an older ckpt began has no such name, and is judged
+  by its repository alone.
+- **What cannot be read is no answer.** `--continue` refuses: `ws/cannot-tell`
+  (exit 3) for the target, when a program holds the marker of the tree there, say,
+  and `ws/new-staging-changed` for the run's own folders. `--abandon` ends the run
+  all the same. It leaves what it cannot read as it is and names it. Only when the
+  repository's `worktrees` folder cannot be listed, or ckpt's lock there cannot be
+  removed, does it stop too: no lock outlives the record that names it.
+- **`--abandon` keeps the branch that the run made**, as on Linux. It names the
+  branch, and the command that removes it: `git branch -d`, which Git refuses when
+  the branch has commits that are nowhere else. When a worktree has it checked out
+  there is no command. A later `ws new` of that name refuses
+  `ws/new-branch-exists`, and says how to work on the branch or remove it.
+- **A revision that moved meanwhile** is told: the workspace is made at the commit
+  the run planned.
+- **Git settings that changed meanwhile** are not asked again for a tree that was
+  whole already: its files have the line ends and filters that were set when the
+  run wrote them, and a `config.worktree` made since is not in its registration.
+  `--abandon` and a new `ws new` use the settings of now.
+- **`--sync`** flushes, one by one, every file and folder of the tree, the private
+  registration, the branch with its log, the registration, the record, and each
+  folder that leads to one of them, and says `synced` only when Windows flushed
+  each. There is no flush of a whole volume without an administrator. It refuses:
+  - `ws/new-sync-unavailable`, before anything is written, when a folder that gets
+    an entry cannot be flushed. Windows flushes a folder only for an account that
+    may add files to it;
+  - `ws/new-not-durable`, before the tree is placed, when a file or folder of it
+    was not flushed. A symbolic link in the tree is one: Windows cannot be asked
+    whether a link is on the disk;
+  - `ws/new-placed-not-durable`, when the tree is in its place and something that
+    leads to it was not flushed. The workspace stays `creating`, and `--continue`
+    asks again. When only the last of it, the record that says `ready` or the
+    removal of ckpt's lock, was not flushed, the workspace is ready and the
+    message says so.
+
+  A run goes on as it began: `--continue --sync` of a run without `--sync` refuses
+  `ws/new-sync-not-begun`. Without `--sync`, a folder that Windows did not flush
+  after the tree was placed is named in a note.
+- **Who may use the workspace is read, not assumed.** When its access list was
+  changed while the run was stopped, the `access` line says so, and `--json` has
+  `access.private: false`.
+- **An interrupted recycle** (begun on Linux) is refused with `ws/recycling`, by
+  `--continue` and by `--abandon`.
 
 ### `ws restore` on Windows
 
@@ -1675,6 +1755,8 @@ replaces or deletes anything that exists, so it takes no `--yes`.
 - **Interrupted.** A plain rerun of the same name refuses
   `ws/new-interrupted`. One `--continue` or `--abandon` runs at a time (a
   second, or one while the first run still works, refuses `ws/new-busy`).
+  (What Windows does otherwise is
+  [above](#ws-new---continue---abandon-and---sync-on-windows).)
   Both decide from the record and what is there, in one place, and never
   take a git that does not answer for an answer. `--continue` stops on any
   question git did not answer, before it changes anything
@@ -1729,6 +1811,7 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   the next `ws new` there with its `rm -rf` (HAZARDS.md H148).
 - **Output.** Text: the path, the branch and commit, how the files came
   (store or git, imported or not, synced), the time of each step, and notes.
+  `synced` is true for a checkout by git with `--sync` too.
   `--json`: `schema` (1), `dry_run`, `workspace` (the record without its
   nonce), `method` (`fast` or `git`), `fallback_reason`, `commit`, `branch`,
   `checkpoint`, `imported`, `files`, `links`, `bytes`, `synced`, `resumed`,
@@ -1756,9 +1839,12 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
   `torn_risk: "restarted"` (`POSSIBLY TORN` in text) when `ws new` wrote its
   tree without a sync, nothing verified it since, and the machine has
   restarted since (Linux `boot_id`), or `"restart_unknown"` where a restart
-  cannot be told (no boot id: Windows, macOS, a record without one). Otherwise
+  cannot be told (no boot id: macOS, a record without one). On Windows the moment
+  the system started stands in for a boot id, so a clock that was set counts as a
+  restart. Otherwise
   `torn_risk` is `null`. A workspace that `ws restore` brought back is not
-  marked: the whole tree was written anew and flushed before it was placed. It never changes a verdict or an exit code.
+  marked: the whole tree was written anew and flushed before it was placed. It
+  never changes a verdict or an exit code.
 - **The check.** `ws verify` lists the tracked regular files with
   `git ls-files -s -v`. It leaves out the ones git was told not to watch
   (skip-worktree, assume-unchanged: `unwatched`; a local edit there is

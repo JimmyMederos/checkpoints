@@ -8,7 +8,7 @@
 //! clean, the record ready), or, before the tree is placed, `--abandon`
 //! leaves nothing behind (no record, no staging, no branch). The executed
 //! set is asserted equal to the declared slice.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_new_support.rs"]
@@ -23,6 +23,7 @@ mod review_r8;
 #[path = "ws_new_crash/review_r9.rs"]
 mod review_r9;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use support::{snapshot, text, write, World};
 
@@ -167,7 +168,13 @@ fn world_on(seam: &str, slow: bool) -> World {
 fn every_ws_new_seam_is_killed_and_recovered() {
     let mut executed: Vec<&str> = Vec::new();
     for (seam, placed, marked) in CASES {
-        for slow in [false, true] {
+        // On Windows git makes every checkout.
+        let paths: &[bool] = if cfg!(windows) {
+            &[true]
+        } else {
+            &[false, true]
+        };
+        for &slow in paths {
             eprintln!("== {seam} slow={slow}");
             let w = world_on(seam, slow);
             kill(&w, seam, &[]);
@@ -258,8 +265,14 @@ fn continue_and_abandon_refuse_a_mismatched_private_registration() {
     let kept = w.proj().join("keep-me");
     write(&kept, "file", "keep these bytes");
     let saved = std::fs::read_to_string(&record_path).unwrap();
-    assert!(saved.contains(old));
-    std::fs::write(&record_path, saved.replace(old, kept.to_str().unwrap())).unwrap();
+    // As the record writes a path: each `\` of it twice.
+    let written = |path: &str| path.replace('\\', "\\\\");
+    assert!(saved.contains(&written(old)));
+    std::fs::write(
+        &record_path,
+        saved.replace(&written(old), &written(kept.to_str().unwrap())),
+    )
+    .unwrap();
 
     for mode in ["--continue", "--abandon"] {
         let out = w.ckpt(&["ws", "new", "agent", mode]);
@@ -306,11 +319,7 @@ fn abandon_after_placement_keeps_every_file() {
     expected.push((
         "NOTES.md".to_string(),
         support::Entry::File(
-            std::fs::metadata(ws.join("NOTES.md"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777,
+            support::mode_of(&std::fs::metadata(ws.join("NOTES.md")).unwrap()),
             b"the owner's work\n".to_vec(),
         ),
     ));
@@ -379,9 +388,12 @@ fn the_git_path_recovers_too() {
     }
 }
 
+/// (No script can stand for `git.exe` on Windows.)
+///
 /// A git that fails `worktree add` the way `wrapper` says (a shell snippet
 /// run instead of git for that subcommand, `$real` being the real git), on
 /// PATH for one command.
+#[cfg(unix)]
 fn with_wrapped_git(w: &World, wrapper: &str) -> Vec<(&'static str, String)> {
     let bin = w.base.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -492,6 +504,7 @@ fn abandon_names_a_kept_tree_without_its_marker() {
 /// Review 4, finding 6: a refusal another attempt may not meet (here a git
 /// that fails without writing anything) keeps the record; the next
 /// `--continue` finishes.
+#[cfg(unix)]
 #[test]
 fn a_transient_git_failure_keeps_the_record() {
     let w = World::new("transient");
@@ -653,9 +666,8 @@ fn abandon_after_publication_takes_back_the_pristine_registration() {
     );
     assert!(creating(&w).is_empty());
     assert!(w.ws_root_names().is_empty(), "{:?}", w.ws_root_names());
-    assert!(w
-        .git(&w.proj(), &["branch", "--list", "agent"])
-        .contains("agent"));
+    let branches = w.git(&w.proj(), &["branch", "--list", "agent"]);
+    assert!(branches.contains("agent"), "{branches}");
 }
 
 /// H168: a run killed after it published its registration, before its
@@ -727,10 +739,7 @@ fn a_staged_tree_torn_in_another_boot_is_built_again() {
 fn the_tree_is_synced_only_with_sync() {
     use checkpoint_format::JsonValue;
     let w = World::new("sync");
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap()
-        .trim()
-        .to_string();
+    let boot = checkpoint_workspace::registry::current_boot_id().expect("a boot id");
     let out = w.ckpt(&["ws", "new", "both", "--sync", "--no-sync"]);
     assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
     let cases = [
@@ -751,18 +760,16 @@ fn the_tree_is_synced_only_with_sync() {
         let mut args = vec![name];
         args.extend_from_slice(flags);
         let doc = w.new_ws(&args);
-        let slow = name.starts_with("slow");
+        let slow = name.starts_with("slow") || cfg!(windows);
         assert_eq!(
             support::get(&doc, &["method"]),
             &JsonValue::from(if slow { "git" } else { "fast" })
         );
-        if !slow {
-            assert_eq!(
-                support::get(&doc, &["synced"]),
-                &JsonValue::Bool(synced),
-                "{name}"
-            );
-        }
+        assert_eq!(
+            support::get(&doc, &["synced"]),
+            &JsonValue::Bool(synced),
+            "{name}"
+        );
         assert_eq!(
             support::get(&doc, &["workspace", "create", "tree_synced"]),
             &JsonValue::Bool(synced),

@@ -6,6 +6,20 @@ use crate::reclaim::advice;
 
 /// Plan `ws new`, using a temporary Git index to check checkout attributes.
 pub fn plan(registry: &Registry, request: NewRequest) -> Result<NewPlan, CheckpointError> {
+    #[cfg(windows)]
+    if request.resume != Resume::No {
+        let name = request.name.clone();
+        return plan_inner(registry, request, true, false).map_err(|err| {
+            let listed = registry.list().ok();
+            // An older workspace of that name can be there too, long reclaimed.
+            let stopped = |r: &Record| r.name == name && r.state == STATE_CREATING;
+            let record = listed.and_then(|all| all.records.into_iter().find(stopped));
+            match record {
+                Some(record) => windows::with_the_way_on(registry, &record.workspace_id, err),
+                None => err,
+            }
+        });
+    }
     plan_inner(registry, request, true, false)
 }
 
@@ -71,10 +85,10 @@ fn plan_inner(
                 )
             } else if cfg!(windows) {
                 format!(
-                    "an earlier `ws new {}` (into {}) did not finish. Windows cannot resume or \
-                     undo it yet (`--continue` and `--abandon` run on Linux only); use another \
-                     name",
-                    record.name, record.path
+                    "an earlier `ws new {}` (into {}) did not finish: {}",
+                    record.name,
+                    record.path,
+                    advice::unfinished_new(registry.store(), record)
                 )
             } else {
                 format!(
@@ -113,6 +127,17 @@ fn plan_inner(
         &interrupted,
         interrupted.as_ref().and_then(|r| r.create.clone()),
     ) {
+        #[cfg(windows)]
+        let reach = windows::reach(&request, &create)?;
+        #[cfg(windows)]
+        if request.resume == Resume::Continue {
+            windows::refuse_unreachable(&reach, &create)?;
+        }
+        // Another project's paths are not looked at, so they need not be right.
+        #[cfg(windows)]
+        let checked = !matches!(reach, windows::Reach::Elsewhere(..));
+        #[cfg(not(windows))]
+        let checked = true;
         let common = Path::new(&create.common_dir);
         if !crate::register::admin::is_attempt_id(&create.op) {
             return Err(fail(
@@ -120,7 +145,7 @@ fn plan_inner(
                 "the recorded operation id is invalid",
             ));
         }
-        if let Some(info) = &create.register {
+        if let Some(info) = create.register.as_ref().filter(|_| checked) {
             crate::register::admin::check_private_path(
                 common,
                 STAGING_PREFIX,
@@ -130,7 +155,7 @@ fn plan_inner(
             )
             .map_err(|why| fail("ws/new-register-failed", why))?;
         }
-        if let Some(staging) = &create.staging {
+        if let Some(staging) = create.staging.as_ref().filter(|_| checked) {
             let target = Path::new(&record.path);
             let expected = target.parent().unwrap_or(target).join(format!(
                 "{STAGING_PREFIX}{}-{}",
@@ -154,23 +179,36 @@ fn plan_inner(
                 reason: "the interrupted run used git".to_string(),
             }
         };
+        let make_parent = Path::new(&record.path)
+            .parent()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_err());
+        #[cfg(windows)]
+        let make_parent =
+            make_parent && windows::may_make_parent(&request, Path::new(&record.path));
+        #[cfg(windows)]
+        let common_dir = match &reach {
+            windows::Reach::Moved(now, _) => now.clone(),
+            _ => PathBuf::from(&create.common_dir),
+        };
+        #[cfg(not(windows))]
+        let common_dir = PathBuf::from(&create.common_dir);
         let mut plan = NewPlan {
             rev: create.rev.clone(),
             commit: create.commit.clone(),
             branch: create.branch.clone(),
             new_branch: create.new_branch,
-            common_dir: PathBuf::from(&create.common_dir),
+            common_dir,
             target: PathBuf::from(&record.path),
             // The default workspaces directory, if the interrupted run did
             // not get as far as making it.
-            make_parent: Path::new(&record.path)
-                .parent()
-                .is_some_and(|p| std::fs::symlink_metadata(p).is_err()),
+            make_parent,
             method,
             tree: None,
             cached: None,
             repo: None,
             resume: Some(record.clone()),
+            #[cfg(windows)]
+            reach,
             notes: Vec::new(),
             plan_ms: 0,
             plan_steps: Vec::new(),
@@ -389,8 +427,8 @@ fn plan_inner(
     // 4b. Names ckpt writes at the root of a new tree, tracked by the
     // commit: refused before anything is recorded. Only for a new tree: a
     // recycle (no target here) keeps its registration and writes no
-    // gitfile. A resume returns above, before this (it is Linux only, and
-    // unchanged).
+    // gitfile. A resume returns above, before this: its commit was asked when
+    // it was planned.
     if with_target && !cfg!(target_os = "macos") {
         let fold_root = if target.as_os_str().is_empty() {
             project.to_path_buf()
@@ -576,7 +614,7 @@ pub(super) fn plan_target(
     if let Ok(entries) = std::fs::read_dir(&parent) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(note) = staging_note(&parent, &name, listing) {
+            if let Some(note) = staging_note(&request.store, &parent, &name, listing) {
                 notes.push(note);
             }
         }
@@ -648,6 +686,8 @@ pub(super) fn finish_plan(
         cached,
         repo,
         resume: None,
+        #[cfg(windows)]
+        reach: windows::Reach::Here,
         notes,
         plan_ms,
         plan_steps: steps,
@@ -676,7 +716,12 @@ pub(crate) fn manifest_for_checkout(
 /// new` container of files no live record of this project names, how to
 /// remove it. A git scratch (`-git`) holds a registration's `.git`: it is
 /// described, never given a command (review round 9).
-fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -> Option<String> {
+fn staging_note(
+    store: &Path,
+    parent: &Path,
+    name: &str,
+    listing: &crate::registry::Listing,
+) -> Option<String> {
     let (verb, rest) = match name.strip_prefix(STAGING_PREFIX) {
         Some(rest) => ("ws new", rest),
         None => (
@@ -708,10 +753,10 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
                     )
                 } else if cfg!(windows) {
                     format!(
-                        "{} belongs to the unfinished `{verb}` of {}, which Windows cannot \
-                         finish or undo yet",
+                        "{} belongs to the unfinished `{verb}` of {}: {}",
                         path.display(),
-                        owner.name
+                        owner.name,
+                        advice::unfinished_new(store, owner)
                     )
                 } else {
                     format!(
@@ -781,6 +826,14 @@ fn staging_note(parent: &Path, name: &str, listing: &crate::registry::Listing) -
     // command that deletes it.
     if let crate::staging::Left::Kept(why) = crate::staging::look(&path, false) {
         return kept(why);
+    }
+    // Nothing compares it with the commit any more, so no command is told.
+    if cfg!(windows) {
+        return Some(format!(
+            "{} holds a tree an interrupted `ws new` wrote and never placed, and perhaps files \
+             that were put in it since; {whose}",
+            path.display()
+        ));
     }
     Some(format!(
         "{} holds a tree an interrupted `ws new` wrote from the store and never placed; {whose}: \
@@ -935,7 +988,7 @@ fn refuse_tracked_reserved(
 /// A path with no plain Windows form is refused, so it is never compared
 /// with plain ones or handed to git; any other failure keeps `path` as
 /// given, as before.
-fn plain_or_refuse(path: PathBuf, what: &str) -> Result<PathBuf, CheckpointError> {
+pub(super) fn plain_or_refuse(path: PathBuf, what: &str) -> Result<PathBuf, CheckpointError> {
     match checkpoint_fs::ntfs::canonicalize_plain(&path) {
         Ok(real) => Ok(real),
         Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => Err(fail(

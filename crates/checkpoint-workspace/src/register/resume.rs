@@ -322,6 +322,8 @@ pub(crate) struct Abandon {
     pub release: Vec<PathBuf>,
     /// The staged tree renamed to the free target (it may have been public).
     pub place_staged: bool,
+    /// A branch at the planned commit that is kept, in words.
+    pub branch: Option<String>,
     /// Words for what is left.
     pub describe: Vec<String>,
 }
@@ -330,8 +332,8 @@ pub(crate) struct Abandon {
 /// every question must be answered, and each Unknown is handled here by
 /// name, never ignored:
 /// - a failed file-system look, and an unanswered lock scan (which locks
-///   are ours), stop: everything kept (a look at S that failed only where the
-///   verb did not take it out: `staging_io`);
+///   are ours), stop: everything kept (a look at S or P that failed only where
+///   the verb did not take it out: `staging_io`, `io`);
 /// - an Unknown pristine answer only forbids taking A back (deleting it):
 ///   A stays, and ckpt's own exact lock is still removed from it, which is
 ///   non-destructive; the text says the answer was missing;
@@ -406,7 +408,7 @@ pub(crate) fn abandon(ev: &Evidence, p: &Planned<'_>) -> Abandon {
     }
     if let (Some(branch), Some(Answer::Yes(tip))) = (p.branch, ev.branch.as_ref()) {
         if p.new_branch && ev.phase != CREATE_INTENT && tip == p.commit {
-            out.describe.push(format!(
+            out.branch = Some(format!(
                 "branch {branch}, at {}, was made by this run and is kept",
                 short(tip)
             ));

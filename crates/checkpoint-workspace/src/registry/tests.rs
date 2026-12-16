@@ -965,3 +965,17 @@ fn a_tree_inside_one_being_reclaimed_is_not_adopted() {
         inside.unwrap();
     }
 }
+
+/// The store that began a `ws new` stays in its record, and a record without one
+/// (from an older ckpt) is read as that.
+#[test]
+fn the_store_that_began_a_run_is_kept() {
+    let text = r#"{"op":"0a","phase":"intent","method":"git","rev":"HEAD","commit":"c",
+        "new_branch":true,"common_dir":"/r/.git","marker_nonce":"n","started_at":"t"}"#;
+    let older = CreateInfo::from_json(&parse_json_bytes(text.as_bytes()).unwrap()).unwrap();
+    assert_eq!(older.store, None);
+    assert!(older.to_json().as_object().unwrap().get("store").is_none());
+    let mut named = older;
+    named.store = Some("/r/.checkpoints".into());
+    assert_eq!(CreateInfo::from_json(&named.to_json()).unwrap(), named);
+}

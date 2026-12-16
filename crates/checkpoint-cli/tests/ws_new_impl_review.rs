@@ -2,13 +2,14 @@
 //! test is a reviewer's reproduction or source scenario, ported (findings
 //! 1, 3, 4, 5 and the audit's layout item; docs/HAZARDS.md H148, H155,
 //! H164, H167).
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -16,6 +17,14 @@ use support::{text, write, World};
 
 fn said(out: &support::Out) -> String {
     format!("{}{}", out.stdout, out.stderr)
+}
+
+fn root_reads_anything() -> bool {
+    cfg!(unix)
+        && std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| o.stdout == b"0\n")
 }
 
 fn creating(w: &World) -> checkpoint_format::JsonValue {
@@ -90,7 +99,7 @@ fn a_gitdir_include_behind_an_onbranch_include_is_refused() {
         &outer,
         format!(
             "[includeIf \"gitdir:**/ckpt-staging/**\"]\n\tpath = {}\n",
-            crlf.display()
+            crlf.display().to_string().replace('\\', "/")
         ),
     )
     .unwrap();
@@ -170,12 +179,8 @@ fn a_moved_back_tree_whose_gitfile_changed_is_not_placed_or_rewritten() {
 /// raw HEAD.
 #[test]
 fn a_placed_run_whose_commit_cannot_be_read_stops() {
-    if std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .is_ok_and(|o| o.stdout == b"0\n")
-    {
-        return; // root reads anything
+    if root_reads_anything() {
+        return;
     }
     let w = World::new("commit-unreadable");
     write(&w.proj(), ".gitattributes", "*.txt eol=crlf\n");
@@ -190,9 +195,9 @@ fn a_placed_run_whose_commit_cannot_be_read_stops() {
         .join(&commit[..2])
         .join(&commit[2..]);
     assert!(object.is_file(), "a loose commit object");
-    fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
+    let held = support::Unreadable::new(&object);
     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-    fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+    drop(held);
     assert_eq!(out.code, 1, "{}", said(&out));
     assert_eq!(out.code_word(), "ws/new-git-unanswered", "{}", said(&out));
     assert_eq!(text(&creating(&w), &["state"]), "creating");
@@ -219,13 +224,20 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
     let out = w.ckpt(&["ws", "new", "agent", "--abandon"]);
     assert_eq!(out.code, 0, "{}", said(&out));
     assert!(w.records().is_empty());
-    assert!(staging.join("placing").is_file(), "the history stays in S");
+    // On Windows a folder that the owner made is not private, so ckpt writes
+    // nothing in it, and no later command offers to remove it either.
+    assert_eq!(
+        staging.join("placing").is_file(),
+        !cfg!(windows),
+        "the history stays in S"
+    );
     assert!(staging.join("tree/owner.txt").is_file());
     let path = ws.with_file_name("again");
     let out = w.ckpt(&["ws", "new", "again", "--path", path.to_str().unwrap()]);
     let text = said(&out);
     assert!(
-        !text.contains(&format!("rm -rf -- '{}'", staging.display())),
+        !text.contains(&format!("rm -rf -- '{}'", staging.display()))
+            && !text.contains("Remove-Item"),
         "{text}"
     );
     assert!(staging.join("tree/owner.txt").is_file());
@@ -233,7 +245,8 @@ fn a_kept_public_tree_in_staging_is_never_offered_for_removal() {
 
 /// The staging of a run that no record names is offered for removal while it is
 /// as ckpt made it, and not once it holds something else, others can use it, or
-/// it cannot be read (H197).
+/// it cannot be read (H197). (On Windows it never is: W54.)
+#[cfg(unix)]
 #[test]
 fn a_staging_directory_that_is_not_as_ckpt_made_it_is_never_offered_for_removal() {
     let root = checkpoint_fs::account::effective_uid() == Some(0);
@@ -275,7 +288,7 @@ fn a_staging_directory_that_is_not_as_ckpt_made_it_is_never_offered_for_removal(
 }
 
 /// How the commit goes unanswered on `--continue`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unanswered {
     /// The loose object unreadable: the resume's own in-process read of the
     /// commit's tree refuses first (`ws/new-resume-unreadable`).
@@ -294,15 +307,16 @@ enum Unanswered {
 /// answers it finishes.
 #[test]
 fn a_run_before_publication_whose_commit_is_unanswered_publishes_nothing() {
-    if std::process::Command::new("id")
-        .arg("-u")
-        .output()
-        .is_ok_and(|o| o.stdout == b"0\n")
-    {
-        return; // root reads anything
+    if root_reads_anything() {
+        return;
     }
     for seam in ["ws-new:branching-recorded", "ws-new:branch-made"] {
         for how in [Unanswered::Unreadable, Unanswered::Killed] {
+            if cfg!(windows) && how == Unanswered::Killed {
+                // A script cannot stand for `git.exe`.
+                eprintln!("NOT-ON-WINDOWS {seam}, {how:?}: no wrapper for git");
+                continue;
+            }
             let w = World::new("commit-unanswered-early");
             write(&w.proj(), "fresh.txt", "a loose commit\n");
             w.git(&w.proj(), &["add", "-A"]);
@@ -325,15 +339,16 @@ fn a_run_before_publication_whose_commit_is_unanswered_publishes_nothing() {
                         .join(&commit[..2])
                         .join(&commit[2..]);
                     assert!(object.is_file(), "{seam}: a loose commit object");
-                    fs::set_permissions(&object, fs::Permissions::from_mode(0o000)).unwrap();
+                    let held = support::Unreadable::new(&object);
                     let out = w.ckpt(&["ws", "new", "agent", "--continue"]);
-                    fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
-                    assert_eq!(
-                        out.code_word(),
-                        "ws/new-resume-unreadable",
-                        "{seam}: {}",
-                        said(&out)
-                    );
+                    drop(held);
+                    // Git made this checkout on Windows, so git is asked.
+                    let code = if cfg!(windows) {
+                        "ws/new-git-unanswered"
+                    } else {
+                        "ws/new-resume-unreadable"
+                    };
+                    assert_eq!(out.code_word(), code, "{seam}: {}", said(&out));
                     out
                 }
                 Unanswered::Killed => {
@@ -398,6 +413,7 @@ fn killed_git(w: &World, args: &str) -> (String, PathBuf) {
         ),
     )
     .unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     (path, log)

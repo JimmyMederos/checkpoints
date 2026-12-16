@@ -3,12 +3,35 @@
 use super::*;
 
 /// Run a planned `ws new`. See the module docs.
-pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, CheckpointError> {
+pub fn execute(registry: &Registry, plan: NewPlan) -> Result<NewReport, CheckpointError> {
+    #[cfg(windows)]
+    {
+        let mut id = plan.resume.as_ref().map(|r| r.workspace_id.clone());
+        let done = execute_plan(registry, plan, &mut id);
+        done.map_err(|err| match &id {
+            Some(id) => windows::with_the_way_on(registry, id, err),
+            None => err,
+        })
+    }
+    #[cfg(not(windows))]
+    execute_plan(registry, plan, &mut None)
+}
+
+/// [`execute`]; `id` is set to the workspace's once it has one.
+fn execute_plan(
+    registry: &Registry,
+    mut plan: NewPlan,
+    id: &mut Option<String>,
+) -> Result<NewReport, CheckpointError> {
     let started = Instant::now();
     #[cfg(target_os = "macos")]
     let authority = darwin::Creation::preflight(registry, &plan)?;
     // One run per interrupted workspace: the lock first, then the record
     // as it is now (another run may have finished or abandoned it).
+    #[cfg(windows)]
+    if plan.resume.is_none() && plan.request.durability == Durability::Durable {
+        windows::writable_to_the_disk(&plan)?;
+    }
     let mut _held = None;
     if let Some(stale) = plan.resume.clone() {
         _held = Some(registry.create_lock(&stale.workspace_id)?);
@@ -37,9 +60,23 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         // flags').
         match now.create.as_ref().and_then(|c| c.tree_synced) {
             Some(true) => plan.request.durability = Durability::Durable,
+            // Never taken for a promise that the run then keeps silent about.
+            Some(false)
+                if cfg!(windows)
+                    && plan.request.resume == Resume::Continue
+                    && plan.request.durability == Durability::Durable =>
+            {
+                return Err(fail(
+                    "ws/new-sync-not-begun",
+                    "this run began without --sync, and goes on as it began; nothing was \
+                     changed. Go on without --sync, or let go of the run and begin again with it",
+                ))
+            }
             Some(false) => plan.request.durability = Durability::Recreatable,
             None => {}
         }
+        #[cfg(windows)]
+        let now = windows::follow(now, &plan.reach);
         plan.resume = Some(now);
     }
     if plan.request.resume == Resume::Abandon {
@@ -79,6 +116,7 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
             },
         )?,
     };
+    *id = Some(record.workspace_id.clone());
     // A fresh run holds its own workspace's lock from before its intent is
     // written: an `--abandon` or `--continue` of the name meanwhile is busy.
     if _held.is_none() {
@@ -96,7 +134,11 @@ pub fn execute(registry: &Registry, mut plan: NewPlan) -> Result<NewReport, Chec
         record,
         #[cfg(target_os = "macos")]
         darwin: Some(authority),
+        #[cfg(windows)]
+        parent: None,
     };
+    #[cfg(windows)]
+    windows::hold_parent(&mut run);
     if let Method::Git { reason } = run.plan.method.clone() {
         run.notes.push(format!(
             "checked out by git, in private, then registered (slower): {reason}"
@@ -190,6 +232,14 @@ pub(crate) fn import_note(tree: &GitTree, done: &import::Imported) -> String {
     )
 }
 
+/// What a record says of the store that began its operation.
+pub(crate) fn real_store(store: &Path) -> String {
+    checkpoint_fs::ntfs::real_path(store)
+        .unwrap_or_else(|_| store.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
 /// The `creating` record this run will write (not written here).
 pub(super) fn new_record(
     plan: &NewPlan,
@@ -266,6 +316,7 @@ pub(super) fn new_record(
             tree_synced: Some(plan.request.durability == Durability::Durable),
             boot_id: crate::registry::current_boot_id(),
             tree_verified_at: None,
+            store: Some(real_store(&plan.request.store)),
         }),
     })
 }
@@ -283,8 +334,13 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         record,
         #[cfg(target_os = "macos")]
         darwin: None,
+        #[cfg(windows)]
+        parent: None,
     };
     let create = run.create().clone();
+    #[cfg(windows)]
+    let notes = windows::abandon_run(&run)?;
+    #[cfg(not(windows))]
     let notes = abandon_run(&run)?;
     let mut record = run.record.clone();
     record.state = "abandoned".to_string();
@@ -309,5 +365,7 @@ pub(super) fn abandon(registry: &Registry, plan: NewPlan) -> Result<NewReport, C
         index_prepared: false,
         timings: Vec::new(),
         notes,
+        #[cfg(windows)]
+        access: None,
     })
 }

@@ -11,9 +11,10 @@
 //!
 //! What runs on Windows:
 //!
-//! - the set that never deletes anything it did not make itself in the same
-//!   run: a plain `ws new` (it removes only the staging it just made, a tree
-//!   never placed), `ws list`, `ws status`, `ws path`, `ws release` (a
+//! - the set that deletes nothing but what ckpt made itself: `ws new`, with
+//!   `--continue` and `--abandon` (they remove the private staging of a tree
+//!   that was never placed, only while its access list is what ckpt gave it and
+//!   nobody else's work is in it) and `--sync`; `ws list`, `ws status`, `ws path`, `ws release` (a
 //!   registry flag) and `ws verify` (it reads the tree and syncs files; it
 //!   never changes one);
 //! - `ws reclaim`: the one that deletes a tree, after it is saved
@@ -32,11 +33,7 @@
 //!
 //! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`,
 //! `ws save` or `ws restore` added later is refused on Windows until it is listed here. So
-//! are the `ws new` flags that recycle a tree, that resume or undo an
-//! interrupted run (`--continue`, `--abandon`: they remove staging found by
-//! name, and on Windows a directory's ACL is inherited, so the private
-//! staging's mode does not keep another process from planting one there),
-//! and `--sync` (Windows has no filesystem barrier to give it).
+//! are the `ws new` flags that recycle a tree.
 //!
 //! On macOS the descriptor backend is new, and the gate allows
 //! `init`, `save`, `load`, `restore-files`, the history verbs (`undo`, `redo`,
@@ -161,6 +158,13 @@ const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
 /// on it may do that in another way.
 const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     (
+        "new",
+        &[
+            "rev", "branch", "detach", "path", "sync", "no-sync", "threads", "dry-run", "continue",
+            "abandon",
+        ],
+    ),
+    (
         "reclaim",
         &[
             "dry-run",
@@ -183,7 +187,7 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// The `ws new` flags Windows refuses, each with why.
+/// Why Windows refuses the `ws new` flags that are known not to run there.
 const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
     (
         "recycle",
@@ -195,20 +199,6 @@ const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
     ),
     ("sudo-scan", "it goes with --recycle"),
     ("no-fallback", "it goes with --recycle"),
-    (
-        "continue",
-        "resuming an interrupted run removes staging it finds by name, and those checks \
-         are proven on Linux only",
-    ),
-    (
-        "abandon",
-        "undoing an interrupted run removes staging it finds by name, and those checks \
-         are proven on Linux only",
-    ),
-    (
-        "sync",
-        "Windows has no filesystem barrier, so the tree cannot be made durable",
-    ),
 ];
 
 /// `Err` when `parsed` is a verb this platform does not run.
@@ -303,15 +293,6 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
              Linux only",
             None,
         ),
-        Some("new") => {
-            let refused = WINDOWS_REFUSED_NEW_FLAGS
-                .iter()
-                .find(|(f, _)| parsed.flag_bool(f) || parsed.flag(f).is_some());
-            match refused {
-                Some((flag, why)) => (format!("`ckpt ws new --{flag}`"), *why, Some(*flag)),
-                None => return Ok(()),
-            }
-        }
         Some(sub) => {
             let runs = WINDOWS_FLAGS.iter().find(|(name, _)| *name == sub);
             let refused = runs.and_then(|(_, runs)| {
@@ -325,7 +306,10 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             match refused {
                 Some(flag) => (
                     format!("`ckpt ws {sub} --{flag}`"),
-                    "this flag of it was not reviewed there",
+                    WINDOWS_REFUSED_NEW_FLAGS
+                        .iter()
+                        .find(|(name, _)| sub == "new" && *name == flag)
+                        .map_or("this flag of it was not reviewed there", |(_, why)| *why),
                     Some(flag),
                 ),
                 None => return Ok(()),
@@ -343,8 +327,7 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on Windows, `ckpt ws new` (without --recycle, --continue, --abandon or \
-                     --sync), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
+                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
                      `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
                      run the other workspace verbs on Linux",
                 ),
@@ -417,7 +400,7 @@ mod tests {
         }
     }
 
-    /// Every flag of these four, each alone: exactly the listed ones and the
+    /// Every flag of these, each alone: exactly the listed ones and the
     /// common ones run on Windows, also one added later.
     #[test]
     fn every_flag_of_the_listed_verbs_runs_on_windows_and_no_other() {
@@ -436,7 +419,8 @@ mod tests {
                 }
                 let answer =
                     refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
-                assert!(answer.is_ok(), "{sub} {name}");
+                let refused = WINDOWS_REFUSED_NEW_FLAGS.iter().any(|(no, _)| *no == name);
+                assert_eq!(answer.is_err(), *sub == "new" && refused, "{sub} {name}");
             }
             assert_eq!(known, runs.len(), "{sub}: a listed flag it does not have");
             // One of another verb, as one added later would be.
@@ -503,6 +487,9 @@ mod tests {
             &["ws", "new", "agent-1", "--branch", "b", "--path", "p"],
             &["ws", "new", "agent-1", "--dry-run", "--json"],
             &["ws", "new", "agent-1", "--threads", "4"],
+            &["ws", "new", "agent-1", "--sync"],
+            &["ws", "new", "agent-1", "--continue"],
+            &["ws", "new", "agent-1", "--abandon"],
             &["ws", "list"],
             &["ws", "list", "--json"],
             &["ws", "status"],

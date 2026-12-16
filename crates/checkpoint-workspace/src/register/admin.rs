@@ -459,13 +459,19 @@ pub(crate) fn unpublish(
 /// (R2.3): the main worktree's HEAD and every `worktrees/*/HEAD`, read
 /// directly. Yes(path): the one that has it (its admin directory, or the
 /// common directory for the main worktree). Unknown: any HEAD that cannot
-/// be read.
+/// be read. On Windows a loose reference is a file, whose name has no case:
+/// `Agent` checked out is `agent` checked out.
 pub(crate) fn branch_in_use(
     common: &Path,
     branch: &str,
     ours: Option<&Path>,
 ) -> Answer<Option<PathBuf>> {
-    let want = Head::Branch(format!("refs/heads/{branch}"));
+    let want = format!("refs/heads/{branch}");
+    let has_it = |head: &Head| match head {
+        Head::Branch(name) if cfg!(windows) => checkpoint_fs::ntfs::same_name_any_case(name, &want),
+        Head::Branch(name) => *name == want,
+        Head::Detached(_) => false,
+    };
     // A bare repository's HEAD is no worktree's (typed boolean: `yes`, `1`
     // are true; an unanswered query stops).
     let bare = match gitio::config_bool(common, "core.bare") {
@@ -475,26 +481,20 @@ pub(crate) fn branch_in_use(
     };
     if !bare {
         match gitio::read_head(&common.join("HEAD")) {
-            Answer::Yes(head) if head == want => return Answer::Yes(Some(common.to_path_buf())),
+            Answer::Yes(head) if has_it(&head) => return Answer::Yes(Some(common.to_path_buf())),
             Answer::Yes(_) => {}
             Answer::No => {}
             Answer::Unknown(why) => return Answer::Unknown(why),
         }
     }
     let dir = common.join("worktrees");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Answer::Yes(None),
+    let names = match crate::staging::listed(&dir) {
+        Ok(names) => names.unwrap_or_default(),
         Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
     };
     let canon = |p: &Path| checkpoint_fs::ntfs::real_path(p).ok();
     let ours = ours.and_then(canon);
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => return Answer::Unknown(fail("listing", &dir, e)),
-        };
-        let path = entry.path();
+    for path in names.into_iter().map(|name| dir.join(name)) {
         match entry_is_dir(&path) {
             Answer::Yes(()) => {}
             Answer::No => continue,
@@ -506,7 +506,7 @@ pub(crate) fn branch_in_use(
             continue;
         }
         match gitio::read_head(&path.join("HEAD")) {
-            Answer::Yes(head) if head == want => return Answer::Yes(Some(path)),
+            Answer::Yes(head) if has_it(&head) => return Answer::Yes(Some(path)),
             Answer::Yes(_) | Answer::No => {}
             Answer::Unknown(why) => return Answer::Unknown(why),
         }

@@ -130,11 +130,19 @@ impl Registry {
                 if record != before {
                     return Err(refusal(
                         "ws/creating",
-                        format!(
-                            "{} is still being created (`ckpt ws new`); finish it with `ckpt ws \
-                             new {} --continue` (or undo it with `--abandon`)",
-                            before.name, before.name
-                        ),
+                        if cfg!(windows) {
+                            format!(
+                                "{} is still being created (`ckpt ws new`): {}",
+                                before.name,
+                                crate::reclaim::unfinished_new(&self.store, &before)
+                            )
+                        } else {
+                            format!(
+                                "{} is still being created (`ckpt ws new`); finish it with `ckpt \
+                                 ws new {} --continue` (or undo it with `--abandon`)",
+                                before.name, before.name
+                            )
+                        },
                         detail([("workspace_id", JsonValue::from(workspace_id))]),
                     ));
                 }
