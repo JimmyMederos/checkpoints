@@ -14,7 +14,9 @@
 - **`ckpt save` no longer puts a folder inside a workspace onto the project's
   head** (HAZARDS H64, every system). `ckpt save --root <workspace>/sub --store
   <store>` saved the subfolder as if it were the project; only the workspace's
-  own top was recognised. It now refuses `save/workspace-tree`.
+  own top was recognised. It now refuses `save/workspace-tree`. And a folder at
+  the old path of a workspace that was reclaimed is no longer taken for that
+  workspace: it can be saved.
 - **`ws adopt` does not write one workspace's marker over another's** (HAZARDS
   H190, every system). When the tree of a workspace had been moved or copied to
   the path of another one, the other's marker went over it, and a reclaim of the

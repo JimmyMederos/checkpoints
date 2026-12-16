@@ -129,15 +129,16 @@ it is placed: on Windows a new workspace is yours and the system's only
 permissions.
 
 `ws new` says so in its `access` line, and in `--json` as `access`: `private`, and
-`grant`, the command below with `ACCOUNT` in it. To let another account or a
-service (a web server, a build agent) read a workspace, add it to that list:
+`grant`, the command below with `ACCOUNT` in it (only for a workspace that this
+run made). To let another account or a service (a web server, a build agent) read
+a workspace, add it to that list:
 
 ```
-icacls <workspace> /grant "<account>:(OI)(CI)(RX)"
+icacls '<workspace>' /grant '<account>:(OI)(CI)(RX)'
 ```
 
 It reaches everything in the workspace, what is made later included, and
-gives nobody else anything; `icacls <workspace> /remove:g "<account>"` takes it
+gives nobody else anything; `icacls '<workspace>' /remove:g '<account>'` takes it
 back. `(M)` instead of `(RX)` also lets the account change, rename and delete
 what is there. Do not use `icacls <workspace> /inheritance:e` for this: it adds
 every entry of the parent folder, which on a secondary drive lets every

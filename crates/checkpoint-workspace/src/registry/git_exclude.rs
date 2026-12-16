@@ -53,13 +53,22 @@ fn append_marker(tree: &Path) -> Option<()> {
 /// `.git` is the folder's own, or a file that names where Git keeps it, and no
 /// step of either way is a link: the line would go into a repository that
 /// somebody else pointed the folder at. (A worktree's file names a folder of
-/// the repository it belongs to, which is where its exclude file is.)
+/// the repository it belongs to, whose `commondir` names the repository, which
+/// is where its exclude file is.) A separator at the end of a step does not
+/// lead through a link: Windows still answers for the link.
 #[cfg(windows)]
 fn named_without_a_link(tree: &Path, admin: &Path) -> bool {
     let no_link = |path: &Path| {
         path.ancestors()
             .take_while(|at| at.parent().is_some())
             .all(|at| std::fs::symlink_metadata(at).is_ok_and(|meta| !meta.is_symlink()))
+    };
+    let read = |dir: &Path, name: &str| -> Option<Option<String>> {
+        let dir = PlatformRootedDir::open(dir).ok()?;
+        let bytes = dir.read_file_bounded(name, GIT_FILE).ok()?;
+        bytes
+            .map(|bytes| Some(String::from_utf8(bytes).ok()?.trim().to_string()))
+            .map_or(Some(None), |text| text.map(Some))
     };
     let own = tree.join(".git");
     let Ok(meta) = std::fs::symlink_metadata(&own) else {
@@ -68,26 +77,28 @@ fn named_without_a_link(tree: &Path, admin: &Path) -> bool {
     if meta.is_symlink() {
         return false;
     }
+    let mut dir = own;
     if meta.is_file() {
-        let Some(named) = PlatformRootedDir::open(tree)
-            .and_then(|dir| dir.read_file_bounded(".git", GIT_FILE))
-            .ok()
-            .flatten()
-            .and_then(|bytes| {
-                let text = String::from_utf8(bytes).ok()?;
-                Some(text.strip_prefix("gitdir:")?.trim().to_string())
-            })
-        else {
+        let Some(Some(text)) = read(tree, ".git") else {
             return false;
         };
-        if !no_link(&tree.join(named)) {
+        let Some(named) = text.strip_prefix("gitdir:") else {
+            return false;
+        };
+        dir = tree.join(named.trim());
+        if !no_link(&dir) {
             return false;
         }
     }
-    no_link(admin)
+    // Git answers with the real path of what this names.
+    let common = match read(&dir, "commondir") {
+        None => return false,
+        Some(common) => common,
+    };
+    common.is_none_or(|common| no_link(&dir.join(common))) && no_link(admin)
 }
 
-/// The most of a `.git` file that is read.
+/// The most of a `.git` or a `commondir` file that is read.
 #[cfg(windows)]
 const GIT_FILE: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
     role: "git-file",

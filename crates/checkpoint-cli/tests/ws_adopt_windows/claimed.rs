@@ -2,9 +2,28 @@
 //! another workspace by a path that no longer is its own, a record that nobody
 //! can read, Git, and Windows's other accounts.
 
+use super::holder::{Break, Hold, Holder, Lease};
 use super::world::World;
 use super::*;
 use checkpoint_format::seam::WS_ADOPT_PAUSE_POINTS;
+use std::time::{Duration, Instant};
+
+/// Rename `from`, for a moment also again: a virus scanner may have just opened
+/// what was written.
+fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> std::io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::rename(&from, &to) {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::PermissionDenied
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            done => return done,
+        }
+    }
+}
 
 const CLAIMED: usize = 1;
 const MARKED: usize = 2;
@@ -138,7 +157,7 @@ fn a_link_put_in_the_folders_place_is_not_registered() {
     for seam in WS_ADOPT_PAUSE_POINTS {
         let mut before = BTreeMap::new();
         let out = world.paused_command(&args, seam, &[], || {
-            std::fs::rename(&tree, &moved).unwrap();
+            rename(&tree, &moved).unwrap();
             ws_sandbox::link_dir(&moved, &tree);
             before = seen(&moved);
         });
@@ -152,7 +171,7 @@ fn a_link_put_in_the_folders_place_is_not_registered() {
         }
         assert_eq!(records(sb).len(), 1, "{seam}");
         ws_sandbox::unlink_dir(&tree);
-        std::fs::rename(&moved, &tree).unwrap();
+        rename(&moved, &tree).unwrap();
     }
     adopts(sb, path_text(&tree));
 }
@@ -168,7 +187,7 @@ fn a_workspace_is_known_by_where_its_recorded_path_leads() {
     let tree = old.join("alpha");
     write(&tree, "src/lib.rs", "a\n");
     let id = sb.adopt(&tree);
-    std::fs::rename(&old, &new).unwrap();
+    rename(&old, &new).unwrap();
     ws_sandbox::link_dir(&new, &old);
     let now = new.join("alpha");
     // Nothing in the folder says whose it is.
@@ -187,16 +206,115 @@ fn a_workspace_is_known_by_where_its_recorded_path_leads() {
 
     // A reclaim of it that stopped, with the old path in its record.
     ws_sandbox::unlink_dir(&old);
-    std::fs::rename(&new, &old).unwrap();
+    rename(&new, &old).unwrap();
     let seam = "ws-reclaim:intent-recorded-tree-in-place";
     let out = sb.ckpt_crash(seam, &["ws", "reclaim", &id, "--yes"]);
     assert!(out.stdout.contains(seam), "{}{}", out.stdout, out.stderr);
-    std::fs::rename(&old, &new).unwrap();
+    rename(&old, &new).unwrap();
     ws_sandbox::link_dir(&new, &old);
     std::fs::remove_file(now.join(MARKER)).unwrap();
     refused(&now, "ws/reclaiming");
     refused(&now.join("src"), "ws/reclaiming");
     ws_sandbox::unlink_dir(&old);
+}
+
+/// The marker of a ready workspace in another folder says that it was moved or
+/// copied there. It does not say that the folder may hold the workspace, or lie
+/// in it: followed to `outer`, a reclaim would delete all of that.
+#[test]
+fn a_copied_marker_makes_no_workspace_around_or_inside_another() {
+    let sb = Sandbox::new("claim-nested");
+    let outer = sb.ws_dir().join("outer");
+    let tree = outer.join("w1");
+    write(&tree, "src/lib.rs", "a\n");
+    write(&outer, "beside/b.txt", "somebody's\n");
+    let id = sb.adopt(&tree);
+    let record = sb.record(&id);
+    let own = tree.join(MARKER);
+    let refused = |folder: &Path, want: &str| {
+        let before = seen(folder);
+        let out = adopt(&sb, path_text(folder), &[]);
+        assert_eq!(out.code, 1, "{folder:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(code(&out), want, "{folder:?}: {}", out.stdout);
+        unchanged(&seen(folder), &before);
+        assert_eq!(sb.record(&id), record, "{folder:?}");
+        assert_eq!(records(&sb).len(), 1, "{folder:?}");
+    };
+    // With its own marker in place, and without.
+    for lost in [false, true] {
+        let inner = tree.join("src").join(MARKER);
+        std::fs::copy(&own, &inner).unwrap();
+        if lost {
+            std::fs::remove_file(&own).unwrap();
+        }
+        refused(&tree.join("src"), "ws/inside-workspace");
+        rename(&inner, outer.join(MARKER)).unwrap();
+        refused(&outer, "ws/contains-workspace");
+        if lost {
+            rename(outer.join(MARKER), &own).unwrap();
+        } else {
+            std::fs::remove_file(outer.join(MARKER)).unwrap();
+        }
+    }
+}
+
+/// A workspace that was moved is followed: out of a folder that is nobody's,
+/// into another, and up to where the folder was that held it.
+#[test]
+fn a_workspace_that_was_moved_is_followed() {
+    let sb = Sandbox::new("claim-moved");
+    let other = sb.tree("other");
+    sb.adopt(&other);
+    let outer = sb.ws_dir().join("outer");
+    let mut tree = outer.join("w1");
+    write(&tree, "src/lib.rs", "a\n");
+    let id = sb.adopt(&tree);
+    let into = sb.ws_dir().join("into");
+    std::fs::create_dir(&into).unwrap();
+    let aside = sb.0.join("aside");
+    for to in [sb.ws_dir().join("out"), into.join("w1"), into.clone()] {
+        rename(&tree, &aside).unwrap();
+        if to == into {
+            std::fs::remove_dir(&into).unwrap();
+        }
+        rename(&aside, &to).unwrap();
+        let done = adopts(&sb, path_text(&to));
+        assert_eq!(text(&done, &["action"]), "moved", "{to:?}");
+        assert_eq!(text(&done, &["workspace", "workspace_id"]), id);
+        assert_eq!(text(&sb.record(&id), &["path"]), path_text(&to));
+        has(&sb, &to);
+        tree = to;
+    }
+    // But not into another workspace.
+    let inner = other.join("w1");
+    rename(&tree, &inner).unwrap();
+    let out = adopt(&sb, path_text(&inner), &[]);
+    assert_eq!(code(&out), "ws/inside-workspace", "{}", out.stdout);
+}
+
+/// A program that holds the marker of some other workspace is not waited for,
+/// with the store's lock held: that marker says nothing about this folder.
+#[test]
+fn the_marker_of_an_unrelated_workspace_is_not_read() {
+    let sb = Sandbox::new("claim-unrelated");
+    let (other, tree) = (sb.tree("other"), sb.tree("alpha"));
+    sb.adopt(&other);
+    let hold = Hold::Lease(Lease::Batch, Break::Ignored);
+    let holder = Holder::new(hold, &other.join(MARKER));
+    let wait = Duration::from_secs(20);
+    let limit = wait.as_millis().to_string();
+    let begun = Instant::now();
+    let out = sb.ckpt_env(
+        &[
+            ("CHECKPOINT_ALLOW_TEST_HOOKS", "1"),
+            ("CHECKPOINT_TEST_WAIT_LIMIT_MS", &limit),
+        ],
+        &["ws", "adopt", path_text(&tree), "--json"],
+    );
+    let took = begun.elapsed();
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(took < wait, "{took:?}");
+    drop(holder);
 }
 
 /// A workspace whose own path is followed is written to only where it has to
@@ -209,14 +327,14 @@ fn a_workspace_that_is_followed_keeps_its_marker() {
     let tree = old.join("beta");
     write(&tree, "a.txt", "a\n");
     let id = sb.adopt(&tree);
-    std::fs::rename(&old, &new).unwrap();
+    rename(&old, &new).unwrap();
     ws_sandbox::link_dir(&new, &old);
     let now = new.join("beta");
     let record = sb.record(&id);
 
     // No marker, and no record can be written: there is no marker after.
     let aside = sb.0.join("aside");
-    std::fs::rename(now.join(MARKER), &aside).unwrap();
+    rename(now.join(MARKER), &aside).unwrap();
     let file = sb.store().join("workspaces").join(format!("{id}.json"));
     let args = ["ws", "adopt", path_text(&now), "--json"];
     let out = world.paused_command(&args, WS_ADOPT_PAUSE_POINTS[CLAIMED], &[], || {
@@ -233,7 +351,7 @@ fn a_workspace_that_is_followed_keeps_its_marker() {
     assert_eq!(sb.record(&id), record);
 
     // With it, only the record changes.
-    std::fs::rename(&aside, now.join(MARKER)).unwrap();
+    rename(&aside, now.join(MARKER)).unwrap();
     let before = seen(&now);
     let done = adopts(sb, path_text(&now));
     assert_eq!(text(&done, &["action"]), "moved");
@@ -266,7 +384,7 @@ fn a_damaged_record_may_be_of_any_folder() {
     let same = adopts(&sb, path_text(&known));
     assert_eq!(text(&same, &["action"]), "already_registered");
     // As it says.
-    std::fs::rename(&file, sb.0.join("aside.json")).unwrap();
+    rename(&file, sb.0.join("aside.json")).unwrap();
     adopts(&sb, path_text(&tree));
 }
 
@@ -276,8 +394,8 @@ fn a_damaged_record_may_be_of_any_folder() {
 #[test]
 fn a_project_that_was_never_saved() {
     let sb = Sandbox::bare("claim-unsaved");
-    std::fs::rename(sb.store(), sb.project().join("aside")).unwrap();
-    std::fs::rename(
+    rename(sb.store(), sb.project().join("aside")).unwrap();
+    rename(
         sb.project().join("aside"),
         sb.project().join(".CHECKPOINTS"),
     )

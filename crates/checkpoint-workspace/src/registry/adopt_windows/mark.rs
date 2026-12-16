@@ -12,7 +12,10 @@
 //! What is left: an adopt that is killed between its record and its last look
 //! at the marker, at the moment another store took the folder. Its store has a
 //! ready record whose marker names the other's workspace, which every verb that
-//! changes a tree refuses.
+//! changes a tree refuses. And an adopt that is killed after it replaced the
+//! marker of a store that meanwhile wrote its record, before it put that marker
+//! back: the folder then has a marker of nobody, and `ws adopt` with the first
+//! store repairs it.
 
 use std::io::Read as _;
 
@@ -96,7 +99,10 @@ pub(in crate::registry) fn mark(tree: &mut HeldTree, bytes: &[u8]) -> Result<(),
             &still(was),
         ),
     };
-    put.map_err(|err| unmarked(&held.tree, err))?;
+    put.map_err(|err| match err.code {
+        "fs/replaced-half-done" => half_replaced(dir, held, bytes, err),
+        _ => unmarked(&held.tree, err),
+    })?;
     held.put = Some(bytes.to_vec());
     let (Some(theirs), Some(was)) = (&held.theirs, &held.was) else {
         return Ok(());
@@ -195,6 +201,48 @@ fn withdrawn(undone: Result<(), CheckpointError>, mut error: CheckpointError) ->
     error
 }
 
+/// The old marker is gone and this one, `bytes`, did not take its place: another
+/// store was faster, or a program had the staged file open. Take that file away,
+/// and put the old marker back where nothing is. When that fails as well,
+/// `error` says what is where.
+fn half_replaced(
+    dir: &PlatformRootedDir,
+    held: &Held,
+    bytes: &[u8],
+    error: CheckpointError,
+) -> CheckpointError {
+    let Some(staged) = error.detail.get("staged").and_then(JsonValue::as_str) else {
+        return error;
+    };
+    let done = with_reserve(|| {
+        let back = match &held.was {
+            Some(was) if dir.metadata(MARKER_FILE)?.is_none() => {
+                dir.durable_write_noreplace(MARKER_FILE, was, None, PublishOptions::DURABLE)?;
+                true
+            }
+            _ => false,
+        };
+        dir.remove_entry_no_xdev_guarded(staged, &still(bytes))?;
+        Ok::<bool, CheckpointError>(back)
+    });
+    match done {
+        Ok(true) => unmarkable(&held.tree),
+        Ok(false) => taken(&held.tree),
+        Err(_) => error,
+    }
+}
+
+fn taken(tree: &Path) -> CheckpointError {
+    no(
+        "ws/busy",
+        tree,
+        format!(
+            "{} was marked by another store, or its marker changed, while it was looked at",
+            tree.display()
+        ),
+    )
+}
+
 fn read_only(tree: &Path) -> bool {
     std::fs::symlink_metadata(tree.join(MARKER_FILE))
         .is_ok_and(|meta| meta.permissions().readonly())
@@ -224,14 +272,7 @@ fn unmarkable(tree: &Path) -> CheckpointError {
 fn unmarked(tree: &Path, error: CheckpointError) -> CheckpointError {
     let of = |key: &str| error.detail.get(key).and_then(JsonValue::as_str);
     match error.code {
-        "EEXIST" | "ws/busy" => no(
-            "ws/busy",
-            tree,
-            format!(
-                "{} was marked by another store, or its marker changed, while it was looked at",
-                tree.display()
-            ),
-        ),
+        "EEXIST" | "ws/busy" => taken(tree),
         "EACCES" if of("path") == Some(MARKER_FILE) => unmarkable(tree),
         _ => error,
     }
@@ -271,4 +312,50 @@ fn unrecorded(
         ),
     };
     error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two stores that both accepted the old marker: the slower one has removed
+    /// it, or finds it removed, and the name taken. Its staged file goes, and
+    /// nothing else of the folder does.
+    #[test]
+    fn the_slower_of_two_stores_leaves_nothing_behind() {
+        let at = std::env::temp_dir().join(format!("ckpt-half-marked-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let dir = PlatformRootedDir::open(&at).unwrap();
+        let held = Held::new(&at, &at, Some(b"old".to_vec()), None);
+        let half = |staged: &str| {
+            let detail = detail([("staged", JsonValue::from(staged))]);
+            refusal("fs/replaced-half-done", "half done", detail)
+        };
+        let marker = at.join(MARKER_FILE);
+        let staged = at.join("write-1.tmp");
+        let content = |path: &Path| std::fs::read_to_string(path).ok();
+
+        std::fs::write(&staged, "mine").unwrap();
+        std::fs::write(&marker, "theirs").unwrap();
+        let said = half_replaced(&dir, &held, b"mine", half("write-1.tmp"));
+        assert_eq!(said.code, "ws/busy");
+        assert_eq!(content(&marker).as_deref(), Some("theirs"));
+        assert!(!staged.exists());
+
+        // Nobody took the name: what was there is there again.
+        std::fs::write(&staged, "mine").unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let said = half_replaced(&dir, &held, b"mine", half("write-1.tmp"));
+        assert_eq!(said.code, "ws/marker-locked");
+        assert_eq!(content(&marker).as_deref(), Some("old"));
+        assert!(!staged.exists());
+
+        // A file that is not its own stays, and the first error says where.
+        std::fs::write(&staged, "somebody's").unwrap();
+        let said = half_replaced(&dir, &held, b"mine", half("write-1.tmp"));
+        assert_eq!(said.code, "fs/replaced-half-done");
+        assert_eq!(content(&staged).as_deref(), Some("somebody's"));
+        drop(dir);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
 }

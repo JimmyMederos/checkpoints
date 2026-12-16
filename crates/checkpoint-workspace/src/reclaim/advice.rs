@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use checkpoint_fs::ntfs::same_path;
+
 use crate::registry::{Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
 
 /// `text` as one argument of the shell the advice is for.
@@ -162,7 +164,10 @@ pub fn release_command(store: &Path, name: &str) -> String {
 pub(crate) fn first_project_save(store: &Path) -> String {
     if !cfg!(windows) {
         "run `ckpt save` in the project directory".to_string()
-    } else if store.file_name().is_some_and(|name| name == ".checkpoints") {
+    } else if store
+        .file_name()
+        .is_some_and(|name| same_path(Path::new(name), Path::new(".checkpoints")))
+    {
         format!("run {}", command(store, "save", None, &[]))
     } else {
         format!(
@@ -236,6 +241,11 @@ mod tests {
             marker_missing(store, r"C:\it's"),
             r"`ckpt ws adopt 'C:\it''s' --store='C:\my store'` repairs it"
         );
+        for name in [".checkpoints", ".CHECKPOINTS"] {
+            let store = Path::new(r"C:\p").join(name);
+            let said = format!(r"run `ckpt save --store='C:\p\{name}'`");
+            assert_eq!(first_project_save(&store), said);
+        }
         let all = [
             move_back(r"C:\a b", r"C:\c"),
             remove_folder(r"C:\a b"),

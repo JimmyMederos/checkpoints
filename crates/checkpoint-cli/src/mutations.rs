@@ -487,10 +487,7 @@ fn save_root(
         (Some(raw), _) => lexical_root(raw),
         (None, Origin::Found(found)) => found.holder.clone(),
         (None, _) => match location.path.parent() {
-            Some(parent)
-                if location.path.file_name().and_then(|n| n.to_str())
-                    == Some(DEFAULT_STORE_DIR) =>
-            {
+            Some(parent) if has_default_name(&location.path) => {
                 lexical_root(&parent.to_string_lossy())
             }
             _ => {
@@ -519,7 +516,7 @@ fn save_root(
     let project_dir = location
         .path
         .parent()
-        .filter(|_| location.path.file_name().and_then(|n| n.to_str()) == Some(DEFAULT_STORE_DIR))
+        .filter(|_| has_default_name(&location.path))
         .and_then(|parent| real_path(parent).ok());
     let same_dir = |tree: &Path| {
         project_dir
@@ -624,6 +621,14 @@ fn save_root(
     Ok(root)
 }
 
+/// Is the store called `.checkpoints` (in any letter case on Windows)? Then the
+/// folder it is in is its project.
+fn has_default_name(store: &Path) -> bool {
+    store
+        .file_name()
+        .is_some_and(|name| same_path(Path::new(name), Path::new(DEFAULT_STORE_DIR)))
+}
+
 /// A workspace the registry knows by path, whether or not its marker file is
 /// still there (a deleted marker does not make a tree stop being a workspace):
 /// the tree being saved, or, when the root was worked out from the working
@@ -641,7 +646,11 @@ fn registered_workspace(
     let cwd = found
         .and(std::env::current_dir().ok())
         .and_then(|cwd| real_path(&cwd).ok());
-    listing.records.iter().find_map(|record| {
+    let mut live = listing
+        .records
+        .iter()
+        .filter(|record| !checkpoint_workspace::registry::is_history(&record.state));
+    live.find_map(|record| {
         let tree = real_path(Path::new(&record.path)).ok()?;
         if project_dir.is_some_and(|dir| same_path(&tree, dir)) {
             return None;

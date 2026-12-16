@@ -337,16 +337,23 @@ impl NewReport {
     }
 
     /// On Windows `ws new` makes the workspace's folder private to the user
-    /// and the system, which the folder beside it need not be: the command that lets another account, named in `ACCOUNT`'s place,
-    /// read it. `None` elsewhere.
+    /// and the system, which the folder beside it need not be: the command
+    /// that lets another account, named in `ACCOUNT`'s place, read it. `None`
+    /// elsewhere, and for a workspace that this run did not make whole: its
+    /// access list would have to be read.
     pub fn opened_with(&self) -> Option<String> {
-        cfg!(windows).then(|| {
+        made_private(&self.record.state, self.resumed).then(|| {
             format!(
                 "icacls {} /grant 'ACCOUNT:(OI)(CI)(RX)'",
                 checkpoint_format::shell_quote(&self.record.path)
             )
         })
     }
+}
+
+/// Did this run make the folder of a workspace in `state`, private?
+fn made_private(state: &str, resumed: bool) -> bool {
+    cfg!(windows) && state == crate::registry::STATE_READY && !resumed
 }
 
 fn fail(code: &'static str, message: impl Into<String>) -> CheckpointError {
@@ -479,5 +486,24 @@ impl Run<'_> {
         drop(container);
         staging::remove_emptied(&parent, &name)?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The access list is only known of a folder that this run made.
+    #[test]
+    fn only_a_workspace_made_by_this_run_is_said_to_be_private() {
+        use crate::registry::STATE_RECLAIMED;
+        for (state, resumed, said) in [
+            (STATE_READY, false, cfg!(windows)),
+            (STATE_READY, true, false),
+            (STATE_CREATING, false, false),
+            (STATE_RECLAIMED, false, false),
+        ] {
+            assert_eq!(made_private(state, resumed), said, "{state} {resumed}");
+        }
     }
 }

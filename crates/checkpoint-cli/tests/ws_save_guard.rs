@@ -358,6 +358,7 @@ fn a_folder_that_is_no_part_of_a_workspace_of_this_store_is_saved_as_stated() {
     if out.code == 0 {
         ws_sandbox::write(&tree, "new/c.txt", "c\n");
         save(&tree.join("new"), &sb.store());
+        save(&tree, &sb.store());
     } else {
         panic!("{}{}", out.stdout, out.stderr);
     }
@@ -390,4 +391,24 @@ fn two_saves_of_one_workspace_at_the_same_time() {
         assert_eq!(lib.1, format!("pub fn r{round}() {{}}\n"));
     }
     assert_eq!(sb.ckpt(&["verify"]).code, 0);
+}
+
+/// Windows does not tell `.checkpoints` from `.CHECKPOINTS`: the folder the
+/// store is in is its project, whichever the command or the folder has.
+#[cfg(windows)]
+#[test]
+fn the_stores_name_is_read_without_regard_to_case() {
+    let sb = Sandbox::bare("save-case");
+    let store = sb.project().join(".CHECKPOINTS");
+    let named = ["--store", store.to_str().unwrap()];
+    // No save yet: the project is the only folder that needs no --root.
+    let out = sb.ckpt(&[&["save", "--files"][..], &named].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(sb.head("main").is_some());
+    // The project itself may carry a marker.
+    ws_sandbox::write(&sb.project(), ".checkpoint-workspace", "{}\n");
+    let project = sb.project();
+    let root = ["save", "--files", "--root", project.to_str().unwrap()];
+    let out = sb.ckpt(&[&root[..], &named].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }

@@ -185,7 +185,23 @@ fn a_git_folder_behind_a_link_is_not_written_to() {
         &["worktree", "add", "-q", path_text(&worktree), "-b", "side"],
     );
 
-    let cases = ["junction", "file", "file of a worktree"];
+    // The folder itself is the link, and what it holds leads on without one.
+    let admin = theirs.join(".git").join("worktrees").join("worktree");
+    let direct = sb.0.join("direct");
+    ws_sandbox::link_dir(&admin, &direct);
+    let commondir = admin.join("commondir");
+    let common = std::fs::read(&commondir).unwrap();
+
+    let cases = [
+        "junction",
+        "file",
+        "file of a worktree",
+        "link",
+        "link/",
+        "link\\",
+        "link/.",
+        "commondir",
+    ];
     for (at, what) in cases.into_iter().enumerate() {
         let tree = sb.ws_dir().join(format!("tree-{at}"));
         write(&tree, "a.txt", "a\n");
@@ -194,11 +210,25 @@ fn a_git_folder_behind_a_link_is_not_written_to() {
         match what {
             "junction" => ws_sandbox::link_dir(&theirs.join(".git"), &own),
             "file" => std::fs::write(&own, format!("gitdir: {through}/.git\n")).unwrap(),
-            _ => {
+            "file of a worktree" => {
                 let gitdir = format!("gitdir: {through}/.git/worktrees/worktree\n");
                 std::fs::write(&own, gitdir).unwrap();
             }
+            "commondir" => {
+                std::fs::write(&commondir, format!("{through}/.git\n")).unwrap();
+                let gitdir = format!("gitdir: {}\n", path_text(&admin).replace('\\', "/"));
+                std::fs::write(&own, gitdir).unwrap();
+            }
+            _ => {
+                let real = path_text(&theirs).replace('\\', "/");
+                std::fs::write(&commondir, format!("{real}/.git\n")).unwrap();
+                let end = what.strip_prefix("link").unwrap();
+                let gitdir = format!("gitdir: {}{end}\n", path_text(&direct));
+                std::fs::write(&own, gitdir).unwrap();
+            }
         }
+        // Git itself takes it.
+        git(&tree, &["rev-parse", "--git-common-dir"]);
         let exclude = theirs.join(EXCLUDE);
         let before = std::fs::read(&exclude).ok();
         let made = adopts(&sb, path_text(&tree));
@@ -211,10 +241,12 @@ fn a_git_folder_behind_a_link_is_not_written_to() {
             ws_sandbox::unlink_dir(&own);
         }
     }
+    std::fs::write(&commondir, common).unwrap();
     let made = adopts(&sb, path_text(&worktree));
     assert_eq!(excluded(&made), Some(true));
     let line = std::fs::read_to_string(theirs.join(EXCLUDE)).unwrap();
     assert!(line.contains(MARKER), "{line}");
+    ws_sandbox::unlink_dir(&direct);
     ws_sandbox::unlink_dir(&linked);
 }
 

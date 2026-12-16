@@ -132,7 +132,16 @@ fn claims(
         let (code, why) = advice::elsewhere_only(record).unwrap_or(fallback);
         no(code, tree, format!("{shown}: {why}"))
     };
-    if marked || here {
+    let ready = record.state == STATE_READY;
+    if ready && here {
+        // `adopt_locked` goes on with it.
+        return Ok(());
+    }
+    if ready && marked {
+        // Its tree, moved here, or a copy. Both may still hold another tree of
+        // it, or lie in one: what follows is asked of them too.
+        moved_or_copied(record, tree)?;
+    } else if marked || here {
         return match record.state.as_str() {
             STATE_QUARANTINED => Err(quarantine_pending(store, record)),
             STATE_HELD => Err(no(
@@ -154,17 +163,18 @@ fn claims(
                 ),
             )),
             STATE_PRESERVED => Err(super::adopt::preserved(record)),
-            // `adopt_locked` goes on with it.
-            STATE_READY if here => Ok(()),
-            STATE_READY => moved_or_copied(record, tree),
             state => Err(elsewhere((
                 "ws/not-ready",
                 format!("the workspace {name} is {state}"),
             ))),
         };
     }
-    // A workspace that is gone has nothing here.
-    if record.state == STATE_READY && liveness(record).path == PathState::Missing {
+    // A workspace that is gone has nothing here. (Its marker is not asked
+    // for: a program may have it open.)
+    let gone = |at: &Path| {
+        std::fs::metadata(at).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+    };
+    if ready && gone(at) {
         return Ok(());
     }
     let restoring = record.restore.as_ref().filter(|op| op.in_progress());
