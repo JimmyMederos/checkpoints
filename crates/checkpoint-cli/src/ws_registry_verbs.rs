@@ -726,7 +726,7 @@ fn another_projects(store: &std::path::Path, record: &Record, other: &std::path:
         "a workspace of another project, whose store is {}: this project is a copy of that one, \
          or its store is. No command here changes it; {} drops this project's record of it",
         other.display(),
-        forget_command(store, &record.workspace_id)
+        forget_command(store, Some(&record.workspace_id), &[])
     )
 }
 

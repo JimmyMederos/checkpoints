@@ -555,7 +555,9 @@ impl Registry {
                         record.name,
                         record.state,
                         if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
-                            format!("; `ckpt ws reclaim {} --move-back` returns it", record.name)
+                            use crate::reclaim::{move_back_command, selector};
+                            let back = move_back_command(&self.store, selector(record));
+                            format!("; {back} returns it")
                         } else {
                             String::new()
                         }

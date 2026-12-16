@@ -908,19 +908,19 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             let info = record.recycle.as_ref();
             let into = info.map_or("?", |i| i.into_name.as_str());
             Some(format!(
-                "RECYCLING into `{into}` (phase {}); `ckpt ws new {into} --continue` finishes it, \
-                 `--abandon` lets go of it",
-                info.map_or("?", |i| i.phase.as_str())
+                "RECYCLING into `{into}` (phase {}); {} finishes it, `--abandon` lets go of it",
+                info.map_or("?", |i| i.phase.as_str()),
+                reclaim::new_command(store, into, "--continue")
             ))
         }
         STATE_RECYCLED => {
             let info = record.recycle.as_ref();
             Some(format!(
-                "recycled into `{}`; its rescue {}: `ckpt ws restore {} --to <dir>` brings it back",
+                "recycled into `{}`; its rescue {}: {} brings it back",
                 info.map_or("?", |i| i.into_name.as_str()),
                 info.and_then(|i| i.rescue_tip())
                     .map_or("?", |c| c.get(..12).unwrap_or(c)),
-                record.workspace_id
+                reclaim::restore_command(store, record, &["--to <dir>"])
             ))
         }
         STATE_QUARANTINED => {
@@ -977,14 +977,7 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
                 .restore
                 .as_ref()
                 .map_or(record.path.as_str(), |op| op.target.as_str()),
-            if cfg!(windows) {
-                reclaim::unfinished_restore(store, record)
-            } else {
-                format!(
-                    "`ckpt ws restore {} --yes` finishes it, `--abandon` lets go of it",
-                    record.name
-                )
-            }
+            reclaim::unfinished_restore(store, record)
         )),
         _ => None,
     }

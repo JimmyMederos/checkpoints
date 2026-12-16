@@ -17,9 +17,8 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
-use checkpoint_reconcile::restore_command::{
-    preview_in_store_empty_dir, render, with_recovery_store,
-};
+use checkpoint_reconcile::restore_command::preview_in_store_empty_dir;
+use checkpoint_workspace::reclaim::forget_command;
 use checkpoint_workspace::registry::{KeptHead, Owner, Record, Registry};
 
 use crate::args::ParsedArgs;
@@ -299,17 +298,10 @@ fn lines(
         } else {
             &["--yes"]
         };
-        let command = || render("ws forget", selector, None, flags, Default::default());
-        // As the other texts have it: with the store on Windows, elsewhere only
-        // with one that was given.
-        let command = if cfg!(windows) {
-            with_recovery_store(store, command)
-        } else {
-            command()
-        };
-        lines.push(command.describe(|code| {
-            format!("Nothing was changed. {code} drops the record(s) from this store, no more")
-        }));
+        let command = forget_command(store, selector, flags);
+        lines.push(format!(
+            "Nothing was changed. {command} drops the record(s) from this store, no more"
+        ));
     }
     lines
 }

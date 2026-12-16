@@ -748,7 +748,7 @@ impl Registry {
                     "--store={}",
                     advice::quoted(&store.to_string_lossy())
                 )),
-                advice::forget_command(&self.store, &record.workspace_id),
+                advice::forget_command(&self.store, Some(&record.workspace_id), &[]),
             ),
             detail([
                 (

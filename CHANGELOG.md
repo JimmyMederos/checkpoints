@@ -9,6 +9,10 @@
   touched, and what this store has saved of the workspace stays, with the command
   that gets the files. A project's own workspaces are refused, also after it was
   moved. The `ws/other-store` refusal and `ws list` name the command.
+- **Commands in messages can be pasted as they are** (Linux and macOS, as on
+  Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
+  print had the bare name of the workspace or the head, so one with a space or a
+  quote in it did not work, and they left out a `--store` that the command was given.
 
 ## 0.1.1
 
