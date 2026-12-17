@@ -48,6 +48,8 @@ const FULL_CONTROL: u32 = 0x001f_01ff;
 /// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`, and nothing else (an
 /// explicit entry: not inherited, not inherit-only).
 const OI_CI: u8 = 0x01 | 0x02;
+/// `INHERITED_ACE`: the entry came from the folder above.
+const INHERITED_ACE: u8 = 0x10;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
 /// Who a private directory of the user `me` gives full control to, each
@@ -119,13 +121,37 @@ pub(super) fn create(dir: &WinDir, name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// How a directory got its access list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// [`create`] gave it its own.
+    Private,
+    /// Made in one of those, it has what that passes on, and nothing else.
+    Within,
+}
+
 /// Is the directory `dir` holds still exactly what [`create`] made?
 pub(super) fn check(dir: &WinDir) -> io::Result<()> {
     check_opened(&nt_open_self(dir.raw(), READ_CONTROL, 0)?)
 }
 
+impl WinDir {
+    /// Does this directory, in a private one, have exactly what that passes
+    /// on: an owner that is this user's (an elevated token's default owner,
+    /// Administrators, too), and the entries [`create`] gave, inherited and
+    /// nothing else? Else `PrivateDirChanged`. Every folder between it and
+    /// the private one has to be asked as well.
+    pub(crate) fn check_within_private(&self) -> io::Result<()> {
+        check_opened_as(&nt_open_self(self.raw(), READ_CONTROL, 0)?, Made::Within)
+    }
+}
+
 /// [`check`], asked of the handle `file`, which has READ_CONTROL.
 pub(super) fn check_opened(file: &std::fs::File) -> io::Result<()> {
+    check_opened_as(file, Made::Private)
+}
+
+fn check_opened_as(file: &std::fs::File, made: Made) -> io::Result<()> {
     let me = current_user()?;
     let mut owner: PSID = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
@@ -163,7 +189,12 @@ pub(super) fn check_opened(file: &std::fs::File) -> io::Result<()> {
             let size = usize::from(unsafe { (*dacl).AclSize });
             Some(unsafe { std::slice::from_raw_parts(dacl.cast::<u8>().cast_const(), size) })
         };
-        verdict(&owner, control & SE_DACL_PROTECTED != 0, list, &me)
+        let mine = match made {
+            Made::Private => owner == me,
+            Made::Within => super::owner::owner_is_mine(&owner)?,
+        };
+        let protected = control & SE_DACL_PROTECTED != 0;
+        verdict_for(made, (&owner, mine), protected, list, &me)
     })();
     // Safety: allocated by GetSecurityInfo; the borrows above are done.
     unsafe { LocalFree(descriptor.cast()) };
@@ -174,20 +205,43 @@ pub(super) fn check_opened(file: &std::fs::File) -> io::Result<()> {
 }
 
 /// What differs from a private directory of the user `me`, or `None`.
+#[cfg(test)]
 fn verdict(
     owner: &str,
     protected: bool,
     dacl: Option<&[u8]>,
     me: &str,
 ) -> io::Result<Option<String>> {
-    if owner != me {
+    verdict_for(Made::Private, (owner, owner == me), protected, dacl, me)
+}
+
+/// Why the directory is not as `made` would have it. `owner`: who owns it, and
+/// whether that is this user.
+fn verdict_for(
+    made: Made,
+    (owner, mine): (&str, bool),
+    protected: bool,
+    dacl: Option<&[u8]>,
+    me: &str,
+) -> io::Result<Option<String>> {
+    if !mine {
         return Ok(Some(format!("it is owned by {owner}, not by {me}")));
     }
-    if !protected {
-        return Ok(Some(
-            "its access list inherits from the folder above it".to_string(),
-        ));
+    match (made, protected) {
+        (Made::Private, false) => {
+            let why = "its access list inherits from the folder above it";
+            return Ok(Some(why.to_string()));
+        }
+        (Made::Within, true) => {
+            let why = "its access list is its own, not what the folder above it gives";
+            return Ok(Some(why.to_string()));
+        }
+        _ => {}
     }
+    let flags = match made {
+        Made::Private => OI_CI,
+        Made::Within => OI_CI | INHERITED_ACE,
+    };
     let Some(acl) = dacl else {
         return Ok(Some("it has no access list (open to everyone)".to_string()));
     };
@@ -232,7 +286,7 @@ fn verdict(
             )));
         }
         let sid = parse_sid(&ace[8..])?;
-        if ace[1] != OI_CI || mask != FULL_CONTROL {
+        if ace[1] != flags || mask != FULL_CONTROL {
             return Ok(Some(format!(
                 "an access entry for {sid} is not the full-control entry ckpt gave it (flags \
                  {:#04x}, rights {mask:#010x})",
@@ -348,6 +402,41 @@ mod tests {
         let mut short = good.clone();
         short[2..4].copy_from_slice(&4096u16.to_le_bytes());
         assert!(verdict(ME, true, Some(&short), ME).is_err());
+    }
+
+    /// A folder made in a private one has its entries, inherited, and no
+    /// other: it may be owned by Administrators when they are the user's.
+    #[test]
+    fn within_a_private_folder_its_entries_are_inherited_and_nothing_else() {
+        let within = |owner: (&str, bool), protected, list: &[u8]| {
+            verdict_for(Made::Within, owner, protected, Some(list), ME).unwrap()
+        };
+        let inherited = acl(&[
+            ace(0, OI_CI | INHERITED_ACE, FULL_CONTROL, &ME_BYTES),
+            ace(0, OI_CI | INHERITED_ACE, FULL_CONTROL, &SYSTEM_BYTES),
+        ]);
+        assert_eq!(within((ME, true), false, &inherited), None);
+        assert_eq!(within(("S-1-5-32-544", true), false, &inherited), None);
+        assert!(within(("S-1-5-32-544", false), false, &inherited).is_some());
+        // Its own list, or one entry of its own beside them.
+        assert!(within((ME, true), true, &inherited).is_some());
+        let own = acl(&[
+            ace(0, OI_CI | INHERITED_ACE, FULL_CONTROL, &ME_BYTES),
+            ace(0, OI_CI, FULL_CONTROL, &SYSTEM_BYTES),
+        ]);
+        assert!(within((ME, true), false, &own).is_some());
+        let more = acl(&[
+            ace(0, OI_CI | INHERITED_ACE, FULL_CONTROL, &ME_BYTES),
+            ace(0, OI_CI | INHERITED_ACE, FULL_CONTROL, &SYSTEM_BYTES),
+            ace(0, OI_CI, 0x0012_0116, &EVERYONE),
+        ]);
+        assert!(within((ME, true), false, &more).is_some());
+        // What a private folder has is not inherited.
+        let private = acl(&[
+            ace(0, OI_CI, FULL_CONTROL, &ME_BYTES),
+            ace(0, OI_CI, FULL_CONTROL, &SYSTEM_BYTES),
+        ]);
+        assert!(within((ME, true), false, &private).is_some());
     }
 
     #[test]

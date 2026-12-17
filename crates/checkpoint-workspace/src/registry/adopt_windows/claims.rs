@@ -148,7 +148,7 @@ fn claims(
             STATE_RESTORING => Err(being_restored(store, record, tree)),
             STATE_PRESERVED => Err(super::adopt::preserved(record)),
             state => {
-                let (code, why) = advice::elsewhere_only(store, record).unwrap_or_else(|| {
+                let (code, why) = advice::recycled(store, record).unwrap_or_else(|| {
                     ("ws/not-ready", format!("the workspace {name} is {state}"))
                 });
                 Err(no(code, tree, format!("{shown}: {why}")))
@@ -477,6 +477,7 @@ mod tests {
             umask: None,
             git_step: None,
             no_sync: false,
+            rewritten: Vec::new(),
         });
         assert!(names(&old, &marker("ws-00aa", "recycled")));
         assert!(!names(&old, &marker("ws-00aa", "own")));

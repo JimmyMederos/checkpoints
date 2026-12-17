@@ -26,7 +26,7 @@ pub(crate) fn reopen(
         .open_private_child_root(name)
         .map_err(|err| explain(err, &at))?;
     #[cfg(windows)]
-    private_tree(&container, &at)?;
+    private_tree(&container, &at, "tree")?;
     Ok(container)
 }
 
@@ -42,7 +42,7 @@ pub(crate) fn reopen_to_empty(
         .open_private_child_root_no_xdev(name)
         .map_err(|err| explain(err, &at))?;
     #[cfg(windows)]
-    private_tree(&container, &at)?;
+    private_tree(&container, &at, "tree")?;
     Ok(container)
 }
 
@@ -63,18 +63,19 @@ pub(crate) fn reopen_to_look(
     opened.map_err(|err| explain(err, &parent_path.join(name)))
 }
 
-/// The folder `tree` in `container` (at `at`), held open, only while it is as
-/// private as ckpt made it. `None`: there is none.
+/// The folder `name`, with a tree in it, of `container` (at `at`), held open,
+/// only while it is as private as ckpt made it. `None`: there is none.
 #[cfg(windows)]
 pub(crate) fn private_tree(
     container: &PlatformRootedDir,
     at: &Path,
+    name: &str,
 ) -> Result<Option<PlatformRootedDir>, CheckpointError> {
-    if container.metadata("tree")?.is_none() {
+    if container.metadata(name)?.is_none() {
         return Ok(None);
     }
-    let tree = container.open_private_child_root("tree");
-    tree.map(Some).map_err(|err| explain(err, &at.join("tree")))
+    let tree = container.open_private_child_root(name);
+    tree.map(Some).map_err(|err| explain(err, &at.join(name)))
 }
 
 /// Why what is at `path`, where ckpt made a container, is not ckpt's to use or
@@ -299,11 +300,11 @@ pub(crate) fn shared(_: &Path) -> Option<String> {
 }
 
 /// [`shared`] of the container that is held open, and whether others can get
-/// through it into a tree that they can write in. A tree alone can be such a one
+/// through it into its folder `name`, the tree, and write there. A tree alone can be such a one
 /// from the beginning: a umask like 002 makes it so, in a container that lets
 /// nobody in.
 #[cfg(not(windows))]
-pub(crate) fn open_to_others(container: &PlatformRootedDir) -> Option<String> {
+pub(crate) fn open_to_others(container: &PlatformRootedDir, name: &str) -> Option<String> {
     let asked = |dir: &PlatformRootedDir| {
         let answer = dir.owner_and_mode();
         answer.map_err(|err| format!("cannot be asked whose it is ({})", err.message))
@@ -322,23 +323,23 @@ pub(crate) fn open_to_others(container: &PlatformRootedDir) -> Option<String> {
             "can be written in by others (its mode is {mode:03o})"
         ));
     }
-    let tree = match container.look_into("tree".as_ref()) {
+    let tree = match container.look_into(name.as_ref()) {
         Ok(Some(tree)) => tree,
         Ok(None) => return None,
         Err(err) => {
             return Some(format!(
-                "holds a `tree` that cannot be read ({})",
+                "holds a `{name}` that cannot be read ({})",
                 err.message
             ))
         }
     };
     match asked(&tree) {
-        Err(why) => Some(format!("holds a `tree` that {why}")),
+        Err(why) => Some(format!("holds a `{name}` that {why}")),
         Ok((owner, _)) if Some(owner) != me => {
-            Some("holds a `tree` that belongs to another account".to_string())
+            Some(format!("holds a `{name}` that belongs to another account"))
         }
         Ok((_, tree)) if mode & 0o011 != 0 && tree & 0o022 != 0 => Some(format!(
-            "lets others into its folder `tree`, which they can write in (the modes are \
+            "lets others into its folder `{name}`, which they can write in (the modes are \
              {mode:03o} and {:03o})",
             tree & 0o777
         )),
@@ -347,7 +348,7 @@ pub(crate) fn open_to_others(container: &PlatformRootedDir) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub(crate) fn open_to_others(_: &PlatformRootedDir) -> Option<String> {
+pub(crate) fn open_to_others(_: &PlatformRootedDir, _: &str) -> Option<String> {
     None
 }
 

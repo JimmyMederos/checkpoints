@@ -68,7 +68,7 @@ const COMPARING: Duration = Duration::from_secs(300);
 /// Is `found` what is left of `whole` when writing it was cut short? It may end
 /// early, and a page that never reached the disk is zeros. Nothing in it is
 /// then anybody's work.
-pub(super) fn cut_short(found: &[u8], whole: &[u8]) -> bool {
+pub(crate) fn cut_short(found: &[u8], whole: &[u8]) -> bool {
     const PAGE: usize = 4096;
     let zeros = |bytes: &[u8]| bytes.iter().all(|byte| *byte == 0);
     found.len() <= whole.len()

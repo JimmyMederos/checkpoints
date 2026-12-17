@@ -272,6 +272,17 @@ impl Known {
         }
     }
 
+    /// The folder `rel`, in one that a removal by this accounting entered:
+    /// `None`, it is carried as it is (only what the proof saw ignored or
+    /// protected); `Some(true)`, it is entered and removed once it is empty;
+    /// `Some(false)`, entered and kept. The one rule for what a recycle removes
+    /// and what it asks about first (W60).
+    pub(crate) fn folder(&self, rel: &str) -> Option<bool> {
+        let kept = |s: &Selection| s.keep_dirs.contains(rel);
+        let data = self.region(rel, Region::Data) == Region::Data;
+        data.then(|| !self.selected.as_ref().is_some_and(kept))
+    }
+
     /// Is `rel` the top of something removed without rescue by the name its
     /// folder lists (an ignored root)?
     pub(super) fn ignores(&self, rel: &str) -> bool {
@@ -836,8 +847,8 @@ fn remove_into(
             drop(opened);
             // Selective: an emptied directory the result does not need goes
             // (`rmdir` refuses one that still holds anything: kept).
-            if let Some(selection) = &known.selected {
-                if !selection.keep_dirs.contains(rel) {
+            if known.selected.is_some() {
+                if known.folder(rel) == Some(true) {
                     if let Ok(unlinked) = dir.remove_empty_workspace_child_dir(child) {
                         w.removed.dirs += 1;
                         w.removed.count_streams(unlinked);

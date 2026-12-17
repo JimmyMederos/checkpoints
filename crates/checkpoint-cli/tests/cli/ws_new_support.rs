@@ -475,6 +475,26 @@ impl Drop for Unreadable {
     }
 }
 
+/// Copy a folder as it is: `cp -a`.
+pub fn copy_all(from: &Path, to: &Path) {
+    if cfg!(unix) {
+        let out = Command::new("cp").arg("-a").args([from, to]).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        return;
+    }
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_all(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
 pub fn names(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .map(|entries| {

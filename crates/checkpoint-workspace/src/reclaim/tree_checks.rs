@@ -38,6 +38,8 @@ mod platform;
 #[path = "tree_checks/windows.rs"]
 mod platform;
 
+#[cfg(windows)]
+pub(super) use platform::free_to_recycle;
 pub(super) use platform::{
     last_look, open_trash, patiently, plan_checks, remove_trash, rename, still_free,
     who_stopped_the_delete, who_stopped_the_rename, who_uses,
@@ -84,6 +86,9 @@ pub struct NamedStreams {
     pub entries: u64,
     /// The first few, with the names of their streams.
     pub sample: Vec<(String, Vec<String>)>,
+    /// The first of those that are neither the tree's top nor in something
+    /// ignored, and how many there are.
+    pub in_data: Option<(String, Vec<String>, u64)>,
     /// All of them, to compare with another look ([`NamedStreams::told`]).
     pub seen: [u64; 4],
     /// One mark for each; `None`: there are too many to keep.

@@ -211,14 +211,9 @@ fn review_r4_a_resume_past_the_clearing_scans_for_holders_first() {
     let ws = w.ws("agent-1");
     kill(&w, "ws-recycle:cleared-unplaced", &c2);
     let before = snapshot(&ws);
-    let mut holder = std::process::Command::new("sleep")
-        .arg("120")
-        .current_dir(&ws)
-        .spawn()
-        .unwrap();
+    let sitting = Sitting::in_dir(&ws);
     let out = ck(&w, &["ws", "new", "agent-2", "--continue", "--sudo-scan"]);
-    let _ = holder.kill();
-    let _ = holder.wait();
+    drop(sitting);
     let said = format!("{}{}", out.stdout, out.stderr);
     assert_ne!(out.code, 0, "{said}");
     assert!(said.contains("ws/recycle-in-use"), "{said}");

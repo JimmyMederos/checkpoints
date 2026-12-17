@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::ffi::OsStr;
 
 /// No file larger than this is read to be compared.
-pub(super) const MOST: u64 = 256 << 20;
+pub(crate) const MOST: u64 = 256 << 20;
 
 /// A path in the tree as Git spells it: names with `/` between them, in any
 /// bytes but those two.

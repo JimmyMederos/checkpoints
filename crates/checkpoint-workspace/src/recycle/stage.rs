@@ -4,9 +4,9 @@
 use super::*;
 
 impl Run<'_> {
-    /// Remove this run's staging container, which only ever holds files
-    /// never public (only while nothing has been placed from it: the record
-    /// is before `placing`).
+    /// Remove this run's staging container (only while nothing has been placed
+    /// from it: the record is before `placing`). One that holds anything but
+    /// what ckpt staged is refused ([`NOT_STAGED`]) and left as it is.
     pub(super) fn remove_staging(&self) -> Result<bool, CheckpointError> {
         let phase = self.info().phase.as_str();
         if phase != RECYCLE_INTENT && phase != RECYCLE_CLEARING {
@@ -15,27 +15,60 @@ impl Run<'_> {
                 format!("the recycle is in phase {phase}: its staging directory is not removed"),
             ));
         }
-        let parent_path = self.parent_path();
-        let parent = PlatformRootedDir::open(&parent_path)?;
-        let name = self.staging_name();
-        if name.is_empty() || parent.metadata(&name)?.is_none() {
+        let Some(staged) = self.look_at_staging()? else {
             return Ok(false);
+        };
+        if !staged.others.is_empty() {
+            return Err(fail(
+                NOT_STAGED,
+                format!(
+                    "{}. Nothing in it was used or removed",
+                    self.holds_others(&staged)
+                ),
+            ));
         }
-        let container = staging::reopen(&parent, &parent_path, &name)?;
-        crate::reclaim::delete::remove_contents(&container, &mut |_| {})?;
-        drop(container);
-        staging::remove_emptied(&parent, &name)?;
+        staged.empty()?;
+        drop(staged);
+        let parent = PlatformRootedDir::open(&self.parent_path())?;
+        staging::remove_emptied(&parent, &self.staging_name())?;
         let _ = parent.sync_directory("");
         Ok(true)
+    }
+
+    /// Say what in the staging folder is not shown to be ckpt's.
+    fn holds_others(&self, staged: &Staged) -> String {
+        format!(
+            "{} holds files that ckpt did not put there, or that were changed since ({})",
+            self.parent_path().join(self.staging_name()).display(),
+            crate::create::some(&staged.others)
+        )
+    }
+
+    /// [`Self::remove_staging`], and why the folder stays if it does.
+    pub(super) fn staging_that_stays(&self) -> Option<String> {
+        let err = self.remove_staging().err()?;
+        let at = self.parent_path().join(self.staging_name());
+        Some(match err.code {
+            staging::CHANGED | NOT_STAGED => err.message,
+            _ => format!("{} could not be removed: {}", at.display(), err.message),
+        })
+    }
+
+    /// What an earlier run staged goes, before the tree is proven again: what it
+    /// can have been follows from the rescue that run had.
+    pub(super) fn clear_staging(&mut self) -> Result<(), CheckpointError> {
+        let removed = self.remove_staging();
+        if removed.map_err(|err| self.staging_is_not_ours(err))? {
+            self.notes
+                .push("removed the staging directory an earlier run left".to_string());
+        }
+        Ok(())
     }
 
     /// Write every file of `diff.write` into a fresh private container.
     pub(super) fn stage(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
         let t = Instant::now();
-        if self.remove_staging()? {
-            self.notes
-                .push("removed the staging directory an earlier run left".to_string());
-        }
+        self.clear_staging()?;
         let parent_path = self.parent_path();
         let parent = PlatformRootedDir::open(&parent_path)?;
         let name = self.staging_name();
@@ -62,17 +95,15 @@ impl Run<'_> {
                 "the staging directory is on another volume than the tree",
             ));
         }
-        self.write_staged(&container, "files", &diff.write)?;
+        self.write_staged(&container, FILES, &diff.write)?;
         self.timings.push(("stage", ms(t)));
         Ok(())
     }
 
     /// What to say about a staging directory left behind. Its removal is
-    /// advised only when every file in it was just read and found to be a
-    /// copy of the commit's file at its path (which the store holds): ckpt
-    /// writes nothing else there, and checks rather than trusts that
-    /// (review round 4, finding 1). Anything else is named, never offered
-    /// for deletion.
+    /// advised only when everything in it was just shown to be ckpt's: copies of
+    /// files that the store holds (review round 4, finding 1). Anything else is
+    /// named, never offered for deletion.
     pub(super) fn staging_left_note(&self) -> String {
         // A record whose staging name is not of this module's form beside
         // the tree names nothing to remove (review round 5, finding 5d).
@@ -84,54 +115,24 @@ impl Run<'_> {
             );
         }
         let path = self.parent_path().join(self.staging_name());
-        let copies = self.staging_holds_only_copies();
-        if copies {
-            format!(
+        match self.look_at_staging() {
+            Ok(None) => format!("{} is gone", path.display()),
+            Ok(Some(staged)) if staged.others.is_empty() => format!(
                 "{} holds only copies of the new commit's files (each was read and checked \
-                 against the commit just now; the store holds them all): `rm -rf -- {}` removes \
-                 it",
+                 against the commit just now; the store holds them all): {} removes it",
                 path.display(),
-                q(&path.to_string_lossy())
-            )
-        } else {
-            format!(
-                "{} holds files that are not, or could not be shown to be, copies of the new \
-                 commit's; look at them before you remove it",
-                path.display()
-            )
+                advice::code(&advice::remove_folder(&path.to_string_lossy()))
+            ),
+            Ok(Some(staged)) => format!(
+                "{}. It was left there; look at them before you remove it",
+                self.holds_others(&staged)
+            ),
+            Err(err) => format!(
+                "{} was left as it is ({}): look at what is in it before you remove it",
+                path.display(),
+                err.message.trim_end_matches('.')
+            ),
         }
-    }
-
-    /// Every file of the staging directory is a copy of the commit's entry
-    /// at its path (`files/<path>` or `refill-*/<path>`), bytes, bits and
-    /// link targets; nothing else is there.
-    pub(super) fn staging_holds_only_copies(&self) -> bool {
-        let Ok(parent) = PlatformRootedDir::open(&self.parent_path()) else {
-            return false;
-        };
-        // Private still (B5), or nothing in it is vouched for.
-        let Ok(container) = parent.open_private_child_root(&self.staging_name()) else {
-            return false;
-        };
-        let want: HashMap<&str, &ManifestEntry> = self
-            .checkout
-            .entries()
-            .iter()
-            .map(|e| (e.path(), e))
-            .collect();
-        let mut listed: Vec<(String, bool)> = Vec::new();
-        if list_files(&container, "", &mut listed).is_err() {
-            return false;
-        }
-        listed.iter().filter(|(_, is_dir)| !is_dir).all(|(rel, _)| {
-            let Some((top, inner)) = rel.split_once('/') else {
-                return false;
-            };
-            (top == "files" || top.starts_with("refill-"))
-                && want
-                    .get(inner)
-                    .is_some_and(|entry| Self::staged_is(&container, rel, entry).is_some())
-        })
     }
 
     /// Write `entries` into a fresh directory `dir` of the staging
@@ -147,7 +148,7 @@ impl Run<'_> {
         dir: &str,
         entries: &[ManifestEntry],
     ) -> Result<(), CheckpointError> {
-        let mut fresh = container.create_fresh_tree(dir)?;
+        let mut fresh = container.create_fresh_workspace_tree(dir)?;
         let sub = TreeManifest::new(
             self.checkout.root_id().map(str::to_string),
             Vec::new(),
@@ -172,11 +173,10 @@ impl Run<'_> {
         let reader = StoreReader::new(&self.store);
         let rplan = fresh_plan(&sub, fresh.name_semantics())?;
         // Real modification times: a rewritten file must look changed to a
-        // build tool (H147 pins only a fresh tree's).
+        // build tool (H147 pins only a fresh tree's). See [`Run::freshen`].
         let options = FreshOptions {
             durability: Durability::Recreatable,
             threads: self.threads,
-            mtime: None,
             ..FreshOptions::default()
         };
         let checked = crate::create::GitChecked::new(&reader.blobs, &sub_tree, &sub)?;
@@ -191,15 +191,20 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Is the staged entry at `rel` (in `dir`) exactly `want`: its kind, its
-    /// permission bits, its bytes or link target? Returns the inode and
-    /// mtime it was judged with.
+    /// Is the entry at `rel` (in `dir`) exactly `want`, and a file of its own:
+    /// its kind, its permission bits, its bytes or link target? Returns the inode
+    /// and mtime it was judged with.
     pub(super) fn staged_is(
         dir: &PlatformRootedDir,
         rel: &str,
         want: &ManifestEntry,
     ) -> Option<StagedId> {
-        let meta = dir.metadata(rel).ok()??;
+        let (meta, id) = stat_at(dir, rel).ok()??;
+        // ckpt stages none like that, and it could not be flushed.
+        #[cfg(windows)]
+        if windows::is_read_only(dir, rel).ok()? {
+            return None;
+        }
         match want {
             ManifestEntry::File {
                 hash: Some(hash),
@@ -207,31 +212,24 @@ impl Run<'_> {
                 mode,
                 ..
             } => {
-                let mode_ok =
-                    mode.is_none_or(|m| meta.mode.is_some_and(|got| got & 0o7777 == m & 0o7777));
-                if meta.kind != EntryKind::File || !mode_ok || size.is_some_and(|n| n != meta.len) {
+                if meta.kind != EntryKind::File
+                    || !mode_is(meta.mode, *mode)
+                    || size.is_some_and(|n| n != meta.len)
+                    || !staged::is_single(dir, rel)
+                {
                     return None;
                 }
                 let budget = checkpoint_fs::ByteBudget {
                     role: "recycle-staged",
                     bytes: u64::MAX / 2,
                 };
-                let facts = meta.facts?;
                 let (_, got) = dir.hash_file_streaming(rel, budget).ok()??;
-                let after = dir.metadata(rel).ok()??.facts?;
-                (got == *hash
-                    && after.inode == facts.inode
-                    && after.mtime_ns == facts.mtime_ns
-                    && after.ctime_ns == facts.ctime_ns)
-                    .then_some((facts.inode, facts.mtime_ns, facts.ctime_ns))
+                let (_, after) = stat_at(dir, rel).ok()??;
+                (got == *hash && after == id).then_some(id)
             }
             ManifestEntry::Link { target, .. } => {
                 let now = dir.symlink_target(rel).ok()??;
-                (meta.kind == EntryKind::Symlink && now == *target).then_some((
-                    None,
-                    meta.facts.map_or(0, |f| f.mtime_ns),
-                    None,
-                ))
+                (meta.kind == EntryKind::Symlink && now == *target).then_some((None, id.1, None))
             }
             _ => None,
         }
@@ -239,8 +237,9 @@ impl Run<'_> {
 
     // ---- clearing ----------------------------------------------------
 
-    pub(super) fn clear(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
-        let t = Instant::now();
+    /// What the clearing goes by, and the last look asks about before it (W60):
+    /// the proof, and what `diff` removes and keeps.
+    pub(super) fn known(&self, diff: &Diff) -> crate::reclaim::delete::Known {
         let proof = self.proof.as_ref().expect("proven before the clearing");
         let hashes: HashMap<String, String> = proof
             .manifest
@@ -255,8 +254,14 @@ impl Run<'_> {
                 _ => None,
             })
             .collect();
-        let known = crate::reclaim::delete::Known::from_walk(&proof.walked, &hashes)
-            .selected(diff.remove.clone(), diff.keep_dirs.clone());
+        let known = crate::reclaim::delete::Known::from_walk(&proof.walked, &hashes);
+        let (remove, keep_dirs) = (diff.remove.clone(), diff.keep_dirs.clone());
+        known.selected(remove, keep_dirs)
+    }
+
+    pub(super) fn clear(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
+        let t = Instant::now();
+        let known = self.known(diff);
         let tree = self.open_tree()?;
         let removed = crate::reclaim::delete::remove_known(&tree, &known, &mut |n| {
             if n == 1 {
@@ -277,6 +282,7 @@ impl Run<'_> {
     /// A stop in the middle: say exactly what is where.
     pub(super) fn stopped(&self, err: CheckpointError) -> CheckpointError {
         let name = &self.new.name;
+        let (go_on, let_go) = (self.command("--continue"), self.command("--abandon"));
         let code = if err.code == "ws/changed-after-verify" {
             "ws/recycle-changed-after-proof"
         } else {
@@ -287,10 +293,9 @@ impl Run<'_> {
             format!(
                 "{}. The recycle of {} into `{name}` stopped here, at phase {}: nothing that \
                  is not proven saved was removed, and the file named is kept as it is. The \
-                 previous agent's work is in rescue {} (`ckpt ws new {name} --abandon` keeps \
-                 it restorable). Move what you want to keep out of the tree, then `ckpt ws new \
-                 {name} --continue` (before files are placed, it saves anything new into the \
-                 rescue first)",
+                 previous agent's work is in rescue {} ({let_go} keeps it restorable). Move what \
+                 you want to keep out of the tree, then {go_on} (before files are placed, it saves \
+                 anything new into the rescue first)",
                 err.message,
                 self.tree_path.display(),
                 self.info().phase,

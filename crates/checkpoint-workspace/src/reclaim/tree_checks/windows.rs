@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{
-    Holder, HolderAnswer, HolderOptions, PlatformRootedDir, RemovalCheck, TreeSurvey, Unanswered,
+    Holder, HolderAnswer, HolderOptions, OpenCheck, PlatformRootedDir, RemovalCheck, TreeSurvey,
+    Unanswered,
 };
 
 use super::super::{progress, Blocker, TRASH_DIR};
@@ -114,6 +115,71 @@ pub(in crate::reclaim) fn who_uses(tree: &Path) -> Option<Blocker> {
     }
 }
 
+/// May a recycle take the tree over (docs/HAZARDS.md W58)? `None`: no handle is
+/// open on it or beneath it, and, with `whole`, no program has one of its files
+/// mapped for writing, runs or has loaded one.
+///
+/// Less than [`who_uses`], which costs more than most recycles save: not seen
+/// is a program that only READS a file, without a handle or by a hard link
+/// outside the tree. It can lose nothing: a recycle never writes in a file,
+/// and what it removes is saved. For a recycle alone, whose owner has said that
+/// they are done with the tree; what acts unattended asks `who_uses`.
+///
+/// `name_them`: name the programs that are in the way, which takes the long
+/// look.
+pub(in crate::reclaim) fn free_to_recycle(
+    tree: &Path,
+    whole: bool,
+    name_them: bool,
+) -> Option<Blocker> {
+    let found = own_directory(tree).or_else(|| open_in(tree, name_them));
+    if found.is_some() || !whole {
+        return found;
+    }
+    // The handles last: that look is as fresh as any can be.
+    still_free(tree).or_else(|| open_in(tree, name_them))
+}
+
+/// Whoever has a handle open on the tree or beneath it.
+fn open_in(tree: &Path, name_them: bool) -> Option<Blocker> {
+    let asked = || -> Result<OpenCheck, CheckpointError> {
+        let expected = PlatformRootedDir::open(tree)?.identity();
+        let (Some(parent), Some(name)) = (tree.parent(), tree.file_name()) else {
+            return Err(refusal(
+                "ws/cannot-tell",
+                "it has no folder above it",
+                JsonObject::new(),
+            ));
+        };
+        let parent = PlatformRootedDir::open(parent)?;
+        parent.child_open_check(&name.to_string_lossy(), expected, PATIENCE)
+    };
+    match asked() {
+        Ok(OpenCheck::NothingOpen) => None,
+        Ok(OpenCheck::Top(by)) => Some(held(by, None)),
+        Ok(OpenCheck::Beneath) => {
+            let named = name_them.then(|| who_stopped_the_rename(tree)).flatten();
+            Some(named.unwrap_or_else(|| {
+                Blocker::verdict(
+                    "ws/in-use",
+                    "the tree is in use: a program has a file or a folder in it open (a terminal \
+                     or an editor in one of its folders counts). Close it and run the command \
+                     again. (Windows says the same of a tree that you may not rename: if nothing \
+                     has it open, look at the permissions of the folder above it)",
+                )
+            }))
+        }
+        Ok(OpenCheck::CannotTell(error)) | Err(error) => Some(Blocker::cannot_tell(
+            "ws/cannot-tell",
+            format!(
+                "whether a program uses {} could not be found out: {}",
+                tree.display(),
+                error.message
+            ),
+        )),
+    }
+}
+
 pub(in crate::reclaim) fn last_look(
     tree: &Path,
     disposable: &(dyn Fn(&str) -> bool + Sync),
@@ -149,7 +215,10 @@ fn as_one(mut blockers: Vec<Blocker>) -> Option<Blocker> {
 
 fn streams_of(survey: TreeSurvey) -> NamedStreams {
     let kept = survey.stream_marks.len() <= checkpoint_fs::STREAM_MARKS;
+    let in_data = survey.streams_in_data;
+    let first = in_data.sample.into_iter().next();
     NamedStreams {
+        in_data: first.map(|(path, streams)| (path, streams, in_data.entries)),
         marks: kept.then_some(survey.stream_marks),
         entries: survey.streams.entries,
         sample: survey.streams.sample,

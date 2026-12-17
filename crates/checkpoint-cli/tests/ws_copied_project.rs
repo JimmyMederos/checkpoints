@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use support::{get, text, write, Out, World};
+use support::{copy_all, get, text, write, Out, World};
 
 /// What is copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,25 +248,6 @@ fn recorded_store(root: &Path) -> Option<String> {
     let record = checkpoint_format::parse_json(&text).unwrap();
     let store = record.as_object().unwrap().get("store")?;
     store.as_str().map(str::to_owned)
-}
-
-fn copy_all(from: &Path, to: &Path) {
-    if cfg!(unix) {
-        let out = Command::new("cp").arg("-a").args([from, to]).output();
-        let out = out.unwrap();
-        assert!(out.status.success(), "{out:?}");
-        return;
-    }
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let to = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_all(&entry.path(), &to);
-        } else {
-            fs::copy(entry.path(), to).unwrap();
-        }
-    }
 }
 
 fn every_file(dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {

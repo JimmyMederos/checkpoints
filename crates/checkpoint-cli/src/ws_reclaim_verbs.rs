@@ -862,9 +862,6 @@ fn reclaimed_json(report: &ReclaimReport, dry_run: bool) -> JsonValue {
 pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<String> {
     let sweep = reclaim::sweep_command(store);
     let back = reclaim::move_back_command(store, reclaim::selector(record));
-    if let Some((_, why)) = reclaim::elsewhere_only(store, record) {
-        return Some(why);
-    }
     match record.state.as_str() {
         STATE_PRESERVED => Some("PRESERVED: recovery archives retained; physical remnants may remain; no further deletion is allowed".to_string()),
         STATE_RECLAIMING | STATE_RECLAIMED | STATE_CREATING | STATE_RESTORING
@@ -908,9 +905,14 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
             let info = record.recycle.as_ref();
             let into = info.map_or("?", |i| i.into_name.as_str());
             Some(format!(
-                "RECYCLING into `{into}` (phase {}); {} finishes it, `--abandon` lets go of it",
+                "RECYCLING into `{into}` (phase {}); {} finishes it, {} lets go of it",
                 info.map_or("?", |i| i.phase.as_str()),
-                reclaim::new_command(store, into, "--continue")
+                reclaim::new_command(store, into, "--continue"),
+                if cfg!(windows) {
+                    reclaim::new_command(store, into, "--abandon")
+                } else {
+                    "`--abandon`".to_string()
+                }
             ))
         }
         STATE_RECYCLED => {
@@ -920,7 +922,7 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
                 info.map_or("?", |i| i.into_name.as_str()),
                 info.and_then(|i| i.rescue_tip())
                     .map_or("?", |c| c.get(..12).unwrap_or(c)),
-                reclaim::restore_command(store, record, &["--to <dir>"])
+                reclaim::restore_elsewhere(store, &record.workspace_id)
             ))
         }
         STATE_QUARANTINED => {

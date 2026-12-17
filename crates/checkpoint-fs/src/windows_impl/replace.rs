@@ -364,7 +364,12 @@ pub(super) fn sharing_conflict(dir: &WinDir, name: &OsStr) -> io::Result<Sharing
 /// Only "this volume or OS does not know the extended rename" (the codes of
 /// [`extended_unsupported`]) falls back to the legacy rename, with the legacy
 /// semantics; every other error is returned.
-fn rename_handle(file: &File, dest_dir: &WinDir, to: &OsStr, replace: bool) -> io::Result<()> {
+pub(super) fn rename_handle(
+    file: &File,
+    dest_dir: &WinDir,
+    to: &OsStr,
+    replace: bool,
+) -> io::Result<()> {
     // The destination is a single plain name; the kernel treats a relative
     // `FileName` with separators as a path below `RootDirectory`.
     check_component(to)?;

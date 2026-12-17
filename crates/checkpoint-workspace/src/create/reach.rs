@@ -343,7 +343,7 @@ pub(super) fn not_a_registration(private: &Path) -> Option<String> {
 }
 
 /// The first few of `paths`, and how many more there are.
-pub(super) fn some(paths: &[String]) -> String {
+pub(crate) fn some(paths: &[String]) -> String {
     let mut shown: Vec<String> = paths
         .iter()
         .take(5)
@@ -357,7 +357,7 @@ pub(super) fn some(paths: &[String]) -> String {
 
 /// `err`, which stopped the run of the workspace `id`, with the commands that
 /// end the run, when it is not finished and the error does not say.
-pub(super) fn with_the_way_on(
+pub(crate) fn with_the_way_on(
     registry: &Registry,
     id: &str,
     mut err: CheckpointError,

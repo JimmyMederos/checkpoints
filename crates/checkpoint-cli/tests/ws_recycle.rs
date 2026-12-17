@@ -10,22 +10,24 @@
 //! uncommitted edit) must come back whole from `ws restore --to`.
 //!
 //! A recycle refuses a tree it cannot show no process uses, and a machine
-//! always has processes it cannot inspect without privilege (`ssh-agent`,
+//! with Linux always has processes it cannot inspect without privilege (`ssh-agent`,
 //! `systemd --user`), so these tests pass `--sudo-scan` and need
 //! passwordless sudo; without it each says SKIPPED loudly and passes.
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
 #[path = "cli/dry_run_snapshot.rs"]
 mod dry_run_snapshot;
+#[path = "cli/recycle_os.rs"]
+mod recycle_os;
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use recycle_os::{as_committed, executable, identity, names_of, sudo_ok, Sitting};
 use support::{get, snapshot, text, write, Entry, Out, World};
 
 #[path = "ws_recycle/after_proof.rs"]
@@ -40,21 +42,11 @@ mod review_r1;
 mod review_r2;
 #[path = "ws_recycle/review_r3.rs"]
 mod review_r3;
+#[cfg(target_os = "linux")]
 #[path = "ws_recycle/sudo_scan.rs"]
 mod sudo_scan;
 
 const LIMIT: Duration = Duration::from_secs(120);
-
-fn sudo_ok(test: &str) -> bool {
-    let ok = std::process::Command::new("sudo")
-        .args(["-n", "true"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        eprintln!("SKIPPED {test}: needs passwordless sudo for --sudo-scan");
-    }
-    ok
-}
 
 fn ck(w: &World, args: &[&str]) -> Out {
     w.ckpt_within(&[], args, LIMIT)
@@ -94,6 +86,7 @@ fn world(tag: &str) -> (World, String, String) {
         .map(|l| format!("{l}\n"))
         .collect();
     fs::write(&exclude, kept).unwrap();
+    as_committed(&w);
     for i in 0..40 {
         write(&proj, &format!("keep/k{i:02}.txt"), &format!("kept {i}\n"));
     }
@@ -108,12 +101,13 @@ fn world(tag: &str) -> (World, String, String) {
     write(&proj, "empty.txt/inner.txt", "a file became a directory\n");
     fs::remove_dir_all(proj.join("src/deep")).unwrap();
     write(&proj, "src/deep", "a directory became a file\n");
-    fs::set_permissions(proj.join("bin/run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
-    fs::set_permissions(proj.join("README.md"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::remove_file(proj.join("main-link")).unwrap();
-    std::os::unix::fs::symlink("README.md", proj.join("main-link")).unwrap();
-    fs::remove_file(proj.join("keep/k00.txt")).unwrap();
-    std::os::unix::fs::symlink("k01.txt", proj.join("keep/k00.txt")).unwrap();
+    executable(&w, "bin/run.sh", false);
+    executable(&w, "README.md", true);
+    #[cfg(unix)]
+    for (link, leads_to) in [("main-link", "README.md"), ("keep/k00.txt", "k01.txt")] {
+        fs::remove_file(proj.join(link)).unwrap();
+        std::os::unix::fs::symlink(leads_to, proj.join(link)).unwrap();
+    }
     for i in 0..300 {
         write(
             &proj,
@@ -207,11 +201,6 @@ fn assert_exact(w: &World, ws: &Path, commit: &str) {
         &["worktree", "remove", "--force", dir.to_str().unwrap()],
     );
     assert_eq!(w.staged(ws), theirs, "the index differs from git's");
-}
-
-fn identity(path: &Path) -> (u64, i64, i64) {
-    let m = fs::symlink_metadata(path).unwrap();
-    (m.ino(), m.mtime(), m.mtime_nsec())
 }
 
 fn record_by_name(w: &World, name: &str) -> checkpoint_format::JsonValue {

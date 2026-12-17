@@ -158,7 +158,7 @@ pub enum Access {
     Changed(String),
 }
 
-pub(super) fn access(target: &Path) -> Access {
+pub(crate) fn access(target: &Path) -> Access {
     let opened = match (target.parent(), target.file_name().and_then(|n| n.to_str())) {
         (Some(parent), Some(name)) => {
             PlatformRootedDir::open(parent).and_then(|parent| parent.open_private_child_root(name))

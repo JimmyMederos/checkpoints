@@ -272,3 +272,84 @@ fn both_recycle_previews_leave_the_eligible_tree_git_and_store_untouched() {
         dry_run_snapshot::unchanged(&w.base, &before, &args);
     }
 }
+
+/// A build that ends after the files were staged, and before the last look at
+/// who uses the tree: it was of the old sources, so what is placed has to be
+/// later than its output (H154).
+#[test]
+fn a_build_that_ended_after_the_staging_is_older_than_what_is_placed() {
+    if !sudo_ok("a_build_that_ended_after_the_staging_is_older_than_what_is_placed") {
+        return;
+    }
+    let (w, c1, c2) = world("late-build");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let built = ws.join("target/debug/late");
+    let out = paused_recycle(&w, &c2, || {
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&built, "of the old sources\n").unwrap();
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let before = snapshot(&ws);
+    assert!(before.iter().any(|(path, _)| path == "target/debug/late"));
+    let placed = w.git(&ws, &["diff", "--name-only", "--diff-filter=d", &c1, &c2]);
+    for path in placed.lines() {
+        let path = ws.join(path);
+        if fs::symlink_metadata(&path).unwrap().is_file() {
+            assert!(written(&path) > written(&built), "{}", path.display());
+        }
+    }
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}
+
+/// What came after the proof is data, whatever the ignore rules say: only
+/// what the proof saw is carried (W60). An empty folder goes; a file, a link,
+/// or a folder that Git does not ignore stops the clearing, is kept, and
+/// `--continue` proves the tree again.
+#[test]
+fn what_came_after_the_proof_is_data_whatever_the_ignore_rules_say() {
+    if !sudo_ok("what_came_after_the_proof_is_data_whatever_the_ignore_rules_say") {
+        return;
+    }
+    // An empty folder, also where the new commit has a file.
+    let (w, c1, c2) = world("late-empty");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let out = paused_recycle(&w, &c2, || {
+        fs::create_dir(ws.join("notes/target")).unwrap();
+        fs::create_dir_all(ws.join("src/deep/target")).unwrap();
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2);
+    // What stops it.
+    for late in ["file", "link", "not ignored by git"] {
+        let (w, c1, c2) = world("late-entry");
+        let ws = agent_day(&w, "agent-1", &c1);
+        if late == "not ignored by git" {
+            fs::write(ws.join(".ckptignore"), "target/\nnode_modules/\ncache/\n").unwrap();
+        }
+        let at = match late {
+            "not ignored by git" => ws.join("cache/x.o"),
+            _ => ws.join("notes/target"),
+        };
+        let out = paused_recycle(&w, &c2, || match late {
+            #[cfg(unix)]
+            "link" => std::os::unix::fs::symlink(&w.base, &at).unwrap(),
+            #[cfg(windows)]
+            "link" => std::os::windows::fs::symlink_dir(&w.base, &at).unwrap(),
+            _ => write(
+                at.parent().unwrap(),
+                at.file_name().unwrap().to_str().unwrap(),
+                "late\n",
+            ),
+        });
+        let said = format!("{late}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/recycle-changed-after-proof", "{said}");
+        assert!(fs::symlink_metadata(&at).is_ok(), "{said}");
+        assert!(said.contains("at phase clearing"), "{said}");
+        assert_ne!(
+            text(&record_by_name(&w, "agent-2"), &["state"]),
+            "ready",
+            "{said}"
+        );
+    }
+}

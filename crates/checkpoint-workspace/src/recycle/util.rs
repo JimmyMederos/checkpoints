@@ -44,37 +44,54 @@ pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &s
     }
 }
 
-/// `files/...` of the staging container, depth first: (path, is a dir).
-pub(super) fn list_files(
+/// Remove the entry at `rel` beneath `dir`, which is ckpt's own: a file, a link
+/// or an empty directory, on Windows a read-only one too. The attribute is not
+/// cleared for that: it belongs to every name that the file has.
+pub(super) fn remove_own(
     dir: &PlatformRootedDir,
-    at: &str,
-    out: &mut Vec<(String, bool)>,
+    rel: &str,
+    is_dir: bool,
 ) -> Result<(), CheckpointError> {
-    for entry in dir.root_entries()? {
-        let Some(name) = entry.name.to_str() else {
-            return Err(fail(
-                "ws/recycle-staging",
-                "the staging directory holds a name that is not UTF-8",
-            ));
-        };
-        let rel = if at.is_empty() {
-            name.to_string()
+    let remove = |dir: &PlatformRootedDir, last: &str| {
+        let name = checkpoint_fs::ChildName::Checked(last);
+        let removed = if is_dir {
+            dir.remove_empty_workspace_child_dir(name)
         } else {
-            format!("{at}/{name}")
+            dir.remove_workspace_child(name)
         };
-        let kind = match entry.kind {
-            EntryKind::Unknown => dir.metadata(name)?.map_or(EntryKind::Unknown, |m| m.kind),
-            k => k,
-        };
-        if kind == EntryKind::Dir {
-            out.push((rel.clone(), true));
-            let child = dir.open_child_root(name)?;
-            list_files(&child, &rel, out)?;
-        } else {
-            out.push((rel, false));
-        }
+        removed.map(drop)
+    };
+    let Some((up, last)) = rel.rsplit_once('/') else {
+        return remove(dir, rel);
+    };
+    let mut names = up.split('/');
+    let mut at = dir.open_child_root(names.next().unwrap_or_default())?;
+    for part in names {
+        at = at.open_child_root(part)?;
     }
-    Ok(())
+    remove(&at, last)
+}
+
+/// Remove the file at `rel` of the workspace `tree` if `guard`, which is shown it
+/// held open, says so. On Windows a read-only one too, as a removal of the whole
+/// workspace does.
+pub(super) fn remove_guarded(
+    tree: &PlatformRootedDir,
+    rel: &str,
+    guard: checkpoint_fs::ExistingGuard<'_>,
+) -> Result<(), CheckpointError> {
+    #[cfg(windows)]
+    {
+        let mut names: Vec<&str> = rel.split('/').collect();
+        let name = names.pop().unwrap_or_default();
+        let mut at = tree.try_clone()?;
+        for folder in names {
+            at = at.open_child_root_no_xdev(folder)?;
+        }
+        at.remove_workspace_child_guarded(name, guard).map(drop)
+    }
+    #[cfg(not(windows))]
+    tree.remove_entry_no_xdev_guarded(rel, guard).map(drop)
 }
 
 /// Flush the directory at `rel` beneath `dir`. One the platform or the volume
@@ -121,8 +138,15 @@ pub(super) fn sync_dirs<'a>(
     Ok(())
 }
 
+/// The entries are one file: the same bytes and the same permission bits, which
+/// Windows does not have (there a capture records none).
 pub(super) fn same_entry(old: &ManifestEntry, new: &ManifestEntry) -> bool {
     match (old, new) {
+        #[cfg(windows)]
+        (ManifestEntry::File { hash: Some(a), .. }, ManifestEntry::File { hash: Some(b), .. }) => {
+            a == b
+        }
+        #[cfg(not(windows))]
         (
             ManifestEntry::File {
                 hash: Some(a),
@@ -140,53 +164,97 @@ pub(super) fn same_entry(old: &ManifestEntry, new: &ManifestEntry) -> bool {
     }
 }
 
-/// The file at `path` has no other name (a link has none to count).
+/// What one stat of an entry of the tree says (a link is not followed): for the
+/// index, and to know the entry again.
+pub(super) struct Look {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mode: Option<u32>,
+    pub id: StagedId,
+    /// How many names the file has.
+    pub links: u64,
+    /// What a walk's stamp of it would be, where a walk makes one.
+    pub stamp: Option<StatStamp>,
+    /// What git keeps of it in the index.
+    pub stat: index::EntryStat,
+}
+
+impl Look {
+    /// The file has no other name (a link has none to count).
+    pub(super) fn is_single(&self) -> bool {
+        self.kind == EntryKind::Symlink || self.links <= 1
+    }
+}
+
+/// [`Look`] at `rel` of the tree `tree`, which is at `path`. `Ok(None)`: absent.
 #[cfg(unix)]
-pub(super) fn single_link(path: &Path) -> bool {
+pub(super) fn look(
+    _tree: &PlatformRootedDir,
+    path: &Path,
+    rel: &str,
+) -> Result<Option<Look>, CheckpointError> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || m.nlink() <= 1)
+    let meta = match std::fs::symlink_metadata(path.join(rel)) {
+        Ok(meta) => meta,
+        Err(err) if staging::is_gone(&err) => return Ok(None),
+        Err(err) => return Err(fail("ws/cannot-tell", err.to_string())),
+    };
+    let ns = |s: i64, ns: i64| i128::from(s) * 1_000_000_000 + i128::from(ns);
+    let kind = meta.file_type();
+    Ok(Some(Look {
+        kind: match () {
+            () if kind.is_symlink() => EntryKind::Symlink,
+            () if kind.is_dir() => EntryKind::Dir,
+            () if kind.is_file() => EntryKind::File,
+            () => EntryKind::Other,
+        },
+        size: meta.size(),
+        mode: Some(meta.mode()),
+        id: (
+            Some(u128::from(meta.ino())),
+            ns(meta.mtime(), meta.mtime_nsec()),
+            Some(ns(meta.ctime(), meta.ctime_nsec())),
+        ),
+        links: meta.nlink(),
+        stamp: StatStamp::of(&meta),
+        stat: index::EntryStat::of(&meta),
+    }))
 }
 
-#[cfg(not(unix))]
-pub(super) fn single_link(_path: &Path) -> bool {
-    true
+#[cfg(windows)]
+pub(super) fn look(
+    tree: &PlatformRootedDir,
+    _path: &Path,
+    rel: &str,
+) -> Result<Option<Look>, CheckpointError> {
+    Ok(tree.ntfs_facts(rel)?.map(|facts| windows::look_of(&facts)))
 }
 
-#[cfg(unix)]
-pub(super) fn entry_stat(meta: &std::fs::Metadata) -> index::EntryStat {
-    index::EntryStat::of(meta)
-}
-
-/// No index is written off Unix (every `ws` verb refuses there).
-#[cfg(not(unix))]
-pub(super) fn entry_stat(_meta: &std::fs::Metadata) -> index::EntryStat {
-    index::EntryStat::default()
-}
-
-#[cfg(unix)]
-pub(super) fn same_inode(
-    meta: &std::fs::Metadata,
-    ino: u128,
-    size: u64,
-    mtime: i128,
-    ctime: i128,
-) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    u128::from(meta.ino()) == ino
-        && meta.size() == size
-        && i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()) == mtime
-        && i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()) == ctime
-}
-
-#[cfg(not(unix))]
-pub(super) fn same_inode(
-    _meta: &std::fs::Metadata,
-    _ino: u128,
-    _size: u64,
-    _mtime: i128,
-    _ctime: i128,
-) -> bool {
-    false
+/// The kind, length and permission bits of the entry at `rel` beneath `dir`,
+/// and what it is known again by. `Ok(None)`: absent.
+pub(super) fn stat_at(
+    dir: &PlatformRootedDir,
+    rel: &str,
+) -> Result<Option<(checkpoint_fs::EntryMeta, StagedId)>, CheckpointError> {
+    let Some(meta) = dir.metadata(rel)? else {
+        return Ok(None);
+    };
+    #[cfg(windows)]
+    let id = match dir.ntfs_facts(rel)? {
+        Some(facts) => windows::look_of(&facts).id,
+        None => return Ok(None),
+    };
+    #[cfg(not(windows))]
+    let id = match meta.facts {
+        Some(f) => (f.inode, f.mtime_ns, f.ctime_ns),
+        None => {
+            return Err(fail(
+                "ws/cannot-tell",
+                format!("this system does not say which file {rel} is"),
+            ))
+        }
+    };
+    Ok(Some((meta, id)))
 }
 
 /// The file at `path` holds `entry`'s bytes and permission bits, and did not
@@ -195,7 +263,7 @@ pub(super) fn content_is(
     tree: &PlatformRootedDir,
     path: &str,
     entry: &ManifestEntry,
-    before: &std::fs::Metadata,
+    before: &Look,
 ) -> bool {
     let ManifestEntry::File {
         hash: Some(want),
@@ -205,14 +273,8 @@ pub(super) fn content_is(
     else {
         return false;
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if !before.file_type().is_file()
-            || mode.is_some_and(|m| before.permissions().mode() & 0o7777 != m & 0o7777)
-        {
-            return false;
-        }
+    if before.kind != EntryKind::File || !mode_is(before.mode, *mode) {
+        return false;
     }
     let budget = checkpoint_fs::ByteBudget {
         role: "recycle-verify",
@@ -221,28 +283,16 @@ pub(super) fn content_is(
     let Ok(Some((_, got))) = tree.hash_file_streaming(path, budget) else {
         return false;
     };
-    let after = tree
-        .metadata(path)
-        .ok()
-        .flatten()
-        .and_then(|m| m.facts.map(|f| (f.inode, f.mtime_ns, f.ctime_ns, m.len)));
-    #[cfg(unix)]
-    let unchanged = {
-        use std::os::unix::fs::MetadataExt;
-        after
-            == Some((
-                Some(u128::from(before.ino())),
-                i128::from(before.mtime()) * 1_000_000_000 + i128::from(before.mtime_nsec()),
-                Some(i128::from(before.ctime()) * 1_000_000_000 + i128::from(before.ctime_nsec())),
-                before.size(),
-            ))
-    };
-    #[cfg(not(unix))]
-    let unchanged = {
-        let _ = (before, mode);
-        after.is_some()
-    };
+    let unchanged = matches!(
+        stat_at(tree, path),
+        Ok(Some((meta, id))) if id == before.id && meta.len == before.size
+    );
     unchanged && &got == want
+}
+
+/// The permission bits `got` are the wanted ones. Windows has none.
+pub(super) fn mode_is(got: Option<u32>, want: Option<u32>) -> bool {
+    cfg!(windows) || want.is_none_or(|want| got.is_some_and(|got| got & 0o7777 == want & 0o7777))
 }
 
 /// A git call that writes a ref (the new branch, HEAD), with hooks off and
@@ -310,6 +360,23 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
     Ok(out)
 }
 
+/// What makes a branch at `at` (nothing: at HEAD) in the worktree `tree`, as a
+/// command; the name is the owner's to choose.
+pub(super) fn branch_command(tree: &Path, at: &str) -> String {
+    let tree = advice::quoted(&tree.to_string_lossy());
+    let at = if at.is_empty() {
+        String::new()
+    } else {
+        format!(" {at}")
+    };
+    if cfg!(windows) {
+        // A `<placeholder>` is a redirection in PowerShell.
+        advice::code(&format!("git -C {tree} branch NAME{at}"))
+    } else {
+        format!("`git -C {tree} branch <name>{at}`")
+    }
+}
+
 /// The worktree (other than `tree`) that has `full` checked out, if any.
 /// A git that cannot list the worktrees counts as "it may be" (no safety
 /// question is answered by a failure: round 3, finding 2's audit).
@@ -328,11 +395,18 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             path = Some(p);
-        } else if line.strip_prefix("branch ") == Some(full) {
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            if !branch.eq_ignore_ascii_case(full) {
+                continue;
+            }
+            // There a branch is one file, however its name is spelled.
+            let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
+            if branch != full && !ic {
+                continue;
+            }
             let Some(p) = path else {
                 return Some("(a worktree git lists without a path)".to_string());
             };
-            let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
             // "Here" also needs the tree's own `.git` to be a registration of
             // this repository: a registration naming the path whose tree now
             // holds the owner's `git init` still has the branch checked out
@@ -350,22 +424,24 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
 /// does (`index.lock` made exclusively: a git running there wins), synced in
 /// every mode: the index is what `git status` believes.
 pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use checkpoint_fs::wait_limit;
     use std::io::Write as _;
     let lock = admin.join("index.lock");
-    // waits: no, `ws new --recycle` is refused on Windows.
+    // waits: no, it makes a new file.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&lock)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(err) = written {
-        // waits: no, `ws new --recycle` is refused on Windows.
-        let _ = std::fs::remove_file(&lock);
+    // The lock is this run's own: one that stays would stop every later git
+    // there, and `--continue`.
+    let installed =
+        written.and_then(|()| wait_limit::bounded(|| std::fs::rename(&lock, admin.join("index"))));
+    if let Err(err) = installed {
+        let _ = wait_limit::bounded(|| std::fs::remove_file(&lock));
         return Err(err);
     }
-    // waits: no, `ws new --recycle` is refused on Windows.
-    std::fs::rename(&lock, admin.join("index"))?;
     sync_path(admin)
 }
 
@@ -498,6 +574,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
         umask: None,
         git_step: None,
         no_sync: plan.source.request.durability != Durability::Durable,
+        rewritten: Vec::new(),
     };
     Ok((new, info))
 }

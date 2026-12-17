@@ -179,6 +179,26 @@ pub(super) fn named_streams(file: &File) -> io::Result<Vec<String>> {
     Ok(unsaved(stream_names(file)?))
 }
 
+impl WinDir {
+    /// [`named_streams`] of this directory itself.
+    pub(crate) fn unsaved_streams(&self) -> io::Result<Vec<String>> {
+        named_streams(&self.file)
+    }
+
+    /// [`named_streams`] of the entry `name` itself (a link is not followed).
+    pub(crate) fn entry_unsaved_streams(&self, name: &OsStr) -> io::Result<Vec<String>> {
+        let file = nt_open_reparse(
+            self.raw(),
+            name,
+            FILE_READ_ATTRIBUTES,
+            FILE_OPEN,
+            0,
+            Reparse::OpenTheLink,
+        )?;
+        named_streams(&file)
+    }
+}
+
 /// Every data stream of the entry `file` is open on, the unnamed one
 /// included, each as the kernel spells it (`:name:$DATA`).
 pub(super) fn stream_names(file: &File) -> io::Result<Vec<Vec<u16>>> {

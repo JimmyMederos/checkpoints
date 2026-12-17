@@ -83,6 +83,7 @@ pub fn execute(
         policy,
         proof: None,
         placed: HashMap::new(),
+        time: None,
         counts: Counts::default(),
         timings,
         notes,
@@ -109,7 +110,14 @@ pub fn execute(
     crash_point("ws-recycle:intent-recorded");
     let git = match run.drive(false) {
         Ok(git) => git,
-        Err(err) => return Err(undo_if_untouched(&run, err)),
+        Err(err) => {
+            let err = undo_if_untouched(&run, err);
+            return Err(crate::create::with_the_way_on(
+                registry,
+                &run.new.workspace_id,
+                err,
+            ));
+        }
     };
     run.timings.push((
         "total",
@@ -144,20 +152,26 @@ pub(super) fn undo_if_untouched(run: &Run<'_>, err: CheckpointError) -> Checkpoi
         return err;
     }
     match let_go_untouched(run) {
-        Ok(()) => refusal(
+        Ok(left) => refusal(
             err.code,
             format!(
-                "{}; the tree was not changed and {} is a released workspace again",
-                err.message, run.old.name
+                "{}; the tree was not changed and {} is a released workspace again{}",
+                err.message,
+                run.old.name,
+                // (Not twice, if it is what stopped the run.)
+                left.filter(|left| !err.message.starts_with(left.as_str()))
+                    .map(|left| format!(". {left}"))
+                    .unwrap_or_default()
             ),
             err.detail.clone(),
         ),
         Err(also) => refusal(
             err.code,
             format!(
-                "{}; the tree was not changed, but the records could not be put back ({}): \
-                 `ckpt ws new {} --abandon`",
-                err.message, also.message, run.new.name
+                "{}; the tree was not changed, but the records could not be put back ({}): {}",
+                err.message,
+                also.message,
+                run.command("--abandon")
             ),
             err.detail.clone(),
         ),
@@ -165,9 +179,11 @@ pub(super) fn undo_if_untouched(run: &Run<'_>, err: CheckpointError) -> Checkpoi
 }
 
 /// Put an untouched tree's records back: staging removed, the old record
-/// `ready` (still released), the new one dropped.
-pub(super) fn let_go_untouched(run: &Run<'_>) -> Result<(), CheckpointError> {
-    run.remove_staging()?;
+/// `ready` (still released), the new one dropped. A staging directory that
+/// cannot be removed, or that holds what ckpt did not put there, stays, and what
+/// is said of it comes back: no later run could remove it either.
+pub(super) fn let_go_untouched(run: &Run<'_>) -> Result<Option<String>, CheckpointError> {
+    let left = run.staging_that_stays();
     let op = run.info().op.clone();
     run.registry.with_store_lock("ws-recycle", || {
         let listing = run.registry.list()?;
@@ -195,7 +211,8 @@ pub(super) fn let_go_untouched(run: &Run<'_>) -> Result<(), CheckpointError> {
             run.registry.remove_locked(&run.new.workspace_id)?;
         }
         Ok(())
-    })
+    })?;
+    Ok(left)
 }
 
 /// Write the two records of the intent, under one store lock: the new name

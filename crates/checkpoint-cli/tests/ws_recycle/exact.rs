@@ -69,7 +69,7 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
     assert_eq!(identity(&ws.join("keep/k05.txt")), unchanged);
     let now = identity(&ws.join("src/main.rs"));
     assert_ne!(now.0, changed.0);
-    assert!((now.1, now.2) > (changed.1, changed.2));
+    assert!(now.1 > changed.1);
     // The previous agent's files are gone from the tree.
     for gone in [
         ".env",
@@ -268,7 +268,8 @@ fn nothing_to_recycle_makes_a_fresh_workspace() {
     assert_eq!(out.code_word(), "ws/recycle-not-released");
     let doc = ok(&w, &["ws", "new", "x", "--recycle", "--sudo-scan"]);
     assert_eq!(get(&doc, &["recycle", "fallback"]).as_bool(), Some(true));
-    assert_eq!(text(&doc, &["method"]), "fast");
+    let method = if cfg!(windows) { "git" } else { "fast" };
+    assert_eq!(text(&doc, &["method"]), method);
     assert_eq!(
         text(&doc, &["workspace", "path"]),
         w.slot("slot-02").to_str().unwrap()

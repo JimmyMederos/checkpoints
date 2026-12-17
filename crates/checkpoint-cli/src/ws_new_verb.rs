@@ -25,7 +25,7 @@
 //! documents are `NewPlan::to_json` and `NewReport::to_json`.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
@@ -214,18 +214,6 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         ));
     }
     let interrupted = resume != Resume::No && recycle::is_interrupted(&registry, &request.name)?;
-    if interrupted && cfg!(windows) {
-        return Err(refusal(
-            "ws/recycling",
-            format!(
-                "the unfinished `ws new {}` is a recycle: {}. Nothing was changed",
-                request.name,
-                checkpoint_workspace::reclaim::RECYCLE_ELSEWHERE
-            ),
-            JsonObject::from([("name", JsonValue::from(request.name.as_str()))]),
-        )
-        .into());
-    }
     // Only a recycle, or the --continue of one, scans processes, so only
     // they read CKPT_SUDO_SCAN (--abandon does not).
     let sudo_scan = if recycle || (interrupted && resume == Resume::Continue) {
@@ -242,7 +230,12 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             sudo_scan,
         )
         .map_err(|err| with_next(parsed, sudo_scan, err))?;
-        emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
+        emit(
+            parsed,
+            &report.to_json(),
+            &recycle_lines(registry.store(), &report),
+            stdout,
+        )?;
         return Ok(0);
     }
     let mut fallback: Option<Fallback> = None;
@@ -269,7 +262,12 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
                     return Ok(0);
                 }
                 let report = recycle::execute(&registry, &ident, *plan)?;
-                emit(parsed, &report.to_json(), &recycle_lines(&report), stdout)?;
+                emit(
+                    parsed,
+                    &report.to_json(),
+                    &recycle_lines(registry.store(), &report),
+                    stdout,
+                )?;
                 return Ok(0);
             }
             recycle::Planned::Nothing {
@@ -603,7 +601,7 @@ fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
     lines
 }
 
-fn recycle_lines(report: &recycle::RecycleReport) -> Vec<String> {
+fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
     let mut lines = Vec::new();
     if report.abandoned {
         lines.push(format!(
@@ -655,14 +653,14 @@ fn recycle_lines(report: &recycle::RecycleReport) -> Vec<String> {
         lines.push(row(
             "rescue",
             format!(
-                "{}: `ckpt ws restore {} --to <dir>` brings {}'s files back",
+                "{}: {} brings {}'s files back",
                 report
                     .rescue
                     .iter()
                     .map(|c| short(c).to_string())
                     .collect::<Vec<_>>()
                     .join(" + "),
-                report.old.workspace_id,
+                checkpoint_workspace::reclaim::restore_elsewhere(store, &report.old.workspace_id),
                 report.old.name
             ),
         ));

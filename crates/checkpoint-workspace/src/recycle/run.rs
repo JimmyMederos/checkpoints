@@ -43,6 +43,22 @@ impl Run<'_> {
         }
     }
 
+    /// `ws new` of the workspace this run makes, with `flag`, as a command
+    /// between backticks.
+    pub(super) fn command(&self, flag: &str) -> String {
+        advice::new_command(&self.store, &self.new.name, flag)
+    }
+
+    /// What to do once the owner has put right what stopped the run. One that has
+    /// changed nothing yet is undone, so there is nothing to go on with.
+    pub(super) fn then_again(&self) -> String {
+        if self.info().phase == RECYCLE_INTENT {
+            "run the recycle again".to_string()
+        } else {
+            self.command("--continue")
+        }
+    }
+
     pub(super) fn head(&self) -> String {
         crate::reclaim::head_name(&self.old.workspace_id).to_string()
     }
@@ -102,6 +118,29 @@ impl Run<'_> {
         })
     }
 
+    /// Record, before they are staged, the files that `diff` writes anew for
+    /// another name they have: whatever comes of that name, their staged
+    /// copies are ckpt's, and placed ones are new (W59, W62). A run that went
+    /// on adds to them, and takes none away: what was staged stays ckpt's.
+    pub(super) fn record_anew(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
+        let had = &self.info().rewritten;
+        let more: Vec<String> = diff
+            .anew
+            .iter()
+            .filter(|p| !had.contains(p))
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            return Ok(()); // As almost always: nothing has another name.
+        }
+        self.update_old(|r| {
+            if let Some(info) = r.recycle.as_mut() {
+                info.rewritten.extend(more.iter().cloned());
+            }
+            Ok(())
+        })
+    }
+
     // ---- the proof ---------------------------------------------------
 
     /// Record how far switching git got (before the step it names).
@@ -121,6 +160,8 @@ impl Run<'_> {
         let bytes = self
             .registry
             .marker_bytes(&self.new.workspace_id, &self.info().marker_nonce)?;
+        #[cfg(windows)]
+        windows::give_way(&tree, MARKER_FILE)?;
         tree.durable_write(MARKER_FILE, &bytes, PublishOptions::DURABLE)?;
         Ok(())
     }
@@ -216,12 +257,14 @@ impl Run<'_> {
             if resumed {
                 staged_check(&self.tree_path)?;
                 if phase == RECYCLE_INTENT {
+                    self.clear_staging()?;
                     self.prove_intent_again()?;
                 } else {
                     self.prove_resumed()?;
                 }
             }
             let diff = self.diff()?;
+            self.record_anew(&diff)?;
             self.stage(&diff)?;
             if phase == RECYCLE_INTENT {
                 crash_point("ws-recycle:staged-tree-untouched");
@@ -235,8 +278,11 @@ impl Run<'_> {
             // every earlier refusal is.
             self.before_clearing()?;
             let t = Instant::now();
-            holders_check(&self.tree_path, self.sudo_scan)?;
+            last_holders_check(&self.tree_path, self.sudo_scan)?;
             self.timings.push(("holders", ms(t)));
+            self.time_the_placing()?;
+            #[cfg(windows)]
+            self.refuse_losses_now(&diff)?;
             scanned = true;
             if phase == RECYCLE_INTENT {
                 // From this record on, files may have been removed.
@@ -256,18 +302,20 @@ impl Run<'_> {
             // finding 5a). A refusal changes nothing; the record stays.
             if resumed && !scanned {
                 let t = Instant::now();
-                holders_check(&self.tree_path, self.sudo_scan).map_err(|err| {
+                last_holders_check(&self.tree_path, self.sudo_scan).map_err(|err| {
                     refusal(
                         err.code,
                         format!(
                             "{}. Nothing more was changed; the recycle is part way (files were \
-                             removed), so once that is resolved `ckpt ws new {} --continue`",
-                            err.message, self.new.name
+                             removed), so once that is resolved {}",
+                            err.message.trim_end_matches('.'),
+                            self.command("--continue")
                         ),
                         err.detail.clone(),
                     )
                 })?;
                 self.timings.push(("holders", ms(t)));
+                self.time_the_placing()?;
             }
             // A file a power loss sent back to the staging directory is
             // placed again, whatever phase the record says.
@@ -292,7 +340,19 @@ impl Run<'_> {
         };
         crash_point("ws-recycle:marked-records-unfinished");
         self.finish()?;
+        self.ready();
         Ok(git)
+    }
+
+    /// The workspace is ready. What Windows asks of a verb that makes one ready:
+    /// a sample for the age of the tree (DESIGN B8), and a word about who may
+    /// use it.
+    pub(super) fn ready(&mut self) {
+        crate::activity::journal::note(self.registry, &self.tree_path);
+        #[cfg(windows)]
+        if let Some(note) = windows::access_note(&self.tree_path) {
+            self.notes.push(note);
+        }
     }
 
     /// A resumed run whose tree was never touched: prove it again (a change

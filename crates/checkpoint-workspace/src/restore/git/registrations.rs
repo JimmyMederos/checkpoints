@@ -309,7 +309,7 @@ pub(crate) fn unlock_admin(admin: &Path, reason: &str) -> Result<bool, String> {
 
 /// The command that removes ckpt's lock from `admin` by hand.
 pub(crate) fn unlock_command(admin: &Path) -> String {
-    format!("rm -- {}", q(&admin.join("locked").to_string_lossy()))
+    crate::reclaim::advice::remove_file(&admin.join("locked").to_string_lossy())
 }
 
 /// The command that drops the registration of `tree`, only while nothing
@@ -321,7 +321,7 @@ pub(crate) fn remove_command(common: &Path, tree: &Path, unlock: Option<&Path>) 
     let c = q(&common.to_string_lossy());
     let t = q(&tree.to_string_lossy());
     if cfg!(windows) {
-        // For PowerShell. `unlock` is for a recycle, which Windows refuses.
+        // For PowerShell, which has no `&&`; nobody asks for `unlock` there.
         return format!(
             "if (-not (Test-Path -LiteralPath {t})) {{ git -C {c} worktree remove {t} }}"
         );

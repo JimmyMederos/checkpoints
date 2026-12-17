@@ -1,12 +1,10 @@
-//! The `ckpt ws ...` verbs that replace trees or run programs in them, and the
-//! `ws new` flags that recycle, refuse on Windows,
-//! early and without touching anything.
+//! The `ckpt ws ...` verbs that do not run on Windows yet (`ws run`,
+//! `ws setup-holder-scan`) refuse there, early and without touching anything.
 //!
-//! Those verbs' safeguards are proven on Linux only (see
-//! `src/platform_scope.rs` and docs/HAZARDS.md, Windows). What runs there (`ws
-//! new` without recycling, `adopt`, `list`, `status`, `path`, `save`, `release`,
-//! `verify`, `restore`, `reclaim`) is in the `ws_*_windows.rs` suites. These run the real binary and
-//! prove, for every refused subcommand, that:
+//! See `src/platform_scope.rs` and docs/HAZARDS.md, Windows. What runs there
+//! (`ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`,
+//! `restore`, `reclaim`) is in the `ws_*_windows.rs` suites. These run the real
+//! binary and prove, for every refused subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
 //!   text and as the `--json` envelope;
@@ -93,11 +91,8 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 const WS_COMMANDS: &[&[&str]] = &[
     &["ws"],
     &["ws", "setup-holder-scan"],
-    &["ws", "new", "agent", "--recycle"],
-    &["ws", "new", "agent", "--recycle-from", "some-dir", "--json"],
-    &["ws", "new", "agent", "--sudo-scan"],
-    &["ws", "new", "agent", "--no-fallback"],
     &["ws", "run", "agent", "--", "cmd"],
+    &["ws", "run", "agent", "--json", "--", "cmd"],
 ];
 
 const COMMANDS_THAT_RUN: &[&[&str]] = &[
@@ -105,6 +100,10 @@ const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "new", "agent", "--continue"],
     &["ws", "new", "agent", "--abandon", "--json"],
     &["ws", "new", "agent", "--sync"],
+    &["ws", "new", "agent", "--recycle"],
+    &["ws", "new", "agent", "--recycle", "--no-fallback"],
+    &["ws", "new", "agent", "--recycle-from", "some-dir", "--json"],
+    &["ws", "new", "agent", "--recycle", "--sudo-scan"],
     &["ws", "adopt", "some-dir"],
     &["ws", "adopt", "some-dir", "--name", "agent", "--json"],
     &["ws", "save", "agent"],
@@ -239,7 +238,7 @@ fn the_supported_verbs_are_not_affected() {
 }
 
 #[test]
-fn the_create_only_verbs_and_reclaim_are_not_refused() {
+fn the_workspace_verbs_that_run_are_not_refused() {
     let scratch = Scratch::new("create-only");
     std::fs::create_dir_all(scratch.0.join("some-dir")).unwrap();
     for args in COMMANDS_THAT_RUN {

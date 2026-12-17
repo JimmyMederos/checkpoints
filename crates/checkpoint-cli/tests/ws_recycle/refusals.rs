@@ -4,6 +4,18 @@ use super::*;
 
 // ------------------------------------------------------------- refusals
 
+/// Bring the tree of the project's commit into the store: a fresh workspace
+/// does that, but on Windows Git makes those, so there a recycle does.
+fn import_head(w: &World) {
+    let seed = ["ws", "new", "seed", "--no-sync"];
+    if cfg!(windows) {
+        agent_day(w, "before-seed", "HEAD");
+        ok(w, &[&seed[..], &["--recycle-from", "before-seed"]].concat());
+    } else {
+        ok(w, &seed);
+    }
+}
+
 #[test]
 fn a_damaged_store_blob_leaves_the_recycled_workspace_untouched() {
     if !sudo_ok("a_damaged_store_blob_leaves_the_recycled_workspace_untouched") {
@@ -12,7 +24,7 @@ fn a_damaged_store_blob_leaves_the_recycled_workspace_untouched() {
     let (w, c1, _) = world("recycle-damaged-blob");
     let ws = agent_day(&w, "agent-1", &c1);
     let address = support::commit_large_blob(&w);
-    ok(&w, &["ws", "new", "seed", "--no-sync"]);
+    import_head(&w);
     support::damage_loose_blob(&w, &address);
     assert_recycle_refuses_bad_blob(&w, &ws, "cas/corrupt-object");
 }
@@ -24,7 +36,7 @@ fn a_wrong_git_blob_leaves_the_recycled_workspace_untouched() {
     }
     let (w, c1, _) = world("recycle-wrong-git-blob");
     let ws = agent_day(&w, "agent-1", &c1);
-    ok(&w, &["ws", "new", "seed", "--no-sync"]);
+    import_head(&w);
     // Recycle reads the checkpoint's manifest from the cache's record ID.
     // Point it at a valid checkpoint holding a different blob at this path.
     let proj = w.proj();
@@ -46,7 +58,7 @@ fn a_recycled_workspace_skips_a_damaged_pack_for_a_healthy_copy() {
         let (w, c1, _) = world("recycle-pack-fallback");
         let ws = agent_day(&w, "agent-1", &c1);
         let address = support::commit_large_blob(&w);
-        ok(&w, &["ws", "new", "seed", "--no-sync"]);
+        import_head(&w);
         let expected = support::plant_damaged_pack(&w, &address, later_pack);
 
         let doc = ok(
@@ -96,11 +108,7 @@ fn a_tree_a_process_uses_is_refused() {
     let ws = agent_day(&w, "agent-1", &c1);
     let before = snapshot(&ws);
     let records = w.records().len();
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
-        .current_dir(ws.join("src"))
-        .spawn()
-        .unwrap();
+    let sitting = Sitting::in_dir(&ws.join("src"));
     let out = ck(
         &w,
         &[
@@ -112,8 +120,7 @@ fn a_tree_a_process_uses_is_refused() {
             "--sudo-scan",
         ],
     );
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(sitting);
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert_eq!(out.code_word(), "ws/recycle-in-use");
     assert_untouched(&w, &ws, &before, records);
@@ -323,4 +330,26 @@ fn unfinished_workspaces_are_refused() {
     }
     let out = ck(&w, &["ws", "list"]);
     assert!(out.stdout.contains("RECYCLING"), "{}", out.stdout);
+}
+
+/// A commit that Git has to check out takes no tree, and says which warm build
+/// is not used for it.
+#[test]
+fn a_commit_that_is_gits_to_write_names_the_trees_it_did_not_take() {
+    if !sudo_ok("a_commit_that_is_gits_to_write_names_the_trees_it_did_not_take") {
+        return;
+    }
+    let (w, c1, c2) = world("gits-own");
+    agent_day(&w, "agent-1", &c1);
+    w.git(&w.proj(), &["config", "core.autocrlf", "true"]);
+    let auto = ["ws", "new", "agent-2", "--recycle", "--rev", &c2];
+    let doc = ok(&w, &auto);
+    assert_eq!(
+        get(&doc, &["recycle", "warm_build_lost"]).as_bool(),
+        Some(true)
+    );
+    let considered = get(&doc, &["recycle", "considered"]).as_array().unwrap();
+    assert_eq!(considered.len(), 1);
+    assert_eq!(text(&considered[0], &["name"]), "agent-1");
+    assert_eq!(text(&considered[0], &["code"]), "ws/recycle-git-path");
 }

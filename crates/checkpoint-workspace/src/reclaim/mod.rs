@@ -57,10 +57,9 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
-    describe_forget, elsewhere_only, forget_command, keep_branch_command, move_back_command,
-    named_command, new_command, release_command, restore_command, save_command, selector,
+    describe_forget, forget_command, keep_branch_command, move_back_command, named_command,
+    new_command, release_command, restore_command, restore_elsewhere, save_command, selector,
     status_command, sweep_command, unfinished_new, unfinished_restore, verify_command,
-    RECYCLE_ELSEWHERE,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -82,6 +81,12 @@ pub use rescue::{
 /// [`crate::activity::Activity`]).
 pub fn who_uses(tree: &Path) -> Option<Blocker> {
     tree_checks::who_uses(tree)
+}
+/// May a recycle take `tree` over (Windows)? Less than [`who_uses`]; see
+/// [`tree_checks`] for what it leaves out, and why that is enough.
+#[cfg(windows)]
+pub(crate) fn free_to_recycle(tree: &Path, whole: bool, name_them: bool) -> Option<Blocker> {
+    tree_checks::free_to_recycle(tree, whole, name_them)
 }
 pub use tree_checks::{Holding, InUse, NamedStreams, NoAnswer};
 pub use vcs::{
@@ -305,11 +310,6 @@ pub fn plan(
             JsonObject::new(),
         ));
     }
-    if let Some((code, why)) = elsewhere_only(registry.store(), &record) {
-        let id = JsonValue::from(record.workspace_id.as_str());
-        let detail = JsonObject::from([("workspace_id", id)]);
-        return Err(refusal(code, why, detail));
-    }
     // What is already reclaimed is only reported.
     if !crate::registry::is_history(&record.state) {
         registry.refuse_unless_ours(&record)?;
@@ -377,44 +377,17 @@ pub fn plan(
                 )]),
             ))
         }
-        crate::registry::STATE_RECYCLING => {
-            let into = record
-                .recycle
-                .as_ref()
-                .map_or("?", |r| r.into_name.as_str());
+        crate::registry::STATE_RECYCLING | crate::registry::STATE_RECYCLED => {
+            let told = advice::recycled(registry.store(), &record);
+            let (code, why) = told.expect("a recycle's states have their words");
             return Err(refusal(
-                "ws/recycling",
-                format!(
-                    "{}'s tree is being recycled into workspace `{into}`; finish that with {} (or \
-                     `--abandon`)",
-                    record.name,
-                    advice::new_command(registry.store(), into, "--continue"),
-                ),
+                code,
+                why,
                 JsonObject::from([(
                     "workspace_id",
                     JsonValue::from(record.workspace_id.as_str()),
                 )]),
             ));
-        }
-        crate::registry::STATE_RECYCLED => {
-            return Err(refusal(
-                "ws/recycled",
-                format!(
-                    "{}'s tree was recycled into workspace `{}`, which has it now; there is no \
-                     tree of {} to reclaim. Its rescue comes back elsewhere with {}",
-                    record.name,
-                    record
-                        .recycle
-                        .as_ref()
-                        .map_or("?", |r| r.into_name.as_str()),
-                    record.name,
-                    restore_command(registry.store(), &record, &["--to <dir>"])
-                ),
-                JsonObject::from([(
-                    "workspace_id",
-                    JsonValue::from(record.workspace_id.as_str()),
-                )]),
-            ))
         }
         crate::registry::STATE_RESTORING => {
             return Err(refusal(

@@ -249,7 +249,7 @@ impl Run<'_> {
             }
             // Removed through the same last look: its content, re-read on
             // the handle the unlink acts on, must still be the rescued one.
-            tree.remove_entry_no_xdev_guarded(aside, &|existing| {
+            remove_guarded(&tree, aside, &|existing| {
                 use std::io::Read as _;
                 let checkpoint_fs::Existing::File(mut file) = existing else {
                     return Err(fail("ws/aside-entry", "it is no longer that file"));
@@ -298,8 +298,7 @@ impl Run<'_> {
                     "{} in {} carr{} the private name a removal moves a file to before it \
                      unlinks it, and {} not, byte for byte, a rescued file missing from its \
                      directory, so the recycle neither saves nor removes {}: {}. Look at each: \
-                     rename it back to the name it had, or move it out of the tree, then `ckpt \
-                     ws new {} --continue`",
+                     rename it back to the name it had, or move it out of the tree, then {}",
                     if refused.len() == 1 {
                         "An entry"
                     } else {
@@ -314,7 +313,7 @@ impl Run<'_> {
                     },
                     if refused.len() == 1 { "it" } else { "them" },
                     refused.join(", "),
-                    self.new.name
+                    self.command("--continue")
                 ),
             ));
         }
@@ -357,19 +356,28 @@ impl Run<'_> {
             .iter()
             .map(|e| e.path.as_str())
             .collect();
-        let mut keep = HashSet::new();
-        let mut write = Vec::new();
+        let tree = self.open_tree()?;
+        let (mut keep, mut write, mut anew) = (HashSet::new(), Vec::new(), Vec::new());
         for entry in self.checkout.entries() {
             let path = entry.path();
             // A file hard-linked elsewhere is rewritten, so the result is
             // git's checkout (a file of its own), not a link to another one
-            // (review round 2, finding 7a).
-            let same = present.contains(path)
-                && held.get(path).is_some_and(|old| same_entry(old, entry))
-                && single_link(&self.tree_path.join(path));
-            if same {
+            // (review round 2, finding 7a); and so is one that a run which
+            // stopped wrote anew for that, whatever came of the link since:
+            // the record says what was written (W62).
+            let held_same =
+                present.contains(path) && held.get(path).is_some_and(|old| same_entry(old, entry));
+            let single = || {
+                let found = look(&tree, &self.tree_path, path);
+                let anew = self.info().rewritten.iter().any(|anew| anew == path);
+                !anew && matches!(found, Ok(Some(found)) if found.is_single())
+            };
+            if held_same && single() {
                 keep.insert(path.to_string());
             } else {
+                if held_same {
+                    anew.push(path.to_string());
+                }
                 write.push(entry.clone());
             }
         }
@@ -409,6 +417,7 @@ impl Run<'_> {
         Ok(Diff {
             remove,
             write,
+            anew,
             keep,
             keep_dirs,
         })

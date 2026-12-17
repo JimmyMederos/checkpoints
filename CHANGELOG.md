@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws new --recycle` and `--recycle-from` run**, and `--continue` and
+  `--abandon` of a recycle that stopped (HAZARDS W58-W62). The tree of a released
+  workspace becomes the next one's, with its build output, after its files are saved.
+  A tree that a program has open, works in or runs from is not taken. A commit whose
+  files Git for Windows converts (`core.autocrlf=true`, its default) is not recycled
+  into: `--recycle` makes a fresh workspace and says why. What else differs from Linux,
+  and when recycling pays off, is in
+  [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
+- **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
+  a new folder.
+- **A file that somebody put into the hidden folder of a stopped recycle, or changed
+  there, is no longer deleted** (HAZARDS H201, every system). `ws new --continue`
+  refuses (`ws/recycle-staging-changed`) while it would have to write that folder
+  again; once the old files were cleared, it finishes and leaves yours where they are.
+  `--abandon` leaves the folder whole. Both name it. Until now both removed it with
+  everything in it. A staged file that is also a file elsewhere, by a hard link, is not
+  placed any more.
+- **What a recycle writes is never older than the build output it keeps** (H154, every
+  system): not after a build that ended while the recycle prepared its files, nor after
+  one that somebody ran while it was stopped. A build tool that goes by times could
+  take such a file for unchanged.
+- **`ws new --abandon` of a recycle that was stopped itself** is finished by the next
+  one, which locks the worktree and says what is left. It said that the recycle never
+  began.
+- **`ws new --recycle` of a commit that Git has to check out** lists the released
+  workspaces it did not take, and `warm_build_lost` is `true` when there are any.
 - **`ckpt ws forget`**: a copy of a project can drop its records of the first
   project's workspaces (every system). `ckpt ws forget <name|id>` drops one,
   `--all-foreign` all of them; both only show it unless `--yes`. Only the record in
@@ -13,7 +39,6 @@
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a
   quote in it did not work, and they left out a `--store` that the command was given.
-  Some texts of `ws new --recycle` still do.
 
 ## 0.1.1
 

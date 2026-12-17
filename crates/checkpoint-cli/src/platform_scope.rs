@@ -33,9 +33,13 @@
 //!   tree where nothing is, finishes or lets go of a restore that stopped, and
 //!   removes no folder but the private one it made itself.
 //!
-//! Everything else is refused, so a verb or a flag of `ws reclaim`, `ws adopt`,
-//! `ws save` or `ws restore` added later is refused on Windows until it is listed here. So
-//! are the `ws new` flags that recycle a tree.
+//! - `ws new --recycle` and `--recycle-from`, which turn the tree of a released
+//!   workspace into the new one's, after it is saved (W58): they remove no file
+//!   that is not in the rescue and not the same still. `--sudo-scan` does nothing.
+//!
+//! Everything else is refused, so a verb or a flag of `ws new`, `ws reclaim`,
+//! `ws adopt`, `ws save` or `ws restore` added later is refused on Windows until it is
+//! listed here.
 //!
 //! On macOS the descriptor backend is new, and the gate allows
 //! `init`, `save`, `load`, `restore-files`, the history verbs (`undo`, `redo`,
@@ -164,8 +168,20 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
     (
         "new",
         &[
-            "rev", "branch", "detach", "path", "sync", "no-sync", "threads", "dry-run", "continue",
+            "rev",
+            "branch",
+            "detach",
+            "path",
+            "sync",
+            "no-sync",
+            "threads",
+            "dry-run",
+            "continue",
             "abandon",
+            "recycle",
+            "recycle-from",
+            "no-fallback",
+            "sudo-scan",
         ],
     ),
     (
@@ -190,20 +206,6 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
         "restore",
         &["to", "name", "files-only", "dry-run", "yes", "abandon"],
     ),
-];
-
-/// Why Windows refuses the `ws new` flags that are known not to run there.
-const WINDOWS_REFUSED_NEW_FLAGS: &[(&str, &str)] = &[
-    (
-        "recycle",
-        "recycling replaces the files of an existing tree",
-    ),
-    (
-        "recycle-from",
-        "recycling replaces the files of an existing tree",
-    ),
-    ("sudo-scan", "it goes with --recycle"),
-    ("no-fallback", "it goes with --recycle"),
 ];
 
 /// `Err` when `parsed` is a verb this platform does not run.
@@ -311,10 +313,7 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             match refused {
                 Some(flag) => (
                     format!("`ckpt ws {sub} --{flag}`"),
-                    WINDOWS_REFUSED_NEW_FLAGS
-                        .iter()
-                        .find(|(name, _)| sub == "new" && *name == flag)
-                        .map_or("this flag of it was not reviewed there", |(_, why)| *why),
+                    "this flag of it was not reviewed there",
                     Some(flag),
                 ),
                 None => return Ok(()),
@@ -332,7 +331,7 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `forget`, \
+                    "on Windows, `ckpt ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `forget`, \
                      `verify`, `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
                      run the other workspace verbs on Linux",
                 ),
@@ -366,45 +365,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_refused_ws_new_flag_is_refused_on_its_own() {
-        // One flag at a time, so dropping any one of them from the list
-        // fails here.
-        for (flag, _) in WINDOWS_REFUSED_NEW_FLAGS {
-            let words: Vec<String> = if *flag == "recycle-from" {
-                vec![
-                    "ws".into(),
-                    "new".into(),
-                    "a".into(),
-                    format!("--{flag}"),
-                    "b".into(),
-                ]
-            } else {
-                vec!["ws".into(), "new".into(), "a".into(), format!("--{flag}")]
-            };
-            let error = refuse_unsupported_verbs_on(
-                Platform::Windows,
-                &parse_args(&words).expect("parses"),
-            )
-            .unwrap_err();
-            assert_eq!(error.code, UNSUPPORTED_ON_PLATFORM, "{flag}");
-            assert!(
-                error.message.contains(&format!("`ckpt ws new --{flag}`")),
-                "{}",
-                error.message
-            );
-        }
-        let inline = parse_args(&[
-            "ws".into(),
-            "new".into(),
-            "a".into(),
-            "--recycle-from=b".into(),
-        ]);
-        if let Ok(inline) = inline {
-            assert!(refuse_unsupported_verbs_on(Platform::Windows, &inline).is_err());
-        }
-    }
-
     /// Every flag of these, each alone: exactly the listed ones and the
     /// common ones run on Windows, also one added later.
     #[test]
@@ -424,21 +384,20 @@ mod tests {
                 }
                 let answer =
                     refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
-                let refused = WINDOWS_REFUSED_NEW_FLAGS.iter().any(|(no, _)| *no == name);
-                assert_eq!(answer.is_err(), *sub == "new" && refused, "{sub} {name}");
+                assert!(answer.is_ok(), "{sub} {name}");
             }
             assert_eq!(known, runs.len(), "{sub}: a listed flag it does not have");
-            // One of another verb, as one added later would be.
+            // One that no verb has, as one added later would be.
             let mut words = parsed(&["ws", sub, "a"]);
             words
                 .flags
-                .push(("recycle".into(), crate::args::FlagValue::Bare));
+                .push(("later".into(), crate::args::FlagValue::Bare));
             let error = refuse_unsupported_verbs_on(Platform::Windows, &words).unwrap_err();
             assert_eq!(error.code, UNSUPPORTED_ON_PLATFORM);
-            let said = format!("`ckpt ws {sub} --recycle`");
+            let said = format!("`ckpt ws {sub} --later`");
             assert!(error.message.contains(&said), "{}", error.message);
             let flag = error.detail.get("flag").and_then(JsonValue::as_str);
-            assert_eq!(flag, Some("recycle"));
+            assert_eq!(flag, Some("later"));
         }
     }
 
@@ -495,6 +454,8 @@ mod tests {
             &["ws", "new", "agent-1", "--sync"],
             &["ws", "new", "agent-1", "--continue"],
             &["ws", "new", "agent-1", "--abandon"],
+            &["ws", "new", "agent-1", "--recycle", "--no-fallback"],
+            &["ws", "new", "agent-1", "--recycle-from=b", "--sudo-scan"],
             &["ws", "list"],
             &["ws", "list", "--json"],
             &["ws", "status"],

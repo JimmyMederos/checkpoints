@@ -1,5 +1,4 @@
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::sha256_hex;
@@ -16,7 +15,15 @@ pub(super) struct Entry {
     path: PathBuf,
     contents: Contents,
     mode: u32,
-    modified: (i64, i64),
+    modified: std::time::SystemTime,
+}
+
+/// The mode; Windows has only the read-only attribute.
+fn mode(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::mode(meta);
+    #[cfg(not(unix))]
+    u32::from(meta.permissions().readonly())
 }
 
 pub(super) fn snapshot(root: &Path) -> Vec<Entry> {
@@ -35,9 +42,9 @@ pub(super) fn snapshot(root: &Path) -> Vec<Entry> {
         entries.push(Entry {
             path: path.strip_prefix(root).unwrap().to_owned(),
             contents,
-            mode: meta.mode(),
+            mode: mode(&meta),
             // Directory mtime also catches scratch entries created and removed.
-            modified: (meta.mtime(), meta.mtime_nsec()),
+            modified: meta.modified().unwrap(),
         });
     }
 

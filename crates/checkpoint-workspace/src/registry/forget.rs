@@ -267,9 +267,6 @@ fn ends_it(store: &Path, record: &Record) -> String {
     if cfg!(target_os = "macos") {
         return "No command on macOS ends a workspace yet".to_string();
     }
-    if let Some((_, why)) = advice::elsewhere_only(store, record) {
-        return why;
-    }
     let name = advice::selector(record);
     match record.state.as_str() {
         STATE_READY => format!(

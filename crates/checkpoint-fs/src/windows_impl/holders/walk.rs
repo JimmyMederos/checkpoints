@@ -55,6 +55,18 @@ pub(super) struct Found {
     id: u64,
 }
 
+impl Found {
+    /// The tree's top.
+    pub(super) fn top(uses: Vec<Use>) -> Found {
+        Found {
+            place: Place::new(),
+            directory: true,
+            uses,
+            id: 0,
+        }
+    }
+}
+
 #[cfg(test)]
 impl Found {
     pub(super) fn for_test(place: &[&str], uses: Vec<Use>) -> Found {

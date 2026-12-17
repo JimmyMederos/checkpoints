@@ -21,6 +21,10 @@
 //!   file, or uses one of its streams, and shares everything, so its answer
 //!   has a type of its own.
 //!
+//! A third question is put to the tree as a whole ([`anything_open`]): is a
+//! handle open on it or beneath it? It costs milliseconds and knows less; see
+//! there.
+//!
 //! What an answer means:
 //! - Held: a process was actually seen using an entry. An error is never
 //!   held.
@@ -56,11 +60,15 @@ use super::{owner, workspace, WinDir};
 
 #[path = "holders/ask.rs"]
 mod ask;
+#[path = "holders/open_check.rs"]
+mod open_check;
 #[path = "holders/processes.rs"]
 mod processes;
 #[path = "holders/walk.rs"]
 mod walk;
 
+pub(crate) use open_check::anything_open;
+pub use open_check::OpenCheck;
 use processes::Process;
 use walk::{Failures, Found, Hook, Look, Walk};
 

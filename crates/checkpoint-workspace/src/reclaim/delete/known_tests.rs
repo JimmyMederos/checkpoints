@@ -147,7 +147,7 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
     std::fs::write(t.0.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
     let selected = known.selected(
         ["docs/notes.md".to_string()].into_iter().collect(),
-        keep_dirs,
+        keep_dirs.clone(),
     );
     let err = run(&t, &selected).unwrap_err();
     assert_eq!(err.code, "ws/changed-after-verify");
@@ -155,6 +155,35 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
         std::fs::read_to_string(t.0.join("src/lib.rs")).unwrap(),
         "pub fn b() {}\n"
     );
+}
+
+/// The one rule knows only what the walk saw. What came after it is data,
+/// whatever the ignore rules say: an empty folder goes, as one of Git's name
+/// does, and a file stops the removal and is kept.
+#[test]
+fn a_selection_takes_what_came_after_the_walk_for_data() {
+    let t = standard("selected-late");
+    t.write("notes/HANDOFF.md", "handoff\n");
+    let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+    std::fs::create_dir_all(t.0.join("docs/target")).unwrap();
+    std::fs::create_dir_all(t.0.join("old/.git")).unwrap();
+    let remove: HashSet<String> = ["notes/HANDOFF.md".to_string()].into_iter().collect();
+    let selected = known.selected(remove.clone(), ["src".into()].into());
+    assert_eq!(selected.folder("docs/target"), Some(true));
+    assert_eq!(selected.folder("old/.git"), Some(true));
+    assert_eq!(selected.folder("src"), Some(false));
+    assert_eq!(selected.folder("target"), None);
+    assert_eq!(selected.folder(".git"), None);
+    run(&t, &selected).unwrap();
+    assert!(!t.0.join("docs/target").exists() && !t.0.join("old").exists());
+    assert!(t.0.join("src").is_dir() && t.0.join("target/debug/app").is_file());
+    // A file in a folder the rules ignore, written after the walk.
+    let t = standard("selected-late-file");
+    let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+    t.write("notes/target/late.o", "late\n");
+    let err = run(&t, &known.selected(HashSet::new(), HashSet::new())).unwrap_err();
+    assert_eq!(err.code, "ws/changed-after-verify");
+    assert!(t.0.join("notes/target/late.o").is_file());
 }
 
 fn left(temp: &Temp) -> Vec<String> {

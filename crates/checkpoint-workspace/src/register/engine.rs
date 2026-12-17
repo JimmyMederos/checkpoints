@@ -317,7 +317,7 @@ fn private_tree(spec: &Spec<'_>) -> Result<PlatformRootedDir, CheckpointError> {
     let name = spec.staging.file_name().unwrap_or_default();
     let parent = PlatformRootedDir::open(parent_path)?;
     let container = staging::reopen(&parent, parent_path, &name.to_string_lossy())?;
-    staging::private_tree(&container, spec.staging)?.ok_or_else(|| {
+    staging::private_tree(&container, spec.staging, "tree")?.ok_or_else(|| {
         fail(
             spec.verb.code("register-failed"),
             format!("{} is gone", spec.staging.join("tree").display()),

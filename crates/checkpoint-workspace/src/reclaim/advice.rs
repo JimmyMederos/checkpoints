@@ -7,9 +7,7 @@ use std::path::Path;
 use checkpoint_fs::ntfs::same_path;
 use checkpoint_reconcile::restore_command::RestoreCommand;
 
-use crate::registry::{
-    is_history, is_record_file, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING,
-};
+use crate::registry::{is_history, is_record_file, Record, STATE_RECYCLED, STATE_RECYCLING};
 
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
@@ -142,25 +140,67 @@ pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
     }
 }
 
-/// How the unfinished `ws new` of `record` is ended. On Windows one that is a
-/// recycle began on Linux ([`elsewhere_only`]).
+/// How the unfinished `ws new` of `record` is ended. One that
+/// recycles a tree has the same two commands.
 pub fn unfinished_new(store: &Path, record: &Record) -> String {
-    let method = record.create.as_ref().map(|create| create.method.as_str());
-    let recycles = record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE);
-    if cfg!(windows) && recycles {
-        return RECYCLE_ELSEWHERE.to_string();
-    }
+    unfinished(store, &record.name)
+}
+
+fn unfinished(store: &Path, name: &str) -> String {
     format!(
         "{} finishes it, {} lets go of it",
-        new_command(store, &record.name, "--continue"),
-        new_command(store, &record.name, "--abandon")
+        new_command(store, name, "--continue"),
+        new_command(store, name, "--abandon")
     )
 }
 
-/// What Windows says of a recycle that was stopped.
-pub const RECYCLE_ELSEWHERE: &str =
-    "it takes over the tree of another workspace, and only ckpt on Linux, where that began, can \
-     go on with it or undo it";
+/// Where the tree of `record` went, when a recycle takes or took it: the
+/// refusal's code, and what to say. `None` for any other record.
+pub fn recycled(store: &Path, record: &Record) -> Option<(&'static str, String)> {
+    let into = record.recycle.as_ref();
+    let into = into.map_or("?", |info| info.into_name.as_str());
+    let name = &record.name;
+    match record.state.as_str() {
+        STATE_RECYCLING if cfg!(windows) => Some((
+            "ws/recycling",
+            format!(
+                "{name}'s tree is being recycled into workspace `{into}`: {}",
+                unfinished(store, into)
+            ),
+        )),
+        STATE_RECYCLING => Some((
+            "ws/recycling",
+            format!(
+                "{name}'s tree is being recycled into workspace `{into}`; finish that with {} (or \
+                 `--abandon`)",
+                new_command(store, into, "--continue")
+            ),
+        )),
+        STATE_RECYCLED => Some((
+            "ws/recycled",
+            format!(
+                "{name}'s tree was recycled into workspace `{into}`, which has it now; there is \
+                 no tree of {name} to reclaim. Its rescue comes back elsewhere with {}",
+                restore_elsewhere(store, &record.workspace_id)
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// What restores the workspace `id` into another folder than its own, which is
+/// another workspace's by now.
+pub fn restore_elsewhere(store: &Path, id: &str) -> String {
+    if cfg!(windows) {
+        // A `<placeholder>` is a redirection in PowerShell.
+        format!(
+            "{}, and `--to=` with the path of a new folder",
+            command(store, "ws restore", Some(id), &[])
+        )
+    } else {
+        command(store, "ws restore", Some(id), &["--to <dir>"])
+    }
+}
 
 /// How an unfinished `ws new` is ended before its workspace is reclaimed.
 pub(super) fn unfinished_new_first(store: &Path, record: &Record) -> String {
@@ -316,45 +356,6 @@ pub(crate) fn first_project_save(store: &Path) -> String {
             store.display()
         )
     }
-}
-
-/// A state only ckpt on Linux brings a workspace into, and only ckpt there can
-/// go on from. `None` on the other platforms. The refusal's code, and what to
-/// say: how the files of a recycled one come back here.
-pub fn elsewhere_only(store: &Path, record: &Record) -> Option<(&'static str, String)> {
-    use crate::restore::history_state;
-    let recycled = || history_state(record) == STATE_RECYCLED;
-    let (code, what) = match record.state.as_str() {
-        STATE_RECYCLING => (
-            "ws/recycling",
-            "is being recycled into another workspace; only ckpt on Linux, where that began, can \
-             go on with it",
-        ),
-        STATE_RECYCLED => (
-            "ws/recycled",
-            "was recycled into another workspace, which has its tree; only ckpt on Linux, where \
-             that was done, makes it a workspace again",
-        ),
-        STATE_RESTORING if recycled() => (
-            "ws/recycled",
-            "was recycled into another workspace and is being restored; only ckpt on Linux, where \
-             that began, can finish the restore or let go of it",
-        ),
-        _ => return None,
-    };
-    cfg!(windows).then(|| {
-        let name = &record.name;
-        let files = record
-            .rescue_head
-            .as_deref()
-            .filter(|_| code == "ws/recycled")
-            .map(|head| {
-                use checkpoint_reconcile::restore_command::preview_in_store_empty_dir;
-                let back = preview_in_store_empty_dir(store, head);
-                format!(". Its files can be had here: {back}")
-            });
-        (code, format!("{name} {what}{}", files.unwrap_or_default()))
-    })
 }
 
 /// Remove the empty folder `path`, and no other: where something landed in it

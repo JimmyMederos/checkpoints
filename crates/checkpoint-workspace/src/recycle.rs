@@ -107,7 +107,7 @@ use crate::create::{index, Method, NewPlan, NewRequest};
 use crate::git::{run as git_run, run_writing};
 use crate::observe::{observe_files, Walked};
 use crate::policy::{PolicySource, ResolvedPolicy};
-use crate::reclaim::{Blocker, StoreIdentity};
+use crate::reclaim::{advice, Blocker, StoreIdentity};
 use crate::registry::{
     now_iso, read_marker_at, CreateInfo, GitRecord, ReclaimInfo, Record, RecycleInfo, RecycledFrom,
     Registry, BACKEND_RECYCLED, CREATE_DONE, CREATE_INTENT, MARKER_FILE, PHASE_DONE,
@@ -125,24 +125,37 @@ mod prove;
 mod resume;
 mod run;
 mod stage;
+mod staged;
+mod times;
 mod util;
+#[cfg(windows)]
+mod windows;
 
 pub use eligible::{plan, preview, tool_state_notes};
 pub use execute::execute;
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
-use {eligible::*, execute::*, util::*};
+use {eligible::*, execute::*, staged::*, times::PlacingTime, util::*};
 
 /// Every staging container a recycle makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-recycle-";
+/// The folder of the container with what is staged, and what those begin with
+/// that a placing writes files again in.
+const FILES: &str = "files";
+const REFILL: &str = "refill-";
 /// Schema of the `--json` documents.
 pub const RECYCLE_SCHEMA: i64 = 1;
 /// The `create.method` of a recycle's new record.
 pub const METHOD_RECYCLE: &str = "recycle";
 /// Rounds of save-and-prove for a tree that changes under the first.
 const MAX_ROUNDS: u32 = 3;
+/// How far in the future a carried file may have been written, for a clock that
+/// was set back a little (Windows, H154).
+#[cfg(windows)]
+const AHEAD: std::time::Duration = std::time::Duration::from_secs(2);
 /// What a staged entry was checked as: inode, mtime and ctime (a link has
-/// no inode recorded).
+/// no inode recorded). On Windows the file id, the last write and the change
+/// time.
 type StagedId = (Option<u128>, i128, Option<i128>);
 
 /// `recycle.git_step` values (see [`RecycleInfo::git_step`]).
@@ -186,6 +199,17 @@ pub struct Considered {
 }
 
 impl Considered {
+    fn of(record: &Record) -> Considered {
+        Considered {
+            workspace_id: record.workspace_id.clone(),
+            name: record.name.clone(),
+            path: record.path.clone(),
+            drift: None,
+            refusal: None,
+            uninspectable: Vec::new(),
+        }
+    }
+
     /// Refused only because processes of the user could not be inspected.
     pub fn needs_sudo_scan(&self) -> bool {
         !self.uninspectable.is_empty()
@@ -432,6 +456,9 @@ struct Diff {
     keep: HashSet<String>,
     /// Directories of the new tree (kept even if left empty).
     keep_dirs: HashSet<String>,
+    /// Of `write`, those the tree has as the commit has them: written anew
+    /// for another name they have (W59).
+    anew: Vec<String>,
 }
 
 struct Run<'r> {
@@ -453,6 +480,8 @@ struct Run<'r> {
     proof: Option<Proof>,
     /// Placed by this run: path -> (inode, size, mtime ns) it was written with.
     placed: HashMap<String, (u128, u64, i128, i128)>,
+    /// Known from the last look at who uses the tree on.
+    time: Option<PlacingTime>,
     counts: Counts,
     timings: Vec<(&'static str, u64)>,
     notes: Vec<String>,

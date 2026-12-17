@@ -21,7 +21,21 @@
 //!
 //! Every other value of `filter`, `ident`, `working-tree-encoding`, `eol`,
 //! `text` or `crlf` is a reason.
+//!
+//! On Windows the native line ending is CRLF. There `text`, `text=auto` and
+//! `crlf` convert unless the same path has `eol=lf`, or `core.eol=lf` or
+//! `core.autocrlf=input` says otherwise. Two things are judged otherwise too:
+//!
+//! - Git for Windows comes with `core.autocrlf=true` in its system
+//!   configuration, which a repository overrides with its own. So the last
+//!   value counts, as for Git. (Elsewhere a `true` anywhere is a reason: the
+//!   question is put to the project, whose `config.worktree` a new worktree
+//!   does not read. Only a recycle asks on Windows, and it asks the very tree
+//!   it writes in as well.)
+//! - `core.symlinks=false` is what `git init` writes there, so it says nothing
+//!   by itself. A commit with a symbolic link is a reason, whatever it says.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_gitread::MODE_LINK;
@@ -37,7 +51,8 @@ pub type Reason = String;
 pub struct CheckoutConfig {
     /// `core.autocrlf` is true somewhere (or holds a value not understood).
     pub autocrlf: Option<Reason>,
-    /// `core.eol = crlf` somewhere (or a value not understood).
+    /// `core.eol = crlf` somewhere (or a value not understood), or that is
+    /// the native line ending and nothing says another one.
     pub eol_crlf: bool,
     /// Some other setting that changes what a checkout writes.
     pub other: Option<Reason>,
@@ -68,7 +83,18 @@ fn truthy(value: Option<&str>) -> Option<bool> {
 /// directory, any condition this does not know) is a reason; so is
 /// `attr.tree` (attributes read from another tree).
 pub fn parse_git_config(text: &str, common_dir: &std::path::Path) -> CheckoutConfig {
-    let mut config = CheckoutConfig::default();
+    parse_git_config_for(text, common_dir, cfg!(windows))
+}
+
+/// [`parse_git_config`] with the platform as an argument, so each is tested on
+/// every one.
+fn parse_git_config_for(text: &str, common_dir: &std::path::Path, windows: bool) -> CheckoutConfig {
+    let mut config = CheckoutConfig {
+        eol_crlf: windows,
+        ..CheckoutConfig::default()
+    };
+    // `core.autocrlf=input`: nothing becomes CRLF, whatever `core.eol` says.
+    let mut input = false;
     for entry in text.split('\0').filter(|e| !e.is_empty()) {
         let (key, value) = match entry.split_once('\n') {
             Some((k, v)) => (k, Some(v)),
@@ -101,7 +127,11 @@ pub fn parse_git_config(text: &str, common_dir: &std::path::Path) -> CheckoutCon
                     Some("attr.tree is set, so git reads attributes from another tree".to_string());
             }
             "core.autocrlf" => {
-                if value.map(|v| v.trim().eq_ignore_ascii_case("input")) == Some(true) {
+                if windows {
+                    config.autocrlf = None;
+                }
+                input = value.is_some_and(|v| v.trim().eq_ignore_ascii_case("input"));
+                if input {
                     continue;
                 }
                 match truthy(value) {
@@ -123,11 +153,14 @@ pub fn parse_git_config(text: &str, common_dir: &std::path::Path) -> CheckoutCon
             }
             "core.eol" => {
                 let v = value.unwrap_or("").trim().to_ascii_lowercase();
-                if !matches!(v.as_str(), "lf" | "native" | "") {
+                let native = matches!(v.as_str(), "native" | "");
+                if windows {
+                    config.eol_crlf = native || v != "lf";
+                } else if !native && v != "lf" {
                     config.eol_crlf = true;
                 }
             }
-            "core.symlinks" => {
+            "core.symlinks" if !windows => {
                 if truthy(value) != Some(true) {
                     config.other = Some(
                         "core.symlinks is false, so git writes symbolic links as plain files"
@@ -147,6 +180,9 @@ pub fn parse_git_config(text: &str, common_dir: &std::path::Path) -> CheckoutCon
             }
             _ => {}
         }
+    }
+    if windows && input {
+        config.eol_crlf = false;
     }
     config
 }
@@ -186,6 +222,13 @@ fn include_is_worktree_neutral(original: &str, lower: &str, common_dir: &std::pa
     !(expanded.starts_with(&common) || lower_pattern.starts_with(&lower_common))
 }
 
+const TO_CRLF: &str = if cfg!(windows) {
+    "converts to CRLF, the line ending of Windows (`core.eol=lf`, or `eol=lf` beside the \
+     attribute, keeps it as it is)"
+} else {
+    "converts to CRLF because core.eol is crlf"
+};
+
 /// Why this attribute token could make checkout write something other than
 /// the blob, given the configuration; `None` when it cannot.
 fn token_reason(token: &str, eol_crlf: bool) -> Option<Reason> {
@@ -209,13 +252,13 @@ fn token_reason(token: &str, eol_crlf: bool) -> Option<Reason> {
         },
         "text" => match value {
             None | Some("auto") if !eol_crlf => None,
-            None | Some("auto") => says("converts to CRLF because core.eol is crlf"),
+            None | Some("auto") => says(TO_CRLF),
             Some(_) => says("has a value this check does not understand"),
         },
         "crlf" => match value {
             None if !eol_crlf => None,
             Some("input") => None,
-            None => says("converts to CRLF because core.eol is crlf"),
+            None => says(TO_CRLF),
             Some(_) => says("has a value this check does not understand"),
         },
         _ => None,
@@ -263,6 +306,14 @@ pub(crate) fn checkout_transforms(
     if let Some(why) = config.autocrlf.clone().or(config.other.clone()) {
         return Some(why);
     }
+    if cfg!(windows) {
+        if let Some(row) = tree.rows.iter().find(|row| row.mode == MODE_LINK) {
+            return Some(format!(
+                "{} is a symbolic link, which is Git's to write on Windows",
+                row.path
+            ));
+        }
+    }
     for (path, _, mode) in &tree.attributes {
         if *mode == MODE_LINK {
             return Some(format!("{path} is a symbolic link"));
@@ -272,11 +323,23 @@ pub(crate) fn checkout_transforms(
         return Some("git was not asked about the attributes".to_string());
     };
     match check.answer(tree) {
-        Ok(answers) => answers.iter().find_map(|(path, attr, value)| {
-            checked_reason(attr, value, config.eol_crlf).map(|why| format!("{path}: {why}"))
-        }),
+        Ok(answers) => first_reason(&answers, config.eol_crlf),
         Err(why) => Some(format!("git could not report the attributes ({why})")),
     }
+}
+
+/// The first of `answers` that is a reason. A path with `eol=lf` is written with
+/// the line endings it has, so there `text` and `crlf` convert nothing.
+fn first_reason(answers: &AttrAnswers, eol_crlf: bool) -> Option<Reason> {
+    let lf: HashSet<&str> = answers
+        .iter()
+        .filter(|(_, attr, value)| attr == "eol" && value == "lf")
+        .map(|(path, ..)| path.as_str())
+        .collect();
+    answers.iter().find_map(|(path, attr, value)| {
+        let eol_crlf = eol_crlf && !lf.contains(path.as_str());
+        checked_reason(attr, value, eol_crlf).map(|why| format!("{path}: {why}"))
+    })
 }
 
 /// The attributes that change what a checkout writes, asked of git.
@@ -463,8 +526,13 @@ impl Drop for AttrCheck {
 mod tests {
     use super::*;
 
-    /// Lines `name=value` as `git config -l -z` would print them.
+    /// Lines `name=value` as `git config -l -z` would print them, as every
+    /// platform but Windows judges them.
     fn parse_git_var_t(text: &str) -> CheckoutConfig {
+        parse_lines(text, false)
+    }
+
+    fn parse_lines(text: &str, windows: bool) -> CheckoutConfig {
         let z: String = text
             .lines()
             .map(|l| match l.split_once('=') {
@@ -472,13 +540,68 @@ mod tests {
                 None => format!("{l}\0"),
             })
             .collect();
-        parse_git_config(&z, std::path::Path::new("/nonexistent/repo/.git"))
+        parse_git_config_for(&z, Path::new("/nonexistent/repo/.git"), windows)
+    }
+
+    /// Git for Windows has `core.autocrlf=true` in its system configuration,
+    /// and CRLF as its native line ending.
+    #[test]
+    fn on_windows_the_last_value_counts_and_the_native_line_ending_is_crlf() {
+        let judged = |text| {
+            let c = parse_lines(text, true);
+            assert_eq!(c.other, None, "{text}");
+            (c.autocrlf.is_some(), c.eol_crlf)
+        };
+        for (text, autocrlf, crlf) in [
+            ("core.symlinks=false", false, true),
+            ("core.autocrlf=true", true, true),
+            ("core.autocrlf=true\ncore.autocrlf=false", false, true),
+            ("core.autocrlf=false\ncore.autocrlf=true", true, true),
+            ("core.autocrlf=true\ncore.autocrlf=input", false, false),
+            ("core.autocrlf=input\ncore.autocrlf=false", false, true),
+            ("core.autocrlf=input\ncore.eol=crlf", false, false),
+            ("core.eol=lf", false, false),
+            ("core.eol=crlf\ncore.eol=lf", false, false),
+            ("core.eol=lf\ncore.eol=native", false, true),
+            ("core.eol=lf\ncore.eol=odd", false, true),
+        ] {
+            assert_eq!(judged(text), (autocrlf, crlf), "{text}");
+        }
+        assert!(parse_lines("core.sparsecheckout=true", true)
+            .other
+            .is_some());
+        assert!(parse_lines("core.autocrlf=odd", true).autocrlf.is_some());
+        // Elsewhere any `true` is a reason, and LF is native.
+        let c = parse_git_var_t("core.autocrlf=true\ncore.autocrlf=false");
+        assert!(c.autocrlf.is_some() && !c.eol_crlf);
+    }
+
+    #[test]
+    fn a_path_with_eol_lf_is_not_converted_by_its_other_attributes() {
+        let answers = |rows: &[(&str, &str, &str)]| -> AttrAnswers {
+            let own =
+                |(a, b, c): &(&str, &str, &str)| (a.to_string(), b.to_string(), c.to_string());
+            rows.iter().map(own).collect()
+        };
+        let pinned = answers(&[
+            ("a", "eol", "lf"),
+            ("a", "text", "auto"),
+            ("b", "eol", "lf"),
+            ("b", "crlf", "set"),
+        ]);
+        assert_eq!(first_reason(&pinned, true), None);
+        // Only for its own path, and only for the line endings.
+        let other = answers(&[("a", "eol", "lf"), ("b", "text", "auto")]);
+        assert!(first_reason(&other, true).unwrap().starts_with("b: "));
+        assert_eq!(first_reason(&other, false), None);
+        let filter = answers(&[("a", "eol", "lf"), ("a", "filter", "lfs")]);
+        assert!(first_reason(&filter, true).is_some());
     }
 
     #[test]
     fn a_condition_with_an_equals_sign_is_still_a_condition() {
         let z = "includeif.onbranch:agent=*.path\n/inc\0";
-        let c = parse_git_config(z, std::path::Path::new("/nonexistent/repo/.git"));
+        let c = parse_git_config(z, Path::new("/nonexistent/repo/.git"));
         assert!(c.other.is_some());
         let c = parse_git_config(
             "includeif.gitdir:/x/.where\n/inc\0",

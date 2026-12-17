@@ -9,6 +9,7 @@ use super::*;
 /// placed files were never fdatasync'ed, yet the run succeeded. Run under
 /// `prlimit --nofile=128`: the run either refuses, or reports every
 /// regular file it placed as synced (`synced_files`).
+#[cfg(target_os = "linux")]
 #[test]
 fn review_r3_sync_silently_skips_files_it_cannot_open() {
     if !sudo_ok("review_r3_sync_silently_skips_files_it_cannot_open") {
