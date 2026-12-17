@@ -17,12 +17,6 @@ pub fn plan(
             &record,
         ));
     }
-    // Only ckpt on Linux recycles a workspace, and the restore of one that was
-    // is not shown to be right here yet.
-    #[cfg(windows)]
-    if let Some((code, why)) = advice::elsewhere_only(registry.store(), &record) {
-        return Err(fail(code, why, &record));
-    }
     registry.refuse_unless_ours(&record)?;
     let resume =
         match record.state.as_str() {
@@ -115,8 +109,8 @@ pub fn plan(
             return Err(fail(
                 "ws/recycle-unfinished",
                 format!(
-                    "the recycle of {} into `{}` has not finished; {} finishes it, then this restore \
-                     can run",
+                    "the recycle of {} into `{}` has not finished; {} finishes it, then this \
+                     restore can run",
                     record.name,
                     recycle.into_name,
                     advice::new_command(registry.store(), &recycle.into_name, "--continue")

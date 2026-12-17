@@ -107,7 +107,7 @@ use crate::create::{index, Method, NewPlan, NewRequest};
 use crate::git::{run as git_run, run_writing};
 use crate::observe::{observe_files, Walked};
 use crate::policy::{PolicySource, ResolvedPolicy};
-use crate::reclaim::{Blocker, StoreIdentity};
+use crate::reclaim::{advice, Blocker, StoreIdentity};
 use crate::registry::{
     now_iso, read_marker_at, CreateInfo, GitRecord, ReclaimInfo, Record, RecycleInfo, RecycledFrom,
     Registry, BACKEND_RECYCLED, CREATE_DONE, CREATE_INTENT, MARKER_FILE, PHASE_DONE,
@@ -126,6 +126,8 @@ mod resume;
 mod run;
 mod stage;
 mod util;
+#[cfg(windows)]
+mod windows;
 
 pub use eligible::{plan, preview, tool_state_notes};
 pub use execute::execute;
@@ -141,8 +143,13 @@ pub const RECYCLE_SCHEMA: i64 = 1;
 pub const METHOD_RECYCLE: &str = "recycle";
 /// Rounds of save-and-prove for a tree that changes under the first.
 const MAX_ROUNDS: u32 = 3;
+/// How far in the future a carried file may have been written, for a clock that
+/// was set back a little (Windows, H154).
+#[cfg(windows)]
+const AHEAD: std::time::Duration = std::time::Duration::from_secs(2);
 /// What a staged entry was checked as: inode, mtime and ctime (a link has
-/// no inode recorded).
+/// no inode recorded). On Windows the file id, the last write and the change
+/// time.
 type StagedId = (Option<u128>, i128, Option<i128>);
 
 /// `recycle.git_step` values (see [`RecycleInfo::git_step`]).

@@ -128,6 +128,8 @@ mod directory_entries;
 mod facts;
 #[path = "windows_impl/holders.rs"]
 mod holders;
+#[path = "windows_impl/newest_write.rs"]
+mod newest_write;
 #[path = "windows_impl/owner.rs"]
 mod owner;
 #[path = "windows_impl/pool.rs"]
@@ -155,8 +157,12 @@ mod workspace;
 pub(crate) use changes::changes;
 pub use changes::{Newest, TreeChanges};
 pub use facts::{file_links, NtfsFacts, UsnJournal};
-pub(crate) use holders::{scan_everything, scan_removal_blockers};
-pub use holders::{HeldAs, Holder, HolderAnswer, HolderOptions, RemovalCheck, Unanswered};
+pub(crate) use holders::{anything_open, scan_everything, scan_removal_blockers};
+pub use holders::{
+    HeldAs, Holder, HolderAnswer, HolderOptions, OpenCheck, RemovalCheck, Unanswered,
+};
+pub(crate) use newest_write::newest_write;
+pub use newest_write::NewestWrite;
 pub use owner::owner_is_mine;
 pub use process::{
     process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,

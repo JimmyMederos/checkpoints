@@ -12,6 +12,7 @@ use super::*;
 /// commit's `node_modules/` does not ignore a link: the run clears and
 /// places, then the verification's `ls-files --others` refuses. A refusal
 /// must come before anything changed.
+#[cfg(unix)] // A junction: `ws_recycle_windows.rs`.
 #[test]
 fn review_r2_a_symlinked_root_is_refused_only_after_the_clearing() {
     if !sudo_ok("review_r2_a_symlinked_root_is_refused_only_after_the_clearing") {
@@ -287,7 +288,7 @@ fn a_hard_linked_kept_file_is_written_again() {
             &c2,
         ],
     );
-    assert_eq!(fs::metadata(ws.join("keep/k12.txt")).unwrap().nlink(), 1);
+    assert_eq!(names_of(&ws.join("keep/k12.txt")), 1);
     assert_eq!(fs::read_to_string(&outside).unwrap(), "kept 12\n");
     assert_exact(&w, &ws, &c2);
 }

@@ -104,8 +104,11 @@ fn plan_inner(
             &record,
             &source,
             &tree,
-            request.sudo_scan,
-            preview,
+            How {
+                sudo_scan: request.sudo_scan,
+                preview,
+                named,
+            },
             &mut steps,
         ) {
             Ok(found) => {
@@ -139,8 +142,14 @@ fn plan_inner(
         }
     }
     let reason = if considered.is_empty() {
-        "no workspace of this project is released (`ckpt ws release <name>` releases one)"
-            .to_string()
+        format!(
+            "no workspace of this project is released ({} releases one)",
+            if cfg!(windows) {
+                "`ckpt ws release` with its name"
+            } else {
+                "`ckpt ws release <name>`"
+            }
+        )
     } else {
         let mut reason = format!(
             "none of the {} released workspace(s) can be recycled: {}",
@@ -190,7 +199,10 @@ pub(super) fn resolve_named(
 ) -> Result<Record, CheckpointError> {
     match registry.resolve(selector) {
         Ok(record) => Ok(record),
-        Err(err) if err.code == "ws/no-such-workspace" && !selector.contains('/') => {
+        Err(err)
+            if err.code == "ws/no-such-workspace"
+                && !selector.contains(std::path::is_separator) =>
+        {
             match crate::create::workspaces_dir(&source.request.project_root) {
                 Some(dir) if dir.join(selector).exists() => {
                     registry.resolve(&dir.join(selector).to_string_lossy())
@@ -227,9 +239,10 @@ pub(super) fn quick_check(
         return Err(fail(
             "ws/recycle-not-released",
             format!(
-                "{} was never released: a tree is recycled only after `ckpt ws release {}` \
-                 says its owner is done with it (looking idle is not enough)",
-                record.name, record.name
+                "{} was never released: a tree is recycled only after {} says its owner is done \
+                 with it (looking idle is not enough)",
+                record.name,
+                advice::release_command(registry.store(), &record.name)
             ),
         ));
     }
@@ -329,6 +342,17 @@ pub(super) struct Found {
     notes: Vec<String>,
 }
 
+/// How the deep look is made.
+#[derive(Clone, Copy)]
+pub(super) struct How {
+    sudo_scan: bool,
+    preview: bool,
+    /// The owner asked for this very workspace: it is worth the time to name
+    /// the program that is in the way (Windows).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    named: bool,
+}
+
 /// Everything else: the holder scan, the reclaim plan's refusals, git's
 /// state, the layout against the new commit, the tree's own configuration.
 pub(super) fn deep_check(
@@ -336,13 +360,17 @@ pub(super) fn deep_check(
     record: &Record,
     source: &NewPlan,
     new_tree: &GitTree,
-    sudo_scan: bool,
-    preview: bool,
+    look: How,
     steps: &mut Vec<(&'static str, u64)>,
 ) -> Result<Found, CheckpointError> {
+    let preview = look.preview;
     let tree = Path::new(&record.path);
     let t = Instant::now();
-    holders_check(tree, sudo_scan)?;
+    // On Windows the plan of the reclaim, below, looks at every file.
+    #[cfg(windows)]
+    windows::holders_check(tree, false, look.named)?;
+    #[cfg(not(windows))]
+    holders_check(tree, look.sudo_scan)?;
     steps.push(("plan.holders", ms(t)));
     let t = Instant::now();
     crate::reclaim::require_project_head(registry.store())?;
@@ -370,6 +398,8 @@ pub(super) fn deep_check(
     {
         return Err(blocker_error(blocker));
     }
+    #[cfg(windows)]
+    let _ = look.sudo_scan;
     let Some(status) = plan.status.as_ref() else {
         return Err(fail("ws/cannot-tell", "the tree could not be looked at"));
     };
@@ -413,6 +443,12 @@ pub(super) fn deep_check(
         registry.store(),
         &source.common_dir,
     ];
+    #[cfg(windows)]
+    {
+        windows::time_to_place(tree, &roots, true)?;
+        let streams = plan.named_streams.as_ref();
+        windows::refuse_losses(tree, &status.policy, registry.store(), streams)?;
+    }
     carried_roots_check(
         tree,
         &source.common_dir,
@@ -461,11 +497,27 @@ pub(super) fn deep_check(
 }
 
 pub(super) fn blocker_error(blocker: &Blocker) -> CheckpointError {
+    #[cfg(windows)]
+    return windows::in_use_error(blocker);
+    #[cfg(not(windows))]
     refusal(blocker.code, blocker.message.clone(), JsonObject::new())
+}
+
+/// [`holders_check`] right before the tree is changed, when every handle of
+/// this run's own in it is closed.
+pub(super) fn last_holders_check(tree: &Path, sudo_scan: bool) -> Result<(), CheckpointError> {
+    #[cfg(windows)]
+    {
+        let _ = sudo_scan;
+        windows::holders_check(tree, true, true)
+    }
+    #[cfg(not(windows))]
+    holders_check(tree, sudo_scan)
 }
 
 /// Refuse a tree any process of the user holds, or one where that cannot
 /// be told (unless `--sudo-scan` reads the processes the scan could not).
+#[cfg(not(windows))]
 pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), CheckpointError> {
     let mut seen = crate::activity::observe_holders(tree);
     if sudo_scan {
@@ -533,6 +585,7 @@ pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), Checkpoi
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn uninspectable_detail(processes: &[(u32, String)]) -> JsonObject {
     JsonObject::from([(UNINSPECTABLE, uninspectable_json(processes))])
 }
@@ -546,9 +599,12 @@ pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
             "ws/recycle-staged",
             format!(
                 "{} has staged changes; the index is replaced by a recycle, so they would be \
-                 lost. Commit them (or stash them: `git -C {} stash`), then run it again",
+                 lost. Commit them (or stash them: {}), then run it again",
                 tree.display(),
-                q(&tree.to_string_lossy())
+                advice::code(&format!(
+                    "git -C {} stash",
+                    advice::quoted(&tree.to_string_lossy())
+                ))
             ),
         )),
         Err(err) => Err(fail(
@@ -595,7 +651,11 @@ pub(super) fn carried_roots_check(
                          directory: git's directory patterns may not ignore it under the new \
                          commit, so this tree is not recycled",
                         if meta.file_type().is_symlink() {
-                            "symbolic link"
+                            if cfg!(windows) {
+                                "symbolic link or a junction"
+                            } else {
+                                "symbolic link"
+                            }
                         } else {
                             "file"
                         }
@@ -679,15 +739,17 @@ pub(super) fn root_not_ignored_by(
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| cannot(e.to_string()))?;
                 }
-                // waits: no, `ws new --recycle` is refused on Windows.
+                // waits: no, the file is new, in a folder this run made.
                 std::fs::write(&path, bytes).map_err(|e| cannot(e.to_string()))?;
             }
         }
-        // waits: no, `ws new --recycle` is refused on Windows.
-        if let Ok(exclude) = std::fs::read(common.join("info/exclude")) {
-            // waits: no, `ws new --recycle` is refused on Windows.
-            std::fs::write(scratch.join(".git/info/exclude"), exclude)
-                .map_err(|e| cannot(e.to_string()))?;
+        let exclude = common.join("info/exclude");
+        match checkpoint_fs::wait_limit::bounded(|| std::fs::read(&exclude)) {
+            // waits: no, the file is new, in a folder this run made.
+            Ok(exclude) => std::fs::write(scratch.join(".git/info/exclude"), exclude)
+                .map_err(|e| cannot(e.to_string()))?,
+            Err(e) if staging::is_gone(&e) => {}
+            Err(e) => return Err(cannot(format!("{}: {e}", exclude.display()))),
         }
         // The excludes file the tree itself uses (its repository's or its
         // `config.worktree`'s `core.excludesFile`; else the user's default,
@@ -713,8 +775,7 @@ pub(super) fn root_not_ignored_by(
         Ok(None)
     })();
     if preview_scratch.is_none() {
-        // waits: no, `ws new --recycle` is refused on Windows.
-        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_dir_all(&scratch));
     }
     result
 }
@@ -739,26 +800,38 @@ pub(super) fn ignored_in_commit(
 }
 
 pub(super) fn layout_conflict(roots: &[String], tree: &GitTree) -> Option<String> {
+    #[cfg(windows)]
+    if let Some(why) = windows::names_conflict(roots, tree) {
+        return Some(why);
+    }
+    // What Windows takes for one name is one here.
+    let name = |path: &str| match cfg!(windows) {
+        true => checkpoint_fs::ntfs::fold_for_ntfs(path),
+        false => path.to_string(),
+    };
     let under = |path: &str, root: &str| {
         path == root
             || path
                 .strip_prefix(root)
                 .is_some_and(|rest| rest.starts_with('/'))
     };
+    let tracked: Vec<(&str, String)> = tree
+        .rows
+        .iter()
+        .map(|r| r.path.as_str())
+        .chain(tree.gitlinks.iter().map(String::as_str))
+        .map(|path| (path, name(path)))
+        .collect();
     for root in roots {
-        for path in tree
-            .rows
-            .iter()
-            .map(|r| r.path.as_str())
-            .chain(tree.gitlinks.iter().map(String::as_str))
-        {
-            if under(path, root) {
+        let folded = name(root);
+        for (path, is) in &tracked {
+            if under(is, &folded) {
                 return Some(format!(
                     "the new commit tracks {path}, inside {root}, which `.ckptignore` names as \
                      rebuildable output that a recycle carries forward untouched"
                 ));
             }
-            if under(root, path) {
+            if under(&folded, is) {
                 return Some(format!(
                     "the new commit has {path} where the tree holds the rebuildable {root} \
                      inside a directory of that name"
@@ -775,7 +848,8 @@ pub(super) fn layout_conflict(roots: &[String], tree: &GitTree) -> Option<String
 pub fn tool_state_notes(tree: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let text = tree.to_string_lossy();
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home).map(PathBuf::from) {
         let key: String = text
             .chars()
             .map(|c| {
@@ -786,7 +860,7 @@ pub fn tool_state_notes(tree: &Path) -> Vec<String> {
                 }
             })
             .collect();
-        let claude = home.join(".claude/projects").join(&key);
+        let claude = home.join(".claude").join("projects").join(&key);
         out.push(format!(
             "Claude Code keeps sessions and memory for this folder in {}{}",
             claude.display(),

@@ -8,7 +8,7 @@ use crate::register::evidence::may_have_been_public;
 /// The history state a restore of `record` came from, and goes back to when
 /// it is let go of: `recycled` when the rescue it restores is the one a
 /// recycle recorded (its `reclaim.op` is the recycle's), else `reclaimed`.
-pub(crate) fn history_state(record: &Record) -> &'static str {
+fn history_state(record: &Record) -> &'static str {
     match (&record.recycle, &record.reclaim) {
         (Some(recycle), Some(info))
             if (recycle.phase == crate::registry::RECYCLE_DONE
@@ -142,9 +142,6 @@ impl Abandoned {
 /// the tree an earlier run placed stands at the target: that restore is
 /// finished with `--yes` instead. The caller holds the restore lock.
 pub fn abandon(registry: &Registry, record: &Record) -> Result<Abandoned, CheckpointError> {
-    if let Some((code, why)) = advice::elsewhere_only(registry.store(), record) {
-        return Err(fail(code, why, record));
-    }
     if record.state != STATE_RESTORING {
         return Err(fail(
             "ws/not-restoring",

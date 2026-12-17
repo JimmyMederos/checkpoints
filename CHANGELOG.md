@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws new --recycle` and `--recycle-from` run**, and `--continue` and
+  `--abandon` of a recycle that stopped (HAZARDS W58-W62). The tree of a released
+  workspace becomes the next one's, with its build output, after its files are saved.
+  A tree that a program has open, works in or runs from is not taken. A commit whose
+  files Git for Windows converts (`core.autocrlf=true`, its default) is not recycled
+  into: `--recycle` makes a fresh workspace and says why. What else differs from Linux,
+  and when recycling pays off, is in
+  [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
+- **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
+  a new folder.
+- **A file that somebody put into the hidden folder of a stopped recycle is no longer
+  deleted** (HAZARDS H201, every system). `ws new --continue` refuses
+  (`ws/recycle-staging-changed`) and names the folder, `--abandon` leaves it where it
+  is. Until now both removed it with everything in it.
 - **`ckpt ws forget`**: a copy of a project can drop its records of the first
   project's workspaces (every system). `ckpt ws forget <name|id>` drops one,
   `--all-foreign` all of them; both only show it unless `--yes`. Only the record in
@@ -13,7 +27,6 @@
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a
   quote in it did not work, and they left out a `--store` that the command was given.
-  Some texts of `ws new --recycle` still do.
 
 ## 0.1.1
 

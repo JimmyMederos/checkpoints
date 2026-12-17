@@ -116,7 +116,6 @@ mod windows;
 pub use abandon::{abandon, Abandoned};
 pub use plan::plan;
 
-pub(crate) use abandon::history_state;
 use abandon::let_go;
 
 /// The name every staging container starts with: `.ckpt-restore-<ws>-<rand>`.

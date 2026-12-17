@@ -49,7 +49,10 @@ impl Run<'_> {
         // wrong is written again from the store first. Nothing unverified
         // reaches the tree.
         let container = match parent.metadata(&sname)? {
-            Some(_) => staging::reopen(&parent, &self.parent_path(), &sname)?,
+            Some(_) => {
+                let found = staging::reopen(&parent, &self.parent_path(), &sname);
+                found.map_err(|err| self.staging_is_not_ours(err))?
+            }
             None if need.is_empty() => {
                 return self.finish_place(&parent, &tree, &sname, &same_tree, BTreeSet::new(), t)
             }
@@ -63,6 +66,10 @@ impl Run<'_> {
             Some(meta) if meta.kind == EntryKind::Dir => Some(container.open_child_root("files")?),
             _ => None,
         };
+        #[cfg(windows)]
+        if let Some(files) = &files_dir {
+            self.freshen(files, &need)?;
+        }
         let mut sources: Vec<(ManifestEntry, String, StagedId)> = Vec::new();
         let mut redo: Vec<ManifestEntry> = Vec::new();
         for entry in need {
@@ -81,13 +88,17 @@ impl Run<'_> {
                 for entry in &redo {
                     if let Ok(Some(meta)) = dir.metadata(entry.path()) {
                         if meta.kind != EntryKind::Dir {
-                            dir.remove_entry(entry.path())?;
+                            remove_own(dir, entry.path(), false)?;
                         }
                     }
                 }
             }
             let refill = format!("refill-{}", crate::create::new_hex(4)?);
-            self.write_staged(&container, &refill, &redo)?;
+            #[cfg(windows)]
+            let mtime = Some(self.time_to_place()?.at);
+            #[cfg(not(windows))]
+            let mtime = None;
+            self.write_staged(&container, &refill, &redo, mtime)?;
             let rdir = container.open_child_root(&refill)?;
             for entry in redo {
                 let id = Self::staged_is(&rdir, entry.path(), &entry).ok_or_else(|| {
@@ -125,7 +136,8 @@ impl Run<'_> {
         sources.sort_by(|a, b| a.0.path().cmp(b.0.path()));
         let mut touched: BTreeSet<String> = BTreeSet::new();
         let mut first = true;
-        for (entry, dir, (inode, mtime, ctime)) in &sources {
+        for (entry, dir, checked) in &sources {
+            let (inode, mtime, _) = checked;
             let rel = entry.path().to_string();
             let up = rel.rsplit_once('/').map(|(u, _)| u.to_string());
             if let Some(up) = &up {
@@ -153,9 +165,8 @@ impl Run<'_> {
             // moves its ctime, whatever it does to the mtime): else nothing
             // more is placed, and the next run checks it again.
             if inode.is_some() {
-                let now = parent.metadata(&from)?.and_then(|m| m.facts);
-                if now.map(|f| (f.inode, f.mtime_ns, f.ctime_ns)) != Some((*inode, *mtime, *ctime))
-                {
+                let now = stat_at(&parent, &from)?.map(|(_, id)| id);
+                if now != Some(*checked) {
                     return Err(fail(
                         "ws/recycle-staging",
                         format!(
@@ -185,20 +196,36 @@ impl Run<'_> {
                 first = false;
                 crash_point("ws-recycle:mid-place");
             }
-            if let (Some(ino), Ok(Some(meta))) = (inode, tree.metadata(&rel)) {
-                if let Some(facts) = meta.facts {
-                    if let (true, Some(ctime)) = (
-                        facts.inode == Some(*ino) && facts.mtime_ns == *mtime,
-                        facts.ctime_ns,
-                    ) {
-                        self.placed
-                            .insert(rel.clone(), (*ino, meta.len, *mtime, ctime));
-                    }
+            if let (Some(ino), Ok(Some((meta, (now, written, Some(ctime)))))) =
+                (inode, stat_at(&tree, &rel))
+            {
+                if now == Some(*ino) && written == *mtime {
+                    self.placed
+                        .insert(rel.clone(), (*ino, meta.len, *mtime, ctime));
                 }
             }
             self.counts.written += 1;
         }
         self.finish_place(&parent, &tree, &sname, &same_tree, touched, t)
+    }
+
+    /// The staging folder is not as ckpt made it any more, so nothing in it is
+    /// used or removed. What it held is in the store: without the folder, the
+    /// next run writes it again.
+    pub(super) fn staging_is_not_ours(&self, err: CheckpointError) -> CheckpointError {
+        if err.code != staging::CHANGED && err.code != stage::NOT_STAGED {
+            return err;
+        }
+        refusal(
+            "ws/recycle-staging",
+            format!(
+                "{}. Move that folder away, or give it another name, then {} writes the commit's \
+                 files again",
+                err.message.trim_end_matches('.'),
+                self.command("--continue")
+            ),
+            err.detail.clone(),
+        )
     }
 
     /// The rest of [`Self::place`]: the gitlinks' directories, the syncs of
@@ -244,7 +271,7 @@ impl Run<'_> {
                 listed.iter().filter(|(_, d)| *d).map(|(p, _)| p).collect();
             dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
             for dir in dirs {
-                let _ = container.remove_empty_dir(dir);
+                let _ = remove_own(&container, dir, true);
             }
             drop(container);
             if staging::remove_emptied(parent, sname).is_err() {

@@ -147,11 +147,11 @@ fn a_trash_folder_that_is_not_private_is_refused_and_left_alone() {
     w.finishes(&everything(&w.tree));
 }
 
-/// A record of a state that only ckpt on Linux makes, in a store that came
-/// from there: said so, and no verb advised that this build refuses.
+/// A record of a recycled tree from another system, without what a recycle
+/// writes into it: nothing is reclaimed, and nothing else happens to it.
 #[test]
-fn a_record_that_only_linux_can_go_on_with_says_so() {
-    let w = World::new("refused-elsewhere");
+fn a_recycled_record_is_not_reclaimed() {
+    let w = World::new("refused-recycled");
     let before = everything(&w.tree);
     let path = w.sb.store().join("workspaces");
     let path = path.join(format!("{}.json", w.id));
@@ -159,7 +159,7 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
     for (state, code) in [("recycling", "ws/recycling"), ("recycled", "ws/recycled")] {
         let record = ready.replace(r#""state":"ready""#, &format!(r#""state":"{state}""#));
         assert_ne!(record, ready);
-        std::fs::write(&path, record).unwrap();
+        std::fs::write(&path, &record).unwrap();
         let listed = w.sb.ckpt(&["ws", "list", "--all"]);
         assert_eq!(
             listed.code, 0,
@@ -169,12 +169,7 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
         let refused = w.reclaim(&["--yes"]);
         assert_eq!(refused.code, 1, "{state}: {}", refused.stdout);
         assert!(refused.stderr.contains(code), "{state}: {}", refused.stderr);
-        for said in [&listed.stdout, &refused.stderr] {
-            assert!(said.contains("only ckpt on Linux"), "{state}: {said}");
-            for verb in ["--move-back", "ws restore", "--stale", "--abandon"] {
-                assert!(!said.contains(verb), "{state}: {said}");
-            }
-        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), record);
     }
     std::fs::write(&path, ready).unwrap();
     w.untouched(&before);
@@ -183,20 +178,15 @@ fn a_record_that_only_linux_can_go_on_with_says_so() {
 /// What Windows does not do yet is refused as that, before anything is read,
 /// and changes nothing.
 #[test]
-fn the_other_verbs_that_change_a_tree_are_still_refused() {
+fn what_windows_does_not_run_yet_is_refused() {
     let w = World::new("refused-verbs");
     let before = everything(&w.tree);
-    for args in [
-        &["ws", "new", "beta", "--recycle"][..],
-        &["ws", "run", "alpha", "--", "cmd"],
-    ] {
-        let out = w.sb.ckpt(args);
-        assert_ne!(out.code, 0, "{args:?}: {}", out.stdout);
-        assert!(
-            out.stderr.contains("cli/unsupported-on-windows"),
-            "{args:?}: {}",
-            out.stderr
-        );
-    }
+    let out = w.sb.ckpt(&["ws", "run", "alpha", "--", "cmd"]);
+    assert_ne!(out.code, 0, "{}", out.stdout);
+    assert!(
+        out.stderr.contains("cli/unsupported-on-windows"),
+        "{}",
+        out.stderr
+    );
     w.untouched(&before);
 }

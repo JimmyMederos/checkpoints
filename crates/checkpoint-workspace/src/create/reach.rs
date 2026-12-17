@@ -357,7 +357,7 @@ pub(super) fn some(paths: &[String]) -> String {
 
 /// `err`, which stopped the run of the workspace `id`, with the commands that
 /// end the run, when it is not finished and the error does not say.
-pub(super) fn with_the_way_on(
+pub(crate) fn with_the_way_on(
     registry: &Registry,
     id: &str,
     mut err: CheckpointError,

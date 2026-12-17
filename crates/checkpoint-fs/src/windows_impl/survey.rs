@@ -80,6 +80,9 @@ pub struct TreeSurvey {
     /// Entries that carry named data streams besides `Zone.Identifier`, which
     /// no checkpoint holds, and the streams of each.
     pub streams: Sampled<Vec<String>>,
+    /// Those of them that are neither the tree's top nor in something
+    /// disposable.
+    pub streams_in_data: Sampled<Vec<String>>,
     /// Two surveys that saw the same streams on the same paths have the same
     /// one, in whatever order they went: the sum of one digest for each.
     pub streams_seen: [u64; 4],
@@ -196,7 +199,7 @@ fn walk(survey: &Survey<'_>, root: &WinDir, workers: usize) {
     match top {
         Err(e) => survey.failed(".", e),
         Ok((dir, streams)) => {
-            survey.streams(".", streams);
+            survey.streams(".", streams, true);
             let node = Node {
                 dir,
                 path: String::new(),
@@ -258,7 +261,7 @@ impl Survey<'_> {
         match self.look(&parent.dir, name, &path) {
             Ok(None) => Vec::new(),
             Ok(Some((streams, folder))) => {
-                self.streams(&path, streams);
+                self.streams(&path, streams, disposable);
                 folder.map_or_else(Vec::new, |dir| {
                     self.list(Node {
                         dir,
@@ -276,7 +279,7 @@ impl Survey<'_> {
         }
     }
 
-    fn streams(&self, path: &str, streams: Vec<String>) {
+    fn streams(&self, path: &str, streams: Vec<String>, disposable: bool) {
         if !streams.is_empty() {
             // `:name:$DATA`, as the kernel spells it.
             let plain = |name: String| {
@@ -298,6 +301,9 @@ impl Survey<'_> {
                 if found.stream_marks.len() <= STREAM_MARKS {
                     found.stream_marks.insert(u64::from_le_bytes(words[0]));
                 }
+            }
+            if !disposable {
+                found.streams_in_data.add(path, streams.clone());
             }
             found.streams.add(path, streams);
         }

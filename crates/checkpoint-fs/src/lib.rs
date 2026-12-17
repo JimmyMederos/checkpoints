@@ -212,9 +212,9 @@ pub use backend::windows_impl::{
     system_folders as windows_system_folders, volume_facts as windows_volume_facts,
     windows_boot_time, windows_boot_time_ms, windows_machine_guid, windows_uptime_ms,
     workspace_admission as windows_workspace_admission, AdoptionSurvey, HeldAs, Holder,
-    HolderAnswer, HolderOptions, Newest, NtfsFacts, ProcessProbe, RemovalCheck, Sampled,
-    SystemFolders, TreeChanges, TreeSurvey, Unadmitted, Unanswered, UsnJournal, VolumeFacts,
-    STREAM_MARKS,
+    HolderAnswer, HolderOptions, Newest, NewestWrite, NtfsFacts, OpenCheck, ProcessProbe,
+    RemovalCheck, Sampled, SystemFolders, TreeChanges, TreeSurvey, Unadmitted, Unanswered,
+    UsnJournal, VolumeFacts, STREAM_MARKS,
 };
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).

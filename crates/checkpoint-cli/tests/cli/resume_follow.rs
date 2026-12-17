@@ -21,7 +21,7 @@ const SHELL_HEADS: &[&str] = if cfg!(windows) {
 };
 
 /// A shell that runs `command` as the owner who pastes it does.
-fn shell(command: &str) -> Command {
+pub fn shell(command: &str) -> Command {
     if cfg!(windows) {
         let ckpt = env!("CARGO_BIN_EXE_ckpt").replace('\'', "''");
         let command = match command.strip_prefix("ckpt ") {
@@ -181,7 +181,7 @@ pub fn follow(
 const FOLLOWED: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// [`bounded`]'s answer for a command that did not end.
-const HUNG: i32 = -9;
+pub const HUNG: i32 = -9;
 
 /// End `child` and what it started: the shell that runs a printed command has
 /// one of its own, which would go on, and hold the pipes open.

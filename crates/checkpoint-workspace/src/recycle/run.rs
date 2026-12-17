@@ -43,6 +43,12 @@ impl Run<'_> {
         }
     }
 
+    /// `ws new` of the workspace this run makes, with `flag`, as a command
+    /// between backticks.
+    pub(super) fn command(&self, flag: &str) -> String {
+        advice::new_command(&self.store, &self.new.name, flag)
+    }
+
     pub(super) fn head(&self) -> String {
         crate::reclaim::head_name(&self.old.workspace_id).to_string()
     }
@@ -121,6 +127,8 @@ impl Run<'_> {
         let bytes = self
             .registry
             .marker_bytes(&self.new.workspace_id, &self.info().marker_nonce)?;
+        #[cfg(windows)]
+        windows::give_way(&tree, MARKER_FILE)?;
         tree.durable_write(MARKER_FILE, &bytes, PublishOptions::DURABLE)?;
         Ok(())
     }
@@ -235,7 +243,9 @@ impl Run<'_> {
             // every earlier refusal is.
             self.before_clearing()?;
             let t = Instant::now();
-            holders_check(&self.tree_path, self.sudo_scan)?;
+            #[cfg(windows)]
+            self.refuse_streams(&diff)?;
+            last_holders_check(&self.tree_path, self.sudo_scan)?;
             self.timings.push(("holders", ms(t)));
             scanned = true;
             if phase == RECYCLE_INTENT {
@@ -256,13 +266,14 @@ impl Run<'_> {
             // finding 5a). A refusal changes nothing; the record stays.
             if resumed && !scanned {
                 let t = Instant::now();
-                holders_check(&self.tree_path, self.sudo_scan).map_err(|err| {
+                last_holders_check(&self.tree_path, self.sudo_scan).map_err(|err| {
                     refusal(
                         err.code,
                         format!(
                             "{}. Nothing more was changed; the recycle is part way (files were \
-                             removed), so once that is resolved `ckpt ws new {} --continue`",
-                            err.message, self.new.name
+                             removed), so once that is resolved {}",
+                            err.message.trim_end_matches('.'),
+                            self.command("--continue")
                         ),
                         err.detail.clone(),
                     )
@@ -292,7 +303,19 @@ impl Run<'_> {
         };
         crash_point("ws-recycle:marked-records-unfinished");
         self.finish()?;
+        self.ready();
         Ok(git)
+    }
+
+    /// The workspace is ready. What Windows asks of a verb that makes one ready:
+    /// a sample for the age of the tree (DESIGN B8), and a word about who may
+    /// use it.
+    pub(super) fn ready(&mut self) {
+        crate::activity::journal::note(self.registry, &self.tree_path);
+        #[cfg(windows)]
+        if let Some(note) = windows::access_note(&self.tree_path) {
+            self.notes.push(note);
+        }
     }
 
     /// A resumed run whose tree was never touched: prove it again (a change

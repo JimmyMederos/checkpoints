@@ -3,8 +3,9 @@
 Recycling keeps a workspace's path and unchanged source files so the next
 build can reuse output associated with that path. It saves and verifies the
 previous owner's non-rebuildable files before clearing them. This workflow
-is experimental, Linux-only, and intended for cooperating agents under one
-account on a local filesystem. Start with a disposable clone of your project.
+is experimental and intended for cooperating agents under one account on a
+local filesystem. This page is about Linux; recycling also runs on Windows, where
+no helper is needed and [other rules apply](CLI.md#ws-new---recycle-on-windows). Start with a disposable clone of your project.
 
 The useful measure is time until the next build and its checks finish,
 including workspace preparation and configuration. A faster checkout alone

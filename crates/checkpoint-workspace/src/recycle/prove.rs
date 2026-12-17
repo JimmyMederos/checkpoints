@@ -298,8 +298,7 @@ impl Run<'_> {
                     "{} in {} carr{} the private name a removal moves a file to before it \
                      unlinks it, and {} not, byte for byte, a rescued file missing from its \
                      directory, so the recycle neither saves nor removes {}: {}. Look at each: \
-                     rename it back to the name it had, or move it out of the tree, then `ckpt \
-                     ws new {} --continue`",
+                     rename it back to the name it had, or move it out of the tree, then {}",
                     if refused.len() == 1 {
                         "An entry"
                     } else {
@@ -314,7 +313,7 @@ impl Run<'_> {
                     },
                     if refused.len() == 1 { "it" } else { "them" },
                     refused.join(", "),
-                    self.new.name
+                    self.command("--continue")
                 ),
             ));
         }
@@ -357,6 +356,7 @@ impl Run<'_> {
             .iter()
             .map(|e| e.path.as_str())
             .collect();
+        let tree = self.open_tree()?;
         let mut keep = HashSet::new();
         let mut write = Vec::new();
         for entry in self.checkout.entries() {
@@ -366,7 +366,10 @@ impl Run<'_> {
             // (review round 2, finding 7a).
             let same = present.contains(path)
                 && held.get(path).is_some_and(|old| same_entry(old, entry))
-                && single_link(&self.tree_path.join(path));
+                && matches!(
+                    look(&tree, &self.tree_path, path),
+                    Ok(Some(found)) if found.is_single()
+                );
             if same {
                 keep.insert(path.to_string());
             } else {

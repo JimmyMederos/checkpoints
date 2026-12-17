@@ -61,12 +61,12 @@ impl Run<'_> {
                     format!(
                         "the new commit's .gitignore rules do not ignore the carried build output \
                          ({}), so `git status` would show it; git was not switched. Add it to \
-                         {} and `ckpt ws new {} --continue`, or `--abandon`",
+                         {} and {}, or `--abandon`",
                         shown.lines().collect::<Vec<_>>().join(", "),
                         Path::new(&self.info().common_dir)
                             .join("info/exclude")
                             .display(),
-                        self.new.name
+                        self.command("--continue")
                     ),
                 ));
             }
@@ -123,35 +123,36 @@ impl Run<'_> {
                     format!("{path} is not in the commit's tree"),
                 )
             })?;
-            let full = self.tree_path.join(path);
-            let meta = std::fs::symlink_metadata(&full).map_err(|e| {
+            let unread = |why: String| {
                 fail(
                     "ws/recycle-index",
-                    format!("{path} could not be read back: {e}"),
+                    format!("{path} could not be read back: {why}"),
                 )
-            })?;
+            };
+            let found = look(&tree, &self.tree_path, path)
+                .map_err(|e| unread(e.message))?
+                .ok_or_else(|| unread("it is gone".to_string()))?;
             let trusted = match entry {
                 ManifestEntry::Link { target, .. } => {
-                    meta.file_type().is_symlink()
-                        && std::fs::read_link(&full)
-                            .is_ok_and(|t| t.to_string_lossy() == target.as_str())
+                    found.kind == EntryKind::Symlink
+                        && matches!(tree.symlink_target(path), Ok(Some(now)) if now == *target)
                 }
                 ManifestEntry::File { .. } => {
                     let by_stamp = proof_stamps
                         .and_then(|s| s.get(*path))
                         .is_some_and(|stamp| {
-                            stamp.newest_ns() < racy_from
-                                && StatStamp::of(&meta).as_ref() == Some(stamp)
+                            stamp.newest_ns() < racy_from && found.stamp.as_ref() == Some(stamp)
                         });
                     let by_place =
                         self.placed
                             .get(*path)
                             .is_some_and(|(ino, size, mtime, ctime)| {
-                                same_inode(&meta, *ino, *size, *mtime, *ctime)
+                                found.id == (Some(*ino), *mtime, Some(*ctime))
+                                    && found.size == *size
                             });
                     by_stamp || by_place || {
                         self.counts.rehashed += 1;
-                        content_is(&tree, path, entry, &meta)
+                        content_is(&tree, path, entry, &found)
                     }
                 }
             };
@@ -182,7 +183,7 @@ impl Run<'_> {
                 path: path.as_bytes().to_vec(),
                 mode,
                 oid: oid.0,
-                stat: entry_stat(&meta),
+                stat: found.stat,
             });
         }
         for (gitlink, oid) in &self.git_tree.gitlink_oids {
@@ -223,11 +224,10 @@ impl Run<'_> {
                 "ws/recycle-git-lost",
                 format!(
                     "{} is no longer a registered worktree of {}; its files are the new \
-                     commit's, but git cannot be switched. `ckpt ws new {} --abandon` lets go \
-                     of it",
+                     commit's, but git cannot be switched. {} lets go of it",
                     tree.display(),
                     common.display(),
-                    self.new.name
+                    self.command("--abandon")
                 ),
             )
         })?;
@@ -261,8 +261,8 @@ impl Run<'_> {
                     "ws/recycle-branch-taken",
                     format!(
                         "branch {branch} is checked out in another worktree ({other}); git was \
-                         not switched. `ckpt ws new {} --abandon` lets go of the tree",
-                        self.new.name
+                         not switched. {} lets go of the tree",
+                        self.command("--abandon")
                     ),
                 ));
             }
@@ -278,12 +278,11 @@ impl Run<'_> {
                             "branch {branch}, which this recycle made at {}, is now at {}: \
                              commits were made on it since the recycle stopped. They are kept \
                              and git was not switched further. Keep working there (the tree is \
-                             not a registered workspace until this finishes), or `ckpt ws new {} \
-                             --abandon` to let go of it with the branch and the commits as they \
-                             are",
+                             not a registered workspace until this finishes), or {} to let go of \
+                             it with the branch and the commits as they are",
                             short(&info.commit),
                             short(&crate::create::git_text(out)),
-                            self.new.name
+                            self.command("--abandon")
                         ),
                     ));
                 }
@@ -293,9 +292,9 @@ impl Run<'_> {
                         format!(
                             "a branch {branch} exists that this recycle did not make (it was \
                              made after the recycle looked); it was left alone and git was not \
-                             switched. Pick another name for one of them: `ckpt ws new {} \
-                             --abandon` lets go of this recycle (the tree keeps the files of {})",
-                            self.new.name,
+                             switched. Pick another name for one of them: {} lets go of this \
+                             recycle (the tree keeps the files of {})",
+                            self.command("--abandon"),
                             short(&info.commit)
                         ),
                     ))
@@ -459,7 +458,7 @@ impl Run<'_> {
         // way and its flags are fixed (review round 4, finding 4).
         let part_way = info.phase == RECYCLE_CLEARING;
         let again = if part_way {
-            format!("`ckpt ws new {} --continue`", self.new.name)
+            self.command("--continue")
         } else {
             "run the recycle again".to_string()
         };
@@ -473,9 +472,11 @@ impl Run<'_> {
                     format!(
                         "{} (this resumed recycle keeps the branch it was started with: \
                          --continue takes no --branch or --detach). Nothing more was changed. \
-                         Resolve that branch and `ckpt ws new {} --continue`, or `ckpt ws new {} \
-                         --abandon` and recycle again with another --branch",
-                        err.message, self.new.name, self.new.name
+                         Resolve that branch and {}, or {} and recycle again with another \
+                         --branch",
+                        err.message,
+                        self.command("--continue"),
+                        self.command("--abandon")
                     ),
                     err.detail.clone(),
                 )
@@ -493,12 +494,16 @@ impl Run<'_> {
                     "ws/recycle-git-locked",
                     format!(
                         "{} exists: a git is working in {} now, or one that stopped left it. \
-                         Nothing {}was changed. If no git process is running there (`ps`, `lsof \
-                         {}`), it is stale: remove it and {again}",
+                         Nothing {}was changed. If no git process is running there{}, it is \
+                         stale: remove it and {again}",
                         lock.display(),
                         self.tree_path.display(),
                         if part_way { "more " } else { "" },
-                        q(&lock.to_string_lossy())
+                        if cfg!(windows) {
+                            String::new()
+                        } else {
+                            format!(" (`ps`, `lsof {}`)", q(&lock.to_string_lossy()))
+                        }
                     ),
                 ));
             }
@@ -547,14 +552,13 @@ impl Run<'_> {
                 format!(
                     "HEAD of {} moved after the recycle looked (it was {} {}, it is {} {}): a \
                      commit, checkout or reset was made there. Git was not switched and nothing \
-                     of it was changed; `ckpt ws new {} --abandon` lets go of the tree with \
-                     everything in it",
+                     of it was changed; {} lets go of the tree with everything in it",
                     tree.display(),
                     old_ref.as_deref().unwrap_or("detached at"),
                     old_head.map_or("?", short),
                     symbolic.unwrap_or("detached at"),
                     head_now.map_or("?", short),
-                    self.new.name
+                    self.command("--abandon")
                 ),
             ));
         }
@@ -567,10 +571,10 @@ impl Run<'_> {
                         format!(
                             "HEAD of {} is detached with {} commit(s) that no branch, tag or \
                              remote holds; moving HEAD would strand them. Make a branch for them \
-                             (`git -C {} branch <name>`), then `--continue`",
+                             ({}), then `--continue`",
                             tree.display(),
                             facts.unheld_head,
-                            q(&tree.to_string_lossy())
+                            branch_command(tree, "")
                         ),
                     ));
                 }

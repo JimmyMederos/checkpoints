@@ -12,10 +12,11 @@ use checkpoint_format::CheckpointError;
 
 use super::{is_absent, ChildName, RootedDir};
 use crate::backend::windows_impl::{
-    changes, scan_everything, scan_removal_blockers, survey, survey_for_adoption, AdoptionSurvey,
-    HolderAnswer, HolderOptions, NtfsFacts, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal,
-    WinDir,
+    anything_open, changes, newest_write, scan_everything, scan_removal_blockers, survey,
+    survey_for_adoption, AdoptionSurvey, HolderAnswer, HolderOptions, NewestWrite, NtfsFacts,
+    OpenCheck, RemovalCheck, TreeChanges, TreeSurvey, UsnJournal, WinDir,
 };
+use crate::backend::HandleIdentity;
 use crate::error::io as io_err;
 use crate::path::validate_rel_path;
 
@@ -70,6 +71,41 @@ impl RootedDir<WinDir> {
     /// So the answer is never [`HolderAnswer::Free`].
     pub fn removal_blockers(&self, options: HolderOptions) -> RemovalCheck {
         scan_removal_blockers(&self.root, options)
+    }
+
+    /// Is a handle open on the folder `name` in this one, or on anything
+    /// beneath it? Milliseconds, however large the tree. `expected` is the
+    /// folder that is meant. This process's own handles beneath it count, and
+    /// so does its working directory; those on the folder itself do not.
+    ///
+    /// Not [`HolderAnswer::Free`]: a program can use a tree without a handle.
+    /// The module of [`OpenCheck`] says which, and [`Self::removal_blockers`]
+    /// finds those of them that could change something.
+    pub fn child_open_check(
+        &self,
+        name: &str,
+        expected: HandleIdentity,
+        retry: std::time::Duration,
+    ) -> Result<OpenCheck, CheckpointError> {
+        let os = ChildName::Checked(name).name()?;
+        Ok(anything_open(&self.root, os, expected, retry))
+    }
+
+    /// The newest last write beneath the folders `roots` (relative to this
+    /// one), links and junctions neither entered nor counted.
+    pub fn newest_write(&self, roots: &[String], workers: usize) -> NewestWrite {
+        newest_write(&self.root, roots, workers)
+    }
+
+    /// The named data streams of the entry at `rel` that no checkpoint holds
+    /// (`Zone.Identifier` apart). `Ok(None)`: absent.
+    pub fn unsaved_streams(&self, rel: &str) -> Result<Option<Vec<String>>, CheckpointError> {
+        self.entry_answer(
+            rel,
+            "named streams",
+            WinDir::unsaved_streams,
+            WinDir::entry_unsaved_streams,
+        )
     }
 
     /// What a workspace removal of this tree would refuse or lose (DESIGN B6),

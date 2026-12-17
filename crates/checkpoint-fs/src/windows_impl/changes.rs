@@ -45,7 +45,7 @@ pub(super) const ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE
 const UNIX_TICKS: i64 = 116_444_736_000_000_000;
 
 /// The time `ticks` (100 ns since 1601) stands for.
-fn system_time(ticks: i64) -> SystemTime {
+pub(super) fn system_time(ticks: i64) -> SystemTime {
     let since = ticks.saturating_sub(UNIX_TICKS);
     let distance = Duration::from_nanos(since.unsigned_abs().saturating_mul(100));
     let moved = if since < 0 {

@@ -56,13 +56,14 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws forget`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and `ws reclaim`
-(with every flag; `--sudo-scan` does nothing there) run; every other `ckpt ws ...` command, and `ws new` with
-`--recycle` or `--recycle-from`, refuses
-`cli/unsupported-on-windows` (exit 1) before it looks for a store, takes a
-lock or reads a tree. `ws new` there always checks out with git (the slower
+`ws release`, `ws forget`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and
+`ws reclaim` (with every flag; `--sudo-scan` does nothing there) run; every other
+`ckpt ws ...` command refuses `cli/unsupported-on-windows` (exit 1) before it
+looks for a store, takes a lock or reads a tree. A fresh `ws new` there always
+checks out with git (the slower
 path); what differs when one stopped part way, and for `--sync`, is
-[below](#ws-new---continue---abandon-and---sync-on-windows).
+[below](#ws-new---continue---abandon-and---sync-on-windows), and so is
+[recycling](#ws-new---recycle-on-windows).
 
 On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc` and the reading commands (`heads`,
@@ -424,9 +425,60 @@ for PowerShell and with the store filled in.
 - **Who may use the workspace is read, not assumed.** When its access list was
   changed while the run was stopped, the `access` line says so, and `--json` has
   `access.private: false`.
-- **An interrupted recycle** (begun on Linux) is refused with `ws/recycling`, by
-  `--continue` and by `--abandon`.
 
+### `ws new --recycle` on Windows
+
+`ckpt ws new <name> --recycle` and `--recycle-from` do on Windows what [they do on
+Linux](#recycling-a-released-workspace-ws-new---recycle), `--continue` and `--abandon`
+of a stopped one included, with these differences.
+
+- **When it pays off.** When the build output costs much to make again and the new
+  commit changes little of it: many dependencies, few changed files. Every file that
+  stays is read to prove that it is saved, and `.ckptignore`d output is looked
+  through, so a recycle costs more as the tree grows. When most of the project must be
+  built again anyway, a fresh workspace is about as fast. ckpt does not guess: it
+  recycles when it is asked to and can.
+- **Which programs keep it away.** Anything that has a file or folder of the tree open
+  in any way, works in it (a terminal, an editor), watches it, runs from it, has
+  loaded a DLL of it or has a file mapped for writing: `--recycle` makes a fresh
+  workspace and says why, `--recycle-from` refuses (`ws/recycle-in-use`, with the
+  program). That takes milliseconds, and not the long look of `ws reclaim --stale`; it
+  is asked in the plan, again right before the first change, and when a stopped
+  recycle goes on. A program that keeps the answer waiting is "cannot tell"
+  (`ws/cannot-tell`). Not noticed are programs that can only read: one that has a file
+  mapped for reading and no handle on it, and one that opened a file by a hard link
+  that is outside the tree. Nothing of them can be lost, and they do not see the new
+  files (HAZARDS W58). A virus scanner that looks at a file for a moment is waited
+  for, two seconds at most; this was not measured with Microsoft Defender scanning the
+  folder.
+- **Line endings decide whether a commit can be recycled into.** A recycle writes the
+  files as the commit has them. Git for Windows comes with `core.autocrlf=true`, and
+  writes CRLF for `text=auto`: then the checkout is Git's to write, and a fresh
+  workspace is made (`ws/recycle-git-path` with `--recycle-from`). To recycle, say
+  `* text=auto eol=lf` in `.gitattributes` with `core.autocrlf` `false` or `input` in
+  the repository, or `core.eol=lf` beside it. The last value of a setting counts, as for
+  Git. A commit with a symbolic link anywhere (a `CLAUDE.md` that leads to
+  `AGENTS.md`, say) is always Git's, so it is never recycled into.
+- **What is placed is newer than all the build output that was carried**, so that
+  Cargo, MSBuild and others build it. Output that says it was written more than two
+  seconds in the future is refused (`ws/recycle-future-times`): no time could be both
+  newer and true.
+- **What Windows keeps and no checkpoint holds is refused**: a named stream on
+  anything that is not build output (`ws/recycle-streams`; the mark of a download,
+  `Zone.Identifier`, is not counted), and a file or folder there that another account
+  owns (`ws/recycle-foreign-owner`). Build output stays as it is, so it is not asked.
+  Case-sensitive folders, placeholders of cloud files and junctions among the files
+  are refused as by `ws reclaim`; junctions in the build output (pnpm) are carried and
+  never entered.
+- **Names.** A commit with two names that are one on Windows, or one that spells a
+  folder which holds build output in another way, is refused
+  (`ws/recycle-path-conflict`). One with a name that Windows cannot have is not
+  recycled into either (`ws/recycle-git-path`).
+- **Files with another name outside the tree** (hard links) are never written in, and
+  keep their times, attributes and access list there. One that the new commit keeps is
+  written as a file of its own.
+- **Who may use the tree is left as it is.** A workspace that `ws new` made is private
+  to you. When somebody changed that, the recycle says so in a note.
 ### `ws restore` on Windows
 
 `ckpt ws restore <workspace>` does on Windows what [it does on
@@ -474,10 +526,8 @@ Linux](#bringing-a-workspace-back-ws-restore), with these differences.
   that a link or a file took the place of: nothing in it is placed or removed, and
   no command is printed that removes it. `--abandon` lets go of the restore, leaves
   the folder for you and lists it under `kept`.
-- **A workspace that ckpt on Linux recycled** (`ws/recycled`) is refused, with the
-  `ckpt restore-files` that brings its files back; so is a restore of one that was
-  begun there. And one of the registry's records that cannot be read stops every
-  restore (`ws/cannot-tell`), since it may be of the same folder.
+- **One of the registry's records that cannot be read** stops every restore
+  (`ws/cannot-tell`), since it may be of the same folder.
 - **A workspace whose name has a `"`**, which Windows PowerShell 5.1 does not pass
   on as it is written, is named by its id in the commands that are printed. `ws
   new`, `ws adopt` and `--name` refuse such a name on Windows.
@@ -2151,8 +2201,10 @@ path, or a slot folder of `<project>.ws`).
   (the rename is no-replace: `ws/recycle-path-taken`). A staging directory
   left behind is named with `rm -rf` only when every file in it was checked
   to be the commit's file at its path (so the store holds it); otherwise the
-  note says to look first. The new branch and HEAD are written durably too
-  (the ref's directories are synced after it). A carried root that is a
+  note says to look first. One that holds anything ckpt did not put there is not
+  used or removed, and named (`ws/recycle-staging-changed`, or
+  `ws/recycle-staging` with what to do before `--continue`). The new branch
+  and HEAD are written durably too (the ref's directories are synced after it). A carried root that is a
   link or a file, not a directory, is not recycled
   (`ws/recycle-root-not-directory`); every check that could refuse later is
   made before the first removal. A commit the repository no
@@ -2252,7 +2304,7 @@ path, or a slot folder of `<project>.ws`).
   `tool_state`) and writes nothing. Exit 0, 1 for a refusal, 3 when the holder
   scan or the tree cannot be read.
 - **Not done (v1).** Stale build output is never trimmed; only its size is
-  reported. Windows refuses recycling.
+  reported.
 
 ## Bringing a workspace back: `ws restore`
 

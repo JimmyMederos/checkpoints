@@ -330,8 +330,10 @@ fn plan_inner(
     // Off Linux the fast path is not built: decided now, so the attribute
     // question, the cache lookup and the checkout-transform check (four git
     // processes, each tens of milliseconds to start on Windows) are not
-    // asked for an answer that cannot be used.
-    if !cfg!(target_os = "linux") {
+    // asked for an answer that cannot be used. A recycle on Windows writes
+    // such a tree into the one it recycles, and wants the answer.
+    let recycling = cfg!(windows) && !with_target;
+    if !cfg!(target_os = "linux") && !recycling {
         fallback.get_or_insert_with(|| "the fast path is built for Linux only".to_string());
     }
     // The attribute question goes to git on its own thread now (it costs

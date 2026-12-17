@@ -10,6 +10,8 @@ const CASES: &[(&str, bool)] = &[
     ("ws-recycle:clearing-recorded", true),
     ("ws-recycle:mid-clear", false),
     // Inside the guarded removal: a rescued file moved aside, not unlinked.
+    // Windows removes it through the handle that looked at it: no such step.
+    #[cfg(unix)]
     ("fs:aside-checked-before-unlink", false),
     ("ws-recycle:cleared-unplaced", false),
     ("ws-recycle:mid-place", false),
@@ -34,7 +36,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
         ));
         let ws = w.ws("agent-1");
         let before = snapshot(&ws);
-        let built = fs::metadata(ws.join("target/debug/app")).unwrap().ino();
+        let built = identity(&ws.join("target/debug/app"));
         kill(&w, seam, &c2);
         assert_eq!(state_of(&w, "agent-2"), "creating", "{seam}");
         let old = state_of(&w, "agent-1");
@@ -62,10 +64,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
             }
         }
         // The build output is never touched, at any seam.
-        assert_eq!(
-            fs::metadata(ws.join("target/debug/app")).unwrap().ino(),
-            built
-        );
+        assert_eq!(identity(&ws.join("target/debug/app")), built);
         // A plain rerun names the interrupted run and does nothing.
         let out = ck(
             &w,
@@ -99,10 +98,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
         assert_eq!(state_of(&w, "agent-2"), "ready", "{seam}");
         assert_eq!(state_of(&w, "agent-1"), "recycled", "{seam}");
         assert_exact(&w, &ws, &c2, seam);
-        assert_eq!(
-            fs::metadata(ws.join("target/debug/app")).unwrap().ino(),
-            built
-        );
+        assert_eq!(identity(&ws.join("target/debug/app")), built);
         assert!(!ws.join(".env").exists(), "{seam}");
         let parent = support::names(ws.parent().unwrap());
         assert_eq!(parent, ["slot-01"], "{seam}: nothing left beside the tree");
@@ -111,6 +107,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
     }
     executed.sort_unstable();
     let mut declared: Vec<&str> = checkpoint_store::seam::WS_RECYCLE_CRASH_POINTS.to_vec();
+    declared.retain(|seam| cfg!(unix) || *seam != "fs:aside-checked-before-unlink");
     declared.sort_unstable();
     assert_eq!(executed, declared);
 }
@@ -197,6 +194,7 @@ fn abandon_after_the_clearing_keeps_the_rescue_and_the_tree() {
 
 /// A `--continue` from a shell with another umask judges the tree by the
 /// modes the recycle began with (recorded), not by its own.
+#[cfg(unix)]
 #[test]
 fn a_continue_under_another_umask_finishes() {
     if !sudo_ok("a_continue_under_another_umask_finishes") {

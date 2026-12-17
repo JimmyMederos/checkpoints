@@ -358,28 +358,6 @@ fn an_older_workspace_of_that_name_is_not_meant() {
     assert_eq!(shell::advised(&all, "--abandon").len(), 1, "{all}");
 }
 
-/// A recycle began on Linux: Windows neither finishes nor undoes it.
-#[test]
-fn an_interrupted_recycle_is_left_to_linux() {
-    let s = Stopped::at("project-recycle", "staged-private", &[]);
-    let id = text(&s.w.records()[0], &["workspace_id"]).to_string();
-    let file = s.w.store().join("workspaces").join(format!("{id}.json"));
-    let record = std::fs::read_to_string(&file).unwrap();
-    let changed = record.replace("\"method\":\"git\"", "\"method\":\"recycle\"");
-    let changed = changed.replace("\"method\": \"git\"", "\"method\": \"recycle\"");
-    assert_ne!(changed, record);
-    std::fs::write(&file, &changed).unwrap();
-    for flag in ["--continue", "--abandon"] {
-        let out = s.run(flag);
-        assert_eq!(out.code_word(), "ws/recycling", "{}", said(&out));
-        assert!(said(&out).contains("ckpt on Linux"), "{}", said(&out));
-    }
-    let listed = said(&s.w.ckpt(&["ws", "list"]));
-    assert!(listed.contains("ckpt on Linux"), "{listed}");
-    assert!(!listed.contains("ckpt ws new"), "{listed}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
-}
-
 /// A name that Linux allows and no command of PowerShell can give.
 #[test]
 fn a_name_that_cannot_be_given_gets_no_command() {

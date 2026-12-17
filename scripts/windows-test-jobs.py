@@ -18,6 +18,8 @@ PACKAGE = "checkpoint-cli"
 STATES = [
     "ws_new_matrix",
     "ws_new_states",
+    "ws_recycle_crash",
+    "ws_recycle_states",
     "ws_restore_matrix",
     "ws_restore_states",
     "ws_stale_crash",
