@@ -249,7 +249,7 @@ impl Run<'_> {
             }
             // Removed through the same last look: its content, re-read on
             // the handle the unlink acts on, must still be the rescued one.
-            tree.remove_entry_no_xdev_guarded(aside, &|existing| {
+            remove_guarded(&tree, aside, &|existing| {
                 use std::io::Read as _;
                 let checkpoint_fs::Existing::File(mut file) = existing else {
                     return Err(fail("ws/aside-entry", "it is no longer that file"));

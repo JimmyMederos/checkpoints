@@ -45,25 +45,29 @@ fn build_output_from_the_future_is_refused() {
     assert!(said.contains("target/debug/app"), "{said}");
 }
 
-/// Somebody builds in the half-recycled tree before it goes on: what was staged
-/// before that build is placed with a later time than its output.
+/// Nor when it comes after the plan: the tree is as it was.
 #[test]
-fn a_build_in_a_stopped_recycle_is_older_than_what_is_placed_after_it() {
-    for seam in ["ws-recycle:cleared-unplaced", "ws-recycle:mid-place"] {
-        let (w, _, c2) = setup("times-resumed");
-        let tree = w.ws("agent-1");
-        kill(&w, seam, &c2);
-        std::thread::sleep(Duration::from_millis(50));
-        let built = tree.join("target/debug/built-meanwhile");
-        std::fs::write(&built, "from half a tree\n").unwrap();
-        let at = written(&built);
-        let out = ck(&w, &["ws", "new", "agent-2", "--continue"]);
-        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-        for placed in ["src/main.rs", "gen/g29.txt"] {
-            assert!(written(&tree.join(placed)) > at, "{seam}: {placed}");
-        }
-        assert_exact(&w, &tree, &c2, seam);
-    }
+fn build_output_from_the_future_that_comes_late_is_refused() {
+    let (w, _, c2) = setup("times-future-late");
+    let tree = w.ws("agent-1");
+    let mut before = None;
+    let late = tree.join("target/debug/late");
+    let args = [
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--rev",
+        &c2,
+    ];
+    let out = paused(&w, &args, "ws-recycle:staged-before-last-checks", || {
+        std::fs::write(&late, "ahead\n").unwrap();
+        set_written(&late, SystemTime::now() + Duration::from_secs(3600));
+        before = Some(everything(&tree));
+    });
+    assert_eq!(out.code_word(), "ws/recycle-future-times", "{}", out.stderr);
+    unchanged(&w, &before.unwrap());
 }
 
 /// The real thing: Cargo, warm, builds what changed and nothing else.
@@ -94,6 +98,7 @@ fn cargo_builds_what_changed_and_only_that() {
             .args(args)
             .arg("--offline")
             .current_dir(dir)
+            .env("CARGO_TERM_COLOR", "never")
             .env_remove("CARGO_TARGET_DIR");
         let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");

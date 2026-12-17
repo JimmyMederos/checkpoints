@@ -13,6 +13,17 @@ pub fn preview(registry: &Registry, request: RecycleRequest) -> Result<Planned, 
     plan_inner(registry, request, true)
 }
 
+/// The project's workspaces that their owners released.
+fn released_in(
+    registry: &Registry,
+    project: &Option<String>,
+) -> Result<Vec<Record>, CheckpointError> {
+    let mut records = registry.list()?.records;
+    records.retain(|r| r.state == STATE_READY && r.released_at.is_some());
+    records.retain(|r| r.project_id == *project);
+    Ok(records)
+}
+
 fn plan_inner(
     registry: &Registry,
     request: RecycleRequest,
@@ -44,7 +55,13 @@ fn plan_inner(
         if named {
             return Err(fail("ws/recycle-git-path", why));
         }
-        return nothing(why, Vec::new(), source.notes.clone());
+        // What was not taken, all the same: the build output in it is not used.
+        let released = released_in(registry, &source.request.project_id)?;
+        let considered = released.iter().map(|record| Considered {
+            refusal: Some(("ws/recycle-git-path", why.clone())),
+            ..Considered::of(record)
+        });
+        return nothing(why.clone(), considered.collect(), source.notes.clone());
     }
     let (Some(tree), Some(repo)) = (source.tree.clone(), source.repo.as_ref()) else {
         return nothing(
@@ -53,18 +70,11 @@ fn plan_inner(
             source.notes.clone(),
         );
     };
-    let listing = registry.list()?;
     let project_real = checkpoint_fs::ntfs::real_path(&source.request.project_root)
         .unwrap_or_else(|_| source.request.project_root.clone());
     let candidates: Vec<Record> = match &request.choice {
         Choice::Named(selector) => vec![resolve_named(registry, &source, selector)?],
-        Choice::Auto => listing
-            .records
-            .iter()
-            .filter(|r| r.state == STATE_READY && r.released_at.is_some())
-            .filter(|r| r.project_id == source.request.project_id)
-            .cloned()
-            .collect(),
+        Choice::Auto => released_in(registry, &source.request.project_id)?,
     };
     let new_rows: HashMap<&str, (u32, Oid)> = tree
         .rows
@@ -73,14 +83,7 @@ fn plan_inner(
         .collect();
     let mut considered: Vec<Considered> = Vec::new();
     for record in &candidates {
-        let mut row = Considered {
-            workspace_id: record.workspace_id.clone(),
-            name: record.name.clone(),
-            path: record.path.clone(),
-            drift: None,
-            refusal: None,
-            uninspectable: Vec::new(),
-        };
+        let mut row = Considered::of(record);
         if let Err(err) = quick_check(registry, record, &source, &project_real) {
             if named {
                 return Err(err);
@@ -640,17 +643,18 @@ pub(super) fn carried_roots_check(
     store: &Path,
     preview: Option<&[&Path]>,
 ) -> Result<(), CheckpointError> {
+    let held = PlatformRootedDir::open(tree)?;
     for root in roots {
-        match std::fs::symlink_metadata(tree.join(root)) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(meta) => {
+        match held.metadata(root) {
+            Ok(Some(meta)) if meta.kind == EntryKind::Dir => {}
+            Ok(Some(meta)) => {
                 return Err(fail(
                     "ws/recycle-root-not-directory",
                     format!(
                         "{root}, which `.ckptignore` carries forward, is a {} and not a \
                          directory: git's directory patterns may not ignore it under the new \
                          commit, so this tree is not recycled",
-                        if meta.file_type().is_symlink() {
+                        if meta.kind == EntryKind::Symlink {
                             if cfg!(windows) {
                                 "symbolic link or a junction"
                             } else {
@@ -662,14 +666,21 @@ pub(super) fn carried_roots_check(
                     ),
                 ))
             }
+            Ok(None) => {
+                return Err(fail(
+                    "ws/cannot-tell",
+                    format!("{root} could not be looked at: it is gone"),
+                ))
+            }
             Err(err) => {
                 return Err(fail(
                     "ws/cannot-tell",
-                    format!("{root} could not be looked at: {err}"),
+                    format!("{root} could not be looked at: {}", err.message),
                 ))
             }
         }
     }
+    drop(held);
     if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store, preview)? {
         return Err(fail(
             "ws/recycle-root-not-ignored",

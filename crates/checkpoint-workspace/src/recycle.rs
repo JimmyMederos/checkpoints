@@ -125,6 +125,8 @@ mod prove;
 mod resume;
 mod run;
 mod stage;
+mod staged;
+mod times;
 mod util;
 #[cfg(windows)]
 mod windows;
@@ -133,10 +135,14 @@ pub use eligible::{plan, preview, tool_state_notes};
 pub use execute::execute;
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
-use {eligible::*, execute::*, util::*};
+use {eligible::*, execute::*, staged::*, times::PlacingTime, util::*};
 
 /// Every staging container a recycle makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-recycle-";
+/// The folder of the container with what is staged, and what those begin with
+/// that a placing writes files again in.
+const FILES: &str = "files";
+const REFILL: &str = "refill-";
 /// Schema of the `--json` documents.
 pub const RECYCLE_SCHEMA: i64 = 1;
 /// The `create.method` of a recycle's new record.
@@ -193,6 +199,17 @@ pub struct Considered {
 }
 
 impl Considered {
+    fn of(record: &Record) -> Considered {
+        Considered {
+            workspace_id: record.workspace_id.clone(),
+            name: record.name.clone(),
+            path: record.path.clone(),
+            drift: None,
+            refusal: None,
+            uninspectable: Vec::new(),
+        }
+    }
+
     /// Refused only because processes of the user could not be inspected.
     pub fn needs_sudo_scan(&self) -> bool {
         !self.uninspectable.is_empty()
@@ -460,6 +477,8 @@ struct Run<'r> {
     proof: Option<Proof>,
     /// Placed by this run: path -> (inode, size, mtime ns) it was written with.
     placed: HashMap<String, (u128, u64, i128, i128)>,
+    /// Known from the last look at who uses the tree on.
+    time: Option<PlacingTime>,
     counts: Counts,
     timings: Vec<(&'static str, u64)>,
     notes: Vec<String>,

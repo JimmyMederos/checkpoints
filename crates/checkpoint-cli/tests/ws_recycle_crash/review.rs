@@ -71,7 +71,7 @@ fn review_r1_an_aside_left_by_a_crash_mid_unlink_blocks_continue() {
 
 /// Item 10: staged copies are never synced, so a resume must not trust
 /// them. After a kill at each seam while files are staged, one staged file
-/// is torn (rewritten with other bytes) and another deleted (at the last
+/// is torn (cut short, with zeros at the end) and another deleted (at one
 /// seam the whole staging directory goes); `--continue` writes them again
 /// from the store and still makes the exact tree.
 #[test]
@@ -120,7 +120,10 @@ fn torn_or_missing_staged_files_are_staged_again() {
             }
         } else {
             if let Some(first) = files.first() {
-                fs::write(first, "torn by a power loss\n").unwrap();
+                let mut torn = fs::read(first).unwrap();
+                torn.truncate(torn.len() / 2);
+                torn.resize(torn.len() + 1, 0);
+                fs::write(first, torn).unwrap();
             }
             if let Some(second) = files.get(1) {
                 fs::remove_file(second).unwrap();

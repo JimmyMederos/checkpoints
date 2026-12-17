@@ -44,39 +44,6 @@ pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &s
     }
 }
 
-/// `files/...` of the staging container, depth first: (path, is a dir).
-pub(super) fn list_files(
-    dir: &PlatformRootedDir,
-    at: &str,
-    out: &mut Vec<(String, bool)>,
-) -> Result<(), CheckpointError> {
-    for entry in dir.root_entries()? {
-        let Some(name) = entry.name.to_str() else {
-            return Err(fail(
-                "ws/recycle-staging",
-                "the staging directory holds a name that is not UTF-8",
-            ));
-        };
-        let rel = if at.is_empty() {
-            name.to_string()
-        } else {
-            format!("{at}/{name}")
-        };
-        let kind = match entry.kind {
-            EntryKind::Unknown => dir.metadata(name)?.map_or(EntryKind::Unknown, |m| m.kind),
-            k => k,
-        };
-        if kind == EntryKind::Dir {
-            out.push((rel.clone(), true));
-            let child = dir.open_child_root(name)?;
-            list_files(&child, &rel, out)?;
-        } else {
-            out.push((rel, false));
-        }
-    }
-    Ok(())
-}
-
 /// Remove the entry at `rel` beneath `dir`, which is ckpt's own: a file, a link
 /// or an empty directory, on Windows a read-only one too. The attribute is not
 /// cleared for that: it belongs to every name that the file has.
@@ -103,6 +70,28 @@ pub(super) fn remove_own(
         at = at.open_child_root(part)?;
     }
     remove(&at, last)
+}
+
+/// Remove the file at `rel` of the workspace `tree` if `guard`, which is shown it
+/// held open, says so. On Windows a read-only one too, as a removal of the whole
+/// workspace does.
+pub(super) fn remove_guarded(
+    tree: &PlatformRootedDir,
+    rel: &str,
+    guard: checkpoint_fs::ExistingGuard<'_>,
+) -> Result<(), CheckpointError> {
+    #[cfg(windows)]
+    {
+        let mut names: Vec<&str> = rel.split('/').collect();
+        let name = names.pop().unwrap_or_default();
+        let mut at = tree.try_clone()?;
+        for folder in names {
+            at = at.open_child_root_no_xdev(folder)?;
+        }
+        at.remove_workspace_child_guarded(name, guard).map(drop)
+    }
+    #[cfg(not(windows))]
+    tree.remove_entry_no_xdev_guarded(rel, guard).map(drop)
 }
 
 /// Flush the directory at `rel` beneath `dir`. One the platform or the volume
@@ -406,11 +395,18 @@ pub(crate) fn checked_out_elsewhere(common: &Path, full: &str, tree: &Path) -> O
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             path = Some(p);
-        } else if line.strip_prefix("branch ") == Some(full) {
+        } else if let Some(branch) = line.strip_prefix("branch ") {
+            if !branch.eq_ignore_ascii_case(full) {
+                continue;
+            }
+            // There a branch is one file, however its name is spelled.
+            let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
+            if branch != full && !ic {
+                continue;
+            }
             let Some(p) = path else {
                 return Some("(a worktree git lists without a path)".to_string());
             };
-            let ic = *ignorecase.get_or_insert_with(|| crate::git::ignorecase(common));
             // "Here" also needs the tree's own `.git` to be a registration of
             // this repository: a registration naming the path whose tree now
             // holds the owner's `git init` still has the branch checked out

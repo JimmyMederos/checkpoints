@@ -44,61 +44,43 @@ impl Run<'_> {
             .filter(|e| matches!(tree.metadata(e.path()), Ok(None) | Err(_)))
             .cloned()
             .collect();
+        if !self.marked() {
+            self.freshen_placed(&tree, &need)?;
+        }
         // The staged copies were never synced: each is checked (kind, bits,
         // bytes) before it may be placed, and any that is missing, torn or
         // wrong is written again from the store first. Nothing unverified
-        // reaches the tree.
-        let container = match parent.metadata(&sname)? {
-            Some(_) => {
-                let found = staging::reopen(&parent, &self.parent_path(), &sname);
-                found.map_err(|err| self.staging_is_not_ours(err))?
+        // reaches the tree. Somebody's files stay where they are: what is
+        // written again gets a folder of its own.
+        let staged = match self.look_at_staging() {
+            // `finish_place` says what it is.
+            Err(_) if need.is_empty() => None,
+            looked => looked.map_err(|err| self.staging_is_not_ours(err))?,
+        };
+        if need.is_empty() {
+            return self.finish_place(&parent, &tree, &sname, &same_tree, BTreeSet::new(), t);
+        }
+        let mut sources: Vec<(ManifestEntry, String, StagedId)> = Vec::new();
+        let mut redo: Vec<ManifestEntry> = Vec::new();
+        let whole = staged.as_ref().map(Staged::whole).unwrap_or_default();
+        for entry in need {
+            match whole.get(entry.path()) {
+                Some((dir, id)) => sources.push((entry, dir.to_string(), *id)),
+                None => redo.push(entry),
             }
-            None if need.is_empty() => {
-                return self.finish_place(&parent, &tree, &sname, &same_tree, BTreeSet::new(), t)
-            }
+        }
+        drop(whole);
+        let container = match staged {
+            Some(staged) => staged.container,
             None => {
                 let made = parent.create_private_child_root(&sname)?;
                 parent.chmod_dir(&sname, 0o700)?;
                 made
             }
         };
-        let files_dir = match container.metadata("files")? {
-            Some(meta) if meta.kind == EntryKind::Dir => Some(container.open_child_root("files")?),
-            _ => None,
-        };
-        #[cfg(windows)]
-        if let Some(files) = &files_dir {
-            self.freshen(files, &need)?;
-        }
-        let mut sources: Vec<(ManifestEntry, String, StagedId)> = Vec::new();
-        let mut redo: Vec<ManifestEntry> = Vec::new();
-        for entry in need {
-            match files_dir
-                .as_ref()
-                .and_then(|d| Self::staged_is(d, entry.path(), &entry))
-            {
-                Some(id) => sources.push((entry, "files".to_string(), id)),
-                None => redo.push(entry),
-            }
-        }
         if !redo.is_empty() {
-            // A bad copy is this run's own private bytes, never public: it
-            // goes, one entry at a time.
-            if let Some(dir) = &files_dir {
-                for entry in &redo {
-                    if let Ok(Some(meta)) = dir.metadata(entry.path()) {
-                        if meta.kind != EntryKind::Dir {
-                            remove_own(dir, entry.path(), false)?;
-                        }
-                    }
-                }
-            }
-            let refill = format!("refill-{}", crate::create::new_hex(4)?);
-            #[cfg(windows)]
-            let mtime = Some(self.time_to_place()?.at);
-            #[cfg(not(windows))]
-            let mtime = None;
-            self.write_staged(&container, &refill, &redo, mtime)?;
+            let refill = format!("{REFILL}{}", crate::create::new_hex(4)?);
+            self.write_staged(&container, &refill, &redo)?;
             let rdir = container.open_child_root(&refill)?;
             for entry in redo {
                 let id = Self::staged_is(&rdir, entry.path(), &entry).ok_or_else(|| {
@@ -118,7 +100,9 @@ impl Run<'_> {
                     .to_string(),
             );
         }
-        drop(files_dir);
+        for (entry, dir, id) in &mut sources {
+            *id = self.freshen(&container, &format!("{dir}/{}", entry.path()), entry, *id)?;
+        }
         // Durable before its name is in the tree (not under `--no-sync`): a
         // name the tree holds then always has its bytes, whatever a power
         // loss undoes (review round 3, finding 1).
@@ -209,23 +193,25 @@ impl Run<'_> {
         self.finish_place(&parent, &tree, &sname, &same_tree, touched, t)
     }
 
-    /// The staging folder is not as ckpt made it any more, so nothing in it is
-    /// used or removed. What it held is in the store: without the folder, the
-    /// next run writes it again.
+    /// The staging folder is not as ckpt left it, so nothing in it is used or
+    /// removed. What ckpt put there is in the store. A run that has changed
+    /// nothing yet is undone, and no command goes on with it.
     pub(super) fn staging_is_not_ours(&self, err: CheckpointError) -> CheckpointError {
-        if err.code != staging::CHANGED && err.code != stage::NOT_STAGED {
-            return err;
-        }
-        refusal(
-            "ws/recycle-staging",
+        let (code, what) = match err.code {
+            NOT_STAGED => (NOT_STAGED, "Move what is yours out of it"),
+            staging::CHANGED => ("ws/recycle-staging", "Move that folder away"),
+            _ => return err,
+        };
+        let said = err.message.trim_end_matches('.');
+        let message = if self.info().phase == RECYCLE_INTENT {
+            said.to_string()
+        } else {
             format!(
-                "{}. Move that folder away, or give it another name, then {} writes the commit's \
-                 files again",
-                err.message.trim_end_matches('.'),
+                "{said}. {what}, or give it another name, then {} writes the commit's files again",
                 self.command("--continue")
-            ),
-            err.detail.clone(),
-        )
+            )
+        };
+        refusal(code, message, err.detail.clone())
     }
 
     /// The rest of [`Self::place`]: the gitlinks' directories, the syncs of
@@ -262,21 +248,18 @@ impl Run<'_> {
                 ),
             ));
         }
-        // The staging container is empty of files now: only `rmdir`.
-        if parent.metadata(sname)?.is_some() {
-            let container = staging::reopen(parent, &self.parent_path(), sname)?;
-            let mut listed: Vec<(String, bool)> = Vec::new();
-            list_files(&container, "", &mut listed)?;
-            let mut dirs: Vec<&String> =
-                listed.iter().filter(|(_, d)| *d).map(|(p, _)| p).collect();
-            dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
-            for dir in dirs {
-                let _ = remove_own(&container, dir, true);
-            }
-            drop(container);
-            if staging::remove_emptied(parent, sname).is_err() {
-                self.notes.push(self.staging_left_note());
-            }
+        // What is left in the staging container is copies that nothing needs, and
+        // what somebody put there, which stays.
+        let left = match self.look_at_staging() {
+            Ok(None) => false,
+            Ok(Some(staged)) => staged.empty().is_err() || !staged.others.is_empty(),
+            Err(_) => true,
+        };
+        if left
+            || (parent.metadata(sname)?.is_some()
+                && staging::remove_emptied(parent, sname).is_err())
+        {
+            self.notes.push(self.staging_left_note());
         }
         sync_directory(parent, "")?;
         self.timings.push(("place", ms(t)));

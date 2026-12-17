@@ -331,3 +331,25 @@ fn unfinished_workspaces_are_refused() {
     let out = ck(&w, &["ws", "list"]);
     assert!(out.stdout.contains("RECYCLING"), "{}", out.stdout);
 }
+
+/// A commit that Git has to check out takes no tree, and says which warm build
+/// is not used for it.
+#[test]
+fn a_commit_that_is_gits_to_write_names_the_trees_it_did_not_take() {
+    if !sudo_ok("a_commit_that_is_gits_to_write_names_the_trees_it_did_not_take") {
+        return;
+    }
+    let (w, c1, c2) = world("gits-own");
+    agent_day(&w, "agent-1", &c1);
+    w.git(&w.proj(), &["config", "core.autocrlf", "true"]);
+    let auto = ["ws", "new", "agent-2", "--recycle", "--rev", &c2];
+    let doc = ok(&w, &auto);
+    assert_eq!(
+        get(&doc, &["recycle", "warm_build_lost"]).as_bool(),
+        Some(true)
+    );
+    let considered = get(&doc, &["recycle", "considered"]).as_array().unwrap();
+    assert_eq!(considered.len(), 1);
+    assert_eq!(text(&considered[0], &["name"]), "agent-1");
+    assert_eq!(text(&considered[0], &["code"]), "ws/recycle-git-path");
+}

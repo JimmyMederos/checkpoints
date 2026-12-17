@@ -272,3 +272,32 @@ fn both_recycle_previews_leave_the_eligible_tree_git_and_store_untouched() {
         dry_run_snapshot::unchanged(&w.base, &before, &args);
     }
 }
+
+/// A build that ends after the files were staged, and before the last look at
+/// who uses the tree: it was of the old sources, so what is placed has to be
+/// later than its output (H154).
+#[test]
+fn a_build_that_ended_after_the_staging_is_older_than_what_is_placed() {
+    if !sudo_ok("a_build_that_ended_after_the_staging_is_older_than_what_is_placed") {
+        return;
+    }
+    let (w, c1, c2) = world("late-build");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let built = ws.join("target/debug/late");
+    let out = paused_recycle(&w, &c2, || {
+        std::thread::sleep(Duration::from_millis(50));
+        fs::write(&built, "of the old sources\n").unwrap();
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let before = snapshot(&ws);
+    assert!(before.iter().any(|(path, _)| path == "target/debug/late"));
+    let placed = w.git(&ws, &["diff", "--name-only", "--diff-filter=d", &c1, &c2]);
+    for path in placed.lines() {
+        let path = ws.join(path);
+        if fs::symlink_metadata(&path).unwrap().is_file() {
+            assert!(written(&path) > written(&built), "{}", path.display());
+        }
+    }
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}

@@ -460,25 +460,30 @@ of a stopped one included, with these differences.
   Git. A commit with a symbolic link anywhere (a `CLAUDE.md` that leads to
   `AGENTS.md`, say) is always Git's, so it is never recycled into.
 - **What is placed is newer than all the build output that was carried**, so that
-  Cargo, MSBuild and others build it. Output that says it was written more than two
+  Cargo, MSBuild and others build it, also after a build that somebody ran while the
+  recycle was stopped. Output that says it was written more than two
   seconds in the future is refused (`ws/recycle-future-times`): no time could be both
   newer and true.
 - **What Windows keeps and no checkpoint holds is refused**: a named stream on
   anything that is not build output (`ws/recycle-streams`; the mark of a download,
   `Zone.Identifier`, is not counted), and a file or folder there that another account
-  owns (`ws/recycle-foreign-owner`). Build output stays as it is, so it is not asked.
+  owns (`ws/recycle-foreign-owner`), an empty folder too. Both are asked again before
+  the first file is removed. Build output stays as it is, so it is not asked.
   Case-sensitive folders, placeholders of cloud files and junctions among the files
   are refused as by `ws reclaim`; junctions in the build output (pnpm) are carried and
   never entered.
 - **Names.** A commit with two names that are one on Windows, or one that spells a
   folder which holds build output in another way, is refused
   (`ws/recycle-path-conflict`). One with a name that Windows cannot have is not
-  recycled into either (`ws/recycle-git-path`).
+  recycled into either (`ws/recycle-git-path`). A path of more than 259 characters is
+  written, but Git reads it only with `core.longpaths=true`: without that, `git status`
+  in the workspace fails (as in one that `ws new` made; HAZARDS W25).
 - **Files with another name outside the tree** (hard links) are never written in, and
   keep their times, attributes and access list there. One that the new commit keeps is
   written as a file of its own.
 - **Who may use the tree is left as it is.** A workspace that `ws new` made is private
   to you. When somebody changed that, the recycle says so in a note.
+
 ### `ws restore` on Windows
 
 `ckpt ws restore <workspace>` does on Windows what [it does on
@@ -2199,11 +2204,14 @@ path, or a slot folder of `<project>.ws`).
   recycle was started with, whatever its own flags (a note says so). A path
   not yet placed that someone wrote meanwhile is never moved or overwritten
   (the rename is no-replace: `ws/recycle-path-taken`). A staging directory
-  left behind is named with `rm -rf` only when every file in it was checked
-  to be the commit's file at its path (so the store holds it); otherwise the
-  note says to look first. One that holds anything ckpt did not put there is not
-  used or removed, and named (`ws/recycle-staging-changed`, or
-  `ws/recycle-staging` with what to do before `--continue`). The new branch
+  left behind is named with `rm -rf` only when all in it was checked
+  to be ckpt's copy of the commit's file at its path (so the store holds it);
+  otherwise the note says to look first. What ckpt did not put there, an edit of
+  a staged file included, is named and never used, written over or removed.
+  Before the files are placed, `--continue` would have to stage them again, so
+  it refuses (`ws/recycle-staging-changed`, or `ws/recycle-staging` for a
+  directory that others can write in), with what to do. Later it finishes, and
+  the directory stays with what is yours in it. The new branch
   and HEAD are written durably too (the ref's directories are synced after it). A carried root that is a
   link or a file, not a directory, is not recycled
   (`ws/recycle-root-not-directory`); every check that could refuse later is
@@ -2212,7 +2220,8 @@ path, or a slot folder of `<project>.ws`).
 - **What stays.** The tree keeps its path, its git worktree registration and
   every file whose content and mode the new commit has unchanged (same inode,
   same mtime: what keeps a build warm); rewritten files get the time they are
-  written. The previous agent's branch is never touched. Tool state other
+  written, or a later one: none is older than a build that ended before they
+  were placed. The previous agent's branch is never touched. Tool state other
   programs keep by the folder's path (Claude Code's
   `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
   the workspace and the store: it is listed (`tool_state`), never cleared.
@@ -2255,7 +2264,8 @@ path, or a slot folder of `<project>.ws`).
   `ws adopt` and another recycle refuse a recycling workspace (`ws/recycling`,
   `ws/not-ready`, `ws/recycle-not-ready`); `ws reclaim` of a recycled one
   refuses `ws/recycled`, and `ws restore` of the old one refuses
-  `ws/recycle-unfinished` until the new one is ready. A failure (not a crash)
+  `ws/restore-not-reclaimed` while it is being recycled, and
+  `ws/recycle-unfinished` from then until the new one is ready. A failure (not a crash)
   before any removal puts the records back as they were. Every check that
   could refuse later (git's state, the new branch, a stale `index.lock`,
   `HEAD.lock` or branch lock: `ws/recycle-git-locked`, the carried roots) and
@@ -2295,8 +2305,9 @@ path, or a slot folder of `<project>.ws`).
   `--json`: `schema` (1), `dry_run`, `action` (`recycled` | `abandoned`),
   `workspace` (the new record), `recycled_from` (the old one), `method`
   (`recycle`), `commit`, `branch`, `resumed`, `removed`, `written`, `kept`,
-  `rehashed` (kept files whose content was read again because their stat had
-  moved), `rescue_checkpoints`, `carried {files, bytes, roots}`,
+  `rehashed` (files whose content was read again, because their stat had moved
+  or says too little; on Windows all that were kept), `synced_files` (files whose
+  bytes were made durable before they were placed), `rescue_checkpoints`, `carried {files, bytes, roots}`,
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
   `git`, `elapsed_ms`, `tool_state`, `notes`. `--dry-run` prints the plan

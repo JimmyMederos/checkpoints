@@ -141,7 +141,7 @@ pub(in crate::create) fn sync_tree(run: &Run<'_>) -> Result<(), CheckpointError>
     let parent = PlatformRootedDir::open(&parent_path)?;
     let name = run.staging_name().unwrap_or_default();
     let container = staging::reopen(&parent, &parent_path, &name)?;
-    let tree = staging::private_tree(&container, &run.staging_path())?
+    let tree = staging::private_tree(&container, &run.staging_path(), "tree")?
         .ok_or_else(|| not_durable("the staged tree is gone"))?;
     flush_tree(&tree).map_err(|why| not_durable(&why))?;
     let private = PathBuf::from(&run.register_info().private);

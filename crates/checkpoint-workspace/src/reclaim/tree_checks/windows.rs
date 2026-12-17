@@ -164,7 +164,8 @@ fn open_in(tree: &Path, name_them: bool) -> Option<Blocker> {
                     "ws/in-use",
                     "the tree is in use: a program has a file or a folder in it open (a terminal \
                      or an editor in one of its folders counts). Close it and run the command \
-                     again",
+                     again. (Windows says the same of a tree that you may not rename: if nothing \
+                     has it open, look at the permissions of the folder above it)",
                 )
             }))
         }

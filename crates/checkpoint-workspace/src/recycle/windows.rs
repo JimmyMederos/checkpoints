@@ -3,10 +3,9 @@
 //!
 //! - **Who uses the tree** ([`holders_check`]): `reclaim::free_to_recycle`, and
 //!   not a look at the processes, of which Windows shows nobody's open files.
-//! - **The times of what is placed** ([`Run::time_to_place`], H154): a build
-//!   tool takes a source that is older than its output for unchanged.
+//! - **How new the build output is** ([`time_to_place`], H154, `times.rs`).
 //! - **What would be lost, or is somebody else's** ([`refuse_losses`],
-//!   [`Run::refuse_streams`]).
+//!   [`Run::refuse_losses_now`]).
 //! - **Names that Windows takes for one** ([`names_conflict`]).
 
 use std::time::SystemTime;
@@ -126,18 +125,11 @@ pub(super) fn access_note(tree: &Path) -> Option<String> {
     ))
 }
 
-/// When a placed file says it was written.
-pub(super) struct PlacingTime {
-    /// The newest thing in the build output that is carried forward.
-    pub newest: Option<SystemTime>,
-    /// Later than that, and not before now.
-    pub at: SystemTime,
-}
-
 /// The time for what is placed in the tree at `path`, whose `roots` are carried
-/// forward. Output that says it was written in the future is refused when
-/// `refuse_future`: nothing could be placed that a build tool takes for newer,
-/// but with a time that is not true either.
+/// forward: later than the newest thing in those, and not before now. Output
+/// that says it was written in the future is refused when `refuse_future`:
+/// nothing could be placed that a build tool takes for newer, but with a time
+/// that is not true either.
 pub(super) fn time_to_place(
     path: &Path,
     roots: &[String],
@@ -171,12 +163,13 @@ pub(super) fn time_to_place(
             ));
         }
     }
-    let newest = found.newest.map(|(at, _)| at);
     // A whole millisecond: some build tools compare no finer.
-    let after = newest.map(|at| at + std::time::Duration::from_millis(1));
+    let after = found.newest.map_or(SystemTime::UNIX_EPOCH, |(newest, _)| {
+        newest + std::time::Duration::from_millis(1)
+    });
     Ok(PlacingTime {
-        newest,
-        at: after.map_or(now, |after| after.max(now)),
+        after,
+        at: after.max(now),
     })
 }
 
@@ -198,41 +191,97 @@ pub(super) fn refuse_losses(
         boundary: Boundary::new(path).with_store_root(store),
     };
     let walked = observe_files(&tree, &policy)?;
-    let mut asked: BTreeSet<&str> = BTreeSet::from([""]);
-    for entry in &walked.entries {
-        let mut at = entry.path.as_str();
-        while asked.insert(at) {
-            at = at.rsplit_once('/').map_or("", |(up, _)| up);
-        }
+    if let Some(first) = walked.cannot_tell.first() {
+        return Err(fail(
+            "ws/cannot-tell",
+            format!(
+                "{} in {} could not be looked at ({}), so it cannot be told whether it is yours",
+                first.path,
+                path.display(),
+                first.code
+            ),
+        ));
     }
-    for entry in asked {
-        let shown = if entry.is_empty() { "." } else { entry };
-        let owner = tree.owner_sid(entry).map_err(|err| {
-            fail(
-                "ws/cannot-tell",
-                format!("whose {shown} is cannot be told: {}", err.message),
-            )
-        })?;
-        if let Some(owner) = owner {
-            let mine = checkpoint_fs::windows_owner_is_mine(&owner).map_err(|err| {
-                fail(
-                    "ws/cannot-tell",
-                    format!("whether {shown} ({owner}) is yours cannot be told: {err}"),
-                )
-            })?;
-            if !mine {
-                return Err(fail(
-                    "ws/recycle-foreign-owner",
-                    format!(
-                        "{shown} in {} belongs to another account ({owner}): what somebody else \
-                         put there is not removed, nor handed on to the next workspace",
-                        path.display()
-                    ),
-                ));
+    let folders = folders_of(&tree, &walked, &policy.ignore)?;
+    let files = walked.entries.iter().map(|entry| entry.path.as_str());
+    let folders = folders.iter().map(String::as_str);
+    for entry in std::iter::once("").chain(files).chain(folders) {
+        refuse_foreign(&tree, path, entry)?;
+    }
+    Ok(())
+}
+
+/// The folders of `tree` that are no build output and not Git's, empty ones too:
+/// a walk tells of files only, and a recycle removes the folders that it has
+/// emptied.
+fn folders_of(
+    tree: &PlatformRootedDir,
+    walked: &Walked,
+    ignore: &checkpoint_capture::IgnoreSet,
+) -> Result<Vec<String>, CheckpointError> {
+    let mut passed: HashSet<&str> = walked.protected.iter().map(String::as_str).collect();
+    passed.extend(walked.ignored_roots.iter().map(|root| root.path.as_str()));
+    let is_passed = |rel: &str, name: &str| {
+        passed.contains(rel)
+            || crate::observe::is_metadata_name(name)
+            || checkpoint_capture::ignore::is_ignored(rel, ignore)
+    };
+    let cannot = |at: &str, err: CheckpointError| {
+        let what = format!("the folder {at:?} could not be looked at: {}", err.message);
+        fail("ws/cannot-tell", what)
+    };
+    let mut found = Vec::new();
+    let mut todo: Vec<(String, PlatformRootedDir)> = vec![(String::new(), tree.try_clone()?)];
+    while let Some((at, dir)) = todo.pop() {
+        for entry in dir.root_entries().map_err(|err| cannot(&at, err))? {
+            let name = entry.name.to_string_lossy();
+            let rel = match at.as_str() {
+                "" => name.to_string(),
+                at => format!("{at}/{name}"),
+            };
+            if entry.kind != EntryKind::Dir || is_passed(&rel, &name) {
+                continue;
+            }
+            let child = dir.look_into(&entry.name);
+            if let Some(child) = child.map_err(|err| cannot(&rel, err))? {
+                todo.push((rel.clone(), child));
+                found.push(rel);
             }
         }
     }
-    Ok(())
+    Ok(found)
+}
+
+/// Refuse `entry` of the tree at `path` if another account owns it.
+fn refuse_foreign(
+    tree: &PlatformRootedDir,
+    path: &Path,
+    entry: &str,
+) -> Result<(), CheckpointError> {
+    let shown = if entry.is_empty() { "." } else { entry };
+    let cannot = |what: String| fail("ws/cannot-tell", what);
+    let owner = tree
+        .owner_sid(entry)
+        .map_err(|err| cannot(format!("whose {shown} is cannot be told: {}", err.message)))?;
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let mine = checkpoint_fs::windows_owner_is_mine(&owner).map_err(|err| {
+        cannot(format!(
+            "whether {shown} ({owner}) is yours cannot be told: {err}"
+        ))
+    })?;
+    if mine {
+        return Ok(());
+    }
+    Err(fail(
+        "ws/recycle-foreign-owner",
+        format!(
+            "{shown} in {} belongs to another account ({owner}): what somebody else put there is \
+             not removed, nor handed on to the next workspace",
+            path.display()
+        ),
+    ))
 }
 
 fn streams_error(tree: &Path, entry: &str, names: &[String], entries: u64) -> CheckpointError {
@@ -323,66 +372,16 @@ impl Run<'_> {
         time_to_place(&self.tree_path, &self.carried()?, untouched)
     }
 
-    /// Somebody can have built in the tree between a run that stopped and this
-    /// one. A staged file that is not later than that output gets a new time,
-    /// before anything else of it is looked at. Only files ckpt staged and has
-    /// not placed: they are private, and no other name leads to them.
-    pub(super) fn freshen(
-        &self,
-        staged: &PlatformRootedDir,
-        entries: &[ManifestEntry],
-    ) -> Result<(), CheckpointError> {
-        if self.proof.is_some() {
-            // Staged by this very run, with the output as it is.
-            return Ok(());
-        }
-        let time = self.time_to_place()?;
-        let Some(newest) = time.newest else {
-            return Ok(());
-        };
-        for entry in entries {
-            let rel = entry.path();
-            let Some((meta, _)) = stat_at(staged, rel)? else {
-                continue;
-            };
-            if meta.kind != EntryKind::File {
-                continue;
-            }
-            let file = match staged.open_regular_file_write(rel) {
-                Ok(Some(file)) => file,
-                // It is judged, and written again if need be, by what follows.
-                Ok(None) | Err(_) => continue,
-            };
-            let set = file.metadata().and_then(|meta| match meta.modified()? {
-                written if written > newest => Ok(()),
-                _ => file.set_modified(time.at),
-            });
-            set.map_err(|err| {
-                fail(
-                    "ws/recycle-staging",
-                    format!("the time of the staged {rel} could not be set: {err}"),
-                )
-            })?;
-        }
-        Ok(())
-    }
-
-    /// No entry that the clearing removes has a named stream now. The plan has
-    /// asked the whole tree.
-    pub(super) fn refuse_streams(&self, diff: &Diff) -> Result<(), CheckpointError> {
+    /// Nothing that the clearing removes, an empty folder included, is another
+    /// account's or has a named stream now. The plan has asked the whole tree;
+    /// this is what came since, also while a recycle was stopped.
+    pub(super) fn refuse_losses_now(&self, diff: &Diff) -> Result<(), CheckpointError> {
         let tree = self.open_tree()?;
-        let mut going: BTreeSet<&str> = BTreeSet::new();
-        for path in &diff.remove {
-            going.insert(path);
-            let mut at = path.as_str();
-            while let Some((up, _)) = at.rsplit_once('/') {
-                if !diff.keep_dirs.contains(up) {
-                    going.insert(up);
-                }
-                at = up;
-            }
-        }
-        for path in going {
+        let walked = &self.proof.as_ref().expect("proven before").walked;
+        let folders = folders_of(&tree, walked, &self.policy.ignore)?;
+        let folders = folders.iter().filter(|dir| !diff.keep_dirs.contains(*dir));
+        for path in diff.remove.iter().chain(folders) {
+            refuse_foreign(&tree, &self.tree_path, path)?;
             match tree.unsaved_streams(path)? {
                 Some(names) if !names.is_empty() => {
                     return Err(streams_error(&self.tree_path, path, &names, 1))

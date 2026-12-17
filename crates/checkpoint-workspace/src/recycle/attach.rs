@@ -61,12 +61,13 @@ impl Run<'_> {
                     format!(
                         "the new commit's .gitignore rules do not ignore the carried build output \
                          ({}), so `git status` would show it; git was not switched. Add it to \
-                         {} and {}, or `--abandon`",
+                         {} and {}, or {}",
                         shown.lines().collect::<Vec<_>>().join(", "),
                         Path::new(&self.info().common_dir)
                             .join("info/exclude")
                             .display(),
-                        self.command("--continue")
+                        self.command("--continue"),
+                        self.command("--abandon")
                     ),
                 ));
             }
@@ -187,8 +188,8 @@ impl Run<'_> {
             });
         }
         for (gitlink, oid) in &self.git_tree.gitlink_oids {
-            let meta = std::fs::symlink_metadata(self.tree_path.join(gitlink));
-            if !meta.is_ok_and(|m| m.is_dir()) {
+            let meta = tree.metadata(gitlink);
+            if !matches!(meta, Ok(Some(meta)) if meta.kind == EntryKind::Dir) {
                 return Err(fail(
                     "ws/recycle-index",
                     format!("the submodule directory {gitlink} is missing"),
@@ -337,9 +338,13 @@ impl Run<'_> {
                     format!(
                         "the index of {} holds changes staged after the recycle stopped (it is \
                          neither the old commit's nor the new one's); it would be replaced, so \
-                         nothing was changed. Commit them (or stash them: `git stash`), then \
-                         `--continue`",
-                        tree.display()
+                         nothing was changed. Commit them (or stash them: {}), then {}",
+                        tree.display(),
+                        advice::code(&format!(
+                            "git -C {} stash",
+                            advice::quoted(&tree.to_string_lossy())
+                        )),
+                        self.command("--continue")
                     ),
                 ));
             }
@@ -349,8 +354,9 @@ impl Run<'_> {
                         "ws/vcs-in-progress",
                         format!(
                             "a {kind} was started in {} after the recycle stopped; finish or \
-                             abort it, then `--continue`",
-                            tree.display()
+                             abort it, then {}",
+                            tree.display(),
+                            self.then_again()
                         ),
                     ));
                 }
@@ -457,11 +463,7 @@ impl Run<'_> {
         // recycle is simply run again; in a resumed clearing the run is part
         // way and its flags are fixed (review round 4, finding 4).
         let part_way = info.phase == RECYCLE_CLEARING;
-        let again = if part_way {
-            self.command("--continue")
-        } else {
-            "run the recycle again".to_string()
-        };
+        let again = self.then_again();
         if let (Some(branch), true, None) = (&info.branch, info.new_branch, &info.git_step) {
             crate::create::check_new_branch(&common, branch).map_err(|err| {
                 if !part_way {
@@ -552,13 +554,20 @@ impl Run<'_> {
                 format!(
                     "HEAD of {} moved after the recycle looked (it was {} {}, it is {} {}): a \
                      commit, checkout or reset was made there. Git was not switched and nothing \
-                     of it was changed; {} lets go of the tree with everything in it",
+                     of it was changed{}",
                     tree.display(),
                     old_ref.as_deref().unwrap_or("detached at"),
                     old_head.map_or("?", short),
                     symbolic.unwrap_or("detached at"),
                     head_now.map_or("?", short),
-                    self.command("--abandon")
+                    if info.phase == RECYCLE_INTENT {
+                        String::new()
+                    } else {
+                        format!(
+                            "; {} lets go of the tree with everything in it",
+                            self.command("--abandon")
+                        )
+                    }
                 ),
             ));
         }
@@ -571,10 +580,11 @@ impl Run<'_> {
                         format!(
                             "HEAD of {} is detached with {} commit(s) that no branch, tag or \
                              remote holds; moving HEAD would strand them. Make a branch for them \
-                             ({}), then `--continue`",
+                             ({}), then {}",
                             tree.display(),
                             facts.unheld_head,
-                            branch_command(tree, "")
+                            branch_command(tree, ""),
+                            self.then_again()
                         ),
                     ));
                 }
@@ -583,8 +593,9 @@ impl Run<'_> {
                         "ws/vcs-in-progress",
                         format!(
                             "a {kind} was started in {} after the recycle looked; finish or \
-                             abort it, then `--continue`",
-                            tree.display()
+                             abort it, then {}",
+                            tree.display(),
+                            self.then_again()
                         ),
                     ));
                 }

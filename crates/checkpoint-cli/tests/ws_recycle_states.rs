@@ -276,8 +276,8 @@ fn act(w: &World, tree: &Path, c1: &str, action: Action) -> Option<Owner> {
         .unwrap(),
         Action::DeleteStaging => fs::remove_dir_all(staging?).unwrap(),
         Action::FileInStaging => owner.write(&staging?.join("mine.md"), "beside what is staged"),
-        // A copy of what the store has, in a folder of ckpt's: written again.
-        Action::EditStaged => fs::write(first_file(&staging?)?, "edited or torn\n").unwrap(),
+        // Their work, in a folder of ckpt's or not.
+        Action::EditStaged => owner.write(&first_file(&staging?)?, "an edit of what is staged"),
         Action::OwnStaging => {
             let staging = staging?;
             fs::remove_dir_all(&staging).unwrap();

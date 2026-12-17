@@ -193,7 +193,7 @@ impl Run<'_> {
 
     /// [`Run::unshared`] of the folder that is held open.
     fn unshared_in(&self, container: &PlatformRootedDir) -> Result<(), CheckpointError> {
-        match staging::open_to_others(container).filter(|_| self.plan.resume.is_some()) {
+        match staging::open_to_others(container, "tree").filter(|_| self.plan.resume.is_some()) {
             Some(why) => Err(staging::not_placed_from(&self.staging_path(), &why)),
             None => Ok(()),
         }

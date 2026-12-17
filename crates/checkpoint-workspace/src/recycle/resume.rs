@@ -96,8 +96,17 @@ fn resume_run(
     };
     let info = old.recycle.clone().expect("checked above");
     // An abandon that stopped before it dropped the new record: the abandon
-    // is finished (a tree let go of is never made ready).
-    if info.phase == RECYCLE_ABANDONED {
+    // is finished (a tree let go of is never made ready). One that let go of a
+    // half-recycled tree still has to lock it, and to tell what is left, unless
+    // the tree is another workspace by now.
+    let is_anothers = listing.records.iter().any(|r| {
+        ![&new.workspace_id, &old.workspace_id].contains(&&r.workspace_id)
+            && !crate::registry::is_history(&r.state)
+            && checkpoint_fs::ntfs::same_path(Path::new(&r.path), Path::new(&old.path))
+    });
+    let letting_go = info.phase == RECYCLE_ABANDONED && old.state == STATE_RECYCLED && !is_anothers;
+    let abandon = abandon || letting_go;
+    if info.phase == RECYCLE_ABANDONED && !letting_go {
         registry.with_store_lock("ws-recycle", || registry.remove_locked(&new.workspace_id))?;
         let mut report = not_begun(registry.store(), new, from);
         report.notes = vec![format!(
@@ -107,7 +116,7 @@ fn resume_run(
         )];
         return Ok(report);
     }
-    if old.state != STATE_RECYCLING && info.phase != RECYCLE_DONE {
+    if old.state != STATE_RECYCLING && info.phase != RECYCLE_DONE && !letting_go {
         return Err(fail(
             "ws/recycle-record-damaged",
             format!(
@@ -153,10 +162,11 @@ fn resume_run(
                 format!(
                     "commit {} is no longer in the repository (collected since the recycle \
                      began, or the repository cannot be read), so git cannot be switched to \
-                     it. Fetch it again and {}, or `--abandon` (the previous agent's work stays \
+                     it. Fetch it again and {}, or {} (the previous agent's work stays \
                      restorable from its rescue)",
                     short(&info.commit),
-                    advice::new_command(&store, &request.name, "--continue")
+                    advice::new_command(&store, &request.name, "--continue"),
+                    advice::new_command(&store, &request.name, "--abandon")
                 ),
             ))
         }
@@ -210,6 +220,7 @@ fn resume_run(
         policy,
         proof: None,
         placed: HashMap::new(),
+        time: None,
         counts: Counts {
             removed: info.removed,
             written: info.written,
@@ -370,29 +381,19 @@ pub(super) fn abandon_run(
         // workspace's, unless the run got that far) is removed only when it is
         // still one of this operation's, judged on the very entry unlinked.
         let marker_removed = remove_marker_if_ours(&run);
-        let head = run.head();
-        let id = run.old.workspace_id.clone();
-        run.registry.with_store_lock("ws-recycle", || {
-            let publisher = Publisher::open(&run.store)?;
-            HeadStore::new(&publisher).stamp_workspace_rescue(&head, &id)?;
-            Ok(())
-        })?;
-        let now = now_iso();
-        let store = run.store.clone();
-        let tree_text = run.tree_path.display().to_string();
-        run.update_old(|r| {
-            let info = r.recycle.as_mut().expect("checked");
-            info.phase = RECYCLE_ABANDONED.to_string();
-            info.finished_at = Some(now.clone());
-            info.add_note(&format!(
-                "abandoned part way: the tree at {tree_text} was left as it stood, unregistered"
-            ));
-            r.reclaim = Some(reclaim_info(info, &store, &now, &r.path));
-            r.rescue_head = Some(head.clone());
-            r.state = STATE_RECYCLED.to_string();
-            r.session = None;
-            Ok(())
-        })?;
+        if phase != RECYCLE_ABANDONED {
+            run.let_go_of_the_tree()?;
+        }
+        // Locked, so a plain `git worktree remove` (or `prune`) never takes
+        // it, and what it holds, before the owner has looked. Before the new
+        // record goes: without that no later run could do it. (A later run
+        // locks only the tree that the recycle began on.)
+        if phase != RECYCLE_ABANDONED || run.open_tree().is_ok() {
+            let common = Path::new(&run.info().common_dir);
+            let tree = run.tree_path.to_string_lossy();
+            let lock = ["worktree", "lock", "--reason", ABANDON_LOCK, &tree];
+            let _ = run_writing(common, &lock);
+        }
         run.registry.with_store_lock("ws-recycle", || {
             run.registry.remove_locked(&run.new.workspace_id)
         })?;
@@ -413,20 +414,7 @@ pub(super) fn abandon_run(
                 .map(|said| format!("; {said}"))
                 .unwrap_or_default()
         ));
-        // Locked, so a plain `git worktree remove` (or `prune`) never takes
-        // it, and what it holds, before the owner has looked.
-        let locked = run_writing(
-            Path::new(&run.info().common_dir),
-            &[
-                "worktree",
-                "lock",
-                "--reason",
-                ABANDON_LOCK,
-                &run.tree_path.to_string_lossy(),
-            ],
-        )
-        .is_ok();
-        if let Some(said) = git_left(&run, locked) {
+        if let Some(said) = git_left(&run) {
             notes.push(said);
         }
     }
@@ -464,6 +452,36 @@ pub(super) fn abandon_run(
     })
 }
 
+impl Run<'_> {
+    /// The old record keeps its rescue as `recycled`; nothing is registered at
+    /// the tree any more.
+    fn let_go_of_the_tree(&mut self) -> Result<(), CheckpointError> {
+        let head = self.head();
+        let id = self.old.workspace_id.clone();
+        self.registry.with_store_lock("ws-recycle", || {
+            let publisher = Publisher::open(&self.store)?;
+            HeadStore::new(&publisher).stamp_workspace_rescue(&head, &id)?;
+            Ok(())
+        })?;
+        let now = now_iso();
+        let store = self.store.clone();
+        let tree = self.tree_path.display().to_string();
+        self.update_old(|r| {
+            let info = r.recycle.as_mut().expect("checked");
+            info.phase = RECYCLE_ABANDONED.to_string();
+            info.finished_at = Some(now.clone());
+            info.add_note(&format!(
+                "abandoned part way: the tree at {tree} was left as it stood, unregistered"
+            ));
+            r.reclaim = Some(reclaim_info(info, &store, &now, &r.path));
+            r.rescue_head = Some(head.clone());
+            r.state = STATE_RECYCLED.to_string();
+            r.session = None;
+            Ok(())
+        })
+    }
+}
+
 /// What an abandon after the clearing leaves of git, in words, with the
 /// commands that remove it: the branch this recycle made (it is never
 /// deleted for you) and where the tree's HEAD and index stand. Git is left
@@ -489,7 +507,7 @@ fn drop_worktree(admin: &Path, common: &str, tree: &Path) -> String {
     }
 }
 
-pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
+pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
     let info = run.info();
     let tree = &run.tree_path;
     let common = Path::new(&info.common_dir);
@@ -594,7 +612,7 @@ pub(super) fn git_left(run: &Run<'_>, locked: bool) -> Option<String> {
         // is named.
         let ours =
             crate::restore::git::registration_of(&tree.join(".git"), Path::new(&info.common_dir))
-                .filter(|admin| locked && crate::restore::git::locked_with(admin, ABANDON_LOCK));
+                .filter(|admin| crate::restore::git::locked_with(admin, ABANDON_LOCK));
         match ours {
             Some(admin) => steps.push(format!(
                 "ckpt locked the worktree so nothing removes it by accident; when what you want \
@@ -649,13 +667,6 @@ pub(super) fn remove_marker_if_ours(run: &Run<'_>) -> bool {
             _ => Err(not_ours()),
         }
     };
-    #[cfg(windows)]
-    let removed = tree
-        .remove_workspace_child_guarded(MARKER_FILE, &guard)
-        .is_ok();
-    #[cfg(not(windows))]
-    let removed = tree
-        .remove_entry_no_xdev_guarded(MARKER_FILE, &guard)
-        .is_ok();
+    let removed = remove_guarded(&tree, MARKER_FILE, &guard).is_ok();
     removed && !matches!(tree.metadata(MARKER_FILE), Ok(Some(_)))
 }

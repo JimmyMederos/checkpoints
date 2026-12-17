@@ -49,6 +49,16 @@ impl Run<'_> {
         advice::new_command(&self.store, &self.new.name, flag)
     }
 
+    /// What to do once the owner has put right what stopped the run. One that has
+    /// changed nothing yet is undone, so there is nothing to go on with.
+    pub(super) fn then_again(&self) -> String {
+        if self.info().phase == RECYCLE_INTENT {
+            "run the recycle again".to_string()
+        } else {
+            self.command("--continue")
+        }
+    }
+
     pub(super) fn head(&self) -> String {
         crate::reclaim::head_name(&self.old.workspace_id).to_string()
     }
@@ -224,6 +234,7 @@ impl Run<'_> {
             if resumed {
                 staged_check(&self.tree_path)?;
                 if phase == RECYCLE_INTENT {
+                    self.clear_staging()?;
                     self.prove_intent_again()?;
                 } else {
                     self.prove_resumed()?;
@@ -243,10 +254,11 @@ impl Run<'_> {
             // every earlier refusal is.
             self.before_clearing()?;
             let t = Instant::now();
-            #[cfg(windows)]
-            self.refuse_streams(&diff)?;
             last_holders_check(&self.tree_path, self.sudo_scan)?;
             self.timings.push(("holders", ms(t)));
+            self.time_the_placing()?;
+            #[cfg(windows)]
+            self.refuse_losses_now(&diff)?;
             scanned = true;
             if phase == RECYCLE_INTENT {
                 // From this record on, files may have been removed.
@@ -279,6 +291,7 @@ impl Run<'_> {
                     )
                 })?;
                 self.timings.push(("holders", ms(t)));
+                self.time_the_placing()?;
             }
             // A file a power loss sent back to the staging directory is
             // placed again, whatever phase the record says.

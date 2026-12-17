@@ -89,21 +89,21 @@ pub(crate) fn anything_open(
     let started = Instant::now();
     let mut pause = FIRST_PAUSE;
     loop {
-        let answer = within(LIMIT, || ask(parent, name, expected));
+        let (answer, may_pass) = within(LIMIT, || ask(parent, name, expected));
         let left = retry.saturating_sub(started.elapsed());
-        match answer {
-            OpenCheck::Top(_) | OpenCheck::Beneath if !left.is_zero() => {
-                std::thread::sleep(pause.min(left));
-                pause = (pause * 2).min(LONGEST_PAUSE);
-            }
-            answer => return answer,
+        if !may_pass || left.is_zero() {
+            return answer;
         }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(LONGEST_PAUSE);
     }
 }
 
-fn ask(parent: &WinDir, name: &OsStr, expected: HandleIdentity) -> OpenCheck {
+/// The answer, and whether it can be another one a moment later.
+fn ask(parent: &WinDir, name: &OsStr, expected: HandleIdentity) -> (OpenCheck, bool) {
     let shown = name.to_string_lossy();
-    let cannot = |error, what| OpenCheck::CannotTell(crate::error::io(error, what, &shown));
+    let untold = |error, what| OpenCheck::CannotTell(crate::error::io(error, what, &shown));
+    let cannot = |error, what| (untold(error, what), false);
     let folder = match nt_open_shared(
         parent.raw(),
         name,
@@ -126,7 +126,11 @@ fn ask(parent: &WinDir, name: &OsStr, expected: HandleIdentity) -> OpenCheck {
             )
             .map(|folder| users_of(&folder));
             return match users {
-                Ok(users) if !users.uses.is_empty() => OpenCheck::Top(named(users)),
+                Ok(users) if !users.uses.is_empty() => (OpenCheck::Top(named(users)), true),
+                // Whoever it was has let go since.
+                Ok(Users { failed: None, .. }) => {
+                    (untold(e, "open the folder to see if it is in use"), true)
+                }
                 _ => cannot(e, "open the folder to see if it is in use"),
             };
         }
@@ -143,14 +147,14 @@ fn ask(parent: &WinDir, name: &OsStr, expected: HandleIdentity) -> OpenCheck {
     let mut users = users_of(&folder);
     let failed = users.failed.take();
     if !users.uses.is_empty() {
-        return OpenCheck::Top(named(users));
+        return (OpenCheck::Top(named(users)), true);
     }
     if let Some(e) = failed {
         return cannot(e, "ask which processes use the folder");
     }
     match to_its_own_name(parent, &folder) {
-        Ok(()) => OpenCheck::NothingOpen,
-        Err(e) if e.raw_os_error() == Some(DENIED) => OpenCheck::Beneath,
+        Ok(()) => (OpenCheck::NothingOpen, false),
+        Err(e) if e.raw_os_error() == Some(DENIED) => (OpenCheck::Beneath, true),
         Err(e) if is_held_up(&e) => cannot(e, "ask if anything beneath the folder is open"),
         Err(e) => cannot(e, "rename the folder to the name it has"),
     }

@@ -83,6 +83,7 @@ pub fn execute(
         policy,
         proof: None,
         placed: HashMap::new(),
+        time: None,
         counts: Counts::default(),
         timings,
         notes,
@@ -157,7 +158,10 @@ pub(super) fn undo_if_untouched(run: &Run<'_>, err: CheckpointError) -> Checkpoi
                 "{}; the tree was not changed and {} is a released workspace again{}",
                 err.message,
                 run.old.name,
-                left.map(|left| format!(". {left}")).unwrap_or_default()
+                // (Not twice, if it is what stopped the run.)
+                left.filter(|left| !err.message.starts_with(left.as_str()))
+                    .map(|left| format!(". {left}"))
+                    .unwrap_or_default()
             ),
             err.detail.clone(),
         ),

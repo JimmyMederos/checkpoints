@@ -42,7 +42,7 @@ pub(super) fn abandon_run(run: &Run<'_>) -> Result<Vec<String>, CheckpointError>
         let name = run.staging_name()?;
         let parent = PlatformRootedDir::open(&run.parent_path()).ok()?;
         let why = match parent.open_child_root(&name) {
-            Ok(container) => staging::open_to_others(&container)?,
+            Ok(container) => staging::open_to_others(&container, "tree")?,
             Err(_) => staging::shared(&staging)?,
         };
         Some(staging::not_placed_from(&staging, &why).message)
@@ -217,7 +217,7 @@ fn place(run: &Run<'_>, notes: &mut Vec<String>) -> Result<(), CheckpointError> 
     let parent = PlatformRootedDir::open(&parent_path)?;
     let name = run.staging_name().unwrap_or_default();
     let container = staging::reopen(&parent, &parent_path, &name)?;
-    if let Some(why) = staging::open_to_others(&container) {
+    if let Some(why) = staging::open_to_others(&container, "tree") {
         notes.push(staging::not_placed_from(&run.staging_path(), &why).message);
         return Ok(());
     }

@@ -146,9 +146,33 @@ fn a_standard_users_program_is_noticed() {
     holder.release();
 }
 
-/// What this look does not see. Those that could write are found by the look
-/// for what stops a removal; the two that can only read by nothing that is
-/// quick (W58). Should Windows begin to refuse one, this says so.
+/// Somebody has the top open and lets go before anyone can say who it was (here
+/// it is this process, which is never named): that is waited for, too.
+#[test]
+fn a_top_that_nobody_is_seen_to_have_open_is_asked_again() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tree = Tree::new("open-unnamed");
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(&tree.root)
+        .unwrap();
+    let answer = tree.ask_as("Tree", AT_ONCE);
+    assert!(matches!(answer, OpenCheck::CannotTell(_)), "{answer:?}");
+    let letting_go = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(held);
+    });
+    tree.assert_free();
+    letting_go.join().unwrap();
+}
+
+/// What this look does not see. Those that could write the file are found by the
+/// look for what stops a removal. By nothing that is quick: the two that can only
+/// read, and one that can write only a named stream, which a recycle meets on
+/// build output alone (W58). Should Windows begin to refuse one, this says so.
 #[test]
 fn a_program_without_a_handle_is_not_noticed() {
     let tree = Tree::new("open-unseen");
@@ -157,8 +181,11 @@ fn a_program_without_a_handle_is_not_noticed() {
     std::fs::copy(Path::new(&system).join("System32\\version.dll"), &library).unwrap();
     let outside = tree.tmp.path().join("outside.txt");
     std::fs::hard_link(tree.at("a.txt"), &outside).unwrap();
-    for (hold, on, can_write) in [
+    let mut stream = tree.at("sub/deep/file.txt").into_os_string();
+    stream.push(":side");
+    for (hold, on, is_seen) in [
         (Hold::View { writable: true }, tree.at("a.txt"), true),
+        (Hold::View { writable: true }, PathBuf::from(stream), false),
         (Hold::Load, library.clone(), true),
         (Hold::Open(READ_WRITE, ALL), outside.clone(), true),
         (Hold::View { writable: false }, tree.at("a.txt"), false),
@@ -174,10 +201,10 @@ fn a_program_without_a_handle_is_not_noticed() {
             });
         match removal {
             RemovalCheck::Blocked { by, .. } => {
-                assert!(can_write, "{hold:?}: {by:?}");
+                assert!(is_seen, "{hold:?}: {by:?}");
                 assert!(by.iter().any(|row| row.pid == holder.pid), "{by:?}");
             }
-            RemovalCheck::NoBlockerSeen => assert!(!can_write, "{hold:?} was not seen"),
+            RemovalCheck::NoBlockerSeen => assert!(!is_seen, "{hold:?} was not seen"),
             other => panic!("{hold:?}: {other:?}"),
         }
         holder.release();

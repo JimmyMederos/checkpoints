@@ -343,7 +343,7 @@ pub(super) fn not_a_registration(private: &Path) -> Option<String> {
 }
 
 /// The first few of `paths`, and how many more there are.
-pub(super) fn some(paths: &[String]) -> String {
+pub(crate) fn some(paths: &[String]) -> String {
     let mut shown: Vec<String> = paths
         .iter()
         .take(5)

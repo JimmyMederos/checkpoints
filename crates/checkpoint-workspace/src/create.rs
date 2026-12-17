@@ -119,9 +119,10 @@ pub(crate) use attrs::{checkout_transforms, AttrCheck};
 pub use execute::execute;
 pub(crate) use execute::{checkpoint_for, real_store};
 pub(crate) use fast::GitChecked;
+pub(crate) use held::MOST;
 pub(crate) use plan::{manifest_for_checkout, plan_source, refuse_unregistrable};
 pub use plan::{plan, preview};
-pub(crate) use reach::with_the_way_on;
+pub(crate) use reach::{some, with_the_way_on};
 #[cfg(windows)]
 pub(crate) use target::admit_parent;
 pub(crate) use target::{check_new_branch, umask};
@@ -130,6 +131,7 @@ pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
 pub(crate) use windows::access;
 #[cfg(windows)]
 pub use windows::Access;
+pub(crate) use work::cut_short;
 use {execute::*, fast::*, flow::*, slow::*, target::*};
 
 /// Every staging container and git scratch `ws new` makes starts with this.

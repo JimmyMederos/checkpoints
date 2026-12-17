@@ -125,9 +125,8 @@ fn a_build_folder_that_is_a_junction_is_refused() {
     ws_sandbox::link_dir(&elsewhere, &tree.join("target"));
     let before = everything(&elsewhere);
     let tree_before = everything(&tree);
-    let out = from_agent(&w, &c2, &[]);
-    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    eprintln!("{}{}", out.stdout, out.stderr);
+    let said = refused(&w, &c2, "ws/recycle-root-not-directory");
+    assert!(said.contains("target"), "{said}");
     unchanged(&w, &tree_before);
     same(&everything(&elsewhere), &before);
     ws_sandbox::unlink_dir(&tree.join("target"));

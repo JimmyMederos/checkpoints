@@ -55,6 +55,179 @@ fn a_stream_that_appears_meanwhile_stops_it() {
     assert_eq!(state_of(&w, "agent-1"), "ready");
 }
 
+/// A folder with nothing in it is in no rescue either: its stream would go with
+/// it, and it may be somebody else's.
+#[test]
+fn an_empty_folder_is_asked_like_a_file() {
+    let theirs = |at: &Path| run("icacls", &[&at, &"/setowner", &"*S-1-5-18"]);
+    // Before it begins.
+    let (w, _, c2) = setup("entry-empty-plan");
+    let empty = w.ws("agent-1").join("notes/empty");
+    std::fs::create_dir(&empty).unwrap();
+    theirs(&empty);
+    let out = from_agent(&w, &c2, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-foreign-owner",
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("notes/empty"), "{}", out.stderr);
+    assert!(empty.exists());
+    // Made after the plan has looked.
+    for stream in [true, false] {
+        let (w, _, c2) = setup("entry-empty-late");
+        let empty = w.ws("agent-1").join("late");
+        let out = paused(
+            &w,
+            &[
+                "ws",
+                "new",
+                "agent-2",
+                "--recycle-from",
+                "agent-1",
+                "--rev",
+                &c2,
+            ],
+            "ws-recycle:staged-before-last-checks",
+            || {
+                std::fs::create_dir(&empty).unwrap();
+                if stream {
+                    std::fs::write(format!("{}:mine", empty.display()), "only here\n").unwrap();
+                } else {
+                    theirs(&empty);
+                }
+            },
+        );
+        let code = match stream {
+            true => "ws/recycle-streams",
+            false => "ws/recycle-foreign-owner",
+        };
+        assert_eq!(out.code_word(), code, "{}", out.stderr);
+        assert!(empty.exists(), "{}", out.stderr);
+        assert_eq!(state_of(&w, "agent-1"), "ready");
+    }
+}
+
+/// And what came to the tree of a recycle that stopped before it went on.
+#[test]
+fn what_came_while_it_was_stopped_is_asked_too() {
+    for seam in ["ws-recycle:clearing-recorded", "ws-recycle:mid-clear"] {
+        // `notes` is there still, with or without its file.
+        for (entry, stream) in [("notes", true), ("notes", false), ("theirs.txt", false)] {
+            let (w, _, c2) = setup("entry-came");
+            let tree = w.ws("agent-1");
+            kill(&w, seam, &c2);
+            let at = tree.join(entry);
+            if stream {
+                std::fs::create_dir_all(&at).unwrap();
+                std::fs::write(format!("{}:mine", at.display()), "only here\n").unwrap();
+            } else {
+                if entry == "theirs.txt" {
+                    std::fs::write(&at, "somebody else's\n").unwrap();
+                }
+                std::fs::create_dir_all(tree.join("notes")).unwrap();
+                run("icacls", &[&at, &"/setowner", &"*S-1-5-18"]);
+            }
+            let out = ck(&w, &["ws", "new", "agent-2", "--continue"]);
+            let code = match stream {
+                true => "ws/recycle-streams",
+                false => "ws/recycle-foreign-owner",
+            };
+            assert_eq!(out.code_word(), code, "{seam} {entry}: {}", out.stderr);
+            assert!(out.stderr.contains(entry), "{}", out.stderr);
+            assert!(at.exists(), "{seam} {entry}");
+            // Out of the way, it goes on.
+            if at.is_dir() {
+                let _ = std::fs::remove_dir_all(&at);
+            } else {
+                std::fs::remove_file(&at).unwrap();
+            }
+            let out = ck(&w, &["ws", "new", "agent-2", "--continue"]);
+            assert_eq!(out.code, 0, "{seam} {entry}: {}{}", out.stdout, out.stderr);
+            assert_exact(&w, &tree, &c2, seam);
+        }
+    }
+}
+
+/// A stream in the staging folder is somebody's, whatever it is on.
+#[test]
+fn a_stream_in_the_staging_folder_is_kept() {
+    for seam in [
+        "ws-recycle:clearing-recorded",
+        "ws-recycle:cleared-unplaced",
+    ] {
+        for on in ["", "files", "files\\gen", "files\\gen\\g05.txt"] {
+            for next in ["--continue", "--abandon"] {
+                let (w, _, c2) = setup("staging-stream");
+                let tree = w.ws("agent-1");
+                kill(&w, seam, &c2);
+                let beside = tree.parent().unwrap();
+                let mut names = support::names(beside).into_iter();
+                let staging = names.find(|name| name.starts_with(".ckpt-recycle-"));
+                let staging = beside.join(staging.unwrap());
+                let on = match on {
+                    "" => staging.clone(),
+                    on => staging.join(on),
+                };
+                let stream = format!("{}:mine", on.display());
+                std::fs::write(&stream, "only here\n").unwrap();
+                let out = ck(&w, &["ws", "new", "agent-2", next]);
+                let said = format!("{seam} {next} {stream}: {}{}", out.stdout, out.stderr);
+                let there = std::fs::read_to_string(&stream);
+                assert_eq!(there.ok().as_deref(), Some("only here\n"), "{said}");
+                assert!(
+                    out.stdout.contains("mine") || out.stderr.contains("mine"),
+                    "{said}"
+                );
+                assert!(
+                    !said.contains("Remove-Item") || next == "--abandon",
+                    "{said}"
+                );
+                if next == "--continue" && seam.ends_with("cleared-unplaced") {
+                    assert_eq!(out.code, 0, "{said}");
+                    assert_exact(&w, &tree, &c2, seam);
+                } else if next == "--continue" {
+                    assert_eq!(out.code_word(), "ws/recycle-staging-changed", "{said}");
+                } else {
+                    assert_eq!(out.code, 0, "{said}");
+                }
+            }
+        }
+    }
+}
+
+/// Nor is anything used that others can write in, the folder with the files or
+/// the one it is in.
+#[test]
+fn a_staging_folder_that_others_got_into_is_not_used_or_removed() {
+    for seam in [
+        "ws-recycle:clearing-recorded",
+        "ws-recycle:cleared-unplaced",
+    ] {
+        for on in ["", "files"] {
+            let (w, _, c2) = setup("staging-access");
+            let tree = w.ws("agent-1");
+            kill(&w, seam, &c2);
+            let beside = tree.parent().unwrap();
+            let mut names = support::names(beside).into_iter();
+            let staging = names.find(|name| name.starts_with(".ckpt-recycle-"));
+            let staging = beside.join(staging.unwrap());
+            let on = match on {
+                "" => staging.clone(),
+                on => staging.join(on),
+            };
+            run("icacls", &[&on, &"/grant", &"*S-1-1-0:(OI)(CI)(F)"]);
+            let out = ck(&w, &["ws", "new", "agent-2", "--continue"]);
+            assert_eq!(out.code_word(), "ws/recycle-staging", "{}", out.stderr);
+            let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+            assert!(staging.join("files/gen/g05.txt").exists(), "{}", out.stdout);
+            assert!(out.stdout.contains(".ckpt-recycle-"), "{}", out.stdout);
+        }
+    }
+}
+
 /// What somebody else put there is not ckpt's to remove or to hand on. Build
 /// output is not asked: a service that built it owns it, and it stays.
 #[test]
@@ -225,10 +398,12 @@ fn read_only_files_are_recycled_like_others() {
 /// A tree that its owner let others into stays so, and that is told.
 #[test]
 fn who_may_use_the_tree_is_left_as_it_is_and_told() {
+    let (w, _, c2) = setup("entry-private");
+    let out = from_agent(&w, &c2, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("not private"), "{}", out.stdout);
     let (w, _, c2) = setup("entry-access");
     let tree = w.ws("agent-1");
-    let out = from_agent(&w, &c2, &["--dry-run"]);
-    assert!(!out.stdout.contains("not private"), "{}", out.stdout);
     run("icacls", &[&tree, &"/grant", &"*S-1-1-0:(OI)(CI)(RX)"]);
     let before = run("icacls", &[&tree]);
     let out = from_agent(&w, &c2, &[]);
