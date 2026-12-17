@@ -1150,7 +1150,12 @@ unless a `--continue` saved files that changed after the proof as a later
 part], saved_files, saved_bytes (what the first part holds), ignore_digest,
 git {layout, branch, head, common_dir, remote} (the tree's git before the
 recycle), dir_identity, parent_identity | null, started_at, finished_at |
-null, removed, written, kept, note | null}`. A `recycled` record is history,
+null, removed, written, kept, note | null}`, and when they apply: `umask`
+(the one the checkout's modes were judged under), `git_step` (`branch-made` |
+`head-moved`, written before each), `no_sync: true` (`--no-sync`), and
+`rewritten` (the files the tree had as the commit has them, staged and written
+anew all the same for another name they had; written before any is staged,
+only ever added to; absent means none). A `recycled` record is history,
 like `reclaimed` (it claims no path and holds no name); it also gets a
 `reclaim` object in the shape `ws restore` reads (`phase: done`, the same
 `op`, `rescue_checkpoints`, `git`) and `rescue_head` (its own head, stamped

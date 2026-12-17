@@ -302,25 +302,54 @@ fn a_build_that_ended_after_the_staging_is_older_than_what_is_placed() {
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
 
-/// Build output that came after the proof, an empty folder too, is left as
-/// build output: the ignore rules say what it is, as they would have said it
-/// to the proof (W60). It is not removed, and it does not stop the run.
+/// What came after the proof is data, whatever the ignore rules say: only
+/// what the proof saw is carried (W60). An empty folder goes; a file, a link,
+/// or a folder that Git does not ignore stops the clearing, is kept, and
+/// `--continue` proves the tree again.
 #[test]
-fn build_output_that_came_after_the_proof_is_left_as_it_is() {
-    if !sudo_ok("build_output_that_came_after_the_proof_is_left_as_it_is") {
+fn what_came_after_the_proof_is_data_whatever_the_ignore_rules_say() {
+    if !sudo_ok("what_came_after_the_proof_is_data_whatever_the_ignore_rules_say") {
         return;
     }
-    let (w, c1, c2) = world("late-output");
+    // An empty folder, also where the new commit has a file.
+    let (w, c1, c2) = world("late-empty");
     let ws = agent_day(&w, "agent-1", &c1);
-    let (empty, full) = (ws.join("notes/target"), ws.join("src/node_modules/x"));
     let out = paused_recycle(&w, &c2, || {
-        fs::create_dir(&empty).unwrap();
-        write(&full, "index.js", "module.exports = 2;\n");
+        fs::create_dir(ws.join("notes/target")).unwrap();
+        fs::create_dir_all(ws.join("src/deep/target")).unwrap();
     });
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(empty.is_dir(), "{}", out.stdout);
-    let kept = fs::read_to_string(full.join("index.js"));
-    assert_eq!(kept.unwrap(), "module.exports = 2;\n");
-    assert!(!ws.join("notes/HANDOFF.md").exists());
-    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+    assert_exact(&w, &ws, &c2);
+    // What stops it.
+    for late in ["file", "link", "not ignored by git"] {
+        let (w, c1, c2) = world("late-entry");
+        let ws = agent_day(&w, "agent-1", &c1);
+        if late == "not ignored by git" {
+            fs::write(ws.join(".ckptignore"), "target/\nnode_modules/\ncache/\n").unwrap();
+        }
+        let at = match late {
+            "not ignored by git" => ws.join("cache/x.o"),
+            _ => ws.join("notes/target"),
+        };
+        let out = paused_recycle(&w, &c2, || match late {
+            #[cfg(unix)]
+            "link" => std::os::unix::fs::symlink(&w.base, &at).unwrap(),
+            #[cfg(windows)]
+            "link" => std::os::windows::fs::symlink_dir(&w.base, &at).unwrap(),
+            _ => write(
+                at.parent().unwrap(),
+                at.file_name().unwrap().to_str().unwrap(),
+                "late\n",
+            ),
+        });
+        let said = format!("{late}: {}{}", out.stdout, out.stderr);
+        assert_eq!(out.code_word(), "ws/recycle-changed-after-proof", "{said}");
+        assert!(fs::symlink_metadata(&at).is_ok(), "{said}");
+        assert!(said.contains("at phase clearing"), "{said}");
+        assert_ne!(
+            text(&record_by_name(&w, "agent-2"), &["state"]),
+            "ready",
+            "{said}"
+        );
+    }
 }

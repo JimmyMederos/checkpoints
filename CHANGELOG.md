@@ -23,9 +23,6 @@
   system): not after a build that ended while the recycle prepared its files, nor after
   one that somebody ran while it was stopped. A build tool that goes by times could
   take such a file for unchanged.
-- **Build output that comes to a tree while a recycle prepares it is carried as build
-  output** (HAZARDS W60, every system): what the ignore rules match is left where it
-  is. An empty folder of it was removed, and a file in it stopped the recycle.
 - **`ws new --abandon` of a recycle that was stopped itself** is finished by the next
   one, which locks the worktree and says what is left. It said that the recycle never
   began.

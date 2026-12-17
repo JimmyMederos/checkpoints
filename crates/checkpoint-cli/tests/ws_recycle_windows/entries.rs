@@ -110,12 +110,11 @@ fn an_empty_folder_is_asked_like_a_file() {
 }
 
 /// What the last look asks is what the clearing would remove: a folder that
-/// came meanwhile with a name Git's and ckpt's own folders have is asked, and
-/// one that the ignore rules call build output is not removed at all, so it
-/// keeps what is on it.
+/// came meanwhile is that, whatever its name, also one the ignore rules match
+/// (only what the proof saw is carried).
 #[test]
-fn an_empty_folder_that_came_meanwhile_is_asked_or_left() {
-    for (late, left) in [("notes/.git", false), ("notes/target", true)] {
+fn an_empty_folder_that_came_meanwhile_is_asked_whatever_its_name() {
+    for late in ["notes/.git", "notes/target"] {
         let (w, _, c2) = setup("entry-empty-named");
         let empty = w.ws("agent-1").join(late);
         let stream = format!("{}:mine", empty.display());
@@ -132,12 +131,11 @@ fn an_empty_folder_that_came_meanwhile_is_asked_or_left() {
             std::fs::create_dir(&empty).unwrap();
             std::fs::write(&stream, "only here\n").unwrap();
         });
-        match left {
-            true => assert_eq!(out.code, 0, "{late}: {}{}", out.stdout, out.stderr),
-            false => assert_eq!(out.code_word(), "ws/recycle-streams", "{}", out.stderr),
-        }
+        let code = out.code_word();
+        assert_eq!(code, "ws/recycle-streams", "{late}: {}", out.stderr);
         let kept = std::fs::read_to_string(&stream);
         assert_eq!(kept.ok().as_deref(), Some("only here\n"), "{late}");
+        assert_eq!(state_of(&w, "agent-1"), "ready", "{late}");
     }
 }
 

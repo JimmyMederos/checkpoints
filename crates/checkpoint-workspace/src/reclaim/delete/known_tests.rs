@@ -108,7 +108,7 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
         .map(str::to_string)
         .collect();
     let keep_dirs: HashSet<String> = ["src", "docs"].into_iter().map(str::to_string).collect();
-    let selected = known.selected(remove.clone(), keep_dirs.clone(), &output());
+    let selected = known.selected(remove.clone(), keep_dirs.clone());
     let removed = run(&t, &selected).unwrap();
     assert_eq!(removed.files, 3);
     assert_eq!(
@@ -136,7 +136,6 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
             .into_iter()
             .collect(),
         keep_dirs.clone(),
-        &output(),
     );
     let err = run(&t, &selected).unwrap_err();
     assert_eq!(err.code, "ws/changed-after-verify");
@@ -149,7 +148,6 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
     let selected = known.selected(
         ["docs/notes.md".to_string()].into_iter().collect(),
         keep_dirs.clone(),
-        &output(),
     );
     let err = run(&t, &selected).unwrap_err();
     assert_eq!(err.code, "ws/changed-after-verify");
@@ -159,40 +157,33 @@ fn a_selection_removes_only_what_was_chosen_and_stops_on_anything_new() {
     );
 }
 
-fn output() -> IgnoreSet {
-    IgnoreSet::from_text("target/\n")
-}
-
-/// What the ignore rules match is build output also when it came after the
-/// walk: carried as it is, an empty folder too, and not asked about. An empty
-/// folder with a name of Git's is no build output: it goes, as its folder does.
+/// The one rule knows only what the walk saw. What came after it is data,
+/// whatever the ignore rules say: an empty folder goes, as one of Git's name
+/// does, and a file stops the removal and is kept.
 #[test]
-fn a_selection_carries_build_output_that_came_after_the_walk() {
-    let t = standard("selected-late-output");
+fn a_selection_takes_what_came_after_the_walk_for_data() {
+    let t = standard("selected-late");
     t.write("notes/HANDOFF.md", "handoff\n");
     let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
-    t.write("notes/target/late.o", "late\n");
     std::fs::create_dir_all(t.0.join("docs/target")).unwrap();
     std::fs::create_dir_all(t.0.join("old/.git")).unwrap();
-    std::fs::create_dir_all(t.0.join("docs/.cache")).unwrap();
-    let remove = ["notes/HANDOFF.md".to_string()].into_iter().collect();
-    let hidden = IgnoreSet::from_text("target/\n.*\n");
-    let selected = known.selected(remove, HashSet::new(), &hidden);
-    assert_eq!(selected.folder("notes/target"), None);
-    assert_eq!(selected.folder("docs/.cache"), None);
+    let remove: HashSet<String> = ["notes/HANDOFF.md".to_string()].into_iter().collect();
+    let selected = known.selected(remove.clone(), ["src".into()].into());
+    assert_eq!(selected.folder("docs/target"), Some(true));
     assert_eq!(selected.folder("old/.git"), Some(true));
+    assert_eq!(selected.folder("src"), Some(false));
     assert_eq!(selected.folder("target"), None);
-    assert_eq!(
-        known
-            .selected(HashSet::new(), ["src".into()].into(), &output())
-            .folder("src"),
-        Some(false)
-    );
+    assert_eq!(selected.folder(".git"), None);
     run(&t, &selected).unwrap();
+    assert!(!t.0.join("docs/target").exists() && !t.0.join("old").exists());
+    assert!(t.0.join("src").is_dir() && t.0.join("target/debug/app").is_file());
+    // A file in a folder the rules ignore, written after the walk.
+    let t = standard("selected-late-file");
+    let known = Known::from_walk(&walk(&t.0), &digests_of(&t.0));
+    t.write("notes/target/late.o", "late\n");
+    let err = run(&t, &known.selected(HashSet::new(), HashSet::new())).unwrap_err();
+    assert_eq!(err.code, "ws/changed-after-verify");
     assert!(t.0.join("notes/target/late.o").is_file());
-    assert!(t.0.join("docs/target").is_dir() && t.0.join("docs/.cache").is_dir());
-    assert!(!t.0.join("old").exists());
-    assert!(!t.0.join("notes/HANDOFF.md").exists());
 }
 
 fn left(temp: &Temp) -> Vec<String> {

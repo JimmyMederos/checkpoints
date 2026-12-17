@@ -256,7 +256,7 @@ impl Run<'_> {
             .collect();
         let known = crate::reclaim::delete::Known::from_walk(&proof.walked, &hashes);
         let (remove, keep_dirs) = (diff.remove.clone(), diff.keep_dirs.clone());
-        known.selected(remove, keep_dirs, &self.policy.ignore)
+        known.selected(remove, keep_dirs)
     }
 
     pub(super) fn clear(&mut self, diff: &Diff) -> Result<(), CheckpointError> {

@@ -320,7 +320,16 @@ impl Looking<'_> {
 #[cfg(not(windows))]
 fn private_below(dir: &PlatformRootedDir, _: bool, reach: bool) -> Result<bool, String> {
     let (owner, mode) = dir.owner_and_mode().map_err(|err| err.message)?;
-    if Some(owner) != checkpoint_fs::account::effective_uid() {
+    unix_private(owner, checkpoint_fs::account::effective_uid(), mode, reach)
+}
+
+/// [`private_below`] on Unix, of a folder that `owner` has with `mode`, for
+/// the user `me`: another account's folder is never private, whatever its mode
+/// (its owner can write in it); one that others can get into must not let them
+/// write.
+#[cfg(any(not(windows), test))]
+fn unix_private(owner: u32, me: Option<u32>, mode: u32, reach: bool) -> Result<bool, String> {
+    if Some(owner) != me {
         return Err("it belongs to another account".to_string());
     }
     let mode = mode & 0o777;
@@ -428,5 +437,29 @@ impl Run<'_> {
         let reach = false;
         looking.folder(&container, "", container.root_entries()?, reach)?;
         Ok(Some(looking.staged))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unix_private;
+
+    #[test]
+    fn a_staged_folder_is_private_by_its_owner_its_mode_and_the_way_to_it() {
+        let me = Some(1000);
+        // Only the user's, whatever the mode, and also where nobody gets in.
+        assert!(unix_private(0, me, 0o700, false).is_err());
+        assert!(unix_private(1001, me, 0o755, true).is_err());
+        assert!(unix_private(1000, None, 0o700, false).is_err());
+        // Writable by others: only a fault where they can get to it.
+        assert_eq!(unix_private(1000, me, 0o777, false), Ok(false));
+        assert!(unix_private(1000, me, 0o777, true).is_err());
+        assert!(unix_private(1000, me, 0o720, true).is_err());
+        assert!(unix_private(1000, me, 0o702, true).is_err());
+        // Whether they get into what is in it.
+        assert_eq!(unix_private(1000, me, 0o755, true), Ok(true));
+        assert_eq!(unix_private(1000, me, 0o710, true), Ok(true));
+        assert_eq!(unix_private(1000, me, 0o700, true), Ok(false));
+        assert_eq!(unix_private(1000, me, 0o40755, false), Ok(false));
     }
 }
