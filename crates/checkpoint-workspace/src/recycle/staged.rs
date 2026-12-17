@@ -9,8 +9,6 @@
 //! in a container that nobody else can write in. Everything else is somebody's:
 //! it is named, and never written over or removed.
 
-use std::cell::OnceCell;
-
 use checkpoint_format::ContentHash;
 
 use super::*;
@@ -106,14 +104,13 @@ fn streams(dir: &PlatformRootedDir, rel: &str) -> Result<Option<String>, Checkpo
 
 /// What can have been staged.
 struct Could<'r> {
-    run: &'r Run<'r>,
     entries: HashMap<&'r str, &'r ManifestEntry>,
-    /// Every part of the rescue has these as the commit has them, so each stayed
-    /// in the tree unless it had another name.
-    unchanged: HashSet<&'r str>,
-    /// The folders above all the others.
+    /// The commit's files that were staged: the ones that a part of the rescue
+    /// has otherwise than the commit, and those written anew for another name
+    /// they had, as the record keeps them (W59).
+    staged: HashSet<&'r str>,
+    /// The folders above them.
     folders: HashSet<&'r str>,
-    tree: OnceCell<Option<PlatformRootedDir>>,
 }
 
 impl<'r> Could<'r> {
@@ -147,40 +144,32 @@ impl<'r> Could<'r> {
                 held.is_some_and(|held| same_entry(held, entries[path]))
             });
         }
-        let changed = entries.keys().filter(|path| !unchanged.contains(**path));
-        let folders = changed.flat_map(|path| above(path)).collect();
+        let anew = run.info().rewritten.iter().map(String::as_str);
+        let anew = anew.filter_map(|path| entries.get_key_value(path).map(|(path, _)| *path));
+        let changed = entries
+            .keys()
+            .copied()
+            .filter(|path| !unchanged.contains(path));
+        let staged: HashSet<&str> = changed.chain(anew).collect();
+        let folders = staged.iter().flat_map(|path| above(path)).collect();
         Ok(Could {
-            run,
             entries,
-            unchanged,
+            staged,
             folders,
-            tree: OnceCell::new(),
         })
     }
 
-    /// The commit's entry at `path`, if ckpt can have staged it. One that the
-    /// tree had already was not, unless it had another name there: then it went,
-    /// or is there with that name still.
+    /// The commit's entry at `path`, if ckpt can have staged it.
     fn file(&self, path: &str) -> Option<&'r ManifestEntry> {
-        let entry = self.entries.get(path)?;
-        (!self.unchanged.contains(path) || !self.stayed(path)).then_some(*entry)
-    }
-
-    fn stayed(&self, path: &str) -> bool {
-        let tree = self.tree.get_or_init(|| self.run.open_tree().ok());
-        let found = tree
-            .as_ref()
-            .and_then(|tree| look(tree, &self.run.tree_path, path).ok()?);
-        found.is_some_and(|found| found.is_single())
+        self.entries
+            .get(path)
+            .copied()
+            .filter(|_| self.staged.contains(path))
     }
 
     /// Can ckpt have staged anything in the folder `path`?
     fn folder(&self, path: &str) -> bool {
         self.folders.contains(path)
-            || self.unchanged.iter().any(|entry| {
-                let inside = entry.strip_prefix(path);
-                inside.is_some_and(|rest| rest.starts_with('/')) && !self.stayed(entry)
-            })
     }
 }
 
@@ -193,9 +182,16 @@ struct Looking<'r> {
 }
 
 impl Looking<'_> {
-    /// Look at all that is in `dir`, the folder `at` of the container.
-    fn folder(&mut self, dir: &PlatformRootedDir, at: &str) -> Result<(), CheckpointError> {
-        for entry in dir.root_entries()? {
+    /// Look at all that is in `dir`, the folder `at` of the container, listed.
+    /// `reach`: others can get into it.
+    fn folder(
+        &mut self,
+        dir: &PlatformRootedDir,
+        at: &str,
+        listed: Vec<checkpoint_fs::DirEntryInfo>,
+        reach: bool,
+    ) -> Result<(), CheckpointError> {
+        for entry in listed {
             let shown = entry.name.to_string_lossy();
             let rel = match at {
                 "" => shown.to_string(),
@@ -205,7 +201,7 @@ impl Looking<'_> {
                 self.staged.others.push(rel);
                 continue;
             };
-            if let Err(err) = self.entry(dir, name, &rel) {
+            if let Err(err) = self.entry(dir, name, &rel, reach) {
                 let why = format!("{rel} (it could not be looked at: {})", err.message);
                 self.staged.others.push(why);
             }
@@ -218,6 +214,7 @@ impl Looking<'_> {
         dir: &PlatformRootedDir,
         name: &str,
         rel: &str,
+        reach: bool,
     ) -> Result<(), CheckpointError> {
         let Some(meta) = dir.look_at(name.as_ref())? else {
             return Ok(());
@@ -229,13 +226,23 @@ impl Looking<'_> {
                 self.staged.others.push(rel.to_string());
                 return Ok(());
             }
+            // Only one that was looked into, and that nobody else can write
+            // in, is ckpt's.
+            let child = dir.open_child_root_no_xdev(name)?;
+            let reach = match private_below(&child, !path.is_empty(), reach) {
+                Ok(reach) => reach,
+                Err(why) => {
+                    self.staged.others.push(format!("{rel} ({why})"));
+                    return Ok(());
+                }
+            };
+            let listed = child.root_entries()?;
             // Kept for its stream alone, ckpt's files in it are still ckpt's.
             match streams(dir, name)? {
                 Some(names) => self.staged.others.push(format!("{rel} ({names})")),
                 None => self.staged.folders.push(rel.to_string()),
             }
-            let child = dir.open_child_root_no_xdev(name)?;
-            return self.folder(&child, rel);
+            return self.folder(&child, rel, listed, reach);
         }
         let entry = match in_ours && !path.is_empty() {
             true => self.could.file(path),
@@ -304,6 +311,32 @@ impl Looking<'_> {
             whole: false,
         }))
     }
+}
+
+/// Can nobody else write in the folder `dir` of the staging folder? `nested`:
+/// it is in `files` or a refill, not one of those, which the look asked first.
+/// `reach`: others can get into the folder it is in. Gives whether they can
+/// get into it, or why it is not private.
+#[cfg(not(windows))]
+fn private_below(dir: &PlatformRootedDir, _: bool, reach: bool) -> Result<bool, String> {
+    let (owner, mode) = dir.owner_and_mode().map_err(|err| err.message)?;
+    if Some(owner) != checkpoint_fs::account::effective_uid() {
+        return Err("it belongs to another account".to_string());
+    }
+    let mode = mode & 0o777;
+    if reach && mode & 0o022 != 0 {
+        return Err(format!("others can write in it: its mode is {mode:03o}"));
+    }
+    Ok(reach && mode & 0o011 != 0)
+}
+
+#[cfg(windows)]
+fn private_below(dir: &PlatformRootedDir, nested: bool, _: bool) -> Result<bool, String> {
+    if nested {
+        let asked = dir.check_within_private();
+        asked.map_err(|err| format!("it is not as private as ckpt made it: {}", err.message))?;
+    }
+    Ok(false)
 }
 
 /// The file has no other name. One that cannot be asked may have some.
@@ -389,7 +422,11 @@ impl Run<'_> {
                 .others
                 .push(format!("the folder itself ({names})"));
         }
-        looking.folder(&container, "")?;
+        #[cfg(not(windows))]
+        let reach = container.owner_and_mode()?.1 & 0o011 != 0;
+        #[cfg(windows)]
+        let reach = false;
+        looking.folder(&container, "", container.root_entries()?, reach)?;
         Ok(Some(looking.staged))
     }
 }

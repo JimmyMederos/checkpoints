@@ -456,6 +456,9 @@ struct Diff {
     keep: HashSet<String>,
     /// Directories of the new tree (kept even if left empty).
     keep_dirs: HashSet<String>,
+    /// Of `write`, those the tree has as the commit has them: written anew
+    /// for another name they have (W59).
+    anew: Vec<String>,
 }
 
 struct Run<'r> {

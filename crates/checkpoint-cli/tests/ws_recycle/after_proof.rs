@@ -301,3 +301,26 @@ fn a_build_that_ended_after_the_staging_is_older_than_what_is_placed() {
     }
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
+
+/// Build output that came after the proof, an empty folder too, is left as
+/// build output: the ignore rules say what it is, as they would have said it
+/// to the proof (W60). It is not removed, and it does not stop the run.
+#[test]
+fn build_output_that_came_after_the_proof_is_left_as_it_is() {
+    if !sudo_ok("build_output_that_came_after_the_proof_is_left_as_it_is") {
+        return;
+    }
+    let (w, c1, c2) = world("late-output");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let (empty, full) = (ws.join("notes/target"), ws.join("src/node_modules/x"));
+    let out = paused_recycle(&w, &c2, || {
+        fs::create_dir(&empty).unwrap();
+        write(&full, "index.js", "module.exports = 2;\n");
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(empty.is_dir(), "{}", out.stdout);
+    let kept = fs::read_to_string(full.join("index.js"));
+    assert_eq!(kept.unwrap(), "module.exports = 2;\n");
+    assert!(!ws.join("notes/HANDOFF.md").exists());
+    assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
+}

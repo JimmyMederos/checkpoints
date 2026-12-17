@@ -9,7 +9,7 @@
 //! a recycle that stopped. Elsewhere than on Windows nothing is asked: what was
 //! written until then is not later than now.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 
@@ -117,8 +117,6 @@ impl Run<'_> {
             let entries = rescued.entries().iter();
             entries.map(|entry| (entry.path(), entry)).collect()
         };
-        let began = checkpoint_format::parse_iso_ms_utc(&self.info().started_at)
-            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms.try_into().ok()?)));
         for entry in self.checkout.entries() {
             let path = entry.path();
             if need.contains(path) {
@@ -127,10 +125,11 @@ impl Run<'_> {
             let Some((_, id)) = stat_at(tree, path)? else {
                 continue;
             };
-            // One that was there before stays as it is. (It was written anew if
-            // it had another name outside, and then since the recycle began.)
+            // One that was there before stays as it is, unless it was written
+            // anew for another name it had, as the record says (not its time:
+            // W62).
             let was_there = rescued.get(path).is_some_and(|old| same_entry(old, entry))
-                && began.is_none_or(|began| id.1 < ns(began));
+                && !self.info().rewritten.iter().any(|anew| anew == path);
             if was_there || id.1 >= ns(time.after) {
                 continue;
             }

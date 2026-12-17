@@ -60,6 +60,9 @@ impl RecycleInfo {
         if self.no_sync {
             o.set("no_sync", JsonValue::Bool(true));
         }
+        if !self.rewritten.is_empty() {
+            o.set("rewritten", strings_json(&self.rewritten));
+        }
         JsonValue::Object(o)
     }
 
@@ -120,6 +123,7 @@ impl RecycleInfo {
                 .filter(|n| *n <= 0o777),
             git_step: maybe("git_step"),
             no_sync: o.get("no_sync") == Some(&JsonValue::Bool(true)),
+            rewritten: strings_from(o.get("rewritten"), "recycle")?,
         })
     }
 }
@@ -744,5 +748,30 @@ impl VcsCleanup {
                 .and_then(JsonValue::as_str)
                 .map(str::to_owned),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record of an older ckpt has no `rewritten`: nothing was.
+    #[test]
+    fn what_a_recycle_wrote_anew_is_kept_and_none_in_an_older_record() {
+        let older = r#"{"op":"o","phase":"intent","into_id":"i","into_name":"n","rev":"r",
+            "commit":"c","checkpoint":"","common_dir":"d","staging":"s","marker_nonce":"m",
+            "rescue_checkpoints":["a"],"ignore_digest":"","dir_identity":"","started_at":"t"}"#;
+        let older = checkpoint_format::parse_json(older).unwrap();
+        let mut info = RecycleInfo::from_json(&older).unwrap();
+        assert!(info.rewritten.is_empty());
+        assert!(info
+            .to_json()
+            .as_object()
+            .unwrap()
+            .get("rewritten")
+            .is_none());
+        info.rewritten = vec!["keep/k.txt".to_string()];
+        let again = RecycleInfo::from_json(&info.to_json()).unwrap();
+        assert_eq!(again.rewritten, ["keep/k.txt"]);
     }
 }

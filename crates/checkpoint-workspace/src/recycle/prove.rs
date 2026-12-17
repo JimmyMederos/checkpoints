@@ -357,22 +357,27 @@ impl Run<'_> {
             .map(|e| e.path.as_str())
             .collect();
         let tree = self.open_tree()?;
-        let mut keep = HashSet::new();
-        let mut write = Vec::new();
+        let (mut keep, mut write, mut anew) = (HashSet::new(), Vec::new(), Vec::new());
         for entry in self.checkout.entries() {
             let path = entry.path();
             // A file hard-linked elsewhere is rewritten, so the result is
             // git's checkout (a file of its own), not a link to another one
-            // (review round 2, finding 7a).
-            let same = present.contains(path)
-                && held.get(path).is_some_and(|old| same_entry(old, entry))
-                && matches!(
-                    look(&tree, &self.tree_path, path),
-                    Ok(Some(found)) if found.is_single()
-                );
-            if same {
+            // (review round 2, finding 7a); and so is one that a run which
+            // stopped wrote anew for that, whatever came of the link since:
+            // the record says what was written (W62).
+            let held_same =
+                present.contains(path) && held.get(path).is_some_and(|old| same_entry(old, entry));
+            let single = || {
+                let found = look(&tree, &self.tree_path, path);
+                let anew = self.info().rewritten.iter().any(|anew| anew == path);
+                !anew && matches!(found, Ok(Some(found)) if found.is_single())
+            };
+            if held_same && single() {
                 keep.insert(path.to_string());
             } else {
+                if held_same {
+                    anew.push(path.to_string());
+                }
                 write.push(entry.clone());
             }
         }
@@ -412,6 +417,7 @@ impl Run<'_> {
         Ok(Diff {
             remove,
             write,
+            anew,
             keep,
             keep_dirs,
         })

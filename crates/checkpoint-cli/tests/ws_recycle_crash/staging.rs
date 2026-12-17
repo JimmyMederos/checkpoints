@@ -385,3 +385,107 @@ fn an_abandon_that_stopped_is_finished_by_the_next() {
         assert_rescued(&w, next);
     }
 }
+
+/// A file that the tree had as the commit has it is written anew all the same
+/// when it has another name outside (W59). Its staged copy, and the folder it
+/// is in, are ckpt's whatever happens to that name: placed, or gone meanwhile.
+#[test]
+fn a_file_written_anew_for_its_other_name_was_staged_by_ckpt() {
+    if !sudo_ok("a_file_written_anew_for_its_other_name_was_staged_by_ckpt") {
+        return;
+    }
+    let linked = |tag: &str| {
+        let (w, _, c2) = setup(tag);
+        let tree = w.ws("agent-1");
+        // Nothing else in `keep` is the commit's to write.
+        write(&tree, "keep/k03.txt", "kept 3\n");
+        let outside = w.base.join("outside");
+        fs::hard_link(tree.join("keep/k05.txt"), &outside).unwrap();
+        (w, c2, outside)
+    };
+    // Without a stop.
+    let (w, c2, _) = linked("anew-whole");
+    let args = [
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &c2,
+    ];
+    let out = ck(&w, &args);
+    assert_finished(&w, &out, &c2, "whole");
+    assert_eq!(staging_of(&w), None, "whole: {}", said(&out));
+    assert!(!said(&out).contains("did not put there"), "{}", said(&out));
+    // Placed again from where the stop left it torn.
+    let (w, c2, _) = linked("anew-torn");
+    kill(&w, PLACING, &c2);
+    let staging = staging_of(&w).unwrap();
+    fs::write(staging.join("files/keep/k05.txt"), b"ke").unwrap();
+    let out = go_on(&w);
+    assert_finished(&w, &out, &c2, "torn");
+    assert_eq!(staging_of(&w), None, "torn: {}", said(&out));
+    // The other name went while it was stopped.
+    for seam in [INTENT, CLEARING] {
+        for run in [go_on, give_up] {
+            let (w, c2, outside) = linked("anew-unlinked");
+            kill(&w, seam, &c2);
+            fs::remove_file(&outside).unwrap();
+            let out = run(&w);
+            assert_eq!(out.code, 0, "{seam}: {}", said(&out));
+            assert_eq!(staging_of(&w), None, "{seam}: {}", said(&out));
+            if state_of(&w, "agent-2") == "ready" {
+                assert_finished(&w, &out, &c2, seam);
+            }
+        }
+    }
+}
+
+/// A folder that cannot be looked into is somebody's: it stays, and so does
+/// the staging folder, which no command is given to remove.
+#[cfg(unix)]
+#[test]
+fn a_staged_folder_that_cannot_be_looked_into_is_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    if !sudo_ok("a_staged_folder_that_cannot_be_looked_into_is_kept") {
+        return;
+    }
+    let (w, c2, staging) = stopped("staging-closed", PLACING);
+    let gen = staging.join("files/gen");
+    for name in support::names(&gen) {
+        fs::remove_file(gen.join(name)).unwrap();
+    }
+    fs::set_permissions(&gen, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = go_on(&w);
+    let there = gen.is_dir();
+    if there {
+        fs::set_permissions(&gen, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_finished(&w, &out, &c2, "closed");
+    assert!(there, "{}", said(&out));
+    assert_kept(&out, &staging, "closed");
+}
+
+/// A folder deep in the staging folder that others can get to and write in
+/// need not hold what ckpt put there either.
+#[cfg(unix)]
+#[test]
+fn a_staged_folder_that_others_can_write_in_is_not_used_or_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    if !sudo_ok("a_staged_folder_that_others_can_write_in_is_not_used_or_removed") {
+        return;
+    }
+    let mode = |at: &Path, mode| fs::set_permissions(at, fs::Permissions::from_mode(mode));
+    let (w, c2, staging) = stopped("staging-shared-deep", PLACING);
+    let gen = staging.join("files/gen");
+    mode(&staging, 0o755).unwrap();
+    mode(&staging.join("files"), 0o755).unwrap();
+    mode(&gen, 0o777).unwrap();
+    let before = snapshot(&gen);
+    let out = go_on(&w);
+    assert_finished(&w, &out, &c2, "shared");
+    assert!(gen.is_dir() && snapshot(&gen) == before, "{}", said(&out));
+    assert_kept(&out, &staging, "shared");
+}

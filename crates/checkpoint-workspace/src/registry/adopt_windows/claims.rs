@@ -477,6 +477,7 @@ mod tests {
             umask: None,
             git_step: None,
             no_sync: false,
+            rewritten: Vec::new(),
         });
         assert!(names(&old, &marker("ws-00aa", "recycled")));
         assert!(!names(&old, &marker("ws-00aa", "own")));

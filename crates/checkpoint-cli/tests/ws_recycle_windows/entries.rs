@@ -109,6 +109,38 @@ fn an_empty_folder_is_asked_like_a_file() {
     }
 }
 
+/// What the last look asks is what the clearing would remove: a folder that
+/// came meanwhile with a name Git's and ckpt's own folders have is asked, and
+/// one that the ignore rules call build output is not removed at all, so it
+/// keeps what is on it.
+#[test]
+fn an_empty_folder_that_came_meanwhile_is_asked_or_left() {
+    for (late, left) in [("notes/.git", false), ("notes/target", true)] {
+        let (w, _, c2) = setup("entry-empty-named");
+        let empty = w.ws("agent-1").join(late);
+        let stream = format!("{}:mine", empty.display());
+        let args = [
+            "ws",
+            "new",
+            "agent-2",
+            "--recycle-from",
+            "agent-1",
+            "--rev",
+            &c2,
+        ];
+        let out = paused(&w, &args, "ws-recycle:staged-before-last-checks", || {
+            std::fs::create_dir(&empty).unwrap();
+            std::fs::write(&stream, "only here\n").unwrap();
+        });
+        match left {
+            true => assert_eq!(out.code, 0, "{late}: {}{}", out.stdout, out.stderr),
+            false => assert_eq!(out.code_word(), "ws/recycle-streams", "{}", out.stderr),
+        }
+        let kept = std::fs::read_to_string(&stream);
+        assert_eq!(kept.ok().as_deref(), Some("only here\n"), "{late}");
+    }
+}
+
 /// And what came to the tree of a recycle that stopped before it went on.
 #[test]
 fn what_came_while_it_was_stopped_is_asked_too() {
@@ -224,6 +256,30 @@ fn a_staging_folder_that_others_got_into_is_not_used_or_removed() {
             assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
             assert!(staging.join("files/gen/g05.txt").exists(), "{}", out.stdout);
             assert!(out.stdout.contains(".ckpt-recycle-"), "{}", out.stdout);
+        }
+        // A folder deep in it, opened to others or given to another account:
+        // what is in it is not ckpt's, so it is neither used nor removed, and
+        // the run finishes without it once it may.
+        for change in ["/grant", "/setowner"] {
+            let (w, _, c2) = setup("staging-access-deep");
+            kill(&w, seam, &c2);
+            let beside = w.ws("agent-1").parent().unwrap().to_path_buf();
+            let mut names = support::names(&beside).into_iter();
+            let staging = names.find(|name| name.starts_with(".ckpt-recycle-"));
+            let gen = beside.join(staging.unwrap()).join("files/gen");
+            let to = match change {
+                "/grant" => "*S-1-1-0:(OI)(CI)(F)",
+                _ => "*S-1-5-18",
+            };
+            run("icacls", &[&gen, &change, &to]);
+            let out = ck(&w, &["ws", "new", "agent-2", "--continue"]);
+            if out.code != 0 {
+                let code = out.code_word();
+                assert_eq!(code, "ws/recycle-staging-changed", "{}", out.stderr);
+            }
+            let said = format!("{}{}", out.stdout, out.stderr);
+            assert!(said.contains("files/gen"), "{change}: {said}");
+            assert!(gen.join("g05.txt").exists(), "{change}: {said}");
         }
     }
 }

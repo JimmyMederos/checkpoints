@@ -237,8 +237,9 @@ impl Run<'_> {
 
     // ---- clearing ----------------------------------------------------
 
-    pub(super) fn clear(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
-        let t = Instant::now();
+    /// What the clearing goes by, and the last look asks about before it (W60):
+    /// the proof, and what `diff` removes and keeps.
+    pub(super) fn known(&self, diff: &Diff) -> crate::reclaim::delete::Known {
         let proof = self.proof.as_ref().expect("proven before the clearing");
         let hashes: HashMap<String, String> = proof
             .manifest
@@ -253,8 +254,14 @@ impl Run<'_> {
                 _ => None,
             })
             .collect();
-        let known = crate::reclaim::delete::Known::from_walk(&proof.walked, &hashes)
-            .selected(diff.remove.clone(), diff.keep_dirs.clone());
+        let known = crate::reclaim::delete::Known::from_walk(&proof.walked, &hashes);
+        let (remove, keep_dirs) = (diff.remove.clone(), diff.keep_dirs.clone());
+        known.selected(remove, keep_dirs, &self.policy.ignore)
+    }
+
+    pub(super) fn clear(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
+        let t = Instant::now();
+        let known = self.known(diff);
         let tree = self.open_tree()?;
         let removed = crate::reclaim::delete::remove_known(&tree, &known, &mut |n| {
             if n == 1 {

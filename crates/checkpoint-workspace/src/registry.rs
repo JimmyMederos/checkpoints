@@ -348,6 +348,9 @@ pub struct RecycleInfo {
     /// The recycle was asked not to sync the tree's bytes (`--no-sync`): a
     /// resume may then find a file it placed torn by a power loss.
     pub no_sync: bool,
+    /// Files the tree had as the commit has them, staged all the same for
+    /// another name they had (W59): ckpt's in the staging folder, and placed.
+    pub rewritten: Vec<String>,
 }
 
 /// What `ws new` is doing (or did), durable in the record.

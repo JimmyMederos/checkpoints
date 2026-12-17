@@ -202,7 +202,8 @@ pub(super) fn refuse_losses(
             ),
         ));
     }
-    let folders = folders_of(&tree, &walked, &policy.ignore)?;
+    let known = crate::reclaim::delete::Known::from_walk(&walked, &HashMap::new());
+    let folders = folders_of(&tree, &known)?;
     let files = walked.entries.iter().map(|entry| entry.path.as_str());
     let folders = folders.iter().map(String::as_str);
     for entry in std::iter::once("").chain(files).chain(folders) {
@@ -211,21 +212,13 @@ pub(super) fn refuse_losses(
     Ok(())
 }
 
-/// The folders of `tree` that are no build output and not Git's, empty ones too:
-/// a walk tells of files only, and a recycle removes the folders that it has
-/// emptied.
+/// The folders of `tree` that a removal by `known` takes away once they are
+/// empty, empty ones too (a walk tells of files only). What it carries as it
+/// is, build output and Git's own, is not asked about: it stays.
 fn folders_of(
     tree: &PlatformRootedDir,
-    walked: &Walked,
-    ignore: &checkpoint_capture::IgnoreSet,
+    known: &crate::reclaim::delete::Known,
 ) -> Result<Vec<String>, CheckpointError> {
-    let mut passed: HashSet<&str> = walked.protected.iter().map(String::as_str).collect();
-    passed.extend(walked.ignored_roots.iter().map(|root| root.path.as_str()));
-    let is_passed = |rel: &str, name: &str| {
-        passed.contains(rel)
-            || crate::observe::is_metadata_name(name)
-            || checkpoint_capture::ignore::is_ignored(rel, ignore)
-    };
     let cannot = |at: &str, err: CheckpointError| {
         let what = format!("the folder {at:?} could not be looked at: {}", err.message);
         fail("ws/cannot-tell", what)
@@ -239,13 +232,15 @@ fn folders_of(
                 "" => name.to_string(),
                 at => format!("{at}/{name}"),
             };
-            if entry.kind != EntryKind::Dir || is_passed(&rel, &name) {
+            let Some(removed) = known.folder(&rel).filter(|_| entry.kind == EntryKind::Dir) else {
                 continue;
-            }
+            };
             let child = dir.look_into(&entry.name);
             if let Some(child) = child.map_err(|err| cannot(&rel, err))? {
                 todo.push((rel.clone(), child));
-                found.push(rel);
+                if removed {
+                    found.push(rel);
+                }
             }
         }
     }
@@ -377,10 +372,8 @@ impl Run<'_> {
     /// this is what came since, also while a recycle was stopped.
     pub(super) fn refuse_losses_now(&self, diff: &Diff) -> Result<(), CheckpointError> {
         let tree = self.open_tree()?;
-        let walked = &self.proof.as_ref().expect("proven before").walked;
-        let folders = folders_of(&tree, walked, &self.policy.ignore)?;
-        let folders = folders.iter().filter(|dir| !diff.keep_dirs.contains(*dir));
-        for path in diff.remove.iter().chain(folders) {
+        let folders = folders_of(&tree, &self.known(diff))?;
+        for path in diff.remove.iter().chain(&folders) {
             refuse_foreign(&tree, &self.tree_path, path)?;
             match tree.unsaved_streams(path)? {
                 Some(names) if !names.is_empty() => {

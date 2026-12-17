@@ -118,6 +118,29 @@ impl Run<'_> {
         })
     }
 
+    /// Record, before they are staged, the files that `diff` writes anew for
+    /// another name they have: whatever comes of that name, their staged
+    /// copies are ckpt's, and placed ones are new (W59, W62). A run that went
+    /// on adds to them, and takes none away: what was staged stays ckpt's.
+    pub(super) fn record_anew(&mut self, diff: &Diff) -> Result<(), CheckpointError> {
+        let had = &self.info().rewritten;
+        let more: Vec<String> = diff
+            .anew
+            .iter()
+            .filter(|p| !had.contains(p))
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            return Ok(()); // As almost always: nothing has another name.
+        }
+        self.update_old(|r| {
+            if let Some(info) = r.recycle.as_mut() {
+                info.rewritten.extend(more.iter().cloned());
+            }
+            Ok(())
+        })
+    }
+
     // ---- the proof ---------------------------------------------------
 
     /// Record how far switching git got (before the step it names).
@@ -241,6 +264,7 @@ impl Run<'_> {
                 }
             }
             let diff = self.diff()?;
+            self.record_anew(&diff)?;
             self.stage(&diff)?;
             if phase == RECYCLE_INTENT {
                 crash_point("ws-recycle:staged-tree-untouched");

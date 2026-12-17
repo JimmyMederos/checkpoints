@@ -76,7 +76,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use checkpoint_capture::{StatStamp, WalkEntryKind};
+use checkpoint_capture::{ignore::is_ignored, StatStamp, WalkEntryKind};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{
@@ -173,12 +173,14 @@ pub struct Known {
 }
 
 /// What a selective removal (a recycle) removes and keeps.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Selection {
     /// Project-data paths to remove, each through the last look.
     remove: HashSet<String>,
     /// Directories that stay even when they are left empty.
     keep_dirs: HashSet<String>,
+    /// What these rules ignore is build output, wherever it came from (W60).
+    output: checkpoint_capture::IgnoreSet,
 }
 
 impl Known {
@@ -261,15 +263,37 @@ impl Known {
     /// metadata are never entered: they stay as they are. A directory is
     /// removed only when it is left empty and is not in `keep_dirs` (`rmdir`
     /// cannot remove content); its mode is never changed.
-    pub fn selected(&self, remove: HashSet<String>, keep_dirs: HashSet<String>) -> Known {
+    /// What `ignore` matches is carried as build output, as the proof would
+    /// have carried it had it been there then (not a name of Git's or ckpt's:
+    /// the walk takes that for metadata first).
+    pub fn selected(
+        &self,
+        remove: HashSet<String>,
+        keep_dirs: HashSet<String>,
+        output: &checkpoint_capture::IgnoreSet,
+    ) -> Known {
         Known {
             files: self.files.clone(),
             ignored: self.ignored.clone(),
             protected: self.protected.clone(),
             unrestricted: false,
             only_ignored: false,
-            selected: Some(Selection { remove, keep_dirs }),
+            selected: Some(Selection {
+                remove,
+                keep_dirs,
+                output: output.clone(),
+            }),
         }
+    }
+
+    /// The folder `rel`, in one that a removal by this accounting entered:
+    /// `None`, it is carried as it is; `Some(true)`, it is entered and removed
+    /// once it is empty; `Some(false)`, entered and kept. The one rule for what
+    /// a recycle removes and what it asks about first (W60).
+    pub(crate) fn folder(&self, rel: &str) -> Option<bool> {
+        let kept = |s: &Selection| s.keep_dirs.contains(rel);
+        let data = self.region(rel, Region::Data) == Region::Data;
+        data.then(|| !self.selected.as_ref().is_some_and(kept))
     }
 
     /// Is `rel` the top of something removed without rescue by the name its
@@ -302,6 +326,11 @@ impl Known {
             Region::Ignored
         } else if self.protected.contains(rel) {
             Region::Protected
+        } else if self.selected.as_ref().is_some_and(|s| {
+            let name = rel.rsplit('/').next().unwrap_or(rel);
+            !crate::observe::is_metadata_name(name) && is_ignored(rel, &s.output)
+        }) {
+            Region::Ignored
         } else {
             Region::Data
         }
@@ -836,8 +865,8 @@ fn remove_into(
             drop(opened);
             // Selective: an emptied directory the result does not need goes
             // (`rmdir` refuses one that still holds anything: kept).
-            if let Some(selection) = &known.selected {
-                if !selection.keep_dirs.contains(rel) {
+            if known.selected.is_some() {
+                if known.folder(rel) == Some(true) {
                     if let Ok(unlinked) = dir.remove_empty_workspace_child_dir(child) {
                         w.removed.dirs += 1;
                         w.removed.count_streams(unlinked);

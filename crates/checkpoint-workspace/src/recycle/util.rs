@@ -574,6 +574,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
         umask: None,
         git_step: None,
         no_sync: plan.source.request.durability != Durability::Durable,
+        rewritten: Vec::new(),
     };
     Ok((new, info))
 }

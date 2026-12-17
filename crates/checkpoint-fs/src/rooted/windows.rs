@@ -39,6 +39,16 @@ impl RootedDir<WinDir> {
         self.entry_answer(rel, "owner", WinDir::owner_sid, WinDir::entry_owner_sid)
     }
 
+    /// Is this directory, in one made private
+    /// ([`Self::create_private_child_root`]), given exactly what that passes
+    /// on, and nothing else? `fs/private-dir-changed` if not. Every folder
+    /// between the two has to be asked as well.
+    pub fn check_within_private(&self) -> Result<(), CheckpointError> {
+        self.root
+            .check_within_private()
+            .map_err(|e| io_err(e, "check the private directory", "<root>"))
+    }
+
     /// Where the held root is now, in the form that [`crate::ntfs::real_path`]
     /// gives a path.
     pub fn real_path(&self) -> Result<std::path::PathBuf, CheckpointError> {
