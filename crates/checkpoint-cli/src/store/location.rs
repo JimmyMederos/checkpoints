@@ -120,7 +120,7 @@ pub(crate) fn announced_store(flags: &ParsedArgs) -> Option<PathBuf> {
         | "restore-files" | "gc" | "upgrade" => true,
         "ws" => matches!(
             flags.positional.first().map(String::as_str),
-            Some("adopt" | "save" | "release" | "reclaim")
+            Some("adopt" | "save" | "release" | "reclaim" | "forget")
         ),
         _ => false,
     };

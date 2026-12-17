@@ -79,6 +79,7 @@ mod adopt;
 mod adopt_windows;
 #[cfg(windows)]
 pub(crate) use adopt_windows::{a_place_for_a_restore, resolved};
+mod forget;
 mod git_exclude;
 mod ops;
 #[cfg(target_os = "macos")]
@@ -92,6 +93,7 @@ mod release;
 mod state;
 mod streams;
 
+pub use forget::{split_rescue, KeptHead, SplitRescue};
 pub use owner::Owner;
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
@@ -846,7 +848,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn is_record_file(name: &str) -> Option<&str> {
+pub(crate) fn is_record_file(name: &str) -> Option<&str> {
     let stem = name.strip_suffix(".json")?;
     let digits = stem.strip_prefix("ws-")?;
     (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)

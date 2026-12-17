@@ -349,14 +349,15 @@ impl Registry {
             .iter()
             .find(|r| same_place(&r.path, tree_text) && r.state == STATE_RECYCLING)
         {
+            let into = busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str());
             return Err(refusal(
                 "ws/recycling",
                 format!(
                     "{} is being recycled into workspace `{}` (`ckpt ws new --recycle`); finish it \
-                     with `ckpt ws new {} --continue`",
+                     with {}",
                     tree_text,
-                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
-                    busy.recycle.as_ref().map_or("?", |r| r.into_name.as_str()),
+                    into,
+                    advice::new_command(&self.store, into, "--continue"),
                 ),
                 detail([("workspace_id", JsonValue::from(busy.workspace_id.as_str()))]),
             ));

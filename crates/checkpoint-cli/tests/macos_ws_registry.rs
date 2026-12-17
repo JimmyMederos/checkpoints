@@ -197,6 +197,45 @@ fn a_copied_project_does_not_release_the_workspace_of_the_first() {
     assert!(healed.contains(now.to_str().unwrap()), "{healed}");
 }
 
+/// The copy can drop its record, and the project of the workspace cannot.
+#[test]
+fn a_copied_project_forgets_the_workspace_of_the_first() {
+    let (scratch, store) = sandbox("ws-forget");
+    let row = legacy(&store, "ws-ab", "agent", "slot-one");
+    marker(Path::new(&row.path), &store, &row, &row.marker_nonce);
+    let copy = Scratch::new("ws-forget-copy");
+    let copied = Command::new("cp")
+        .args(["-R"])
+        .args([&store, &copy.0.join(".checkpoints")])
+        .status();
+    assert!(copied.unwrap().success());
+    let before = listing(&scratch.0);
+    let own = ckpt(&scratch.0, &["ws", "forget", "agent", "--json"]);
+    assert_refusal(&own, 1, "ws/own-workspace");
+    let record = copy.0.join(".checkpoints/workspaces/ws-ab.json");
+    ok(&copy.0, &["ws", "forget", "agent"]);
+    assert!(record.exists(), "only shown");
+    let done = json(&ok(
+        &copy.0,
+        &["ws", "forget", "--all-foreign", "--yes", "--json"],
+    ));
+    assert_eq!(field(&done, "action").as_str(), Some("forgotten"));
+    let forgotten = &field(&done, "workspaces").as_array().unwrap()[0];
+    assert_eq!(field(forgotten, "other_store").as_str(), store.to_str());
+    assert!(!record.exists());
+    assert_eq!(Registry::open(&store).resolve("ws-ab").unwrap(), row);
+    assert_eq!(listing(&scratch.0), before);
+
+    // Where it cannot be told, no verb is advised that macOS refuses.
+    let away = Path::new("/Volumes/ckpt no such disk/proj/.checkpoints");
+    marker(Path::new(&row.path), away, &row, &row.marker_nonce);
+    let out = ckpt(&scratch.0, &["ws", "forget", "agent", "--yes", "--json"]);
+    let refused = assert_refusal(&out, 3, "ws/cannot-tell");
+    let said = field(&refused, "message").as_str().unwrap().to_owned();
+    assert!(!said.contains("ws adopt"), "{said}");
+    assert_eq!(Registry::open(&store).resolve("ws-ab").unwrap(), row);
+}
+
 #[test]
 fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
     let (scratch, store) = sandbox("ws-release");
@@ -536,7 +575,7 @@ fn every_unsupported_workspace_subcommand_and_option_refuses_before_discovery() 
 fn help_and_usage_take_precedence_without_a_store() {
     let scratch = Scratch::new("ws-help");
     for sub in [
-        "list", "path", "release", "new", "verify", "status", "reclaim", "run",
+        "list", "path", "release", "forget", "new", "verify", "status", "reclaim", "run",
     ] {
         let out = ok(&scratch.0, &["ws", sub, "--help"]);
         assert!(

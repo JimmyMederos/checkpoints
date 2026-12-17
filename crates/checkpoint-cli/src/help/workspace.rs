@@ -94,6 +94,45 @@ pub(super) const RELEASE: Verb = Verb {
     examples: &["ckpt ws release agent-2", "ckpt ws release agent-2 --undo"],
 };
 
+pub(super) const VERIFY: Verb = Verb {
+    name: "ws verify",
+    group: Group::Workspaces,
+    summary: "check a workspace `ws new` made without a sync",
+    usage: &[VERIFY_USAGE],
+    about: VERIFY_ABOUT,
+    flags: &[],
+    exit: "0 verified or nothing to do; 1 files differ; 3 files changed while being checked.",
+    examples: &["ckpt ws verify agent-2"],
+};
+
+pub(super) const FORGET: Verb = Verb {
+    name: "ws forget",
+    group: Group::Workspaces,
+    summary: "in a copy of a project: drop the records of the first one's workspaces",
+    usage: &[
+        "ckpt ws forget <name|id> [--yes] [--store <dir>] [--json]",
+        "ckpt ws forget --all-foreign [--yes] [--store <dir>] [--json]",
+    ],
+    about: "\
+A copy of a project (cp -a) has the records of the first project's
+workspaces, and cannot use them. This drops such a record from this store.
+Nothing else is touched: not the tree, its marker, branch or registration,
+not the trash, not the other project's store. What was saved here of the
+workspace stays, and the output says how to get at it.
+Only shows what it would do, unless --yes. A workspace of this project is
+refused, and so is one of which it cannot be told whose it is.",
+    flags: &[
+        ("--all-foreign", "every record that is another project's"),
+        ("--dry-run", "only show what it would do (the default)"),
+        ("--yes", "drop the record"),
+    ],
+    exit: "3 when it cannot be told whose a workspace is.",
+    examples: &[
+        "ckpt ws forget agent-2",
+        "ckpt ws forget --all-foreign --yes",
+    ],
+};
+
 pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {
     name: "ws setup-holder-scan",
     group: Group::Workspaces,

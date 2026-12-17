@@ -139,9 +139,14 @@ impl Registry {
                             )
                         } else {
                             format!(
-                                "{} is still being created (`ckpt ws new`); finish it with `ckpt \
-                                 ws new {} --continue` (or undo it with `--abandon`)",
-                                before.name, before.name
+                                "{} is still being created (`ckpt ws new`); finish it with {} (or \
+                                 undo it with `--abandon`)",
+                                before.name,
+                                crate::reclaim::new_command(
+                                    &self.store,
+                                    &before.name,
+                                    "--continue"
+                                )
                             )
                         },
                         detail([("workspace_id", JsonValue::from(workspace_id))]),

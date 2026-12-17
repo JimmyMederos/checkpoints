@@ -26,6 +26,8 @@
 //! - `ws adopt`, which registers a folder that a reclaim may delete later: it
 //!   refuses one that a reclaim must not touch or could not remove (W47), and
 //!   changes nothing but its marker, its record and Git's exclude file;
+//! - `ws forget`, which removes a record of this store, and only of a workspace
+//!   that is another project's (H199);
 //! - `ws save`, which reads the tree and writes the workspace's own head;
 //! - `ws restore`, which brings a reclaimed workspace back (W51): it makes a
 //!   tree where nothing is, finishes or lets go of a restore that stopped, and
@@ -42,7 +44,7 @@
 //! `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`). `load`
 //! and `restore-files` require an APFS destination and admit previews and
 //! recovery. Store writes require APFS, and GC previews can read other volumes.
-//! Workspaces admit `list`, `status`, `path` and `release`, plus fresh
+//! Workspaces admit `list`, `status`, `path`, `release` and `forget`, plus fresh
 //! unsynced `new` and `verify` on APFS. Every other verb or workspace mode
 //! refuses until its macOS review lands.
 //!
@@ -141,6 +143,7 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
     ("status", &[]),
     ("path", &[]),
     ("release", &["undo"]),
+    ("forget", &["all-foreign", "dry-run", "yes"]),
     (
         "new",
         &["rev", "branch", "detach", "path", "threads", "dry-run"],
@@ -151,6 +154,7 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
     "new", "list", "status", "path", "release", "verify", "reclaim", "adopt", "save", "restore",
+    "forget",
 ];
 
 /// The flags Windows runs, besides the common ones, of the subcommands that
@@ -180,6 +184,7 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("adopt", &["name"]),
+    ("forget", &["all-foreign", "dry-run", "yes"]),
     ("save", &[]),
     (
         "restore",
@@ -265,7 +270,7 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                      `ckpt undo`, `ckpt redo`, `ckpt fork`, `ckpt delete`, `ckpt overwrite`, `ckpt gc` and \
                      the verbs that only read (heads, log, journal, show, graph, diff, \
                      size-report, verify, ids, reachability) run. Workspace support includes \
-                     status, list with optional --status and --all, path, release with optional --undo, \
+                     status, list with optional --status and --all, path, release with optional --undo, forget, \
                      fresh unsynced new and verify. Store writes, restore destinations, and \
                      workspace creation and verification require APFS",
                 ),
@@ -327,8 +332,8 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
             (
                 "hint",
                 JsonValue::from(
-                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`, \
-                     `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
+                    "on Windows, `ckpt ws new` (without --recycle), `adopt`, `list`, `status`, `path`, `save`, `release`, `forget`, \
+                     `verify`, `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
                      run the other workspace verbs on Linux",
                 ),
             ),
@@ -497,6 +502,8 @@ mod tests {
             &["ws", "path", "agent-1"],
             &["ws", "release", "agent-1"],
             &["ws", "release", "agent-1", "--undo"],
+            &["ws", "forget", "agent-1", "--yes"],
+            &["ws", "forget", "--all-foreign", "--dry-run"],
         ] {
             assert!(
                 refuse_unsupported_verbs_on(Platform::Windows, &parsed(words)).is_ok(),
@@ -630,6 +637,8 @@ mod tests {
             &["ws", "path", "agent"],
             &["ws", "release", "agent"],
             &["ws", "release", "agent", "--undo"],
+            &["ws", "forget", "agent", "--yes"],
+            &["ws", "forget", "--all-foreign", "--dry-run"],
             &["ws", "new", "agent"],
             &["ws", "new", "agent", "--rev", "HEAD~1", "--detach"],
             &[

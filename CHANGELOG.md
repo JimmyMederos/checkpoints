@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **`ckpt ws forget`**: a copy of a project can drop its records of the first
+  project's workspaces (every system). `ckpt ws forget <name|id>` drops one,
+  `--all-foreign` all of them; both only show it unless `--yes`. Only the record in
+  this store goes. The tree, its branch, the trash and the first project are not
+  touched, and what this store has saved of the workspace stays, with the command
+  that gets the files. A project's own workspaces are refused, also after it was
+  moved. The `ws/other-store` refusal and `ws list` name the command.
+- **More commands in messages can be pasted as they are** (Linux and macOS, as on
+  Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
+  print had the bare name of the workspace or the head, so one with a space or a
+  quote in it did not work, and they left out a `--store` that the command was given.
+  Some texts of `ws new --recycle` still do.
+
 ## 0.1.1
 
 Update if you use workspaces (`ckpt ws`). 0.1.0 can delete a workspace's folder

@@ -9,6 +9,8 @@
 #[path = "cli/ws_new_support.rs"]
 mod support;
 
+#[path = "ws_copied_project/forget.rs"]
+mod forget;
 #[path = "ws_copied_project/moved.rs"]
 mod moved;
 #[path = "ws_copied_project/whose.rs"]
@@ -331,6 +333,9 @@ fn verbs(p: &Project, kind: Kind) -> Vec<Vec<String>> {
         vec!["ws", "path", "agent"],
         vec!["ws", "status", &tree],
         vec!["ws", "setup-holder-scan"],
+        // Only shown: `ws_copied_project/forget.rs` does it.
+        vec!["ws", "forget", "agent"],
+        vec!["ws", "forget", "--all-foreign", "--dry-run"],
         vec!["gc", "--yes"],
     ];
     if cfg!(target_os = "linux") {
@@ -400,6 +405,8 @@ fn in_the_copy(kind: Kind, states: &[State]) {
                 assert_eq!(files, put_away.contains(&state), "{case}");
                 let store = p.root.join(".checkpoints");
                 assert!(case.contains(store.to_str().unwrap()), "{case}");
+                let drops = verb[1] == "adopt" || case.contains("ckpt ws forget ");
+                assert!(drops, "{case}");
                 // Nothing was changed, as it says: not in the copy either (but
                 // for the files it locks).
                 let mut now = store_bytes(&copy);
@@ -419,7 +426,7 @@ fn in_the_copy(kind: Kind, states: &[State]) {
             }
             if verb[1] == "path" {
                 let told = out.stderr.contains("another project");
-                assert!(told, "{case}");
+                assert!(told && out.stderr.contains("ckpt ws forget "), "{case}");
             }
         }
         // The sweep and the listing say so too. (`--status` does not compare a

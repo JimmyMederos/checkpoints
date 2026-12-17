@@ -11,7 +11,7 @@ The workflow here is Linux `init` / project `save`, then workspace `adopt`,
 `status`, `save`, and independent recovery into fresh directories. Windows NTFS
 supports ordinary project save and restore commands and, as experimental,
 `ws new` without `--recycle` or `--recycle-from`, `ws adopt`,
-`ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws verify`,
+`ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws forget`, `ws verify`,
 `ws reclaim` and `ws restore`; every other `ckpt ws ...` command refuses with
 `cli/unsupported-on-windows`. Windows also refuses trees
 containing symbolic links or junctions; see its other limits in
@@ -19,7 +19,7 @@ containing symbolic links or junctions; see its other limits in
 (APFS, experimental) `init`, `save`, `load`, `restore-files`,
 `undo`, `redo`, `fork`, `delete`, `overwrite`, `gc`, the reading
 commands, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name|id>`,
-`ws release` with optional `--undo`, fresh `ws new`, and `ws verify` run.
+`ws release` with optional `--undo`, `ws forget`, fresh `ws new`, and `ws verify` run.
 Store writes and restore destinations require APFS. A project on exFAT can
 be saved to an APFS store. Other commands and workspace modes refuse with
 `cli/unsupported-on-macos`.

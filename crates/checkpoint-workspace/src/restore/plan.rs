@@ -115,9 +115,11 @@ pub fn plan(
             return Err(fail(
                 "ws/recycle-unfinished",
                 format!(
-                    "the recycle of {} into `{}` has not finished; `ckpt ws new {} --continue` \
-                     finishes it, then this restore can run",
-                    record.name, recycle.into_name, recycle.into_name
+                    "the recycle of {} into `{}` has not finished; {} finishes it, then this restore \
+                     can run",
+                    record.name,
+                    recycle.into_name,
+                    advice::new_command(registry.store(), &recycle.into_name, "--continue")
                 ),
                 &record,
             ));
@@ -311,10 +313,11 @@ pub fn plan(
         let said = windows::by_hand(&store, &head, what);
         #[cfg(not(windows))]
         let said = format!(
-            "{what}. Nothing was written. Look at every checkpoint of the head with `ckpt log \
-             {head}`, and restore each by hand into an empty directory with `ckpt \
+            "{what}. Nothing was written. Look at every checkpoint of the head with {}, and \
+             restore each by hand into an empty directory with `ckpt \
              restore-files <checkpoint> --root <empty dir> --accept-different-root --dry-run` \
-             (then --yes)"
+             (then --yes)",
+            advice::log_command(&store, &head)
         );
         said
     };

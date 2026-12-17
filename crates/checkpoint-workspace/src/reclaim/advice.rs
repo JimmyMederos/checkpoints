@@ -5,8 +5,11 @@
 use std::path::Path;
 
 use checkpoint_fs::ntfs::same_path;
+use checkpoint_reconcile::restore_command::RestoreCommand;
 
-use crate::registry::{is_history, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING};
+use crate::registry::{
+    is_history, is_record_file, Record, STATE_RECYCLED, STATE_RECYCLING, STATE_RESTORING,
+};
 
 /// `text` as one argument of the shell the advice is for.
 pub(crate) fn quoted(text: &str) -> String {
@@ -104,11 +107,25 @@ pub(super) fn marker_missing(store: &Path, path: &str) -> String {
 
 /// What registers the folder at `path`, as a command between backticks.
 pub(crate) fn adopt_command(store: &Path, path: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws adopt", Some(path), &[])
-    } else {
-        as_given("ws adopt", path, &[])
-    }
+    command(store, "ws adopt", Some(path), &[])
+}
+
+/// What drops this store's record of the workspace `id`, which is another
+/// project's, or of all such (`None` with `--all-foreign`), as a command between
+/// backticks. Without `--yes` it only shows.
+pub fn forget_command(store: &Path, id: Option<&str>, flags: &[&str]) -> String {
+    command(store, "ws forget", id, flags)
+}
+
+/// `sentence` around [`forget_command`], or what to do by hand where that cannot be
+/// printed.
+pub fn describe_forget(
+    store: &Path,
+    id: Option<&str>,
+    flags: &[&str],
+    sentence: impl FnOnce(&str) -> String,
+) -> String {
+    rendered(store, "ws forget", id, flags).describe(sentence)
 }
 
 /// `ws new` of the workspace `name` with `flag`, as a command between
@@ -120,18 +137,17 @@ pub fn new_command(store: &Path, name: &str, flag: &str) -> String {
             "`ws new` of it with {flag} (from another system: Windows PowerShell 5.1 passes no \
              double quote on to a program, so no command here can name it)"
         )
-    } else if cfg!(windows) {
-        command(store, "ws new", Some(name), &[flag])
     } else {
-        as_given("ws new", name, &[flag])
+        command(store, "ws new", Some(name), &[flag])
     }
 }
 
-/// How the unfinished `ws new` of `record` is ended, on Windows. One that is a
+/// How the unfinished `ws new` of `record` is ended. On Windows one that is a
 /// recycle began on Linux ([`elsewhere_only`]).
 pub fn unfinished_new(store: &Path, record: &Record) -> String {
     let method = record.create.as_ref().map(|create| create.method.as_str());
-    if record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE) {
+    let recycles = record.recycled_from.is_some() || method == Some(crate::recycle::METHOD_RECYCLE);
+    if cfg!(windows) && recycles {
         return RECYCLE_ELSEWHERE.to_string();
     }
     format!(
@@ -158,57 +174,50 @@ pub(super) fn unfinished_new_first(store: &Path, record: &Record) -> String {
     }
 }
 
-/// A command of ckpt's, between backticks, with the store it is for. On Windows
-/// only: elsewhere the texts have always named the bare command.
+/// A command of ckpt's, quoted and between backticks. On Windows with the store it
+/// is for, elsewhere only with a `--store` that this command was given.
 fn command(store: &Path, verb: &str, name: Option<&str>, flags: &[&str]) -> String {
+    let command = rendered(store, verb, name, flags);
+    command.code().unwrap_or_else(|| command.plain())
+}
+
+fn rendered(store: &Path, verb: &str, name: Option<&str>, flags: &[&str]) -> RestoreCommand {
     use checkpoint_reconcile::restore_command::{render, with_recovery_store};
-    with_recovery_store(store, || {
-        let command = render(verb, name, None, flags, Default::default());
-        command.code().unwrap_or_else(|| command.plain())
-    })
+    let said = || render(verb, name, None, flags, Default::default());
+    if cfg!(windows) {
+        with_recovery_store(store, said)
+    } else {
+        said()
+    }
 }
 
 /// What lists the checkpoints of `head`, as a command between backticks.
 pub(crate) fn log_command(store: &Path, head: &str) -> String {
-    if cfg!(windows) {
-        command(store, "log", Some(head), &[])
-    } else {
-        format!("`ckpt log {head}`")
-    }
+    command(store, "log", Some(head), &[])
 }
 
 /// What checks every file of the workspace `selector`, as a command between
 /// backticks.
 pub fn verify_command(store: &Path, selector: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws verify", Some(selector), &[])
-    } else {
-        format!("`ckpt ws verify {selector}`")
-    }
+    command(store, "ws verify", Some(selector), &[])
 }
 
 /// What looks at the tree at `path` by itself, as a command between backticks.
 pub fn status_command(store: &Path, path: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws status", Some(path), &[])
-    } else {
-        format!("`ckpt ws status {path}`")
-    }
+    command(store, "ws status", Some(path), &[])
 }
 
 /// The stale reclaim that acts, as a command between backticks.
 pub fn sweep_command(store: &Path) -> String {
-    if cfg!(windows) {
-        command(store, "ws reclaim", None, &["--stale", "--yes"])
-    } else {
-        "`ckpt ws reclaim --stale --yes`".to_string()
-    }
+    command(store, "ws reclaim", None, &["--stale", "--yes"])
 }
 
 /// What names the workspace `record` in a command: its name. Its id where the
-/// name cannot be given: Windows PowerShell 5.1 passes no `"` on to a program.
+/// name cannot be given (Windows PowerShell 5.1 passes no `"` on to a program), and
+/// where it reads as an id, which another workspace can have.
 pub fn selector(record: &Record) -> &str {
-    if cfg!(windows) && record.name.contains('"') {
+    let reads_as_id = is_record_file(&format!("{}.json", record.name)).is_some();
+    if reads_as_id || (cfg!(windows) && record.name.contains('"')) {
         &record.workspace_id
     } else {
         &record.name
@@ -230,28 +239,7 @@ pub fn keep_branch_command(store: &Path, name: &str) -> String {
 /// `ws reclaim` of the one workspace `name`, with `flag`, as a command between
 /// backticks.
 pub fn named_command(store: &Path, name: &str, flag: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws reclaim", Some(name), &[flag])
-    } else {
-        format!("`ckpt ws reclaim {name} {flag}`")
-    }
-}
-
-/// `ws restore` of the workspace `selector`, between backticks: with the store
-/// it is for on Windows, elsewhere only with one that this command was given.
-fn restore(store: &Path, selector: &str, flags: &[&str]) -> String {
-    if cfg!(windows) {
-        return command(store, "ws restore", Some(selector), flags);
-    }
-    as_given("ws restore", selector, flags)
-}
-
-/// A command of ckpt's, quoted and between backticks, with the `--store` that
-/// this command was given, if it was.
-fn as_given(verb: &str, name: &str, flags: &[&str]) -> String {
-    use checkpoint_reconcile::restore_command::render;
-    let command = render(verb, Some(name), None, flags, Default::default());
-    command.code().unwrap_or_else(|| command.plain())
+    command(store, "ws reclaim", Some(name), &[flag])
 }
 
 /// `ws restore` of `record` with `flags`, as a command between backticks.
@@ -269,12 +257,12 @@ pub fn restore_command(store: &Path, record: &Record, flags: &[&str]) -> String 
     } else {
         self::selector(record)
     };
-    restore(store, selector, flags)
+    command(store, "ws restore", Some(selector), flags)
 }
 
 /// [`restore_command`] of the workspace `id`, with `flag`.
 pub(crate) fn restore_by_id_command(store: &Path, id: &str, flag: &str) -> String {
-    restore(store, id, &[flag])
+    command(store, "ws restore", Some(id), &[flag])
 }
 
 /// How an unfinished restore of `record` is ended.
@@ -294,26 +282,23 @@ pub(crate) fn restore_to_command(
     flag: &str,
 ) -> String {
     let to = format!("--to={}", quoted(target));
-    restore(store, &record.workspace_id, &[&to, flag])
+    command(
+        store,
+        "ws restore",
+        Some(&record.workspace_id),
+        &[&to, flag],
+    )
 }
 
 /// What saves the workspace `selector` onto its own head, as a command between
 /// backticks.
 pub fn save_command(store: &Path, selector: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws save", Some(selector), &[])
-    } else {
-        format!("`ckpt ws save {selector}`")
-    }
+    command(store, "ws save", Some(selector), &[])
 }
 
 /// What releases the workspace `name`, as a command between backticks.
 pub fn release_command(store: &Path, name: &str) -> String {
-    if cfg!(windows) {
-        command(store, "ws release", Some(name), &[])
-    } else {
-        format!("`ckpt ws release {name}`")
-    }
+    command(store, "ws release", Some(name), &[])
 }
 
 /// How the project of `store` is saved for the first time.
@@ -464,6 +449,101 @@ mod tests {
         }
     }
 
+    /// A `creating` record of a recycle.
+    #[cfg(not(windows))]
+    fn recycled(name: &str) -> Record {
+        let record = format!(
+            r#"{{"schema":2,"workspace_id":"ws-00ff","name":"{name}","path":"/w",
+            "backend":"created","state":"creating","created_at":"t","last_seen_at":"t",
+            "marker_nonce":"n","recycled_from":{{"workspace_id":"ws-0aa0","name":"a","op":"o"}}}}"#
+        );
+        Record::from_json(&checkpoint_format::parse_json(&record).unwrap()).unwrap()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn an_own_recycle_that_stopped_is_ended_here() {
+        let record = recycled("next");
+        assert!(record.recycled_from.is_some());
+        assert_eq!(
+            unfinished_new(Path::new("/s"), &record),
+            "`ckpt ws new next --continue` finishes it, `ckpt ws new next --abandon` lets go of it"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_name_that_reads_as_an_id_is_not_used() {
+        for (name, is) in [
+            ("ws-0aa0", "ws-00ff"),
+            ("ws-AB", "ws-00ff"),
+            ("ws-next", "ws-next"),
+            ("ws-", "ws-"),
+            ("agent", "agent"),
+        ] {
+            assert_eq!(selector(&recycled(name)), is, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_cannot_be_printed_is_no_part_of_a_sentence() {
+        use checkpoint_reconcile::restore_command::with_invocation;
+        let given = std::ffi::OsStr::new("/a\nb");
+        let said = with_invocation(Some(given), false, true, || {
+            let flags = ["--all-foreign", "--yes"];
+            describe_forget(Path::new("/a\nb"), None, &flags, |code| {
+                format!("{code} drops them")
+            })
+        });
+        assert!(said.starts_with("Run the ws forget verb"), "{said}");
+        assert!(!said.contains("drops them"), "{said}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_name_is_one_argument_of_every_command() {
+        let store = Path::new("/my store");
+        let name = "it's `$(id)`";
+        let quoted = r"'it'\''s `$(id)`'";
+        for (command, said) in [
+            (log_command(store, name), "log NAME"),
+            (verify_command(store, name), "ws verify NAME"),
+            (status_command(store, name), "ws status NAME"),
+            (save_command(store, name), "ws save NAME"),
+            (release_command(store, name), "ws release NAME"),
+            (adopt_command(store, name), "ws adopt NAME"),
+            (
+                move_back_command(store, name),
+                "ws reclaim NAME --move-back",
+            ),
+            (
+                keep_branch_command(store, name),
+                "ws reclaim NAME --keep-branch",
+            ),
+            (
+                forget_command(store, Some(name), &["--yes"]),
+                "ws forget NAME --yes",
+            ),
+        ] {
+            let said = said.replace("NAME", quoted);
+            assert_eq!(command, format!("``ckpt {said}``"));
+        }
+        // With the store that this command was given, if it was.
+        use checkpoint_reconcile::restore_command::with_invocation;
+        let given = std::ffi::OsStr::new("/my store");
+        with_invocation(Some(given), false, true, || {
+            assert_eq!(
+                save_command(store, "a"),
+                "`ckpt ws save a --store='/my store'`"
+            );
+            assert_eq!(
+                sweep_command(store),
+                "`ckpt ws reclaim --store='/my store' --stale --yes`"
+            );
+        });
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn the_other_platforms_keep_their_words() {
@@ -472,7 +552,7 @@ mod tests {
         assert_eq!(sweep_command(store), "`ckpt ws reclaim --stale --yes`");
         assert_eq!(
             move_back_command(store, "a b"),
-            "`ckpt ws reclaim a b --move-back`"
+            "`ckpt ws reclaim 'a b' --move-back`"
         );
         assert_eq!(
             named_command(store, "@a", "--yes"),

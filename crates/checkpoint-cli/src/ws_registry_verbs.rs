@@ -20,7 +20,9 @@ use std::path::PathBuf;
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
-use checkpoint_workspace::reclaim::{selector as named, status_command, verify_command};
+use checkpoint_workspace::reclaim::{
+    forget_command, selector as named, status_command, verify_command,
+};
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
     Record, RecordState, Registry, MARKER_FILE, STATE_READY,
@@ -48,7 +50,7 @@ fn usage(message: &str, got: String) -> CliError {
 }
 
 /// The record as shown to users: everything but the marker nonce.
-fn public_record(record: &Record) -> JsonObject {
+pub(crate) fn public_record(record: &Record) -> JsonObject {
     let mut object = record.to_json().into_object().unwrap_or_default();
     object.remove("marker_nonce");
     object
@@ -599,7 +601,10 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
         );
         lines.push(line);
         if let Some(other) = &row.other_store {
-            lines.push(format!("      {}", another_projects(other)));
+            lines.push(format!(
+                "      {}",
+                another_projects(store, &row.record, other)
+            ));
             continue;
         }
         if let Some(note) = crate::ws_reclaim_verbs::state_note(store, &row.record) {
@@ -716,11 +721,12 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
 }
 
 /// What is said of the record of a workspace that is another project's.
-fn another_projects(store: &std::path::Path) -> String {
+fn another_projects(store: &std::path::Path, record: &Record, other: &std::path::Path) -> String {
     format!(
         "a workspace of another project, whose store is {}: this project is a copy of that one, \
-         or its store is. No command here changes it",
-        store.display()
+         or its store is. No command here changes it; {} drops this project's record of it",
+        other.display(),
+        forget_command(store, Some(&record.workspace_id), &[])
     )
 }
 
@@ -750,7 +756,8 @@ pub(crate) fn cmd_ws_path(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     // Beside the answer: a script that goes there would work in the tree of
     // the other project.
     if let Some(other) = registry.other_store(&record) {
-        eprintln!("ckpt: {} is {}", record.name, another_projects(&other));
+        let whose = another_projects(&opened.root, &record, &other);
+        eprintln!("ckpt: {} is {whose}", record.name);
     }
     emit(parsed, &doc, std::slice::from_ref(&record.path), stdout)?;
     Ok(0)

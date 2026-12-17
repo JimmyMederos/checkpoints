@@ -251,10 +251,12 @@ fn an_older_record_is_told_by_the_projects_of_its_repository() {
     );
     let reclaim = checkpoint_format::parse_json(&reclaim).unwrap();
     record.reclaim = Some(ReclaimInfo::from_json(&reclaim).unwrap());
-    let another = Owner::Another(two.store("first"));
-    assert_eq!(two.at("copy").owner(&record), another);
+    // Not that it is the other's: a project whose store is in a folder of the
+    // repository, or outside of it, looks the same as a copy.
+    let owner = two.at("copy").owner(&record);
+    assert!(unknown(&owner), "{owner:?}");
     assert_eq!(two.at("first").owner(&record), Owner::Ours);
-    // Both are: then nobody can say.
+    // Both are projects of it: then neither can say.
     let entry = common.join("worktrees/copy");
     fs::create_dir_all(&entry).unwrap();
     let dotgit = two.0.join("copy/.git");

@@ -20,7 +20,7 @@ impl Project {
     }
 
     /// Let every marker and the record name `gone`, wherever the tree is.
-    fn made_on(&self, gone: &str) {
+    pub(super) fn made_on(&self, gone: &str) {
         let mut found = Vec::new();
         markers(&self.w.base.join("ws"), &mut found);
         let written = |path: &str| {
@@ -128,7 +128,7 @@ fn short_name(path: &Path) -> String {
 }
 
 /// A store on a disk that is not attached.
-fn on_no_disk() -> String {
+pub(super) fn on_no_disk() -> String {
     if cfg!(windows) {
         let free = ('D'..='Z').rev().map(|letter| format!(r"{letter}:\"));
         let mut free = free.filter(|root| !Path::new(root).exists());
@@ -194,14 +194,17 @@ fn markers(dir: &Path, out: &mut Vec<PathBuf>) {
 /// The `ckpt ws adopt` that `said` has between backticks, run in `dir` as a person
 /// pastes it.
 fn pasted(p: &Project, dir: &Path, said: &str) -> Out {
-    let at = said
-        .find("ckpt ws adopt ")
-        .unwrap_or_else(|| panic!("{said}"));
+    pasted_as(p, dir, said, "ckpt ws adopt ", "")
+}
+
+/// [`pasted`] of the first command that begins with `verb`, with `more` after it.
+pub(super) fn pasted_as(p: &Project, dir: &Path, said: &str, verb: &str, more: &str) -> Out {
+    let at = said.find(verb).unwrap_or_else(|| panic!("{said}"));
     let before = &said[..at];
     let fence = &before[before.trim_end_matches('`').len()..];
     assert!(!fence.is_empty(), "{said}");
     let command = &said[at + "ckpt ".len()..];
-    let command = &command[..command.find(fence).unwrap()];
+    let command = format!("{}{more}", &command[..command.find(fence).unwrap()]);
     let mut shell = if cfg!(windows) {
         let ckpt = format!("& '{}' {command}; exit $LASTEXITCODE", support::BIN);
         let mut shell = Command::new("powershell");
@@ -344,30 +347,62 @@ fn an_unfinished_new_that_cannot_be_told_can_be_ended() {
     assert!(get(&listed, &["workspaces"]).as_array().unwrap().is_empty());
 }
 
-/// The record says nothing of a store, as ckpt 0.1.0 wrote it, and there is no
-/// tree to ask: then it is the project of its repository. Where two projects of
-/// one repository have the record nobody can say, and nothing is written down.
-#[test]
-fn an_older_record_without_a_tree_is_told_by_its_repository() {
-    let restore = ["ws", "restore", "agent", "--yes"];
-    for kind in [Kind::Repository, Kind::LinkedWorktree, Kind::StoreAlone] {
-        let p = Project::with(&format!("whose-older-{kind:?}"), kind, State::Reclaimed);
-        edit_record(&p.root, |record| {
+impl Project {
+    /// Let the record say nothing of a store, as ckpt 0.1.0 wrote it.
+    pub(super) fn made_by_an_older_ckpt(&self) {
+        edit_record(&self.root, |record| {
             record.remove("store");
             let mut create = get_object(record, "create");
             create.remove("store");
             record.set("create", create.into());
         });
+    }
+}
+
+/// In a copy of a project of ckpt 0.1.0 nothing deletes or changes anything of the
+/// first one, in any state. (`ws adopt` is not run: in a copy it is a wrong word of
+/// the owner, where nothing is left to tell.)
+#[test]
+fn a_copy_of_a_project_of_an_older_ckpt_changes_nothing_of_the_first() {
+    for kind in [Kind::Repository, Kind::LinkedWorktree, Kind::StoreAlone] {
+        for &state in STATES {
+            let p = Project::with(&format!("whose-old-{kind:?}-{state:?}"), kind, state);
+            p.made_by_an_older_ckpt();
+            let copy = p.copy();
+            let before = p.bytes();
+            for verb in verbs(&p, kind) {
+                let args: Vec<&str> = verb.iter().map(String::as_str).collect();
+                if args[1] == "adopt" {
+                    continue;
+                }
+                let out = p.run(&copy, &[], &args);
+                let case = format!("{kind:?} {state:?} {args:?}: {}{}", out.stdout, out.stderr);
+                assert!(p.bytes() == before, "{case}");
+                let deletes = args[1] == "restore" && !args.contains(&"--abandon");
+                if state == State::Reclaimed && deletes {
+                    assert_eq!(out.code_word(), "ws/cannot-tell", "{case}");
+                    assert_eq!(out.code, 3, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The record says nothing of a store, as ckpt 0.1.0 wrote it, and there is no
+/// tree to ask: then it is the project of its repository. Where another store in
+/// the repository has the record nobody can say, and nothing is written down.
+#[test]
+fn an_older_record_without_a_tree_is_told_by_its_repository() {
+    let restore = ["ws", "restore", "agent", "--yes"];
+    for kind in [Kind::Repository, Kind::LinkedWorktree, Kind::StoreAlone] {
+        let p = Project::with(&format!("whose-older-{kind:?}"), kind, State::Reclaimed);
+        p.made_by_an_older_ckpt();
         let copy = p.copy();
         let before = p.bytes();
         let read = |root: &Path| fs::read(record_file(root)).unwrap();
         let records = (read(&p.root), read(&copy));
         let alone = kind == Kind::StoreAlone;
-        let word = if alone {
-            "ws/cannot-tell"
-        } else {
-            "ws/other-store"
-        };
+        let word = "ws/cannot-tell";
         let out = p.run(&copy, &[], &restore);
         let case = format!("{kind:?}: {}{}", out.stdout, out.stderr);
         assert_eq!(out.code_word(), word, "{case}");

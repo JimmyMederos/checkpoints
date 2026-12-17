@@ -681,6 +681,14 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // `ws forget`'s are proven by checkpoint-cli's
+    // ws_copied_project/forget.rs through the
+    // compiled binary.
+    all.extend(
+        checkpoint_store::seam::WS_FORGET_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // A stale reclaim's own windows are proven by checkpoint-cli's
     // ws_stale_crash.rs through the compiled binary.
     all.extend(
