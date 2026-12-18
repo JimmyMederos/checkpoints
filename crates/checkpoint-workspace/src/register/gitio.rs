@@ -380,7 +380,7 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn repo(label: &str) -> (PathBuf, String) {
+    fn repo(label: &str) -> (checkpoint_testdir::TestDir, String) {
         let base = std::env::temp_dir().join(format!("ckpt-gitio-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -410,7 +410,7 @@ mod tests {
         ]);
         git(&["branch", "docs/x"]);
         let head = git(&["rev-parse", "HEAD"]);
-        (base, head)
+        (checkpoint_testdir::TestDir::adopt(base), head)
     }
 
     #[test]
@@ -424,7 +424,7 @@ mod tests {
             Answer::Unknown(_)
         ));
         // The tree of the commit is not a commit: Unknown, not Yes.
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -442,7 +442,7 @@ mod tests {
         // Packed, with its index unreadable.
         let out = Command::new("git")
             .arg("-C")
-            .arg(&base)
+            .arg(base.path())
             .args(["repack", "-adq"])
             .output()
             .unwrap();
@@ -463,7 +463,7 @@ mod tests {
         {
             let _ = std::fs::set_permissions(entry.path(), std::fs::Permissions::from_mode(0o644));
         }
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -480,7 +480,7 @@ mod tests {
             branch_tip(&base.join("not-a-repo"), "main"),
             Answer::Unknown(_)
         ));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -497,7 +497,7 @@ mod tests {
         std::fs::write(&other, "garbage\n").unwrap();
         assert!(matches!(read_head(&other), Answer::Unknown(_)));
         assert!(matches!(read_head(&base.join("none")), Answer::Unknown(_)));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -506,7 +506,7 @@ mod tests {
         let set = |value: &str| {
             assert!(Command::new("git")
                 .arg("-C")
-                .arg(&base)
+                .arg(base.path())
                 .args(["config", "core.sparseCheckout", value])
                 .status()
                 .unwrap()
@@ -527,6 +527,6 @@ mod tests {
             config_bool(&base, "core.sparsecheckout"),
             Answer::Unknown(_)
         ));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

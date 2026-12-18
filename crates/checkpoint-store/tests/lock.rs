@@ -223,9 +223,18 @@ impl Helper {
     }
 }
 
+/// A helper a failing test left running is killed and reaped, before the
+/// test's scratch directory (declared earlier, dropped later) goes.
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 // ---------------------------------------------------------------------------
 
-fn temp_root(label: &str) -> PathBuf {
+fn temp_root(label: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-lockprobe-{label}-{}-{}",
@@ -233,7 +242,7 @@ fn temp_root(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 fn write_stamp(root: &Path, pid: i64, host: &str, started_at: &str, command: &str) {
@@ -309,8 +318,6 @@ fn two_processes_race_exactly_one_wins() {
             owner_pid, winner_pid,
             "round {round}: refusal names the live winner"
         );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -372,7 +379,6 @@ fn killed_holder_is_reclaimed_loudly() {
         "the notice names WHO was displaced"
     );
     assert!(next.release().unwrap());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// THE LOCK-HOLDER-DIES PROBE (direction 2): a LIVE holder is never
@@ -405,7 +411,6 @@ fn live_holder_is_never_reclaimed() {
     assert!(String::from_utf8_lossy(&bytes).contains("\"command\":\"holder\""));
 
     assert!(holder.wait(), "clean holder exits released");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -414,10 +419,9 @@ fn dropping_a_lock_with_a_panicking_clock_preserves_the_original_unwind() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["lock_helper_entrypoint", "--exact", "--nocapture"])
         .env(ENV_MODE, "unwind-clock")
-        .env(ENV_ROOT, &root)
+        .env(ENV_ROOT, root.as_os_str())
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(root);
     assert!(
         output.status.success(),
         "child {}: {}",
@@ -478,7 +482,6 @@ fn a_cloned_machine_id_cannot_override_a_foreign_hostname() {
         checkpoint_format::JsonValue::from(format!("{host}-clone")),
     );
     assert_prior_stamp_held(&root, &path, stamp, "foreign-host");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -491,7 +494,6 @@ fn a_matching_stamp_that_started_after_this_boot_is_held() {
         checkpoint_format::JsonValue::from("2099-01-01T00:00:00.000Z"),
     );
     assert_prior_stamp_held(&root, &path, stamp, "process-alive");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -517,7 +519,6 @@ fn only_a_matching_machine_can_reclaim_a_previous_boot() {
         .iter()
         .any(|notice| notice.kind == "stale-lock-reclaimed"));
     assert!(next.release().unwrap());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// FOREIGN HOSTNAME → lock/held REGARDLESS of pid liveness: we cannot see
@@ -543,7 +544,6 @@ fn foreign_host_is_refused_live_or_dead() {
         assert!(probe.wait(), "refused probe exits cleanly");
         assert!(root.join("lock.json").exists(), "foreign lock not removed");
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// UNREADABLE OWNER: refused while FRESH (someone may be writing it right
@@ -576,7 +576,6 @@ fn unreadable_lock_fresh_refused_then_reclaimed_after_grace() {
         .iter()
         .any(|notice| notice.kind == "unreadable-lock-reclaimed"));
     assert!(late.release().unwrap());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 fn backdate_mtime(path: &Path) {
@@ -651,7 +650,6 @@ fn release_never_deletes_another_owners_stamp() {
         .acquire("cleanup")
         .expect("dead-pid survivor is reclaimable");
     assert!(cleanup.release().unwrap());
-    let _ = std::fs::remove_dir_all(&root);
 
     // CONTROL, in-process shape of the same law: the notice datum fires and
     // the foreign bytes survive when release() refuses here.
@@ -691,7 +689,7 @@ fn bootstrap_waits_out_a_holder_within_the_deadline() {
     holder.acquire("open-store-simulation").unwrap();
 
     let waiter = {
-        let root = root.clone();
+        let root = root.to_path_buf();
         std::thread::spawn(move || {
             init_store(&root, "proj", "root", || 1_787_000_000_000).map(|outcome| outcome.created)
         })
@@ -709,7 +707,6 @@ fn bootstrap_waits_out_a_holder_within_the_deadline() {
         .expect("loser completes after release");
     assert!(created, "the waiting opener did the bootstrap itself");
     assert!(!root.join("lock.json").exists(), "no lock leaks past init");
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// And PAST the deadline the real lock failure surfaces — waiting forever
@@ -736,7 +733,6 @@ fn bootstrap_surfaces_the_lock_error_past_the_deadline() {
     assert!(elapsed < Duration::from_secs(20), "{elapsed:?}");
 
     assert!(holder.release().unwrap());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +805,6 @@ fn slow_stale_reclaimer_never_deletes_the_fast_ones_fresh_lock() {
     );
     assert!(fast.release().unwrap(), "the fast holder still releases");
     assert!(!root.join("lock.json").exists());
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// THE RELEASE RACE: the holder has verified the name is its own stamp and
@@ -862,5 +857,4 @@ fn release_leaves_a_lock_swapped_in_after_the_ownership_check() {
         theirs.as_bytes(),
         "the other holder's lock survived our release"
     );
-    let _ = std::fs::remove_dir_all(&root);
 }

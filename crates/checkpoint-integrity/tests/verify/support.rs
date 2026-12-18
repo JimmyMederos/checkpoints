@@ -33,16 +33,40 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-pub(super) fn fixture_copy(fixture: &str, tag: &str) -> PathBuf {
+/// A copy of a corpus store at `<dir>/store`; `<dir>` goes when it drops.
+pub(super) struct StoreCopy {
+    store: PathBuf,
+    _dir: checkpoint_testdir::TestDir,
+}
+
+impl std::ops::Deref for StoreCopy {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.store
+    }
+}
+
+impl AsRef<Path> for StoreCopy {
+    fn as_ref(&self) -> &Path {
+        &self.store
+    }
+}
+
+pub(super) fn fixture_copy(fixture: &str, tag: &str) -> StoreCopy {
     let fixtures = corpus_fixtures();
     let dir = std::env::temp_dir().join(format!(
         "checkpoint-integrity-test-{}-{tag}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let guard = checkpoint_testdir::TestDir::adopt(dir.clone());
     let dest = dir.join("store");
     copy_dir(&fixtures.join(fixture), &dest);
-    dest
+    StoreCopy {
+        store: dest,
+        _dir: guard,
+    }
 }
 
 /// Leave no live root: no head, no current head, no journal. Records stay,

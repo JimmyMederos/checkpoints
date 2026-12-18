@@ -122,6 +122,7 @@ fn escaping_symlink_is_recorded_not_followed() {
     std::fs::create_dir_all(std::env::temp_dir()).unwrap();
     let outside =
         std::env::temp_dir().join(format!("ckpt-capture-outside-{}.bin", std::process::id()));
+    let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
     std::fs::write(&outside, b"OUTSIDE-SENTINEL-BYTES").unwrap();
     let base = TempDir::new("escape-link");
     std::fs::write(base.path().join("inner.txt"), b"inner").unwrap();

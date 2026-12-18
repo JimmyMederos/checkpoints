@@ -245,6 +245,7 @@ mod tests {
         let tree =
             std::env::temp_dir().join(format!("ckpt-apfs-failed-staging-{}", std::process::id()));
         std::fs::create_dir(&tree).unwrap();
+        let _tree_guard = checkpoint_testdir::TestDir::adopt(&tree);
         let root = PlatformRootedDir::open(&tree).unwrap();
         let dir = root.walk_root().unwrap();
         let policy = ApfsNamePolicy::CONSERVATIVE;

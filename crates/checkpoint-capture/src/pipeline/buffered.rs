@@ -249,13 +249,7 @@ mod tests {
             let path =
                 std::env::temp_dir().join(format!("ckpt-grown-buffers-{}", std::process::id()));
             std::fs::create_dir(&path).unwrap();
-            struct Cleanup(std::path::PathBuf);
-            impl Drop for Cleanup {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let _cleanup = Cleanup(path.clone());
+            let _cleanup = checkpoint_testdir::TestDir::adopt(path.clone());
             let items: Vec<_> = (0..MAX_AHEAD_ITEMS + 16)
                 .map(|i| format!("{i:04}"))
                 .collect();
@@ -477,13 +471,7 @@ mod tests {
         std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!("ckpt-mixed-buffers-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(path.clone());
+        let _cleanup = checkpoint_testdir::TestDir::adopt(path.clone());
         let sizes: Vec<_> = std::iter::once(160 * MIB)
             .chain(std::iter::repeat_n(16 * MIB, 4))
             .chain(std::iter::repeat_n(MIB / 4, 259))

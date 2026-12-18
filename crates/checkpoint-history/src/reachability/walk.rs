@@ -483,6 +483,5 @@ mod tests {
             .objects
             .iter()
             .all(|object| object.roots == expected_labels));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

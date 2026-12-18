@@ -3,7 +3,7 @@
 //! `help.rs`'s unit tests (every command the dispatcher runs has one, every
 //! flag a command reads is on its page); here the doors are checked.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_ckpt");
@@ -14,14 +14,14 @@ struct Out {
     stderr: String,
 }
 
-fn scratch(tag: &str) -> PathBuf {
+fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!("ckpt-help-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = checkpoint_testdir::remove_tree(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
-fn run(cwd: &PathBuf, args: &[&str]) -> Out {
+fn run(cwd: &Path, args: &[&str]) -> Out {
     let output = Command::new(BIN)
         .current_dir(cwd)
         .args(args)

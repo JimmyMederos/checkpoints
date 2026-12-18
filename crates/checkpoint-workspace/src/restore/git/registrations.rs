@@ -385,12 +385,12 @@ pub(crate) fn stale_registration(common: &Path, reg: &Registration) -> String {
 mod tests {
     use super::*;
 
-    fn scratch(label: &str) -> PathBuf {
+    fn scratch(label: &str) -> checkpoint_testdir::TestDir {
         let base =
             std::env::temp_dir().join(format!("ckpt-same-place-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("dir")).unwrap();
-        std::fs::canonicalize(base).unwrap()
+        checkpoint_testdir::TestDir::adopt(std::fs::canonicalize(base).unwrap())
     }
 
     #[test]
@@ -402,7 +402,7 @@ mod tests {
         assert!(!same_place(&a, &b, true));
         // The same missing path, written two ways, is.
         assert!(same_place(&a, &base.join("gone/./x/../one"), false));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
             &base.join("dir/agent2"),
             true
         ));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(gitdir_of(&admin), Some(admin.join("../../tree/.git")));
         std::fs::write(admin.join("gitdir"), "\n").unwrap();
         assert_eq!(gitdir_of(&admin), None);
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A registration that cannot be read may be the one at the path; one that
@@ -475,7 +475,7 @@ mod tests {
         let found = registered_at(&common, &path).unwrap().unwrap();
         assert_eq!(found.admin, common.join("worktrees/here"));
         std::fs::set_permissions(gitdir("other"), mode(0o600)).unwrap();
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -488,7 +488,7 @@ mod tests {
         assert!(!locked_with(&admin, "ckpt abcd"));
         std::fs::write(admin.join("locked"), "added with --lock\n").unwrap();
         assert!(!locked_with(&admin, "ckpt abc"));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -502,7 +502,7 @@ mod tests {
         std::fs::write(admin.join("locked"), "ckpt abc\n").unwrap();
         assert_eq!(unlock_admin(&admin, "ckpt abc"), Ok(true));
         assert!(!admin.join("locked").exists());
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A lock that cannot be read is a lock, and can be anybody's.
@@ -541,7 +541,7 @@ mod tests {
         let root = std::fs::read_dir(&hidden).is_ok();
         std::fs::set_permissions(&hidden, mode(0o700)).unwrap();
         assert!(root || said.contains("cannot be told"), "{said}");
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -575,6 +575,6 @@ mod tests {
         assert!(said.contains("a reason that could not be read"), "{said}");
         let ours = stale_registration(&common, &reg(Some("ckpt 0123")));
         assert!(ours.contains("--abandon"), "{ours}");
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

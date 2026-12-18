@@ -672,7 +672,7 @@ mod tests {
 
     impl Drop for World {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.base);
+            let _ = checkpoint_testdir::remove_tree(&self.base);
         }
     }
 
@@ -764,6 +764,7 @@ mod tests {
         let empty =
             std::env::temp_dir().join(format!("ckpt-ws-rescue-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
+        let _cleanup = checkpoint_testdir::TestDir::adopt(empty.clone());
         checkpoint_store::init_store(&empty, "demo", "demo", now_epoch_ms).unwrap();
         let err = require_project_head(&empty).unwrap_err();
         assert_eq!(err.code, "ws/no-project-head");

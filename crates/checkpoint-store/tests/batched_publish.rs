@@ -24,7 +24,7 @@ fn temp_store(tag: &str) -> PathBuf {
 struct Cleanup(PathBuf);
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 

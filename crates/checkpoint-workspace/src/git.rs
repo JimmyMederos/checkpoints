@@ -810,6 +810,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ckpt-ws-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(dir.clone());
         assert_eq!(in_progress(&dir), None);
         std::fs::write(dir.join("MERGE_HEAD"), "x").unwrap();
         assert_eq!(in_progress(&dir), Some("merge"));

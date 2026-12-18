@@ -20,7 +20,6 @@
 //! the production source or its consumers) these tests turn RED: an Ok
 //! return or a panic both fail them.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -44,7 +43,7 @@ impl EntropySource for FailingSource {
     }
 }
 
-fn temp_root(label: &str) -> PathBuf {
+fn temp_root(label: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-entropy-{label}-{}-{}",
@@ -52,7 +51,7 @@ fn temp_root(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 /// THE KDF-SALT PATH: the exact draw shape `new_kdf_settings` performs
@@ -95,8 +94,6 @@ fn failing_entropy_refuses_the_publish_staging_path_typed() {
             .collect();
         assert!(leftovers.is_empty(), "tmp swept, got {leftovers:?}");
     }
-
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// PRODUCTION SOURCE SANITY: `GetrandomSource` delivers real, fresh entropy

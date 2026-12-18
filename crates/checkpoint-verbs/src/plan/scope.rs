@@ -261,6 +261,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&base).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
         let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
         let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
         authority.set_per_dir_casefold_root_for_test(false);

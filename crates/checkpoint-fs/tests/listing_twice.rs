@@ -9,6 +9,7 @@ fn repeated_and_concurrent_listings_each_see_every_entry() {
     let dir = std::env::temp_dir().join(format!("ckpt-fs-listing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&dir);
     for i in 0..500 {
         std::fs::write(dir.join(format!("f{i:04}")), b"x").unwrap();
     }
@@ -27,5 +28,5 @@ fn repeated_and_concurrent_listings_each_see_every_entry() {
     // A fresh handle's very first listing is complete too.
     let fresh = PlatformRootedDir::open(&dir).unwrap();
     assert_eq!(fresh.root_entries().unwrap().len(), 500);
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }

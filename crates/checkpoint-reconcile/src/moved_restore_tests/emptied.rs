@@ -15,6 +15,7 @@ mod emptied_tests {
         let dir = std::env::temp_dir().join(format!("ckpt-emptied-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("inner/leaf")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         std::fs::write(dir.join("inner/leaf/doomed.txt"), b"x").unwrap();
         std::fs::write(dir.join("inner/keeper.txt"), b"y").unwrap();
         std::fs::create_dir_all(dir.join("emptyline/leaf")).unwrap();
@@ -43,6 +44,7 @@ mod emptied_tests {
         let dir = std::env::temp_dir().join(format!("ckpt-survives-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         std::fs::write(dir.join("sub/old.txt"), b"x").unwrap();
         let auth = authority(&dir);
         let doomed = vec!["sub/old.txt".to_string()];
@@ -67,6 +69,7 @@ mod emptied_tests {
         let dir = std::env::temp_dir().join(format!("ckpt-sibs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("p/a")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         std::fs::create_dir_all(dir.join("p/b")).unwrap();
         std::fs::write(dir.join("p/a/file"), b"x").unwrap();
         std::fs::write(dir.join("p/b/file"), b"y").unwrap();
@@ -91,6 +94,7 @@ mod emptied_tests {
             std::env::temp_dir().join(format!("ckpt-emptied-dt-unknown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("emptyline/leaf")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         std::fs::write(dir.join("emptyline/leaf/gone.txt"), b"z").unwrap();
         let auth = authority(&dir);
         let doomed = vec!["emptyline/leaf/gone.txt".to_string()];

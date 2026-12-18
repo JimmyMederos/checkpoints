@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use checkpoint_testdir::TestDir;
+
 pub static ENV: Mutex<()> = Mutex::new(());
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -16,7 +18,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-pub fn fixture() -> PathBuf {
+pub fn fixture() -> TestDir {
     // The counter makes the name unique: the clock alone is not (a coarse
     // Windows timer gave two tests one fixture directory, and they trampled it).
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -30,6 +32,7 @@ pub fn fixture() -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir(&root).unwrap();
+    let root = TestDir::adopt(root);
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../checkpoint-conformance/fixtures/full-lanes");
     copy_tree(&source, &root);

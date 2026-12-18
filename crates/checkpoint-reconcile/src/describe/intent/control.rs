@@ -51,7 +51,7 @@ fn store_relative_control_accepts_aliases_above_the_store_and_refuses_links_belo
     impl Drop for Scratch {
         fn drop(&mut self) {
             // waits: no, this is a test.
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
     let scratch = Scratch(std::env::temp_dir().join(format!(

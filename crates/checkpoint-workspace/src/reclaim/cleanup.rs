@@ -343,7 +343,7 @@ mod tests {
         }
     }
 
-    fn setup(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+    fn setup(label: &str) -> (checkpoint_testdir::TestDir, PathBuf, PathBuf) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let base = std::env::temp_dir().join(format!(
             "ckpt-ws-cleanup-{label}-{}-{}",
@@ -354,6 +354,7 @@ mod tests {
             std::fs::create_dir_all(&base).unwrap();
             std::fs::canonicalize(base).unwrap()
         };
+        let base = checkpoint_testdir::TestDir::adopt(base);
         let common = base.join("repo/.git");
         let admin = common.join("worktrees/w1");
         std::fs::create_dir_all(&admin).unwrap();
@@ -379,7 +380,7 @@ mod tests {
         // Idempotent: running it again is still done.
         let again = run(&pending(&admin, &common, &expect));
         assert_eq!(again.state, "done");
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A move back that was killed before it took its lock off leaves a ready
@@ -415,7 +416,7 @@ mod tests {
         }
         assert!(!quarantine_unlock(&cleanup, "ws-01", "op-new"));
         assert!(!lock.exists());
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -452,6 +453,6 @@ mod tests {
         let wrong = run(&pending(&outside, &common, &expect));
         assert_eq!(wrong.state, "skipped");
         assert!(outside.exists());
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

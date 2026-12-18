@@ -408,7 +408,7 @@ impl Drop for World {
             .args(["-R", "u+rwx"])
             .arg(&self.base)
             .output();
-        let _ = fs::remove_dir_all(&self.base);
+        let _ = checkpoint_testdir::remove_tree(&self.base);
     }
 }
 

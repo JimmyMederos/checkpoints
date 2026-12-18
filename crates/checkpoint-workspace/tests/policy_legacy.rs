@@ -47,6 +47,7 @@ fn save_project(store: &Path, project: &Path, root_id: Option<String>) {
 fn a_legacy_identity_is_cannot_confirm_until_the_next_save() {
     let base = std::env::temp_dir().join(format!("ckpt-ws-legacy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     let project = base.join("project");
     let tree = base.join("tree");
     std::fs::create_dir_all(&project).unwrap();

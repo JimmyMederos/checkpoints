@@ -148,7 +148,7 @@ fn run_child_plan(
 // Harness
 // ---------------------------------------------------------------------------
 
-fn unique(tag: &str) -> PathBuf {
+fn unique(tag: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let p = std::env::temp_dir().join(format!(
         "ckpt-pause-{tag}-{}-{}",
@@ -157,37 +157,58 @@ fn unique(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&p);
     std::fs::create_dir_all(&p).unwrap();
-    p
+    checkpoint_testdir::TestDir::adopt(p)
 }
 
 struct Temp(PathBuf);
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
-fn spawn_child(
-    mode: &'static str,
-    root: &Path,
-    seam: &str,
-    extra_args: &[&str],
-) -> std::process::Child {
+/// A child killed and reaped when it drops, so a failed scenario never
+/// leaves one paused inside a directory that is about to be removed.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
+fn spawn_child(mode: &'static str, root: &Path, seam: &str, extra_args: &[&str]) -> Reaped {
     // The child configures its own seam protocol (deterministic paths beside
     // the root) — NOTHING is injected here, so no stale env can shadow the
     // release rendezvous.
-    Command::new(std::env::current_exe().unwrap())
-        .args(
-            [mode, root.to_str().unwrap(), seam]
-                .iter()
-                .copied()
-                .chain(extra_args.iter().copied())
-                .collect::<Vec<&str>>(),
-        )
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .unwrap()
+    Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(
+                [mode, root.to_str().unwrap(), seam]
+                    .iter()
+                    .copied()
+                    .chain(extra_args.iter().copied())
+                    .collect::<Vec<&str>>(),
+            )
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 /// Wait until the child WRITES its engagement signal file path on stdout,
@@ -513,7 +534,7 @@ const EXCLUDED_NON_OBSERVABLE: &str =
 
 fn parent_main() {
     let _dir = unique("parent");
-    let base = Temp(_dir.clone());
+    let base = Temp(_dir.to_path_buf());
     for sub in ["s1/root", "s2/root", "s3/root", "s4/root", "s5/root"] {
         std::fs::create_dir_all(base.0.join(sub)).unwrap();
     }

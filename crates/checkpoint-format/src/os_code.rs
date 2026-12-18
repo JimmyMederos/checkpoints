@@ -232,14 +232,14 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    fn tempdir(tag: &str) -> std::path::PathBuf {
+    fn tempdir(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "checkpoint-format-oscode-{}-{tag}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     #[test]

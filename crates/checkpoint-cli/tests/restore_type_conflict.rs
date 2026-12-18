@@ -70,7 +70,7 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
+        let _ = checkpoint_testdir::remove_tree(&self.base);
     }
 }
 

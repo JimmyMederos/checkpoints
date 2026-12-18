@@ -524,6 +524,7 @@ mod tests {
         use checkpoint_fs::PlatformRootedDir;
 
         let root = std::env::temp_dir().join(format!("ckpt-swept-cap-{}", std::process::id()));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         std::fs::create_dir_all(root.join("run")).unwrap();
         let authority = PlatformRootedDir::open(&root).unwrap();
         let mut log = SweptLog::new(&authority, "run");
@@ -548,7 +549,6 @@ mod tests {
             std::fs::read(root.join("run").join("swept.jsonl")).unwrap(),
             encoded
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// A directory flush the platform did not do (here: the user may not add
@@ -563,10 +563,11 @@ mod tests {
         use checkpoint_fs::PlatformRootedDir;
 
         let root = std::env::temp_dir().join(format!("ckpt-swept-sync-{}", std::process::id()));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         std::fs::create_dir_all(&root).unwrap();
         let icacls = |args: &[&str]| {
             let out = std::process::Command::new("icacls")
-                .arg(&root)
+                .arg(root.path())
                 .args(args)
                 .output()
                 .unwrap();
@@ -589,7 +590,6 @@ mod tests {
         log.sync().unwrap();
         assert!(log.dir_synced);
         log.finish().unwrap();
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -608,6 +608,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("gc/gc_taken")).unwrap();
         let authority = checkpoint_fs::PlatformRootedDir::open(&root).unwrap();
@@ -638,7 +639,6 @@ mod tests {
         };
         let err = super::sweep(&authority, &root, "gc_taken", &mut plan, &[], || 0.0).unwrap_err();
         assert_eq!(err.code, "gc/receipt-run-exists");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -668,6 +668,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         let run = "gc-append-test";
         let run_dir = root.join("gc").join(run);
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -734,7 +735,6 @@ mod tests {
             checkpoint_integrity::receipts::explain_missing_object(&fs, &root, "blob", &last_id);
         assert_eq!(gone.state, checkpoint_integrity::receipts::GONE_RETIRED);
         assert_eq!(gone.run.as_deref(), Some(run));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

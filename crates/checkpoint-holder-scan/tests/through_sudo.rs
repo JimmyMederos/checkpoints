@@ -3,7 +3,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ckpt-holder-scan");
@@ -18,7 +17,7 @@ fn sudo_available() -> bool {
         .unwrap_or(false)
 }
 
-fn scratch(tag: &str) -> PathBuf {
+fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!(
         "ckpt-holder-scan-{tag}-{}-{}",
         std::process::id(),
@@ -28,7 +27,7 @@ fn scratch(tag: &str) -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 fn records(stdout: &[u8]) -> Vec<(String, String, String)> {
@@ -96,21 +95,44 @@ fn a_non_utf8_argument_does_not_panic() {
     assert!(out.stdout.is_empty());
 }
 
+/// A child that is killed and reaped when it drops, also when an assertion
+/// fails, so it is gone before the scratch directory (made earlier, so
+/// dropped later) is removed.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for Reaped {
+    type Target = std::process::Child;
+    fn deref(&self) -> &std::process::Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut std::process::Child {
+        &mut self.0
+    }
+}
+
 /// Start `sh -c script` in `cwd` and wait until it holds `file` open (or,
 /// with no file, until it has exec'd sleep).
-fn start(
-    script: &str,
-    cwd: &std::path::Path,
-    file: Option<&std::path::Path>,
-) -> std::process::Child {
-    let child = Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .arg("sh")
-        .args(file)
-        .current_dir(cwd)
-        .spawn()
-        .unwrap();
+fn start(script: &str, cwd: &std::path::Path, file: Option<&std::path::Path>) -> Reaped {
+    let child = Reaped(
+        Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .args(file)
+            .current_dir(cwd)
+            .spawn()
+            .unwrap(),
+    );
     let ready = (0..200).any(|_| {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let comm =

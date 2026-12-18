@@ -318,7 +318,7 @@ mod tests {
                 Ok(installed.canonicalize().unwrap())
             );
         }
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -363,7 +363,7 @@ mod tests {
             trusted_helper_with(helper.clone(), simulated_root(&dir)),
             Ok(helper)
         );
-        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -508,6 +508,6 @@ mod tests {
             .unwrap_err();
         assert!(why.contains("too many symbolic links"), "{why}");
 
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

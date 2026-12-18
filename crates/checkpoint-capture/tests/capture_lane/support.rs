@@ -27,24 +27,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        // Best effort restore so an unreadable fixture can still be removed.
-        let _ = chmod_recursive(&self.0, 0o755, 0o644);
-        let _ = std::fs::remove_dir_all(&self.0);
+        // Gives back the permissions an unreadable fixture took away first.
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
-}
-
-fn chmod_recursive(path: &Path, dir_mode: u32, file_mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path)?;
-    if meta.is_dir() {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(dir_mode))?;
-        for entry in std::fs::read_dir(path)? {
-            chmod_recursive(&entry?.path(), dir_mode, file_mode)?;
-        }
-    } else if meta.is_file() {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(file_mode))?;
-    }
-    Ok(())
 }
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {

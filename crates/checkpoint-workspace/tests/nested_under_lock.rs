@@ -26,7 +26,7 @@ struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
+        let _ = checkpoint_testdir::remove_tree(&self.base);
     }
 }
 

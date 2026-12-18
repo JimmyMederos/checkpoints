@@ -15,6 +15,7 @@ checkpoint-store = { path = "../crates/checkpoint-store" }
 checkpoint-capture = { path = "../crates/checkpoint-capture" }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../crates/checkpoint-testdir" }
 checkpoint-store = { path = "../crates/checkpoint-store", features = ["test-seams"] }
 
 [[test]]

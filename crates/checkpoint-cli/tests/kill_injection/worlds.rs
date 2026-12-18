@@ -93,6 +93,9 @@ pub fn run(mut command: Command) -> Run {
     ));
     let stdout = stem.with_extension("out");
     let stderr = stem.with_extension("err");
+    // Removed below; these also cover a panic on the way.
+    let _stdout_guard = checkpoint_testdir::TestDir::adopt(&stdout);
+    let _stderr_guard = checkpoint_testdir::TestDir::adopt(&stderr);
     let out_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -445,6 +448,6 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.base);
+        let _ = checkpoint_testdir::remove_tree(&self.base);
     }
 }

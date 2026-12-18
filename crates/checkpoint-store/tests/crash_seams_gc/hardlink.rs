@@ -26,7 +26,7 @@ pub(super) fn marker_swap_crash_case(seam: &str, scale: usize) {
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
-    let backup_dir = root.with_extension("marker-swap-backup");
+    let backup_dir = checkpoint_testdir::TestDir::adopt(root.with_extension("marker-swap-backup"));
     std::fs::create_dir_all(&backup_dir).unwrap();
     let mut backups = Vec::new();
     for (idx, path) in records.iter().chain(&blobs).enumerate() {
@@ -130,8 +130,6 @@ pub(super) fn marker_swap_crash_case(seam: &str, scale: usize) {
             "{seam}: hard-linked backup must stay intact after cold resume"
         );
     }
-    std::fs::remove_dir_all(&backup_dir).unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Hard-linked files (such as `cp -al` / `rsync --link-dest` backups) must keep
@@ -150,7 +148,7 @@ pub(super) fn hard_linked_crash_provenance_case() {
         .to_string_lossy()
         .into_owned();
     let blob_bytes = std::fs::read(blob_path).unwrap();
-    let backup_dir = root.with_extension("hardlink-backup");
+    let backup_dir = checkpoint_testdir::TestDir::adopt(root.with_extension("hardlink-backup"));
     std::fs::create_dir_all(&backup_dir).unwrap();
     let backup_blob = backup_dir.join("loose-blob");
     std::fs::hard_link(blob_path, &backup_blob).unwrap();
@@ -175,7 +173,7 @@ pub(super) fn hard_linked_crash_provenance_case() {
     std::env::remove_var("CHECKPOINT_CRASH_AT");
     std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
     garbage_collect(GcRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         consented: true,
         project_id: None,
     })
@@ -192,14 +190,13 @@ pub(super) fn hard_linked_crash_provenance_case() {
         GONE_RETIRED,
         "hard-linked loose blob swept before crash must reconcile to retired"
     );
-    std::fs::remove_dir_all(&backup_dir).unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
 
     // 2. Hard-linked old pack crashing at `gc:pack-old-removed-rows-unwritten`.
     let root = fixture("hardlink-pack-crash");
     let (pack_path, orphans, survivor) = add_packed_garbage(&root, 1);
     let pack_bytes = std::fs::read(&pack_path).unwrap();
-    let backup_dir = root.with_extension("hardlink-pack-backup");
+    let backup_dir =
+        checkpoint_testdir::TestDir::adopt(root.with_extension("hardlink-pack-backup"));
     std::fs::create_dir_all(&backup_dir).unwrap();
     let backup_pack = backup_dir.join("old.pack");
     std::fs::hard_link(&pack_path, &backup_pack).unwrap();
@@ -224,7 +221,7 @@ pub(super) fn hard_linked_crash_provenance_case() {
     std::env::remove_var("CHECKPOINT_CRASH_AT");
     std::env::set_var("CHECKPOINT_RS_NOW_MS", CLOCK);
     garbage_collect(GcRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         consented: true,
         project_id: None,
     })
@@ -243,6 +240,4 @@ pub(super) fn hard_linked_crash_provenance_case() {
         GONE_RETIRED,
         "hard-linked old pack's dropped blob must reconcile to retired"
     );
-    std::fs::remove_dir_all(&backup_dir).unwrap();
-    std::fs::remove_dir_all(&root).unwrap();
 }

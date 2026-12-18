@@ -1,7 +1,6 @@
 //! STATE lane capture tests.
 //! Deterministic: injected clock, disposable temp roots.
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_capture::state::{
@@ -10,7 +9,7 @@ use checkpoint_capture::state::{
 };
 use checkpoint_format::{JsonObject, JsonValue};
 
-fn temp_dir(label: &str) -> PathBuf {
+fn temp_dir(label: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-capture-state-{label}-{}-{}",
@@ -18,7 +17,7 @@ fn temp_dir(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 fn floors_json(entries: &[(&str, &str)]) -> JsonValue {

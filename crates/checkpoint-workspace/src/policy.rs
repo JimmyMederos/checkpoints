@@ -385,11 +385,11 @@ fn toolchain_warning(tree: &Path, fix_dir: &Path) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn temp(tag: &str) -> PathBuf {
+    fn temp(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!("ckpt-ws-policy-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     /// Windows finds the folder by a name in any letter case.

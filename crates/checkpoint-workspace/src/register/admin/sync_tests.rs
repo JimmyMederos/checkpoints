@@ -17,7 +17,7 @@ fn a_directory_is_opened_for_its_flush_and_flushed() {
                 .arg("-R")
                 .arg(&self.0)
                 .status();
-            let _ = std::fs::remove_dir(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
     let scratch =

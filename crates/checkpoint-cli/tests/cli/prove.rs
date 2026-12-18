@@ -293,8 +293,9 @@ fn prove_temporary_scratch_goes_unless_kept() {
         .and_then(JsonValue::as_str)
         .expect("target")
         .to_string();
+    let kept = checkpoint_testdir::TestDir::adopt(&target);
     assert!(Path::new(&target).is_dir(), "--keep keeps the scratch");
-    let _ = std::fs::remove_dir_all(&target);
+    drop(kept);
 
     let _ = std::fs::remove_dir_all(&work);
 }

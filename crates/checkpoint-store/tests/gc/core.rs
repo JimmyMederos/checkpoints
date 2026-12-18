@@ -37,7 +37,7 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
     let before_blob = std::fs::read(&blob).unwrap();
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: false,
             project_id: None,
         })
@@ -82,7 +82,6 @@ fn report_is_read_only_and_carries_the_complete_plan_shape() {
             "Run `ckpt gc --yes` to free those 2 object(s), 26 bytes.",
         ]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -111,7 +110,7 @@ fn grace_cutoff_is_strict_and_withheld_receipt_bytes_are_exact() {
         .unwrap();
     let outcome = with_clock(&NOW.to_string(), || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -168,19 +167,18 @@ fn grace_cutoff_is_strict_and_withheld_receipt_bytes_are_exact() {
             .any(|line| line
                 .contains("WITHIN THE GRACE WINDOW (3600000ms) and will not be collected"))
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn disappearance_after_plan_is_reported_as_already_absent() {
     let root = fixture();
     let (record, blob) = add_orphans(&root);
-    let signal = root.with_extension("absent-signal");
-    let release = root.with_extension("absent-release");
+    let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("absent-signal"));
+    let release = checkpoint_testdir::TestDir::adopt(root.with_extension("absent-release"));
     let outcome = with_clock("4102444800000", || {
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-        let child = super::authority::paused_gc(root.clone(), "gc:planned-before-receipts");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+        let child = super::authority::paused_gc(root.to_path_buf(), "gc:planned-before-receipts");
         super::authority::wait_for(&signal);
         std::fs::remove_file(&blob).unwrap();
         std::fs::write(&release, b"release\n").unwrap();
@@ -211,9 +209,8 @@ fn disappearance_after_plan_is_reported_as_already_absent() {
     let run = sweep.get("run").unwrap().as_str().unwrap();
     let progress = std::fs::read_to_string(root.join("gc").join(run).join("swept.jsonl")).unwrap();
     assert!(progress.contains("\"present\":false"));
-    let _ = std::fs::remove_file(signal);
-    let _ = std::fs::remove_file(release);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
 }
 
 #[test]
@@ -222,7 +219,7 @@ fn consent_writes_decisions_before_deleting_records_then_blobs() {
     let (record, blob) = add_orphans(&root);
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -249,7 +246,6 @@ fn consent_writes_decisions_before_deleting_records_then_blobs() {
             .count(),
         sweep.get("swept_objects").unwrap().as_int().unwrap() as usize
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -260,7 +256,7 @@ fn composed_roots_preserve_every_reachable_record_and_object_byte() {
     let (orphan_record, orphan_blob) = add_orphans(&root);
     with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -270,7 +266,6 @@ fn composed_roots_preserve_every_reachable_record_and_object_byte() {
     assert!(!orphan_blob.exists());
     assert_eq!(durable_tree(&root, "records"), records_before);
     assert_eq!(durable_tree(&root, "objects"), objects_before);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -281,7 +276,7 @@ fn missing_reachable_refuses_before_receipts_or_orphan_deletion() {
     let (orphan_record, orphan_blob) = add_orphans(&root);
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -295,7 +290,6 @@ fn missing_reachable_refuses_before_receipts_or_orphan_deletion() {
     assert!(orphan_record.exists());
     assert!(orphan_blob.exists());
     assert!(!root.join("gc").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -369,7 +363,6 @@ fn ages_are_whole_non_negative_milliseconds() {
         let age = row.get("age_ms").unwrap();
         assert!(matches!(age, JsonValue::Int(n) if *n >= 0), "{age:?}");
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -385,7 +378,7 @@ fn gc_reclaims_stale_empty_lock_and_leaves_no_release_tmp() {
     // Fresh empty lock.json: refused without touching orphans or littering tmp/.
     let err = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -410,7 +403,7 @@ fn gc_reclaims_stale_empty_lock_and_leaves_no_release_tmp() {
 
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -432,7 +425,6 @@ fn gc_reclaims_stale_empty_lock_and_leaves_no_release_tmp() {
         tmp_leftovers.is_empty(),
         "expected no leftover tmp/ lock files after gc, found: {tmp_leftovers:?}"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -466,7 +458,7 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
                 Ok(())
             });
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -498,7 +490,7 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
     let run_dir_syncs = {
         let outcome = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -566,7 +558,7 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
 
     with_clock("4102444810000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -613,7 +605,7 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
     for step in 0..8 {
         with_clock(&(4_102_444_820_000u64 + step * 10_000).to_string(), || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -628,8 +620,6 @@ fn gc_appends_swept_receipts_without_rewriting_and_heals_torn_tail_on_recovery()
     let overflowed = explain_missing_object(&fs, &root, "blob", &id3);
     assert_eq!(overflowed.state, GONE_OVERFLOWED);
     assert_eq!(overflowed.run.as_deref(), Some(old_run));
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -642,7 +632,7 @@ fn gc_preserves_bytes_of_hard_linked_outside_copies() {
     let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
     let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
 
-    let outside = root.with_extension("hardlink-backup");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("hardlink-backup"));
     std::fs::create_dir_all(&outside).unwrap();
     let outside_blob = outside.join("backup-blob");
     let outside_record = outside.join("backup-record.json");
@@ -651,7 +641,7 @@ fn gc_preserves_bytes_of_hard_linked_outside_copies() {
 
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -682,9 +672,6 @@ fn gc_preserves_bytes_of_hard_linked_outside_copies() {
         explain_missing_object(&fs, &root, "record", &record_id).state,
         GONE_RETIRED
     );
-
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -697,16 +684,17 @@ fn hard_link_created_at_staged_path_just_before_swap_keeps_its_bytes() {
     let blob_bytes = std::fs::read(&blob).unwrap();
     let record_id = record.file_stem().unwrap().to_string_lossy().into_owned();
     let blob_id = blob.file_name().unwrap().to_string_lossy().into_owned();
-    let outside = root.with_extension("staged-hardlink-backup");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("staged-hardlink-backup"));
     std::fs::create_dir_all(&outside).unwrap();
     let backup_staged = outside.join("captured-mid-gc");
-    let signal = root.with_extension("swap-signal");
-    let release = root.with_extension("swap-release");
+    let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("swap-signal"));
+    let release = checkpoint_testdir::TestDir::adopt(root.with_extension("swap-release"));
 
     let (expected_bytes, outcome) = with_clock("4102444800000", || {
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-        let child = super::authority::paused_gc(root.clone(), "gc:transition-staged-before-unlink");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+        let child =
+            super::authority::paused_gc(root.to_path_buf(), "gc:transition-staged-before-unlink");
         super::authority::wait_for(&signal);
         // Locate the staged file inside gc/<run>/removals/ and hard-link it
         // right before finish_staged_removal swaps the 0-byte marker over it.
@@ -757,25 +745,24 @@ fn hard_link_created_at_staged_path_just_before_swap_keeps_its_bytes() {
         explain_missing_object(&fs, &root, "blob", &blob_id).state,
         GONE_RETIRED
     );
-    let _ = std::fs::remove_file(signal);
-    let _ = std::fs::remove_file(release);
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
 }
 
 #[test]
 fn substitute_at_staged_path_between_check_and_swap_survives_and_gc_refuses() {
     let root = fixture();
     let (_record, _blob) = add_orphans(&root);
-    let signal = root.with_extension("sub-signal");
-    let release = root.with_extension("sub-release");
-    let aside = root.with_extension("sub-aside");
+    let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("sub-signal"));
+    let release = checkpoint_testdir::TestDir::adopt(root.with_extension("sub-release"));
+    let aside = checkpoint_testdir::TestDir::adopt(root.with_extension("sub-aside"));
     let substitute_bytes = b"only copy of substitute file - must survive";
 
     let (staged_path, substitute_id, err) = with_clock("4102444800000", || {
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-        let child = super::authority::paused_gc(root.clone(), "fs:removal-before-marker-swap");
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+        let child =
+            super::authority::paused_gc(root.to_path_buf(), "fs:removal-before-marker-swap");
         super::authority::wait_for(&signal);
 
         // Locate the staged file inside gc/<run>/removals/ (ignoring the
@@ -833,8 +820,7 @@ fn substitute_at_staged_path_between_check_and_swap_survives_and_gc_refuses() {
         leftover_markers.is_empty(),
         "marker temp file should be cleaned up on refusal"
     );
-    let _ = std::fs::remove_file(aside);
-    let _ = std::fs::remove_file(signal);
-    let _ = std::fs::remove_file(release);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(&aside);
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
 }

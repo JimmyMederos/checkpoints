@@ -49,7 +49,7 @@ fn workspace_registry_usage_refuses_before_discovery() {
         );
     }
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
-    std::fs::remove_dir(dir).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -130,7 +130,7 @@ fn workspace_list_rejects_stale_switches_and_preserves_plain_list_output() {
             assert!(inline.stdout.is_empty());
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -12,4 +12,5 @@ checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }

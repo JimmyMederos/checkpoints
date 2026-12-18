@@ -33,10 +33,11 @@ impl Drop for HookGuard {
     }
 }
 
-fn temp_store(tag: &str) -> PathBuf {
+fn temp_store(tag: &str) -> checkpoint_testdir::TestDir {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("ckpt-gc-rec-{tag}-{}-{n}", std::process::id()));
+    let dir = checkpoint_testdir::TestDir::adopt(dir);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     init_store(&dir, "proj", "root", || 1_787_000_000_000).unwrap();
@@ -102,7 +103,6 @@ fn recovery_existing_pack_durability_and_racing_publish() {
         );
         assert_eq!(std::fs::read(&canonical).unwrap(), pack_bytes);
         assert!(!root.join("gc/gc-rec-flush-unavail/done.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 2. A read-only canonical pack is verified and flushed durably in place,
@@ -131,7 +131,6 @@ fn recovery_existing_pack_durability_and_racing_publish() {
         #[allow(clippy::permissions_set_readonly_false)]
         rw.set_readonly(false);
         let _ = std::fs::set_permissions(&canonical, rw);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 3. Racing publish when canonical is absent at preflight: recovery uses
@@ -166,7 +165,6 @@ fn recovery_existing_pack_durability_and_racing_publish() {
             survivor_id, racing_id,
             "recovery promote_noreplace must keep the racing publisher's pack"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 4. Crash between rename_exchange and remove_file(marker): an attributable
@@ -184,7 +182,6 @@ fn recovery_existing_pack_durability_and_racing_publish() {
             "post-exchange leftover attributable marker alongside 0-byte staged entry must recover",
         );
         assert!(root.join("gc/gc-rec-post-exchange/done.json").is_file());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -233,7 +230,6 @@ fn recovery_attributable_markers_and_edge_cases() {
             !dir.join("swept.jsonl").exists(),
             "restored blob must not receive a false swept row"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 1b (Item 1 — second transition after an unrelated 0-byte transition):
@@ -270,7 +266,6 @@ fn recovery_attributable_markers_and_edge_cases() {
             b2,
             "id2 must be restored to its canonical path"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 1c (Item 1): an unattributable non-empty `marker-<pid>-<rand>.tmp` is
@@ -291,7 +286,6 @@ fn recovery_attributable_markers_and_edge_cases() {
         let err = run_gc(&root).unwrap_err();
         assert_eq!(err.code, "gc/cannot-assess", "{err}");
         assert!(!dir.join("done.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 3(c) (Item 3c — removal crash between exchanges): a foreign substitute S
@@ -314,7 +308,6 @@ fn recovery_attributable_markers_and_edge_cases() {
         assert!(!dir.join("done.json").exists());
         assert!(!dir.join("swept.jsonl").exists());
         assert_eq!(std::fs::read(&marker).unwrap(), foreign_s);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Item 5: a body-damaged pack stranded in `marker.pack-<name>.*.tmp` (with
@@ -368,7 +361,6 @@ fn recovery_attributable_markers_and_edge_cases() {
             good,
             "intact entry in body-damaged marker pack must be salvaged as loose object"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Item 9b: a displaced 0-byte empty blob (`e3b0...`) with `blob-e3b0...`
@@ -400,6 +392,5 @@ fn recovery_attributable_markers_and_edge_cases() {
             !dir.join("swept.jsonl").exists(),
             "restored empty blob must not receive a false swept row"
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

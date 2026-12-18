@@ -32,7 +32,7 @@ impl Drop for Scratch {
             .args(["-R", "/S", "/D"])
             .arg(self.0.join("*"))
             .output();
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 

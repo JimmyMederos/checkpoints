@@ -20,7 +20,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 static EVIDENCE_LOCK: Mutex<()> = Mutex::new(());
@@ -54,7 +54,7 @@ use common::FixtureControl;
 // Fixture
 // ---------------------------------------------------------------------------
 
-fn unique_temp(tag: &str) -> PathBuf {
+fn unique_temp(tag: &str) -> TempDir {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -69,15 +69,10 @@ fn unique_temp(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TempDir::adopt(path)
 }
 
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use checkpoint_testdir::TestDir as TempDir;
 
 fn clock() -> String {
     "2026-08-26T00:00:00.000Z".to_string()
@@ -109,6 +104,8 @@ fn seed(base: &Path) {
 struct Fixture {
     _store: TempDir,
     _captured_root: TempDir,
+    /// The control directories handed out, removed with the fixture.
+    _controls: std::cell::RefCell<Vec<TempDir>>,
     pub_record_id: String,
     /// Read model over the fixture store.
     reader: StoreReader,
@@ -119,9 +116,14 @@ struct Fixture {
 impl Fixture {
     fn control(&self, name: &str) -> FixtureControl {
         #[cfg(target_os = "macos")]
-        let path = self._store.0.join(name);
+        let path = self._store.join(name);
         #[cfg(not(target_os = "macos"))]
-        let path = unique_temp(name);
+        let path = {
+            let dir = unique_temp(name);
+            let path = dir.to_path_buf();
+            self._controls.borrow_mut().push(dir);
+            path
+        };
         FixtureControl::new(path)
     }
 }
@@ -145,9 +147,9 @@ fn fixture_seeded(seed_tree: impl FnOnce(&Path)) -> Fixture {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
-                store_root: Some(store.clone()),
+                store_root: Some(store.to_path_buf()),
                 ..CaptureRequest::default()
             },
         }),
@@ -167,8 +169,9 @@ fn fixture_seeded(seed_tree: impl FnOnce(&Path)) -> Fixture {
     // The whole workspace reads the payload out of THIS record id.
     let _ = from;
     Fixture {
-        _store: TempDir(store),
-        _captured_root: TempDir(project),
+        _store: store,
+        _captured_root: project,
+        _controls: Default::default(),
         pub_record_id: record_id,
         reader,
         payload,
@@ -232,7 +235,7 @@ fn live_leg(fx: &Fixture, into: &Path) {
         source_tip: None,
         delete_paths: vec![],
         entries,
-        store_root_real: Some(fx._store.0.clone()),
+        store_root_real: Some(fx._store.to_path_buf()),
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
@@ -386,7 +389,7 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
         source_tip: None,
         delete_paths: vec![],
         entries,
-        store_root_real: Some(fx._store.0.clone()),
+        store_root_real: Some(fx._store.to_path_buf()),
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
@@ -534,7 +537,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         })
         .expect("fixture has hashed entries");
     let shard = &digest[0..2];
-    let object = fx._store.0.join(format!("objects/{shard}/{digest}"));
+    let object = fx._store.join(format!("objects/{shard}/{digest}"));
     assert!(object.exists(), "object missing at {}", object.display());
     let mut bytes = std::fs::read(&object).unwrap();
     let mid = bytes.len() / 2;
@@ -589,7 +592,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         source_tip: None,
         delete_paths: vec![],
         entries,
-        store_root_real: Some(fx._store.0.clone()),
+        store_root_real: Some(fx._store.to_path_buf()),
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],

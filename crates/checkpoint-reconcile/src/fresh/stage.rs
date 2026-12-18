@@ -442,6 +442,7 @@ mod placement_tests {
         let base = std::env::temp_dir().join(format!("ckpt-place-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let _base_guard = checkpoint_testdir::TestDir::adopt(&base);
         let blob = One(b"x".to_vec());
         let manifest = TreeManifest::new(
             None,

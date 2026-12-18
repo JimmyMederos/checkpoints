@@ -49,7 +49,7 @@ fn pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed
     let before = std::fs::read(&record_path).unwrap();
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -82,7 +82,6 @@ fn pending_decision_is_re_marked_and_reachable_content_is_announced_not_replayed
             "finished_at"
         ]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -123,7 +122,7 @@ fn resurrection_preserves_bytes_presence_value_and_key_order() {
     std::fs::write(old.join("decisions.jsonl"), rows).unwrap();
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -166,7 +165,6 @@ fn resurrection_preserves_bytes_presence_value_and_key_order() {
         stringify_plain_json(resurrected[3].as_object().unwrap().get("bytes").unwrap()).unwrap(),
         "9007199254740992"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -204,7 +202,7 @@ fn crash_stranded_live_record_is_restored_before_the_fresh_mark() {
     drop(authority);
     with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -213,7 +211,6 @@ fn crash_stranded_live_record_is_restored_before_the_fresh_mark() {
     assert_eq!(std::fs::read(record_path).unwrap(), before);
     assert_eq!(std::fs::read(root.join(staged)).unwrap(), before);
     assert!(run_dir.join("done.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -230,7 +227,7 @@ fn readable_done_is_finished_and_missing_decisions_is_safely_superseded() {
     .unwrap();
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -252,7 +249,6 @@ fn readable_done_is_finished_and_missing_decisions_is_safely_superseded() {
         .as_array()
         .unwrap()
         .is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -292,7 +288,7 @@ fn pending_transition_content_must_match_its_claimed_address_before_restore() {
         };
         let error = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -305,7 +301,6 @@ fn pending_transition_content_must_match_its_claimed_address_before_restore() {
         );
         assert!(!canonical.exists());
         assert!(!run_dir.join("done.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -338,12 +333,12 @@ fn post_validation_transition_swap_never_installs_attacker_bytes() {
         let staged = run_dir.join("removals").join(format!("blob-{id}"));
         std::fs::rename(&canonical, &staged).unwrap();
         let displaced = run_dir.join("removals/displaced-valid");
-        let signal = root.with_extension("validated-signal");
-        let release = root.with_extension("validated-release");
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("validated-signal"));
+        let release = checkpoint_testdir::TestDir::adopt(root.with_extension("validated-release"));
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
         let child = paused_gc(
-            root.clone(),
+            root.to_path_buf(),
             "gc:recovery-preflight-complete-before-publish",
         );
         wait_for(&signal);
@@ -355,9 +350,8 @@ fn post_validation_transition_swap_never_installs_attacker_bytes() {
         assert_eq!(std::fs::read(&staged).unwrap(), b"attacker");
         assert_eq!(std::fs::read(&displaced).unwrap(), original);
         clear_pause_env();
-        let _ = std::fs::remove_file(signal);
-        let _ = std::fs::remove_file(release);
-        std::fs::remove_dir_all(root).unwrap();
+        let _ = std::fs::remove_file(&signal);
+        let _ = std::fs::remove_file(&release);
     });
 }
 
@@ -372,7 +366,7 @@ fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
     let before_blob = std::fs::read(&blob).unwrap();
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -382,7 +376,6 @@ fn malformed_pending_decision_refuses_before_a_new_run_or_deletion() {
     assert_eq!(std::fs::read(record).unwrap(), before_record);
     assert_eq!(std::fs::read(blob).unwrap(), before_blob);
     assert_eq!(std::fs::read_dir(root.join("gc")).unwrap().count(), 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -414,7 +407,7 @@ fn malformed_decision_authority_and_unexplained_transitions_refuse() {
         }
         let error = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -422,7 +415,6 @@ fn malformed_decision_authority_and_unexplained_transitions_refuse() {
         });
         assert_eq!(error.code, "gc/cannot-assess");
         assert!(!pending.join("done.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -455,7 +447,7 @@ fn duplicate_pending_targets_refuse_before_any_recovery_write() {
     std::fs::rename(&canonical, &staged).unwrap();
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -465,7 +457,6 @@ fn duplicate_pending_targets_refuse_before_any_recovery_write() {
     assert!(!canonical.exists());
     assert_eq!(std::fs::read(staged).unwrap(), bytes);
     assert!(!root.join("gc/duplicate/done.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// H130: two pending runs may claim one target (two interrupted runs), but
@@ -500,7 +491,7 @@ fn two_runs_stranding_conflicting_bytes_for_one_target_refuse() {
     std::fs::remove_file(&record_path).unwrap();
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -517,7 +508,6 @@ fn two_runs_stranding_conflicting_bytes_for_one_target_refuse() {
     }
     assert!(!root.join("gc/run-a/done.json").exists());
     assert!(!root.join("gc/run-b/done.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// One pending run named `run` that meant to replace pack `name` and was
@@ -587,7 +577,6 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
         std::fs::read(&canonical).unwrap() == good,
         "the verified copy is restored, not the rotted one"
     );
-    std::fs::remove_dir_all(root).unwrap();
 
     // The only copy has one rotted entry: the intact entry (the reachable
     // object, here held only by this pack) is salvaged as a loose object,
@@ -672,7 +661,6 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     std::fs::remove_file(&receipt).unwrap();
     gc_once(&root).unwrap();
     assert!(!root.join("gc/gc-0-old").exists(), "released, then pruned");
-    std::fs::remove_dir_all(root).unwrap();
 
     // Two runs each hold a rotted copy: every run holding a copy keeps the
     // receipt, so retention keeps BOTH copies, not only the first run's.
@@ -700,7 +688,6 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
             "{run} holds the receipt"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 
     // Two copies that both verify but differ in a header byte no index
     // covers: either serves the same verified objects, so one is restored.
@@ -714,7 +701,6 @@ fn a_stranded_pack_whose_body_rotted_is_never_restored() {
     gc_once(&root).unwrap();
     let restored = std::fs::read(root.join("objects/pack").join(format!("{name}.pack"))).unwrap();
     assert!(restored == good || restored == other);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -723,7 +709,7 @@ fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
     add_orphans(&root);
     let outcome = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -793,7 +779,6 @@ fn receipt_rows_keep_exact_field_order_and_done_discriminator() {
         progress.as_object().unwrap().keys().collect::<Vec<_>>(),
         vec!["record_type", "run", "kind", "id", "bytes", "present", "at"]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -879,7 +864,6 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
             .expect("salvaged shard must be synced");
         assert!(objects_pos < shard_pos);
         assert_eq!(std::fs::read(&intact_path).unwrap(), intact);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // (b) EIO on objects/ at mkdir time refuses before rename (cleaning up the
@@ -936,7 +920,6 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         assert!(objects_pos < shard_pos);
         assert_eq!(std::fs::read(&target).unwrap(), intact);
         assert!(root.join("gc/gc-salvage-retry/done.json").is_file());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // (c) EIO on the shard itself (after rename) leaves the salvaged file
@@ -983,6 +966,5 @@ fn salvage_into_new_shard_syncs_objects_parent_and_rechecks_on_retry() {
         assert!(synced.contains(&shard_id));
         assert!(!synced.contains(&objects_id));
         assert!(root.join("gc/gc-salvage-shard-retry/done.json").is_file());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -23,4 +23,5 @@ checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-store = { path = "../checkpoint-store" }

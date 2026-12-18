@@ -643,6 +643,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("ckpt-resolve-names-{test}-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
+        let _root_guard = checkpoint_testdir::TestDir::adopt(&root);
         let held = PlatformRootedDir::open(&root).unwrap();
         run(&root, LiveTreeAuthority::from_rooted(held, &root).unwrap());
         std::fs::remove_dir_all(root).unwrap();

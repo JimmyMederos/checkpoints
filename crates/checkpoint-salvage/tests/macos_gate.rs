@@ -10,6 +10,7 @@ use std::process::Command;
 fn reconstructing_into_a_directory_refuses_on_macos() {
     let base = std::env::temp_dir().join(format!("ckpt-salvage-gate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     let store = base.join("store");
     std::fs::create_dir_all(&store).unwrap();
     let dest = base.join("dest");

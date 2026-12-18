@@ -12,7 +12,7 @@ fn invoke(
     let _lock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("CHECKPOINT_RS_NOW_MS", NOW);
     let result = garbage_collect(GcRequest {
-        root: fixture.root.clone(),
+        root: fixture.root.to_path_buf(),
         consented,
         project_id: Some(project.to_owned()),
     });

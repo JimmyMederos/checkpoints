@@ -16,6 +16,7 @@ fn entries_limited_stops_reading_at_the_limit() {
         std::env::temp_dir().join(format!("checkpoint-fs-win-entries-{}", std::process::id()));
     let dir = base.join("wide");
     std::fs::create_dir_all(&dir).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&base);
     const TOTAL: u64 = 100;
     const LIMIT: u64 = 10;
     for index in 0..TOTAL {

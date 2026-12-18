@@ -21,7 +21,7 @@ use common::{mint_record, paths_of, temp_store, write_head};
 // Windows-target builds compile this Linux-focused hostile suite but
 // never reach its unix-only helper — dead-code there is expected (review F6).
 #[cfg_attr(windows, allow(dead_code))]
-fn outside_dir(root: &Path, tag: &str) -> PathBuf {
+fn outside_dir(root: &Path, tag: &str) -> checkpoint_testdir::TestDir {
     let dir = root.parent().unwrap().join(format!(
         "ckpt-history-hostile-{tag}-{}-{}-{}",
         std::process::id(),
@@ -37,7 +37,7 @@ fn outside_dir(root: &Path, tag: &str) -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 fn code_of(err: &checkpoint_history::Error) -> String {

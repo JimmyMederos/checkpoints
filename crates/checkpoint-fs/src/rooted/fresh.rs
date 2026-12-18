@@ -759,6 +759,7 @@ mod fresh_tests {
         let base = std::env::temp_dir().join(format!("ckpt-fresh-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&base);
         let root = crate::StdRootedDir::open(&base).unwrap();
         let mut tree = root.create_fresh_tree("t").unwrap();
         tree.create_dirs(["a"]).unwrap();
@@ -782,6 +783,7 @@ mod fresh_tests {
             std::env::temp_dir().join(format!("ckpt-fresh-stat-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&base);
         let root = crate::StdRootedDir::open(&base).unwrap();
         let mut tree = root.create_fresh_tree("t").unwrap();
         tree.create_dirs(["d"]).unwrap();

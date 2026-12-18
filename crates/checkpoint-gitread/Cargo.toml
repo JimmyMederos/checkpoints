@@ -14,5 +14,6 @@ miniz_oxide.workspace = true
 sha1dc.workspace = true
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 # Previous checked backend remains an independent compatibility oracle only.
 sha1-checked.workspace = true

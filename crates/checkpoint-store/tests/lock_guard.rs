@@ -4,16 +4,15 @@
 #![cfg(unix)]
 
 use std::fs::File;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use checkpoint_store::{take_late_warnings, with_lock, StoreLock};
 
-fn temp_root(tag: &str) -> PathBuf {
+fn temp_root(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!("ckpt-lock-guard-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 /// Hold the store's guard the way a busy writer would: its OS lock, for as

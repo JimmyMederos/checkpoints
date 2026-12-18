@@ -13,6 +13,7 @@ mod write_observe_tests {
         let dir = std::env::temp_dir().join(format!("ckpt-observe-ok-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("a")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         let auth = {
             let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
             LiveTreeAuthority::from_rooted(rooted, &dir).unwrap()

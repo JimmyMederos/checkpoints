@@ -225,6 +225,7 @@ mod tests {
     fn a_tree_is_told_without_the_kinds_of_a_listing() {
         let base = std::env::temp_dir().join(format!("ckpt-held-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
         let odd = OsStr::from_bytes(b"d\xe9");
         std::fs::create_dir_all(base.join("src").join(odd)).unwrap();
         std::fs::create_dir_all(base.join("empty/deeper")).unwrap();

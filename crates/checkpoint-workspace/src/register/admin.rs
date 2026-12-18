@@ -658,6 +658,7 @@ mod tests {
         base: PathBuf,
         common: PathBuf,
         head: String,
+        _dir: checkpoint_testdir::TestDir,
     }
 
     fn git_in(dir: &Path, args: &[&str]) -> (i32, String) {
@@ -681,6 +682,7 @@ mod tests {
     fn repo(label: &str) -> Repo {
         let base = std::env::temp_dir().join(format!("ckpt-admin-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        let dir = checkpoint_testdir::TestDir::adopt(base.clone());
         std::fs::create_dir_all(base.join("proj")).unwrap();
         let proj = base.join("proj");
         assert_eq!(git_in(&proj, &["init", "-q", "-b", "main"]).0, 0);
@@ -705,6 +707,7 @@ mod tests {
             common: std::fs::canonicalize(proj.join(".git")).unwrap(),
             base: std::fs::canonicalize(&base).unwrap(),
             head,
+            _dir: dir,
         }
     }
 

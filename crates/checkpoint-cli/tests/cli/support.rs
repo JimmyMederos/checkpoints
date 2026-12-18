@@ -47,15 +47,17 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-pub(super) fn tempdir(tag: &str) -> PathBuf {
+/// A fresh directory, removed (permissions restored first) when the guard
+/// drops, also when the test fails.
+pub(super) fn tempdir(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!(
         "checkpoint-cli-test-{}-{}",
         std::process::id(),
         tag
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = checkpoint_testdir::remove_tree(&dir);
     std::fs::create_dir_all(&dir).expect("tempdir");
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 pub(super) struct Outcome {

@@ -56,12 +56,12 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
             let replacement = fixture();
             let (original_record, original_blob) = add_orphans(&root);
             let (replacement_record, replacement_blob) = add_orphans(&replacement);
-            let displaced = root.with_extension("original");
-            let signal = root.with_extension("signal");
-            let release = root.with_extension("release");
-            std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-            std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-            let child = paused_gc(root.clone(), seam);
+            let displaced = checkpoint_testdir::TestDir::adopt(root.with_extension("original"));
+            let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("signal"));
+            let release = checkpoint_testdir::TestDir::adopt(root.with_extension("release"));
+            std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+            std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+            let child = paused_gc(root.to_path_buf(), seam);
             wait_for(&signal);
             if let Err(refused) = std::fs::rename(&root, &displaced) {
                 // Windows only: a directory that holds open handles (the
@@ -82,10 +82,8 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
                     .join(replacement_record.strip_prefix(&replacement).unwrap())
                     .exists());
                 clear_pause_env();
-                let _ = std::fs::remove_file(signal);
-                let _ = std::fs::remove_file(release);
-                std::fs::remove_dir_all(root).unwrap();
-                std::fs::remove_dir_all(replacement).unwrap();
+                let _ = std::fs::remove_file(&signal);
+                let _ = std::fs::remove_file(&release);
                 return;
             }
             std::fs::rename(&replacement, &root).unwrap();
@@ -109,10 +107,8 @@ fn persistent_root_replacement_refuses_at_every_gc_authority_boundary() {
                 .exists());
             assert!(!root.join("gc").exists(), "{seam}");
             clear_pause_env();
-            let _ = std::fs::remove_file(signal);
-            let _ = std::fs::remove_file(release);
-            std::fs::remove_dir_all(root).unwrap();
-            std::fs::remove_dir_all(displaced).unwrap();
+            let _ = std::fs::remove_file(&signal);
+            let _ = std::fs::remove_file(&release);
         });
     }
 }
@@ -124,13 +120,14 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
         let attacker = fixture();
         let (original_record, original_blob) = add_orphans(&root);
         let (attacker_record, attacker_blob) = add_orphans(&attacker);
-        let displaced = root.with_extension("original");
-        let attacker_displaced = root.with_extension("attacker");
-        let signal = root.with_extension("signal");
-        let release = root.with_extension("release");
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-        let child = paused_gc(root.clone(), "gc:authority-opened-before-mark");
+        let displaced = checkpoint_testdir::TestDir::adopt(root.with_extension("original"));
+        let attacker_displaced =
+            checkpoint_testdir::TestDir::adopt(root.with_extension("attacker"));
+        let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("signal"));
+        let release = checkpoint_testdir::TestDir::adopt(root.with_extension("release"));
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+        let child = paused_gc(root.to_path_buf(), "gc:authority-opened-before-mark");
         wait_for(&signal);
         if let Err(refused) = std::fs::rename(&root, &displaced) {
             // Windows only (see the first test): the store holds open
@@ -147,10 +144,8 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
             assert!(attacker_record.exists());
             assert!(attacker_blob.exists());
             clear_pause_env();
-            let _ = std::fs::remove_file(signal);
-            let _ = std::fs::remove_file(release);
-            std::fs::remove_dir_all(root).unwrap();
-            std::fs::remove_dir_all(attacker).unwrap();
+            let _ = std::fs::remove_file(&signal);
+            let _ = std::fs::remove_file(&release);
             return;
         }
         std::fs::rename(&attacker, &root).unwrap();
@@ -167,10 +162,8 @@ fn swap_back_cannot_mix_an_attacker_mark_with_the_original_sweep() {
             .join(attacker_blob.strip_prefix(&attacker).unwrap())
             .exists());
         clear_pause_env();
-        let _ = std::fs::remove_file(signal);
-        let _ = std::fs::remove_file(release);
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(attacker_displaced).unwrap();
+        let _ = std::fs::remove_file(&signal);
+        let _ = std::fs::remove_file(&release);
     });
 }
 
@@ -189,7 +182,6 @@ fn a_store_holding_a_live_writer_lock_cannot_be_renamed_over_a_root() {
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     assert!(replacement.join("lock.json").exists());
     let _ = lock.release();
-    std::fs::remove_dir_all(replacement).unwrap();
 }
 
 /// Unix: Windows cannot stage this (see the test above).
@@ -203,12 +195,12 @@ fn replacement_store_writer_lock_is_never_bypassed() {
         let (replacement_record, replacement_blob) = add_orphans(&replacement);
         let mut replacement_lock = checkpoint_store::StoreLock::new(&replacement).unwrap();
         replacement_lock.acquire("writer").unwrap();
-        let displaced = root.with_extension("original");
-        let signal = root.with_extension("signal");
-        let release = root.with_extension("release");
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
-        let child = paused_gc(root.clone(), "gc:authority-opened-before-lock");
+        let displaced = checkpoint_testdir::TestDir::adopt(root.with_extension("original"));
+        let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("signal"));
+        let release = checkpoint_testdir::TestDir::adopt(root.with_extension("release"));
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
+        let child = paused_gc(root.to_path_buf(), "gc:authority-opened-before-lock");
         wait_for(&signal);
         std::fs::rename(&root, &displaced).unwrap();
         std::fs::rename(&replacement, &root).unwrap();
@@ -229,9 +221,7 @@ fn replacement_store_writer_lock_is_never_bypassed() {
             .exists());
         clear_pause_env();
         let _ = replacement_lock.release();
-        let _ = std::fs::remove_file(signal);
-        let _ = std::fs::remove_file(release);
-        std::fs::remove_dir_all(root).unwrap();
-        std::fs::remove_dir_all(displaced).unwrap();
+        let _ = std::fs::remove_file(&signal);
+        let _ = std::fs::remove_file(&release);
     });
 }
