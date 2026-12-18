@@ -201,6 +201,7 @@ impl Run<'_> {
                             streams.end(Some(freed.with_streams));
                         }
                         r.state = STATE_QUARANTINED.to_string();
+                        r.session = None;
                         r.last_seen_at = now.clone();
                         Ok(())
                     }

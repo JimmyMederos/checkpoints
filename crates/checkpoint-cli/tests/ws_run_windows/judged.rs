@@ -183,3 +183,39 @@ fn recycle_refuses_while_a_run_is_live() {
     assert_eq!(finished(runner).code, 0);
     assert_eq!(recycle::state_of(&w, "agent-2"), "absent");
 }
+
+/// Re-check of 99e087ee, finding 1: a run killed, its session ended on
+/// record, then reclaimed. The reclaim clears the session it judged ended in
+/// the same update, so the reclaimed record keeps none (schema 1): after any
+/// restart there is no earlier boot's session to read as cannot-tell, and a
+/// restore is not refused for one that `ws release` could not clear.
+#[test]
+fn a_reclaim_leaves_no_session_on_the_record_to_wedge_a_restore() {
+    let w = world("run-reclaim-ended");
+    assert_eq!(w.ckpt(&["save", "-m", "project"]).code, 0);
+    let mut strays = Strays(Vec::new());
+    let at = strays.at(&w.base, "agent");
+    let words = agent("sleep", &at, &["away"]);
+    let mut runner = started(&w, &run_args("w1", &[], &words), 0);
+    let child = pid_at(&at);
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+    gone(child);
+    assert!(session_of(&w, "w1").is_some(), "the killed run's session");
+    let schema = |w: &World| record(w, "w1").get("schema").and_then(JsonValue::as_int);
+    assert_eq!(schema(&w), Some(3));
+
+    let out = w.ckpt(&["ws", "reclaim", "w1", "--yes", "--keep-branch"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let reclaimed = record(&w, "w1");
+    assert_eq!(
+        text(&JsonValue::Object(reclaimed.clone()), &["state"]),
+        "reclaimed"
+    );
+    assert!(reclaimed.get("session").is_none(), "{reclaimed:?}");
+    assert_eq!(schema(&w), Some(1));
+
+    let out = w.ckpt(&["ws", "restore", "w1", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(w.ws("w1").join(".checkpoint-workspace").exists());
+}

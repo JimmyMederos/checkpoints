@@ -177,5 +177,78 @@ fn paths_longer_than_create_process_takes_are_refused() {
     let mut with_separator = long(258).into_os_string();
     with_separator.push(r"\");
     assert_eq!(too_long(program, Path::new(&with_separator)), None);
+    // Only one last separator is Windows' own (re-check suspicion 3).
+    with_separator.push(r"\");
+    assert!(too_long(program, Path::new(&with_separator)).is_some());
     assert!(too_long(program, &long(259)).is_some_and(|why| why.contains("259 characters")));
+}
+
+fn run_at(phase: Phase) -> Arc<Run> {
+    Arc::new(Run {
+        phase: Mutex::new(phase),
+        changed: Condvar::new(),
+        store: PathBuf::from(r"C:\no-such-store"),
+        workspace_id: "ws-0000000000000000".into(),
+        unit: "job:000000000000".into(),
+        released_before: None,
+    })
+}
+
+/// Re-check of 99e087ee, finding 2: before the main thread starts to record
+/// the session, a console event ends ckpt and nothing is written, then or
+/// later (the main thread sees `Done` and records nothing).
+#[test]
+fn a_console_event_before_the_session_is_recorded_writes_nothing() {
+    for event in [ConsoleEvent::Interrupt, ConsoleEvent::Close] {
+        let run = run_at(Phase::Before);
+        assert!(!run.on_console_event(event));
+        assert!(matches!(*run.phase(), Phase::Done));
+    }
+}
+
+/// While the session is being recorded, a Ctrl-C is kept for the main
+/// thread, which takes the beginning back once it is written.
+#[test]
+fn ctrl_c_while_the_session_is_recorded_is_left_to_the_main_thread() {
+    let run = run_at(Phase::Recording { interrupted: false });
+    assert!(run.on_console_event(ConsoleEvent::Interrupt));
+    assert!(matches!(
+        *run.phase(),
+        Phase::Recording { interrupted: true }
+    ));
+}
+
+/// A closed console while the session is being recorded: the handler waits
+/// for the main thread to take the beginning back before it lets Windows end
+/// ckpt, so the record is never written after it was taken back.
+#[test]
+fn a_close_while_the_session_is_recorded_waits_for_the_main_thread() {
+    let run = run_at(Phase::Recording { interrupted: false });
+    let handler = {
+        let run = Arc::clone(&run);
+        std::thread::spawn(move || run.on_console_event(ConsoleEvent::Close))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(*run.phase(), Phase::Closing) {
+        assert!(
+            Instant::now() < deadline,
+            "the handler never took the close"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!handler.is_finished(), "the handler did not wait");
+    // What the main thread does once its record is written and taken back.
+    run.set(run.phase(), Phase::Done);
+    assert!(!handler.join().unwrap(), "a close never lets ckpt go on");
+}
+
+/// Once all is recorded, Ctrl-C changes nothing and a close ends ckpt at once.
+#[test]
+fn after_the_end_is_recorded_a_console_event_waits_for_nothing() {
+    let run = run_at(Phase::Done);
+    assert!(run.on_console_event(ConsoleEvent::Interrupt));
+    let started = Instant::now();
+    assert!(!run.on_console_event(ConsoleEvent::Close));
+    assert!(started.elapsed() < Duration::from_secs(1));
 }

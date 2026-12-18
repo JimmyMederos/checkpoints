@@ -50,7 +50,8 @@ it. --undo takes the release back. Only a ready workspace can be released.
 Changes the registry record only, never the tree. A session that `ckpt ws
 run` recorded in an earlier boot of this machine cannot be told ended (a
 copy of the machine could share the store): a plain release clears it on
-your say-so, and says so; --undo never clears a session."
+your say-so, and says so. --undo clears only a session shown to have ended
+in this boot, never an earlier boot's or one whose end cannot be told."
 } else {
     "\
 Records that the agent or person that owns a workspace is done with it.

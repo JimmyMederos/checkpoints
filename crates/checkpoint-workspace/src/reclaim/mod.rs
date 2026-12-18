@@ -806,19 +806,24 @@ pub(crate) fn history_blockers(
     (blockers, vcs_facts)
 }
 
-/// Does `tree` or any directory above it hold a `.git`? (Used only to decide
-/// whether git being unavailable matters.)
 /// Under the store lock, before a reclaim writes its intent: what it planned
 /// on must still stand. A `ws run` session begun since stops it, plain
 /// (review B2) or stale (PR #37 review, finding 4), and so does a release
-/// taken back since a `--released-only` stale reclaim judged it
-/// (`stale` is `Some(released_only)` for a stale reclaim).
-pub(crate) fn changed_since_planned(
-    now: &Record,
+/// taken back since a `--released-only` stale reclaim judged it (`stale` is
+/// `Some(released_only)` for a stale reclaim). A session cleared meanwhile is
+/// not one that began.
+///
+/// The only session a plan lets through is one it judged ended; still on the
+/// record, it is cleared here, in the update that moves the record on. A
+/// reclaimed or quarantined record must not keep a Windows session: after a
+/// restart it would read as cannot-tell, and `ws restore` would refuse a
+/// record that `ws release` cannot touch (re-check of 99e087ee, finding 1).
+pub(crate) fn hold_to_plan(
+    now: &mut Record,
     planned: &Record,
     stale: Option<bool>,
 ) -> Result<(), CheckpointError> {
-    let began = now.session != planned.session;
+    let began = now.session.is_some() && now.session != planned.session;
     let changed = match stale {
         None if began => {
             return Err(refusal(
@@ -831,21 +836,34 @@ pub(crate) fn changed_since_planned(
                 JsonObject::new(),
             ))
         }
-        None => return Ok(()),
-        Some(_) if began => "a `ws run` session began",
-        Some(true) if now.released_at.is_none() => "its release was taken back",
-        Some(_) => return Ok(()),
+        None => None,
+        Some(_) if began => Some("a `ws run` session began"),
+        Some(true) if now.released_at.is_none() => Some("its release was taken back"),
+        Some(_) => None,
     };
-    Err(refusal(
-        "ws/stale-changed",
-        format!(
-            "{} changed after it was judged ({changed}); nothing was written",
-            now.name
-        ),
-        JsonObject::new(),
-    ))
+    if let Some(changed) = changed {
+        return Err(refusal(
+            "ws/stale-changed",
+            format!(
+                "{} changed after it was judged ({changed}); nothing was written",
+                now.name
+            ),
+            JsonObject::new(),
+        ));
+    }
+    now.session = None;
+    Ok(())
 }
 
+/// The reclaim's last update: `reclaimed`, with no session (a record that an
+/// older build left `reclaiming` may still name one).
+pub(crate) fn mark_reclaimed(record: &mut Record) {
+    record.state = STATE_RECLAIMED.to_string();
+    record.session = None;
+}
+
+/// Does `tree` or any directory above it hold a `.git`? (Used only to decide
+/// whether git being unavailable matters.)
 fn inside_a_repository(tree: &Path) -> bool {
     tree.ancestors()
         .any(|dir| !crate::staging::gone(&dir.join(".git")))

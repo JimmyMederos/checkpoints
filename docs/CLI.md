@@ -1491,10 +1491,13 @@ takes your word for it: it clears the session in the same update that
 records the release, and says "the session recorded by `ckpt ws run` in an
 earlier boot of this machine (…) was cleared on your say-so"
 (`session_cleared` in the receipt names it). `ws release --undo` keeps the
-workspace and never clears a session; it says how to clear one. A refusal
-(`ws/not-ready`) changes nothing, the session included. Any other session
-whose end cannot be told (another installation's, Linux's, one whose runner
-cannot be asked about) is left as it is.
+workspace and clears only a session shown to have ended in this boot, never
+an earlier boot's or one whose end cannot be told; it says how to clear one.
+Either form clears a session shown to have ended (on Windows the record is
+schema 1 again, and nothing is left to read as an earlier boot's after a
+restart). A refusal (`ws/not-ready`) changes nothing, the session included.
+Any other session whose end cannot be told (another installation's,
+Linux's, one whose runner cannot be asked about) is left as it is.
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
 writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,
@@ -2586,7 +2589,11 @@ while `ckpt ws run` is:
   that records the release ("the session recorded by `ckpt ws run` in an
   earlier boot of this machine (…) was cleared on your say-so";
   `session_cleared` in `--json`); `ws release --undo` keeps the workspace and
-  never clears a session. A runner that cannot be asked about, or whose
+  clears only a session shown to have ended in this boot, never an earlier
+  boot's or one whose end cannot be told. A
+  reclaim (plain or stale) clears the ended session it judged in the update
+  that moves the record on, so a reclaimed or quarantined record keeps none.
+  A runner that cannot be asked about, or whose
   creation time cannot be read, a `runner` or `boot` that is not understood,
   another installation's session, or Linux's: cannot-tell in any boot, and
   nothing clears it.
@@ -2595,8 +2602,11 @@ while `ckpt ws run` is:
   waits for it instead; a Ctrl-C while it waits ends it.
 - Ctrl-C and Ctrl-Break while the command runs are the command's: ckpt goes
   on, and records the end when the command returns. Before the command
-  exists, a Ctrl-C ends ckpt as it ends any program (exit `0xC000013A`), and
-  what ckpt recorded is taken back. A closed console, a logoff or a
+  exists, a Ctrl-C ends ckpt (exit `0xC000013A`) and leaves nothing recorded:
+  at once before ckpt begins to record the session, and, while it records it
+  (it may be waiting for the store lock), once it has, taking it back first.
+  A console closed while the session is recorded waits the same way. A
+  closed console, a logoff or a
   shutdown: ckpt ends the job and records the end before Windows ends ckpt
   (it waits for the store lock 1.5 s at most then: Windows ends a console
   program 5 s after it is told; an end not recorded is read as one once ckpt

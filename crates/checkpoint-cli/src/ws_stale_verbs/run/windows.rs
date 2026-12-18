@@ -25,12 +25,18 @@ use super::{earlier_session_ended, run_failed, said_ended};
 
 /// What a job that was told to end is given to empty.
 const SETTLE: Duration = Duration::from_secs(10);
-/// What the console's handler gives the job, and the store lock, when the
-/// console closes: Windows ends this process about 5 s after it is told.
+/// The budget of a console close. Windows ends this process 5 s after it
+/// tells it of a closed console (later for a logoff or a shutdown). The one
+/// thread that records after a close gives the job at most `CLOSE_SETTLE` to
+/// empty and the store lock at most `CLOSE_LOCK_WAIT`, then makes one durable
+/// write: about 4 s at worst. The thread that waits for it (the main thread
+/// in `finish`, or the handler while the main thread records) waits up to
+/// `HANDOVER`, longer than Windows ever waits, so neither returns, and so
+/// ends the process, while the other is writing: Windows' own end of the
+/// process is the only bound on the work.
 const CLOSE_SETTLE: Duration = Duration::from_secs(2);
 const CLOSE_LOCK_WAIT: Duration = Duration::from_millis(1500);
-/// How long one thread waits for the other to finish recording.
-const HANDOVER: Duration = Duration::from_secs(4);
+const HANDOVER: Duration = Duration::from_secs(25);
 /// The exit code of a process ended by Ctrl-C.
 const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 
@@ -109,7 +115,7 @@ pub(super) fn run(
         .into());
     }
     let run = Arc::new(Run {
-        phase: Mutex::new(Phase::Starting),
+        phase: Mutex::new(Phase::Before),
         changed: Condvar::new(),
         store: store.to_path_buf(),
         workspace_id: record.workspace_id.clone(),
@@ -165,17 +171,24 @@ struct Started {
 /// Where the run stands. The main thread and the console's handler (a
 /// thread Windows starts) each move it on under the lock, so exactly one of
 /// them starts the command and exactly one records the session's end.
+#[derive(Debug)]
 enum Phase {
-    /// No command yet; the session may already be recorded.
-    Starting,
+    /// Nothing recorded yet: a console event ends ckpt as it would have.
+    Before,
+    /// The main thread is recording the session. A Ctrl-C is kept for when
+    /// it has (`interrupted`); a closed console makes the handler wait. Then
+    /// the main thread takes the beginning back itself, so the record is
+    /// never written after it was taken back.
+    Recording { interrupted: bool },
     /// The command runs in the job.
     Running(Arc<JobChild>),
     /// The command returned (or never started): the main thread ends what is
     /// left and records it. A closed console only ends the job and waits.
     Finishing(Option<Arc<JobChild>>),
-    /// The console's handler took over: it ends the job and records the end,
-    /// or takes back the beginning. The main thread starts and records
-    /// nothing more.
+    /// A closed console. While the command runs, the handler took over: it
+    /// ends the job and records the end, and the main thread starts and
+    /// records nothing more. While the session was being recorded, the
+    /// handler waits for the main thread to take the beginning back.
     Closing,
     /// All recorded.
     Done,
@@ -238,18 +251,33 @@ impl Run {
     /// The main thread, from recording the session to recording its end.
     fn go(&self, registry: &Registry, record: &Record, started: Started) -> Result<i32, CliError> {
         let tree = Path::new(&record.path);
-        registry.begin_session_in(
+        {
+            let mut phase = self.phase();
+            if !matches!(*phase, Phase::Before) {
+                // A console event came first: ckpt is ending, nothing recorded.
+                return Ok(STATUS_CONTROL_C_EXIT as i32);
+            }
+            *phase = Phase::Recording { interrupted: false };
+        }
+        let begun = registry.begin_session_in(
             &record.workspace_id,
             &self.unit,
             Some(started.runner),
             Some(started.boot),
             started.ended.as_deref(),
-        )?;
+        );
         let args: Vec<&OsStr> = started.args.iter().map(OsString::as_os_str).collect();
         let job = {
             let mut phase = self.phase();
-            if !matches!(*phase, Phase::Starting) {
-                // The console's handler took the beginning back.
+            let told = !matches!(*phase, Phase::Recording { interrupted: false });
+            let closing = matches!(*phase, Phase::Closing);
+            if let Err(err) = begun {
+                self.set(phase, Phase::Done);
+                return Err(err.into());
+            }
+            if told {
+                drop(phase);
+                self.take_back(registry, record, closing);
                 return Ok(STATUS_CONTROL_C_EXIT as i32);
             }
             match windows_job::spawn_in_job(&started.program, &args, tree) {
@@ -306,6 +334,25 @@ impl Run {
         Ok(code as i32)
     }
 
+    /// A Ctrl-C or a closed console while the session was being recorded:
+    /// take its beginning back now that it is, then let the handler go
+    /// (Ctrl-C: ckpt exits as Ctrl-C ends a program).
+    fn take_back(&self, registry: &Registry, record: &Record, closing: bool) {
+        let _wait = closing.then(|| checkpoint_store::set_lock_wait(Some(CLOSE_LOCK_WAIT)));
+        if let Err(err) = registry.abandon_session(
+            &record.workspace_id,
+            &self.unit,
+            self.released_before.clone(),
+        ) {
+            crate::emit::diagnostic(format_args!(
+                "ckpt: {}: interrupted before the command started; the session in {} could not \
+                 be taken back ({}) and is read as ended once ckpt has exited",
+                record.name, self.unit, err.message
+            ));
+        }
+        self.set(self.phase(), Phase::Done);
+    }
+
     /// `CreateProcess` refused: take the session's beginning back.
     fn not_started(
         &self,
@@ -343,24 +390,37 @@ impl Run {
     /// whether this process goes on (Ctrl-C, Ctrl-Break); after a close,
     /// logoff or shutdown it never does.
     fn on_console_event(&self, event: ConsoleEvent) -> bool {
-        let phase = self.phase();
+        let mut phase = self.phase();
         match (&*phase, event) {
             // The command's (it shares the console), or a `--wait` to stop.
             (Phase::Running(_) | Phase::Finishing(_) | Phase::Done, ConsoleEvent::Interrupt) => {
                 true
             }
             (Phase::Done, ConsoleEvent::Close) => false,
-            (Phase::Starting, _) => {
-                // No command yet: ckpt ends as it would have, and what it
-                // recorded is taken back.
-                self.set(phase, Phase::Closing);
-                self.closing(None);
+            (Phase::Before, _) => {
+                // Nothing recorded, and nothing will be: ckpt ends as it would
+                // have.
+                self.set(phase, Phase::Done);
+                false
+            }
+            (Phase::Recording { .. }, ConsoleEvent::Interrupt) => {
+                // Taken back, and acted on, once the session is recorded.
+                *phase = Phase::Recording { interrupted: true };
+                true
+            }
+            (Phase::Recording { .. }, ConsoleEvent::Close) => {
+                // The main thread takes the beginning back once it is
+                // recorded; Windows ends this process after that (or after
+                // 5 s, before anything was written).
+                *phase = Phase::Closing;
+                self.changed.notify_all();
+                drop(self.wait_until_done(phase, HANDOVER));
                 false
             }
             (Phase::Running(job), ConsoleEvent::Close) => {
                 let job = Arc::clone(job);
                 self.set(phase, Phase::Closing);
-                self.closing(Some(&job));
+                self.closing(&job);
                 false
             }
             (Phase::Finishing(job), ConsoleEvent::Close) => {
@@ -378,28 +438,15 @@ impl Run {
         }
     }
 
-    /// The handler's part once it took over: end the job and record the
-    /// session's end, or, with no job, take back its beginning. The store
-    /// lock is waited for briefly: Windows ends this process soon, and an
-    /// end not recorded is still read as one once it has.
-    fn closing(&self, job: Option<&JobChild>) {
+    /// The handler's part once it took over from a running command: end
+    /// the job and record the session's end. The store lock is waited for
+    /// briefly (`HANDOVER` gives the budget): Windows ends this process soon,
+    /// and an end not recorded is still read as one once it has.
+    fn closing(&self, job: &JobChild) {
         let _wait = checkpoint_store::set_lock_wait(Some(CLOSE_LOCK_WAIT));
-        let registry = Registry::open(&self.store);
-        match job {
-            Some(job) => {
-                let _ = job.terminate(1);
-                if settled(job, CLOSE_SETTLE) {
-                    let _ = registry.end_session(&self.workspace_id, &self.unit);
-                }
-            }
-            // A no-op unless the session was recorded.
-            None => {
-                let _ = registry.abandon_session(
-                    &self.workspace_id,
-                    &self.unit,
-                    self.released_before.clone(),
-                );
-            }
+        let _ = job.terminate(1);
+        if settled(job, CLOSE_SETTLE) {
+            let _ = Registry::open(&self.store).end_session(&self.workspace_id, &self.unit);
         }
         self.set(self.phase(), Phase::Done);
     }
@@ -432,7 +479,7 @@ fn too_long(program: &Path, tree: &Path) -> Option<String> {
     }
     // The folder: at most MAX_PATH - 2, room left for the `\` Windows adds.
     let folder = tree.as_os_str().to_string_lossy();
-    let folder = folder.trim_end_matches(['\\', '/']);
+    let folder = folder.strip_suffix(['\\', '/']).unwrap_or(&folder);
     let length = folder.encode_utf16().count();
     if length > MAX_PATH - 2 {
         return Some(format!(

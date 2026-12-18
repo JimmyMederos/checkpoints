@@ -225,6 +225,20 @@ fn undo_keeps_the_workspace_during_and_after_a_session() {
     assert_eq!(w.ckpt(&["ws", "release", "w1", "--undo"]).code, 0);
     assert!(session_of(&w, "w1").is_none());
     assert!(released_at(&w, "w1").is_none());
+
+    // A plain release clears it too (re-check of 99e087ee, finding 3): the
+    // record is schema 1 again, with nothing to read as an earlier boot's
+    // session after a restart.
+    edit_record(&w, "w1", |r| {
+        r.set("session", session(&gone_runner, &this_boot()))
+    });
+    let said = w.ckpt(&["ws", "release", "w1", "--json"]);
+    assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
+    assert_eq!(text(&said.json(), &["session_cleared"]), "job:0123456789ab");
+    assert!(session_of(&w, "w1").is_none());
+    assert!(released_at(&w, "w1").is_some());
+    let schema = record(&w, "w1").get("schema").and_then(JsonValue::as_int);
+    assert_eq!(schema, Some(1));
 }
 
 /// Suspicion A4: `CreateProcess` takes a program path of at most 259

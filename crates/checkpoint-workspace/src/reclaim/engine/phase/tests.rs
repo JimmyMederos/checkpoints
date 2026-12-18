@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::registry::AdoptRequest;
+use crate::registry::{AdoptRequest, STATE_RECLAIMED};
 
 const OP: &str = "0123456789abcdef";
 const OTHER_OP: &str = "fedcba9876543210";

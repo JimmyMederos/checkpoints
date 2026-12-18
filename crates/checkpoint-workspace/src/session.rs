@@ -148,18 +148,24 @@ pub fn restarted_since(session: &Session) -> bool {
 }
 
 /// What `ws release` clears of `session` along with the release, in the
-/// same update: under `--undo` (keep the workspace) an ended session, whose
-/// implied release is taken back (PR #37 review, finding 2); under a plain
-/// release a Windows session of an earlier boot of this machine, on the
-/// person's word (a copy of the machine sharing the store could still run
-/// it). `--undo` never clears a session whose end is not known. Returns the
-/// unit to clear, and whether the session is of an earlier boot.
+/// same update:
+/// - a session shown to have ended, with or without `--undo` (under
+///   `--undo` its implied release is taken back, PR #37 review, finding 2;
+///   either way a Windows record goes back to schema 1, and nothing is left
+///   to read as an earlier boot's after a restart);
+/// - under a plain release only, a Windows session of an earlier boot of
+///   this machine, on the person's word (a copy of the machine sharing the
+///   store could still run it).
+///
+/// `--undo` never clears a session whose end is not known (an earlier
+/// boot's, or one that cannot be told). Returns the unit to clear, and
+/// whether the session is of an earlier boot.
 pub fn release_clears(session: &Session, undo: bool) -> (Option<&str>, bool) {
     let earlier_boot = restarted_since(session);
     let clear = if earlier_boot {
         !undo
     } else {
-        undo && session_state(session) == ScopeState::Ended
+        session_state(session) == ScopeState::Ended
     };
     (clear.then_some(session.unit.as_str()), earlier_boot)
 }

@@ -816,13 +816,15 @@ pub(crate) fn cmd_ws_release(
         ),
     };
     let mut lines = vec![line];
+    if let Some(unit) = clear.as_deref().filter(|_| cleared) {
+        doc.set("session_cleared", JsonValue::from(unit));
+    }
     if let Some(unit) = earlier_boot {
         if cleared {
             lines.push(format!(
                 "the session recorded by `ckpt ws run` in an earlier boot of this machine ({unit}) \
                  was cleared on your say-so"
             ));
-            doc.set("session_cleared", JsonValue::from(unit.as_str()));
         } else if record.session.as_ref().is_some_and(|s| s.unit == unit) {
             lines.push(format!(
                 "its session ({unit}) was recorded by `ckpt ws run` in an earlier boot of this \

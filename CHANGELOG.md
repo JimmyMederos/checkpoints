@@ -10,7 +10,8 @@
   (run it through `cmd /c` yourself), and a program is never taken from the tree for a
   bare name (nor from a relative folder of `PATH`). A session recorded in an earlier
   boot of this machine is not read as ended: a plain `ws release` clears it on your
-  say-so (`--undo` never clears a session). A record with a Windows session is
+  say-so (`--undo` clears only a session shown to have ended in this boot, never an
+  earlier boot's or one whose end cannot be told). A record with a Windows session is
   written with schema 3, so ckpt 0.1.1 and older leave it alone. See
   [docs/CLI.md](docs/CLI.md#ws-run-on-windows).
 - **An ordinary `ws reclaim` refuses a workspace whose `ws run` session runs**

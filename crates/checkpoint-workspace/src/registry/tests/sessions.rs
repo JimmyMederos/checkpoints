@@ -131,3 +131,67 @@ fn a_session_kept_by_undo_ends_kept() {
     let after = registry.resolve(&id).unwrap();
     assert_eq!((after.session, after.released_at), (None, None));
 }
+
+/// Re-check of 99e087ee, findings 1 and 5: under the store lock a reclaim
+/// keeps to its plan. The ended session it judged is cleared in the update
+/// that moves the record on (so no reclaimed record keeps a Windows
+/// session); one cleared meanwhile is not one that began; another one stops
+/// it.
+#[test]
+fn a_reclaim_clears_the_ended_session_it_planned_with_and_stops_at_a_new_one() {
+    use crate::reclaim::hold_to_plan;
+    let sb = Sandbox::new("session-hold-to-plan");
+    let registry = sb.registry();
+    let id = adopt(&registry, &sb.tree("w1")).record.workspace_id;
+    let runner = Some("77:133000000000000000".to_string());
+    let planned = registry
+        .begin_session_in(&id, "job:aaaaaaaaaaaa", runner, Some(BOOT.into()), None)
+        .unwrap();
+    let mut other = planned.clone();
+    other.session.as_mut().unwrap().unit = "job:bbbbbbbbbbbb".into();
+    let mut cleared = planned.clone();
+    cleared.session = None;
+
+    for stale in [None, Some(false), Some(true)] {
+        // The session it judged ended: cleared, and the record is schema 1.
+        let mut now = planned.clone();
+        now.released_at = Some("2026-12-18T00:00:00.000Z".into());
+        hold_to_plan(&mut now, &planned, stale).unwrap();
+        assert_eq!(now.session, None, "{stale:?}");
+        let schema = now
+            .to_json()
+            .as_object()
+            .unwrap()
+            .get("schema")
+            .and_then(JsonValue::as_int);
+        assert_eq!(schema, Some(REGISTRY_SCHEMA));
+        // Cleared meanwhile (an `--undo`, a stale run): not a new session.
+        let mut now = cleared.clone();
+        now.released_at = Some("2026-12-18T00:00:00.000Z".into());
+        hold_to_plan(&mut now, &planned, stale).unwrap();
+        // Another session: refused, nothing changed.
+        let mut now = other.clone();
+        let err = hold_to_plan(&mut now, &planned, stale).unwrap_err();
+        let code = if stale.is_some() {
+            "ws/stale-changed"
+        } else {
+            "ws/session-active"
+        };
+        assert_eq!(err.code, code);
+        assert!(err.message.contains("began"), "{}", err.message);
+        assert_eq!(now.session, other.session);
+    }
+    // Planned with none, one begun since: refused.
+    let mut now = planned.clone();
+    let err = hold_to_plan(&mut now, &cleared, None).unwrap_err();
+    assert_eq!(err.code, "ws/session-active");
+    // A `--released-only` stale run whose release was taken back.
+    let mut now = cleared.clone();
+    now.released_at = None;
+    let err = hold_to_plan(&mut now, &cleared, Some(true)).unwrap_err();
+    assert!(
+        err.message.contains("release was taken back"),
+        "{}",
+        err.message
+    );
+}

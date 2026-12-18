@@ -125,3 +125,36 @@ fn ws_run_wait_is_refused_off_windows() {
     assert!(out.stderr.contains("cli/usage"), "{}", out.stderr);
     assert_eq!(session_of(&sb, &id), None);
 }
+
+/// Re-check of 99e087ee, finding 1, on Linux: the ended session the plan
+/// judged is cleared in the update that moves the record on, so a reclaimed
+/// record keeps no session.
+#[test]
+fn a_plain_reclaim_clears_the_ended_session_it_judged() {
+    if !user_systemd("reclaim-ended-session") {
+        return;
+    }
+    let sb = Sandbox::new("ws-run-reclaim-ended");
+    let tree = sb.tree("w1");
+    let id = sb.adopt(&tree);
+    let path = sb.store().join("workspaces").join(format!("{id}.json"));
+    let JsonValue::Object(mut fields) = sb.record(&id) else {
+        panic!("a record that is not an object");
+    };
+    // Its runner gone (pid 1 started at another time), its scope never made.
+    let session = format!(
+        r#"{{"unit":"ckpt-ws-{id}-000000000000.scope","started_at":"2026-12-17T00:00:00.000Z","runner":"1:1","keep":false}}"#
+    );
+    fields.set("session", checkpoint_format::parse_json(&session).unwrap());
+    let mut bytes = checkpoint_format::canonical_bytes(&fields.into()).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).unwrap();
+    let (code, codes) = blockers(&sb, "w1");
+    assert!(!codes.iter().any(|c| c.contains("session")), "{codes:?}");
+    assert_eq!(code, 0, "{codes:?}");
+
+    let out = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    assert_eq!(session_of(&sb, &id), None);
+}

@@ -64,8 +64,7 @@ use crate::observe::Walked;
 use crate::policy::{self, ResolvedPolicy};
 use crate::registry::{
     canonical_tree, now_iso, ReclaimInfo, Record, Registry, VcsCleanup, PHASE_DELETING, PHASE_DONE,
-    PHASE_INTENT, STATE_DAMAGED, STATE_HELD, STATE_QUARANTINED, STATE_READY, STATE_RECLAIMED,
-    STATE_RECLAIMING,
+    PHASE_INTENT, STATE_DAMAGED, STATE_HELD, STATE_QUARANTINED, STATE_READY, STATE_RECLAIMING,
 };
 use crate::saved::{load_manifest, Saved};
 use crate::status::workspace_status_under;
@@ -737,7 +736,7 @@ impl<'a> Run<'a> {
                     ));
                 }
                 let stale = self.stale.as_ref().map(|stale| stale.released_only);
-                super::changed_since_planned(r, &self.record, stale)?;
+                super::hold_to_plan(r, &self.record, stale)?;
                 r.state = STATE_RECLAIMING.to_string();
                 r.rescue_head = Some(self.head.clone());
                 r.policy_hash = policy_hash.clone();
@@ -1775,7 +1774,7 @@ impl<'a> Run<'a> {
                         info.bytes_freed = Some(freed);
                         info.vcs_cleanup = cleanup.clone();
                         facts::streams_finished(info, streams);
-                        r.state = STATE_RECLAIMED.to_string();
+                        super::mark_reclaimed(r);
                         r.last_seen_at = now.clone();
                         Ok(())
                     }
