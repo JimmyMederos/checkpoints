@@ -223,7 +223,7 @@ pub use backend::windows_impl::{
 pub mod windows_job {
     pub use crate::backend::windows_impl::{
         command_line, console_interrupts, hold_console_events, process_names, spawn_in_job,
-        JobChild,
+        ConsoleEvent, ConsoleEvents, JobChild, OnConsoleEvent,
     };
 }
 

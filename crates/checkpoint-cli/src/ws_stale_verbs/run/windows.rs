@@ -7,26 +7,36 @@
 //! runs any more, and the next look reads it as ended.
 
 use std::ffi::{OsStr, OsString};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_fs::windows_job::{self, JobChild};
+use checkpoint_fs::windows_job::{self, ConsoleEvent, JobChild};
 use checkpoint_workspace::registry::{Record, Registry};
 use checkpoint_workspace::session;
 
 use crate::args::ParsedArgs;
 use crate::store::CliError;
 
-use super::{earlier_session_ended, run_failed};
+use super::{earlier_session_ended, run_failed, said_ended};
 
 /// What a job that was told to end is given to empty.
 const SETTLE: Duration = Duration::from_secs(10);
+/// What the console's handler gives the job, and the store lock, when the
+/// console closes: Windows ends this process about 5 s after it is told.
+const CLOSE_SETTLE: Duration = Duration::from_secs(2);
+const CLOSE_LOCK_WAIT: Duration = Duration::from_millis(1500);
+/// How long one thread waits for the other to finish recording.
+const HANDOVER: Duration = Duration::from_secs(4);
+/// The exit code of a process ended by Ctrl-C.
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 
 /// The Windows half of `ws run`: `record`'s tree is its own and it is this
-/// project's; `begin_session` refuses one that is not ready.
+/// project's. Everything that can refuse does so before the session is
+/// recorded: nothing is recorded for a command that does not start.
 pub(super) fn run(
     parsed: &ParsedArgs,
     store: &Path,
@@ -34,6 +44,9 @@ pub(super) fn run(
     record: &Record,
     wait: bool,
 ) -> Result<i32, CliError> {
+    if let Some(refused) = registry.not_ready_to_run(record) {
+        return Err(refused.into());
+    }
     let ended = earlier_session_ended(record)?;
     let unit = session::new_unit(&record.workspace_id)?;
     let runner = session::own_identity().ok_or_else(|| {
@@ -51,36 +64,6 @@ pub(super) fn run(
             JsonObject::new(),
         )
     })?;
-    let released_before = record.released_at.clone();
-    // Ctrl-C is the command's from here on; a closed console ends the session
-    // (or takes back its beginning) before Windows ends this process.
-    let slot: Arc<Mutex<Option<Arc<JobChild>>>> = Arc::new(Mutex::new(None));
-    let closing = {
-        let (slot, store) = (Arc::clone(&slot), store.to_path_buf());
-        let (id, unit, before) = (
-            record.workspace_id.clone(),
-            unit.clone(),
-            released_before.clone(),
-        );
-        Box::new(move || on_close(&slot, &store, &id, &unit, before.clone()))
-    };
-    let _ = windows_job::hold_console_events(closing);
-    registry.begin_session_in(
-        &record.workspace_id,
-        &unit,
-        Some(runner),
-        Some(boot),
-        ended.as_deref(),
-    )?;
-    let not_started = |code: i32, why: String| -> Result<i32, CliError> {
-        registry.abandon_session(&record.workspace_id, &unit, released_before.clone())?;
-        crate::emit::diagnostic(format_args!(
-            "ckpt ws run: {why}\nckpt: {}: the command did not start; the previous release \
-             state was restored",
-            record.name
-        ));
-        Ok(code)
-    };
     let tree = Path::new(&record.path);
     let name = &parsed.rest[0];
     let program = match find_program(
@@ -90,112 +73,376 @@ pub(super) fn run(
         std::env::var_os("PATHEXT"),
     ) {
         Found::Program(program) => program,
-        Found::Nothing => return not_started(127, format!("{name}: command not found")),
+        Found::Nothing => {
+            return Ok(did_not_start(
+                record,
+                127,
+                &format!("{name}: command not found"),
+            ))
+        }
         Found::NotRunnable(path) => {
-            return not_started(
+            return Ok(did_not_start(
+                record,
                 126,
-                format!(
+                &format!(
                     "{name}: {} is not a program Windows starts (only .exe and .com are)",
                     path.display()
                 ),
-            )
+            ))
         }
-        Found::Batch(path) => {
-            registry.abandon_session(&record.workspace_id, &unit, released_before.clone())?;
-            return Err(batch_refused(&record.name, name, &path).into());
-        }
-    };
-    let args: Vec<&OsStr> = parsed.rest[1..].iter().map(OsStr::new).collect();
-    let job = {
-        // The console's close waits for this: it finds the job or nothing.
-        let mut held = slot.lock().unwrap_or_else(|poison| poison.into_inner());
-        match windows_job::spawn_in_job(&program, &args, tree) {
-            Ok(job) => {
-                let job = Arc::new(job);
-                *held = Some(Arc::clone(&job));
-                job
-            }
-            Err(err) => {
-                drop(held);
-                let shown = program.display();
-                return match err.raw_os_error() {
-                    // Not found, path not found: gone since it was found.
-                    Some(2 | 3) => not_started(127, format!("{shown}: {err}")),
-                    // Not a valid program, another machine's, access denied.
-                    Some(5 | 193 | 216) => not_started(126, format!("{shown}: {err}")),
-                    _ => {
-                        registry.abandon_session(
-                            &record.workspace_id,
-                            &unit,
-                            released_before.clone(),
-                        )?;
-                        Err(run_failed(format!(
-                            "{shown} could not be started: {err}; nothing was recorded"
-                        )))
-                    }
-                };
-            }
+        Found::Batch(path) => return Err(batch_refused(&record.name, name, &path).into()),
+        Found::DriveRelative => {
+            return Err(super::super::usage(
+                "the command names a file relative to a drive's current folder (such as \
+                 E:tool.exe), which ws run does not guess: give its full path, or one relative \
+                 to the workspace (.\\tool.exe)",
+                name.clone(),
+            ))
         }
     };
-    let code = job.wait(None).map_err(|err| {
-        run_failed(format!(
-            "waiting for the command failed ({err}); the session in {unit} is still recorded"
-        ))
-    })?;
-    let code = code.unwrap_or(1);
-    if wait {
-        wait_for_the_rest(&job, &record.name);
+    if let Some(why) = too_long(&program, tree) {
+        return Err(refusal(
+            "ws/run-unsupported",
+            format!("{why}; nothing was recorded"),
+            JsonObject::from([("program", JsonValue::from(program.display().to_string()))]),
+        )
+        .into());
     }
-    end_what_is_left(&job, &record.name);
-    if job.active_processes().is_ok_and(|n| n == 0) {
-        if registry.end_session(&record.workspace_id, &unit)? {
+    let run = Arc::new(Run {
+        phase: Mutex::new(Phase::Starting),
+        changed: Condvar::new(),
+        store: store.to_path_buf(),
+        workspace_id: record.workspace_id.clone(),
+        unit: unit.clone(),
+        released_before: record.released_at.clone(),
+    });
+    // From here until the guard drops, Ctrl-C goes to the command once it
+    // runs, and a closed console ends the session (or takes back its
+    // beginning) before Windows ends this process.
+    let handler = {
+        let run = Arc::clone(&run);
+        Arc::new(move |event| run.on_console_event(event))
+    };
+    let held = match windows_job::hold_console_events(handler) {
+        Ok(held) => Some(held),
+        Err(err) => {
             crate::emit::diagnostic(format_args!(
-                "ckpt: {} released: its session ended",
+                "ckpt: {}: console events could not be held ({err}): Ctrl-C or a closed console \
+                 ends ckpt along with the command, and the session is read as ended once ckpt \
+                 has exited",
                 record.name
             ));
+            None
         }
-    } else {
-        // Recorded as it is: this process ends next, which closes the job,
-        // and the next look reads the session as ended.
-        crate::emit::diagnostic(format_args!(
-            "ckpt: {}: processes of the session did not end within {} s; the session in {unit} \
-             is still recorded, and is read as ended once ckpt has exited",
-            record.name,
-            SETTLE.as_secs()
-        ));
-    }
-    // An exit code is a u32 on Windows; one such as 0xC000013A (ended by
-    // Ctrl-C) is passed on as it is.
-    Ok(code as i32)
+    };
+    let outcome = run.go(
+        registry,
+        record,
+        Started {
+            runner,
+            boot,
+            ended,
+            program,
+            args: parsed.rest[1..].iter().map(OsString::from).collect(),
+            wait,
+        },
+    );
+    run.finish();
+    drop(held);
+    outcome
 }
 
-/// The console is closing, the user logging off or Windows shutting down:
-/// this process is ended next. End the job and record the session's end, or,
-/// before there is a job, take back the session's beginning.
-fn on_close(
-    slot: &Mutex<Option<Arc<JobChild>>>,
-    store: &Path,
-    workspace_id: &str,
-    unit: &str,
+/// What the run is given once everything that can refuse has passed.
+struct Started {
+    runner: String,
+    boot: String,
+    ended: Option<String>,
+    program: PathBuf,
+    args: Vec<OsString>,
+    wait: bool,
+}
+
+/// Where the run stands. The main thread and the console's handler (a
+/// thread Windows starts) each move it on under the lock, so exactly one of
+/// them starts the command and exactly one records the session's end.
+enum Phase {
+    /// No command yet; the session may already be recorded.
+    Starting,
+    /// The command runs in the job.
+    Running(Arc<JobChild>),
+    /// The command returned (or never started): the main thread ends what is
+    /// left and records it. A closed console only ends the job and waits.
+    Finishing(Option<Arc<JobChild>>),
+    /// The console's handler took over: it ends the job and records the end,
+    /// or takes back the beginning. The main thread starts and records
+    /// nothing more.
+    Closing,
+    /// All recorded.
+    Done,
+}
+
+struct Run {
+    phase: Mutex<Phase>,
+    changed: Condvar,
+    store: PathBuf,
+    workspace_id: String,
+    unit: String,
     released_before: Option<String>,
-) {
-    let job = slot
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .clone();
-    let registry = Registry::open(store);
-    match job {
-        Some(job) => {
-            let _ = job.terminate(1);
-            if settled(&job, Duration::from_secs(2)) {
-                let _ = registry.end_session(workspace_id, unit);
+}
+
+impl Run {
+    fn phase(&self) -> MutexGuard<'_, Phase> {
+        self.phase
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Wait (at most `limit`) while the phase is `Closing` or `Finishing`.
+    fn wait_until_done<'a>(
+        &'a self,
+        mut phase: MutexGuard<'a, Phase>,
+        limit: Duration,
+    ) -> MutexGuard<'a, Phase> {
+        let deadline = Instant::now() + limit;
+        while matches!(*phase, Phase::Closing | Phase::Finishing(_)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            phase = self
+                .changed
+                .wait_timeout(phase, left)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
+        }
+        phase
+    }
+
+    fn set(&self, mut phase: MutexGuard<'_, Phase>, to: Phase) {
+        *phase = to;
+        self.changed.notify_all();
+    }
+
+    /// The main thread is done: once a handler that took over has finished
+    /// recording (bounded), nothing more is done by either.
+    fn finish(&self) {
+        let phase = self.phase();
+        let phase = if matches!(*phase, Phase::Closing) {
+            self.wait_until_done(phase, HANDOVER)
+        } else {
+            phase
+        };
+        self.set(phase, Phase::Done);
+    }
+
+    /// The main thread, from recording the session to recording its end.
+    fn go(&self, registry: &Registry, record: &Record, started: Started) -> Result<i32, CliError> {
+        let tree = Path::new(&record.path);
+        registry.begin_session_in(
+            &record.workspace_id,
+            &self.unit,
+            Some(started.runner),
+            Some(started.boot),
+            started.ended.as_deref(),
+        )?;
+        let args: Vec<&OsStr> = started.args.iter().map(OsString::as_os_str).collect();
+        let job = {
+            let mut phase = self.phase();
+            if !matches!(*phase, Phase::Starting) {
+                // The console's handler took the beginning back.
+                return Ok(STATUS_CONTROL_C_EXIT as i32);
+            }
+            match windows_job::spawn_in_job(&started.program, &args, tree) {
+                Ok(job) => {
+                    let job = Arc::new(job);
+                    *phase = Phase::Running(Arc::clone(&job));
+                    job
+                }
+                Err(err) => {
+                    *phase = Phase::Finishing(None);
+                    drop(phase);
+                    return self.not_started(registry, record, &started.program, &err);
+                }
+            }
+        };
+        let code = job.wait(None).map_err(|err| {
+            run_failed(format!(
+                "waiting for the command failed ({err}); the session in {} is still recorded, \
+                 and is read as ended once ckpt has exited",
+                self.unit
+            ))
+        })?;
+        let code = code.unwrap_or(1);
+        {
+            let mut phase = self.phase();
+            if matches!(*phase, Phase::Closing) {
+                // The console closed: its handler ends the job and records.
+                return Ok(code as i32);
+            }
+            *phase = Phase::Finishing(Some(Arc::clone(&job)));
+        }
+        if started.wait {
+            wait_for_the_rest(&job, &record.name);
+        }
+        end_what_is_left(&job, &record.name);
+        if job.active_processes().is_ok_and(|n| n == 0) {
+            said_ended(
+                &record.name,
+                registry.end_session(&record.workspace_id, &self.unit)?,
+            );
+        } else {
+            // Recorded as it is: this process ends next, which closes the
+            // job, and the next look reads the session as ended.
+            crate::emit::diagnostic(format_args!(
+                "ckpt: {}: processes of the session did not end within {} s; the session in \
+                 {} is still recorded, and is read as ended once ckpt has exited",
+                record.name,
+                SETTLE.as_secs(),
+                self.unit
+            ));
+        }
+        // An exit code is a u32 on Windows; one such as 0xC000013A (ended by
+        // Ctrl-C) is passed on as it is.
+        Ok(code as i32)
+    }
+
+    /// `CreateProcess` refused: take the session's beginning back.
+    fn not_started(
+        &self,
+        registry: &Registry,
+        record: &Record,
+        program: &Path,
+        err: &std::io::Error,
+    ) -> Result<i32, CliError> {
+        registry.abandon_session(
+            &record.workspace_id,
+            &self.unit,
+            self.released_before.clone(),
+        )?;
+        let shown = program.display();
+        let code = match err.raw_os_error() {
+            // Not found, path not found: gone since it was found.
+            Some(2 | 3) => 127,
+            // Not a valid program, another machine's, access denied.
+            Some(5 | 193 | 216) => 126,
+            _ => {
+                return Err(run_failed(format!(
+                    "{shown} could not be started: {err}; nothing was recorded"
+                )))
+            }
+        };
+        crate::emit::diagnostic(format_args!(
+            "ckpt ws run: {shown}: {err}\nckpt: {}: the command did not start; the previous \
+             release state was restored",
+            record.name
+        ));
+        Ok(code)
+    }
+
+    /// A console event, on the thread Windows started for it. Returns
+    /// whether this process goes on (Ctrl-C, Ctrl-Break); after a close,
+    /// logoff or shutdown it never does.
+    fn on_console_event(&self, event: ConsoleEvent) -> bool {
+        let phase = self.phase();
+        match (&*phase, event) {
+            // The command's (it shares the console), or a `--wait` to stop.
+            (Phase::Running(_) | Phase::Finishing(_) | Phase::Done, ConsoleEvent::Interrupt) => {
+                true
+            }
+            (Phase::Done, ConsoleEvent::Close) => false,
+            (Phase::Starting, _) => {
+                // No command yet: ckpt ends as it would have, and what it
+                // recorded is taken back.
+                self.set(phase, Phase::Closing);
+                self.closing(None);
+                false
+            }
+            (Phase::Running(job), ConsoleEvent::Close) => {
+                let job = Arc::clone(job);
+                self.set(phase, Phase::Closing);
+                self.closing(Some(&job));
+                false
+            }
+            (Phase::Finishing(job), ConsoleEvent::Close) => {
+                // The main thread records; ending the job hurries it on.
+                if let Some(job) = job {
+                    let _ = job.terminate(1);
+                }
+                drop(self.wait_until_done(phase, HANDOVER));
+                false
+            }
+            (Phase::Closing, _) => {
+                drop(self.wait_until_done(phase, HANDOVER));
+                false
             }
         }
-        // No-op unless the session was begun.
-        None => {
-            let _ = registry.abandon_session(workspace_id, unit, released_before);
-        }
     }
+
+    /// The handler's part once it took over: end the job and record the
+    /// session's end, or, with no job, take back its beginning. The store
+    /// lock is waited for briefly: Windows ends this process soon, and an
+    /// end not recorded is still read as one once it has.
+    fn closing(&self, job: Option<&JobChild>) {
+        let _wait = checkpoint_store::set_lock_wait(Some(CLOSE_LOCK_WAIT));
+        let registry = Registry::open(&self.store);
+        match job {
+            Some(job) => {
+                let _ = job.terminate(1);
+                if settled(job, CLOSE_SETTLE) {
+                    let _ = registry.end_session(&self.workspace_id, &self.unit);
+                }
+            }
+            // A no-op unless the session was recorded.
+            None => {
+                let _ = registry.abandon_session(
+                    &self.workspace_id,
+                    &self.unit,
+                    self.released_before.clone(),
+                );
+            }
+        }
+        self.set(self.phase(), Phase::Done);
+    }
+}
+
+/// Refused before anything was recorded: say so, and pass on `code`.
+fn did_not_start(record: &Record, code: i32, why: &str) -> i32 {
+    crate::emit::diagnostic(format_args!(
+        "ckpt ws run: {why}\nckpt: {}: the command did not start; nothing was recorded",
+        record.name
+    ));
+    code
+}
+
+/// `CreateProcess` takes neither a program nor a folder longer than
+/// `MAX_PATH` (ckpt does not declare itself long-path aware): refused before
+/// anything is recorded, naming which and how long.
+fn too_long(program: &Path, tree: &Path) -> Option<String> {
+    /// `MAX_PATH`, its terminating NUL included.
+    const MAX_PATH: usize = 260;
+    let units = |path: &Path| path.as_os_str().encode_wide().count();
+    // The program: at most MAX_PATH - 1 characters.
+    if units(program) >= MAX_PATH {
+        return Some(format!(
+            "{} is {} characters long; Windows starts a program from a path of at most {}",
+            program.display(),
+            units(program),
+            MAX_PATH - 1
+        ));
+    }
+    // The folder: at most MAX_PATH - 2, room left for the `\` Windows adds.
+    let folder = tree.as_os_str().to_string_lossy();
+    let folder = folder.trim_end_matches(['\\', '/']);
+    let length = folder.encode_utf16().count();
+    if length > MAX_PATH - 2 {
+        return Some(format!(
+            "the workspace's folder {} is {length} characters long; Windows starts a program in \
+             a folder of at most {}",
+            tree.display(),
+            MAX_PATH - 2
+        ));
+    }
+    None
 }
 
 /// `--wait`: until the job is empty, or a Ctrl-C after the command returned.
@@ -277,19 +524,32 @@ enum Found {
     Batch(PathBuf),
     /// A file of another kind, which `CreateProcess` does not start.
     NotRunnable(PathBuf),
+    /// `E:tool.exe`: relative to a drive's current folder, refused.
+    DriveRelative,
     Nothing,
 }
 
 /// The extensions `cmd.exe` tries when `PATHEXT` is not set.
 const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+/// Extensions a name may end in whatever `PATHEXT` says: what Windows
+/// starts, and what is refused by name.
+const ALWAYS_KNOWN: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
 
-/// Find `name` as `cmd.exe` would, but said out loud (D6): a name with a
-/// folder in it (`\`, `/` or a drive) is that file, relative to the tree; a
-/// bare name is looked for in each folder of `PATH` in order, never in the
-/// tree itself (a program an agent wrote there must not stand in for one of
-/// the system's). A name whose extension is in `PATHEXT` is taken as it is;
-/// any other is tried with each extension of `PATHEXT` in order. The first
-/// file found decides.
+/// Find `name` as `cmd.exe` would, but said out loud (D6).
+///
+/// - A name with a folder in it (`\`, `/`, or a drive and a root) is that
+///   file, relative to the tree. A drive with no root after it (`E:tool`)
+///   names a file relative to that drive's current folder: refused.
+/// - A bare name is looked for in each ABSOLUTE folder of `PATH` in order:
+///   never in the tree, nor in ckpt's own folder, nor through a relative
+///   entry such as `.` (a program an agent wrote must not stand in for one
+///   of the system's).
+/// - A `:` anywhere but after a drive letter names a stream of a file, not a
+///   program: nothing is found.
+/// - A name whose extension is in `PATHEXT` (or is `.exe`, `.com`, `.bat`,
+///   `.cmd`) is taken as it is; any other is tried with each extension of
+///   `PATHEXT` in order (its default when it lists none). The first file
+///   found decides.
 fn find_program(
     name: &str,
     tree: &Path,
@@ -299,31 +559,45 @@ fn find_program(
     if name.is_empty() || name.contains('\0') {
         return Found::Nothing;
     }
-    let pathext = pathext
+    let as_path = Path::new(name);
+    let prefixed = matches!(as_path.components().next(), Some(Component::Prefix(_)));
+    if prefixed && !as_path.has_root() {
+        return Found::DriveRelative;
+    }
+    let streams = as_path.components().any(
+        |part| matches!(part, Component::Normal(part) if part.to_string_lossy().contains(':')),
+    );
+    if streams {
+        return Found::Nothing;
+    }
+    let mut extensions: Vec<String> = pathext
         .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
-    let extensions: Vec<String> = pathext
+        .unwrap_or_default()
         .split(';')
         .map(|ext| ext.trim().to_ascii_lowercase())
         .filter(|ext| ext.starts_with('.') && ext.len() > 1)
         .collect();
-    let has_folder = name.contains(['\\', '/']) || Path::new(name).is_absolute();
-    let has_drive = name.len() >= 2 && name.as_bytes()[1] == b':';
-    let bases: Vec<PathBuf> = if has_folder || has_drive {
+    if extensions.is_empty() {
+        extensions = DEFAULT_PATHEXT
+            .split(';')
+            .map(str::to_ascii_lowercase)
+            .collect();
+    }
+    let has_folder = prefixed || as_path.has_root() || name.contains(['\\', '/']);
+    let bases: Vec<PathBuf> = if has_folder {
         vec![tree.join(name)]
     } else {
         let path = path.unwrap_or_default();
         std::env::split_paths(&path)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| tree.join(dir).join(name))
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
             .collect()
     };
-    let known = Path::new(name)
+    let known = as_path
         .extension()
         .and_then(OsStr::to_str)
         .map(|ext| format!(".{}", ext.to_ascii_lowercase()))
-        .is_some_and(|ext| extensions.contains(&ext));
+        .is_some_and(|ext| extensions.contains(&ext) || ALWAYS_KNOWN.contains(&ext.as_str()));
     for base in bases {
         let candidates: Vec<PathBuf> = if known {
             vec![base]
@@ -358,55 +632,5 @@ fn find_program(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn touch(path: &Path) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"x").unwrap();
-    }
-
-    #[test]
-    fn a_program_is_found_as_cmd_finds_it_and_batch_files_are_named() {
-        let base = std::env::temp_dir().join(format!("ckpt-find-program-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let (tree, first, second) = (base.join("tree"), base.join("one"), base.join("two"));
-        touch(&first.join("tool.cmd"));
-        touch(&second.join("tool.exe"));
-        touch(&first.join("other.exe"));
-        touch(&first.join("other.bat"));
-        touch(&first.join("script.ps1"));
-        touch(&tree.join("planted.exe"));
-        touch(&tree.join("bin").join("mine.exe"));
-        let path = std::env::join_paths([&first, &second]).unwrap();
-        let find = |name: &str| find_program(name, &tree, Some(path.clone()), None);
-        // The first folder of PATH decides: tool.cmd before tool.exe.
-        assert_eq!(find("tool"), Found::Batch(first.join("tool.cmd")));
-        // In one folder PATHEXT's order: .EXE before .BAT.
-        assert_eq!(find("other"), Found::Program(first.join("other.exe")));
-        assert_eq!(find("OTHER.BAT"), Found::Batch(first.join("OTHER.BAT")));
-        assert_eq!(find("tool.exe"), Found::Program(second.join("tool.exe")));
-        // A .ps1 is not in PATHEXT: tried as script.ps1.exe and so on.
-        assert_eq!(find("script.ps1"), Found::Nothing);
-        let with_ps1 = Some(OsString::from(".EXE;.PS1"));
-        assert_eq!(
-            find_program("script", &tree, Some(path.clone()), with_ps1),
-            Found::NotRunnable(first.join("script.ps1"))
-        );
-        // Never the tree for a bare name; a name with a folder is the tree's.
-        assert_eq!(find("planted"), Found::Nothing);
-        assert_eq!(
-            find(r".\planted"),
-            Found::Program(tree.join(r".\planted.exe"))
-        );
-        assert_eq!(find("bin/mine"), Found::Program(tree.join("bin/mine.exe")));
-        let absolute = first.join("other.exe");
-        assert_eq!(
-            find(absolute.to_str().unwrap()),
-            Found::Program(absolute.clone())
-        );
-        assert_eq!(find(""), Found::Nothing);
-        assert_eq!(find("missing"), Found::Nothing);
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-}
+#[path = "windows_tests.rs"]
+mod tests;

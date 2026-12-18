@@ -131,13 +131,12 @@ pub(super) fn run(
     }
     match scope_after {
         ScopeState::Ended => {
-            if registry.end_session(&record.workspace_id, &unit)? {
-                crate::emit::diagnostic(format_args!("ckpt: {} released: its session ended", record.name));
-            }
+            super::said_ended(&record.name, registry.end_session(&record.workspace_id, &unit)?);
         }
         ScopeState::Running { processes } => crate::emit::diagnostic(format_args!(
-            "ckpt: {}'s session goes on: {processes} process(es) still in {unit}; it is released when they end",
-            record.name
+            "ckpt: {}'s session goes on: {} process(es) still in {unit}; it is released when they end",
+            record.name,
+            processes.map_or_else(|| "its".to_string(), |n| n.to_string())
         )),
         ScopeState::CannotTell(why) => crate::emit::diagnostic(format_args!(
             "ckpt: whether {}'s session ended cannot be told ({why}); a later stale reclaim looks again",

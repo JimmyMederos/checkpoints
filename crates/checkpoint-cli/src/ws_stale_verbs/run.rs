@@ -4,7 +4,7 @@
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::JsonObject;
-use checkpoint_workspace::registry::{liveness, Record, Registry, STATE_READY};
+use checkpoint_workspace::registry::{liveness, Record, Registry, SessionEnd, STATE_READY};
 use checkpoint_workspace::session::{self, ScopeState};
 
 use crate::args::ParsedArgs;
@@ -105,6 +105,20 @@ fn earlier_session_ended(record: &Record) -> Result<Option<String>, CliError> {
             )
             .into()),
         },
+    }
+}
+
+/// The line for a session recorded as ended: released, or kept (`ws release
+/// --undo` while it ran).
+fn said_ended(name: &str, ended: SessionEnd) {
+    match ended {
+        SessionEnd::Released => {
+            crate::emit::diagnostic(format_args!("ckpt: {name} released: its session ended"));
+        }
+        SessionEnd::Kept => crate::emit::diagnostic(format_args!(
+            "ckpt: {name}'s session ended; it is kept (not released), as `ws release --undo` said"
+        )),
+        SessionEnd::NotRecorded => {}
     }
 }
 

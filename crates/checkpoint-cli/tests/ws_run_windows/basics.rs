@@ -206,7 +206,11 @@ fn undo_keeps_the_workspace_during_and_after_a_session() {
     pid_at(&at);
     assert_eq!(w.ckpt(&["ws", "release", "w1", "--undo"]).code, 0);
     std::fs::write(stop_file(&at), "").unwrap();
-    assert_eq!(finished(first).code, 0);
+    let out = finished(first);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    // Not called released (review B10).
+    assert!(out.stderr.contains("it is kept"), "{}", out.stderr);
+    assert!(!out.stderr.contains("w1 released"), "{}", out.stderr);
     assert!(session_of(&w, "w1").is_none());
     assert!(released_at(&w, "w1").is_none(), "kept");
 
@@ -221,6 +225,50 @@ fn undo_keeps_the_workspace_during_and_after_a_session() {
     assert_eq!(w.ckpt(&["ws", "release", "w1", "--undo"]).code, 0);
     assert!(session_of(&w, "w1").is_none());
     assert!(released_at(&w, "w1").is_none());
+}
+
+/// Suspicion A4: `CreateProcess` takes a program path of at most 259
+/// characters (ckpt is not long-path aware). One of 259 runs; one of 260 is
+/// refused before anything is recorded, saying why.
+#[test]
+fn a_program_path_longer_than_windows_starts_is_refused_up_front() {
+    let w = world("run-long-path");
+    let mut strays = Strays(Vec::new());
+    let at = strays.at(&w.base, "agent");
+    let exe = std::env::current_exe().unwrap();
+    let program_at = |length: usize| -> PathBuf {
+        // <base>\long\<a…>\agent.exe, padded to `length` characters.
+        let fixed = w.base.join("long").join("agent.exe").as_os_str().len() + 1;
+        let folder = w.base.join("long").join("a".repeat(length - fixed));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("agent.exe");
+        assert_eq!(program.as_os_str().len(), length);
+        std::fs::copy(&exe, &program).unwrap();
+        program
+    };
+    let runs = program_at(259);
+    let mut words = agent("pwd", &at, &[]);
+    words[0] = runs.display().to_string();
+    let out = w.ckpt(&run_args("w1", &[], &words));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let wrote = std::fs::read_to_string(&at).unwrap();
+    assert!(
+        wrote.eq_ignore_ascii_case(w.ws("w1").to_str().unwrap()),
+        "{wrote}"
+    );
+
+    let refused = program_at(260);
+    words[0] = refused.display().to_string();
+    let before = record(&w, "w1");
+    let out = w.ckpt(&run_args("w1", &[], &words));
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("ws/run-unsupported") && out.stderr.contains("260 characters"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(record(&w, "w1"), before, "nothing was recorded");
+    let _ = std::fs::remove_dir_all(w.base.join("long"));
 }
 
 /// The pid of a process that has exited.

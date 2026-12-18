@@ -216,6 +216,18 @@ pub fn finished(child: Child) -> Out {
     }
 }
 
+/// Let this test process, and so what it starts, hear Ctrl-C: a session over
+/// ssh starts its programs with Ctrl-C ignored, which they inherit. Cleared
+/// here, before ckpt starts, so a command that ignores Ctrl-C under ckpt
+/// shows that ckpt passed the flag on.
+pub fn heed_ctrl_c() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    // SAFETY: no pointers; `None, FALSE` restores the default handling of
+    // Ctrl-C for this process.
+    let done = unsafe { SetConsoleCtrlHandler(None, 0) };
+    assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+}
+
 /// `ckpt <args>` started and left running, its output kept.
 pub fn started(w: &World, args: &[&str], flags: u32) -> Child {
     w.ckpt_command(args)
@@ -273,6 +285,8 @@ mod child {
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    /// No console at all: closing one cannot end it, only its job can.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
 
     pub fn act(what: &str, at: &Path, args: &[String], exit: i32) {
         match what {
@@ -297,21 +311,39 @@ mod child {
                 }
                 sleep(at);
             }
+            // Starts one that sends Ctrl-C to the console once told to
+            // (`.grand.go`), ignoring it itself, and returns.
+            "nudge" => {
+                let grand = with(at, ".grand");
+                spawn(&grand, "nudged", 0);
+                super::pid_at(&grand);
+                std::fs::write(at, std::process::id().to_string()).unwrap();
+            }
+            "nudged" => {
+                std::fs::write(at, std::process::id().to_string()).unwrap();
+                let go = with(at, ".go");
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !go.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                interrupt_console(true);
+                sleep(at);
+            }
             // Starts one that runs on, and returns.
             "leave" => {
-                spawn(&with(at, ".grand"), 0);
+                spawn(&with(at, ".grand"), "sleep", 0);
                 super::pid_at(&with(at, ".grand"));
                 std::fs::write(at, std::process::id().to_string()).unwrap();
             }
             // Starts one that runs on, and runs on itself.
             "stay" => {
-                spawn(&with(at, ".grand"), 0);
+                spawn(&with(at, ".grand"), "sleep", 0);
                 super::pid_at(&with(at, ".grand"));
                 sleep(at);
             }
             // Asks to leave the job.
             "breakaway" => {
-                let asked = command(&with(at, ".escaped"))
+                let asked = command(&with(at, ".escaped"), "sleep")
                     .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
                     .spawn();
                 let said = match asked {
@@ -326,16 +358,17 @@ mod child {
             // Leaves one that does not hear Ctrl-C, then sends Ctrl-C to its
             // console, which ends it.
             "interrupt" => {
-                spawn(&with(at, ".grand"), CREATE_NEW_PROCESS_GROUP);
+                spawn(&with(at, ".grand"), "sleep", CREATE_NEW_PROCESS_GROUP);
                 super::pid_at(&with(at, ".grand"));
                 std::fs::write(at, std::process::id().to_string()).unwrap();
-                interrupt_console();
+                interrupt_console(false);
                 std::thread::sleep(Duration::from_secs(30));
                 std::process::exit(99);
             }
-            // Leaves one, then closes its console's window.
+            // Leaves one that has no console, then closes its console's
+            // window.
             "close" => {
-                spawn(&with(at, ".grand"), 0);
+                spawn(&with(at, ".grand"), "sleep", DETACHED_PROCESS);
                 super::pid_at(&with(at, ".grand"));
                 std::fs::write(at, std::process::id().to_string()).unwrap();
                 if !close_console() {
@@ -356,11 +389,11 @@ mod child {
         name.into()
     }
 
-    fn command(at: &Path) -> Command {
+    fn command(at: &Path, what: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args(["run_child", "--exact", "--nocapture", "--test-threads=1"])
-            .arg("do=sleep")
+            .arg(format!("do={what}"))
             .arg(format!("at={}", at.display()))
             // Its own output: an inherited pipe would hold the test's read open.
             .stdin(Stdio::null())
@@ -371,8 +404,8 @@ mod child {
 
     // Left running on purpose: the job, or the test's `Strays`, ends it.
     #[allow(clippy::zombie_processes)]
-    fn spawn(at: &Path, flags: u32) {
-        command(at).creation_flags(flags).spawn().unwrap();
+    fn spawn(at: &Path, what: &str, flags: u32) {
+        command(at, what).creation_flags(flags).spawn().unwrap();
     }
 
     fn sleep(at: &Path) {
@@ -384,30 +417,40 @@ mod child {
         }
     }
 
-    /// Ctrl-C to every process of this console. This one hears it as an
-    /// agent in a terminal does, also when it was started with Ctrl-C
-    /// ignored (a session over ssh starts its programs so).
-    fn interrupt_console() {
+    /// Ctrl-C to every process of this console, this one included, which
+    /// hears it as an agent in a terminal does (the test cleared the
+    /// inherited "ignore" before it started ckpt: [`super::heed_ctrl_c`]),
+    /// unless told to `ignore` it.
+    fn interrupt_console(ignore: bool) {
         use windows_sys::Win32::System::Console::{
             GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_C_EVENT,
         };
-        // SAFETY: no pointers; `None, FALSE` restores the default handling of
+        // SAFETY: no pointers; `None, TRUE` makes this process ignore
         // Ctrl-C, and group 0 is every process of this console.
         let sent = unsafe {
-            SetConsoleCtrlHandler(None, 0);
+            if ignore {
+                SetConsoleCtrlHandler(None, 1);
+            }
             GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0)
         };
         assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
     }
 
+    /// Close this console's window, and leave the console: the command
+    /// still runs when ckpt hears of the close, so it is ckpt's handler, not
+    /// the command's end, that ends the job and records the end. (Windows
+    /// tells a console's processes one at a time; were the command told
+    /// first, its end would wake ckpt before the close reached it.)
     fn close_console() -> bool {
-        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleWindow};
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
         // SAFETY: no pointers; the window, when there is one, is this
         // console's, and WM_CLOSE takes no parameters.
         unsafe {
             let window = GetConsoleWindow();
-            !window.is_null() && PostMessageW(window, WM_CLOSE, 0, 0) != 0
+            let posted = !window.is_null() && PostMessageW(window, WM_CLOSE, 0, 0) != 0;
+            FreeConsole();
+            posted
         }
     }
 }

@@ -8,11 +8,20 @@
   the command leaves running is ended when it returns, and named; `--wait` (Windows
   only) waits for it instead. Ctrl-C is the command's. A `.bat` or `.cmd` is refused
   (run it through `cmd /c` yourself), and a program is never taken from the tree for a
-  bare name. A session from before Windows last started is not read as ended:
-  `ws release` says it ended. See [docs/CLI.md](docs/CLI.md#ws-run-on-windows).
-- **An ordinary `ws reclaim` refuses a workspace whose `ws run` session is known to
-  run** (`ws/session-active`, every system), also when nothing of the run holds a file
-  of the tree.
+  bare name (nor from a relative folder of `PATH`). A session recorded in an earlier
+  boot of this machine is not read as ended: a plain `ws release` clears it on your
+  say-so (`--undo` never clears a session). A record with a Windows session is
+  written with schema 3, so ckpt 0.1.1 and older leave it alone. See
+  [docs/CLI.md](docs/CLI.md#ws-run-on-windows).
+- **An ordinary `ws reclaim` refuses a workspace whose `ws run` session runs**
+  (`ws/session-active`) **or cannot be told ended** (`ws/cannot-tell`, exit 3), on
+  every system, also when nothing of the run holds a file of the tree, and looks
+  again under the store lock before it writes. So a `ws run` command can no longer
+  reclaim its own workspace: it must exit first.
+- **`ws list`, `ws reclaim --stale` and the refusals say `running in <unit>`** where
+  only the runner was asked (before a Linux scope exists, and on Windows), instead of
+  `1 process(es)`. **The end of a session that `ws release --undo` kept says "it is
+  kept"**, not "released".
 - **Windows: `ckpt ws new --recycle` and `--recycle-from` run**, and `--continue` and
   `--abandon` of a recycle that stopped (HAZARDS W58-W62). The tree of a released
   workspace becomes the next one's, with its build output, after its files are saved.

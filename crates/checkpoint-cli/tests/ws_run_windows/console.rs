@@ -9,8 +9,11 @@ const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
 
 /// Ctrl-C to the console ends the command; the runner hears it too, goes on,
 /// ends what the command left (one that ignores Ctrl-C), and records the end.
+/// The command clears no inherited "ignore Ctrl-C" itself: the test cleared
+/// it before ckpt started, so this shows ckpt passes none on (review A4).
 #[test]
 fn ctrl_c_ends_the_command_and_the_runner_records_the_end() {
+    heed_ctrl_c();
     let w = world("run-ctrl-c");
     let mut strays = Strays(Vec::new());
     let at = strays.at(&w.base, "agent");
@@ -35,8 +38,46 @@ fn ctrl_c_ends_the_command_and_the_runner_records_the_end() {
     assert!(released_at(&w, "w1").is_some());
 }
 
-/// The console's window closed: Windows ends every process of the console,
-/// the runner after it ended the job and recorded the end.
+/// `--wait`: a Ctrl-C after the command returned stops the wait; what was
+/// left is ended and the end recorded (review A4).
+#[test]
+fn ctrl_c_during_wait_ends_what_was_left_and_records_the_end() {
+    heed_ctrl_c();
+    let w = world("run-wait-ctrl-c");
+    let mut strays = Strays(Vec::new());
+    let at = strays.at(&w.base, "agent");
+    let grand = strays.at(&w.base, "agent.grand");
+    let words = agent("nudge", &at, &[]);
+    let runner = started(&w, &run_args("w1", &["--wait"], &words), CREATE_NEW_CONSOLE);
+    let left = pid_at(&grand);
+    gone(pid_at(&at));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(alive(left));
+    assert!(session_of(&w, "w1").is_some(), "the session goes on");
+    let mut go = grand.clone().into_os_string();
+    go.push(".go");
+    std::fs::write(&go, "").unwrap();
+    let out = finished(runner);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("waiting for 1 process(es)"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("ending 1 process(es)"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("w1 released"), "{}", out.stderr);
+    gone(left);
+    assert!(session_of(&w, "w1").is_none());
+    assert!(released_at(&w, "w1").is_some());
+}
+
+/// The console's window closed: Windows ends the processes of the console,
+/// the runner after it ended the job and recorded the end. What the command
+/// left has no console (review A4): only the job ends it.
 #[test]
 fn a_closed_console_ends_the_job_and_the_session_reads_ended() {
     let w = world("run-close");
@@ -56,17 +97,9 @@ fn a_closed_console_ends_the_job_and_the_session_reads_ended() {
     assert_ne!(out.code, 98, "the window did not close: {}", out.stderr);
     gone(left);
     gone(pid_at(&at));
-    // Recorded by the runner as it closed, or read as ended now.
-    if let Some(session) = session_of(&w, "w1") {
-        let list = w.ckpt(&["ws", "list"]);
-        assert!(
-            list.stdout.contains("ended"),
-            "{session:?}: {}",
-            list.stdout
-        );
-    } else {
-        assert!(released_at(&w, "w1").is_some());
-    }
+    // Recorded by the runner as the console closed (W65).
+    assert_eq!(session_of(&w, "w1"), None);
+    assert!(released_at(&w, "w1").is_some());
     let out = w.ckpt(&["ws", "run", "w1", "--", "cmd", "/c", "exit", "0"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }

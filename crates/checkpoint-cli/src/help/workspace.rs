@@ -41,6 +41,16 @@ release as activity evidence and still checks idleness and process use.
 --undo takes the release back. On macOS these modes update only the APFS
 registry. Git worktree locks stay in place. Undo preserves imported
 systemd sessions and records the user's intent to keep the workspace."
+} else if cfg!(windows) {
+    "\
+Records that the agent or person that owns a workspace is done with it.
+`ckpt ws reclaim --stale` treats that as the strongest sign the tree may be
+cleaned up; it still checks that the tree is idle and that no process uses
+it. --undo takes the release back. Only a ready workspace can be released.
+Changes the registry record only, never the tree. A session that `ckpt ws
+run` recorded in an earlier boot of this machine cannot be told ended (a
+copy of the machine could share the store): a plain release clears it on
+your say-so, and says so; --undo never clears a session."
 } else {
     "\
 Records that the agent or person that owns a workspace is done with it.
@@ -144,7 +154,11 @@ pub(super) const RUN: Verb = Verb {
         "Windows only: after the command returns, wait for what it left running instead of \
          ending it",
     )],
-    exit: "the command's exit code (1 when it was killed by a signal).",
+    exit: if cfg!(windows) {
+        "the command's exit code, as Windows gives it (0xC000013A when Ctrl-C ended it)."
+    } else {
+        "the command's exit code (1 when it was killed by a signal)."
+    },
     examples: &[
         "ckpt ws run agent-2 -- codex",
         "ckpt ws run agent-2 -- claude",
@@ -165,7 +179,9 @@ One session at a time. The command is an .exe or .com found as cmd finds it
 is refused: run it through `cmd /c` yourself. Ctrl-C is the command's. The
 command keeps the console; ckpt's own lines go to stderr, and there is no
 --json (stdout is the command's; `ckpt ws list --json` shows the session).
-Exits with the command's exit code."
+`ckpt ws reclaim` of the workspace is refused while the session runs: the
+command cannot reclaim its own workspace, it must exit first. Exits with
+the command's exit code."
 } else {
     "\
 Runs the command in the workspace's tree inside a systemd user scope of its
@@ -177,7 +193,9 @@ remembered to do. Releasing still waits for idle time, quarantine and the
 purge's comparison. Needs a user systemd (Linux). One session at a time.
 The command keeps the terminal; ckpt's own lines go to stderr, and there
 is no --json (stdout is the command's; `ckpt ws list --json` shows the
-session). Exits with the command's exit code."
+session). `ckpt ws reclaim` of the workspace is refused while the session
+runs: the command cannot reclaim its own workspace, it must exit first.
+Exits with the command's exit code."
 };
 
 pub(super) const SETUP_HOLDER_SCAN: Verb = Verb {

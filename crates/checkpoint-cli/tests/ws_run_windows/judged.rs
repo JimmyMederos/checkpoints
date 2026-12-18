@@ -4,10 +4,10 @@
 use super::basics::finished_pid;
 use super::*;
 
-/// DESIGN §6: a session from before Windows last started is never read as
-/// ended (a copy of this machine could share the store); the person's word
-/// (`ws release`, or `--undo`) says it ended. One of another installation is
-/// cannot-tell, and the person's word does not clear it.
+/// DESIGN §6: a session from an earlier boot of this machine is never read as
+/// ended (a copy of this machine could share the store); a plain `ws
+/// release` clears it on the person's word, `--undo` never does. One of
+/// another installation is cannot-tell, and nothing clears it.
 #[test]
 fn a_session_from_another_boot_is_cannot_tell_until_a_person_says() {
     let w = world("run-boot");
@@ -18,7 +18,7 @@ fn a_session_from_another_boot_is_cannot_tell_until_a_person_says() {
     edit_record(&w, "w1", |r| r.set("session", session(&runner, &earlier)));
     let list = w.ckpt(&["ws", "list"]);
     assert!(
-        list.stdout.contains("cannot tell") && list.stdout.contains("before Windows last started"),
+        list.stdout.contains("cannot tell") && list.stdout.contains("earlier boot"),
         "{}",
         list.stdout
     );
@@ -31,11 +31,31 @@ fn a_session_from_another_boot_is_cannot_tell_until_a_person_says() {
         "{}",
         report.stdout
     );
-    let said = w.ckpt(&["ws", "release", "w1"]);
+    // Restore and the plain reclaim refuse it too (exit 3).
+    let out = w.ckpt(&["ws", "reclaim", "w1", "--dry-run", "--json"]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("ws/cannot-tell"), "{}", out.stdout);
+    // `--undo` keeps the workspace and the session, and says how to clear it.
+    let kept = w.ckpt(&["ws", "release", "w1", "--undo"]);
+    assert_eq!(kept.code, 0, "{}{}", kept.stdout, kept.stderr);
+    assert!(kept.stdout.contains("is kept"), "{}", kept.stdout);
+    assert!(session_of(&w, "w1").is_some());
+    assert!(released_at(&w, "w1").is_none());
+    let said = w.ckpt(&["ws", "release", "w1", "--json"]);
     assert_eq!(said.code, 0, "{}{}", said.stdout, said.stderr);
-    assert!(said.stdout.contains("recorded as ended"), "{}", said.stdout);
+    assert_eq!(text(&said.json(), &["session_cleared"]), "job:0123456789ab");
     assert!(session_of(&w, "w1").is_none());
     assert!(released_at(&w, "w1").is_some());
+    // The message says what was cleared.
+    edit_record(&w, "w1", |r| r.set("session", session(&runner, &earlier)));
+    let said = w.ckpt(&["ws", "release", "w1"]);
+    assert!(
+        said.stdout.contains("in an earlier boot of this machine")
+            && said.stdout.contains("cleared on your say-so"),
+        "{}",
+        said.stdout
+    );
+    assert!(session_of(&w, "w1").is_none());
 
     // Another installation: cannot tell, and `ws release` leaves it.
     let there = format!("11111111-2222-4333-8444-555555555555/{id}");

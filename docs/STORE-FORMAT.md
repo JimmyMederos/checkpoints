@@ -1058,7 +1058,35 @@ record, the marker and the live directory all agree.
 Record (schema 1): `{schema: 1, workspace_id: "ws-<16 hex>", name, path
 (canonical, symlinks resolved), project_id | null, base: {checkpoint | null,
 vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
-last_seen_at, rescue_head?, marker_nonce, reclaim?, restore?, store?}`.
+last_seen_at, rescue_head?, released_at?, session?, marker_nonce, reclaim?,
+restore?, store?}`.
+
+`released_at` (an ISO time) is there while the workspace is released: `ws
+release` writes it (and keeps the first time), `ws release --undo` removes it,
+and the end of a `ws run` session writes it. `session` is there while a `ws
+run` session is on record: `{unit, started_at, runner | null, boot?, keep}`.
+`unit` names the session (Linux: the systemd scope
+`ckpt-ws-<workspace_id>-<random>.scope`; Windows: `job:<12 hex>`, the job has
+no name). `runner` is `<pid>:<start>` of the `ckpt ws run` process (Linux: the
+start time in clock ticks since boot, `/proc/<pid>/stat` field 22; Windows:
+the creation time in 100 ns ticks). `boot`, Windows only, is `<machine
+guid>/<boot id>` (the installation id, and when this boot began, in 100 ns
+ticks, less the clock's adjustments). `keep` is true when `ws release --undo`
+was given during the session: its end does not release the workspace. A
+`session` with a `boot` (a Windows one) is written with `schema: 3`, whatever
+the state: ckpt 0.1.1 and older read schemas 1 and 2 only, and would take
+`job:` for a systemd scope that does not exist (ended) on Linux, or drop
+`boot` when rewriting the record on Windows; they list such a record as
+damaged and never act on it or rewrite it. When the session is cleared the
+record is written with schema 1 (or 2) again. A session without `boot` (a
+Linux one) changes nothing. This ckpt reads a Linux session as cannot-tell on
+Windows, and a Windows one as cannot-tell on Linux (it never asks systemd
+about a `job:` unit); macOS reads every session as cannot-tell. Tests:
+`workspace/src/registry/tests/sessions.rs ::
+a_windows_session_is_written_with_a_schema_older_binaries_refuse`;
+`workspace/src/session/job_tests.rs ::
+a_session_of_the_other_system_is_cannot_tell`,
+`a_job_unit_is_never_taken_for_a_systemd_scope`.
 
 `store` is the real path of the store that the record belongs to: written with
 every new record, and with the changes that this store's ckpt makes under the

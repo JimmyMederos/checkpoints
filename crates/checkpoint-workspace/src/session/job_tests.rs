@@ -57,7 +57,7 @@ fn a_session_of_the_other_system_is_cannot_tell() {
 }
 
 /// DESIGN §6 and §13: alive is running; gone in the same boot is ended;
-/// another boot is never ended; anything not known is cannot tell.
+/// gone in another boot is never ended; anything not known is cannot tell.
 #[test]
 fn a_job_session_is_live_exactly_while_its_runner_is() {
     let here = format!("{GUID}/1000");
@@ -74,18 +74,20 @@ fn a_job_session_is_live_exactly_while_its_runner_is() {
     // The pid was taken by a process created at another time.
     let reused = RunnerProbe::Present(Some("556".into()));
     assert_eq!(judge(&here, reused.clone()), JobVerdict::Ended);
-    for unknown in [RunnerProbe::Present(None), RunnerProbe::Unknown] {
+    let unreadable = RunnerProbe::Present(Some("soon".into()));
+    for unknown in [RunnerProbe::Present(None), RunnerProbe::Unknown, unreadable] {
         assert!(matches!(judge(&here, unknown), JobVerdict::CannotTell(_)));
     }
-    // Another boot of this machine: never ended, whatever the pid is now.
+    // Another boot of this machine, the runner shown gone: never ended.
     let later = format!("{GUID}/2000");
-    for answer in [
-        RunnerProbe::Absent,
-        reused,
-        RunnerProbe::Present(None),
-        RunnerProbe::Unknown,
-    ] {
+    for answer in [RunnerProbe::Absent, reused] {
         assert_eq!(judge(&later, answer), JobVerdict::Restarted);
+    }
+    // Review B4.3: in another boot, a pid that cannot be asked about, or
+    // whose creation time cannot be read, is cannot tell, not a restart (the
+    // boot id could have moved within one boot while the runner lives).
+    for answer in [RunnerProbe::Present(None), RunnerProbe::Unknown] {
+        assert!(matches!(judge(&later, answer), JobVerdict::CannotTell(_)));
     }
     // The runner itself answers, so the boot id moved within one boot (a
     // wrong guess about the clock): still running.
@@ -98,6 +100,7 @@ fn a_job_session_is_live_exactly_while_its_runner_is() {
         panic!("a restart read as known");
     };
     assert!(why.contains("ckpt ws release"), "{why}");
+    assert!(!why.contains("--undo"), "{why}");
 }
 
 #[test]
@@ -108,20 +111,60 @@ fn a_job_session_from_elsewhere_or_unreadable_is_cannot_tell_never_ended() {
     // Another installation.
     let there = job("77:555", "11111111-2222-4333-8444-555555555555/1000");
     assert!(cannot(judge_job_session(&there, Some(&here), never)));
-    // This boot unreadable.
+    // This boot unreadable, or not understood.
     let session = job("77:555", &here);
     assert!(cannot(judge_job_session(&session, None, never)));
-    // No boot recorded (Linux's), a runner that is not `<pid>:<time>`, a
-    // boot that is not `<guid>/<id>`.
+    for now in ["1000", &format!("{GUID}/"), &format!("{GUID}/x"), "/1000"] {
+        assert!(
+            cannot(judge_job_session(&session, Some(now), never)),
+            "{now}"
+        );
+    }
+    // No boot recorded (Linux's).
     let mut linux = session.clone();
     linux.boot = None;
     assert!(cannot(judge_job_session(&linux, Some(&here), never)));
-    for runner in [Some("seventy-seven".to_string()), None] {
+    // Review B4.1: a runner that is not `<pid>:<creation time>` (a positive
+    // number) is cannot tell, never ended, whatever the pid answers.
+    let gone = |_: u32| RunnerProbe::Absent;
+    for runner in ["seventy-seven", "77:", "77:bad", "77:0", "77:-5", "x:555"] {
         let mut odd = session.clone();
-        odd.runner = runner;
-        assert!(cannot(judge_job_session(&odd, Some(&here), never)));
+        odd.runner = Some(runner.to_string());
+        assert!(
+            cannot(judge_job_session(&odd, Some(&here), gone)),
+            "{runner}"
+        );
     }
-    let odd = job("77:555", "1000");
-    assert!(cannot(judge_job_session(&odd, Some(&here), never)));
-    assert!(cannot(judge_job_session(&session, Some("1000"), never)));
+    let mut none = session.clone();
+    none.runner = None;
+    assert!(cannot(judge_job_session(&none, Some(&here), gone)));
+    // Review B4.2: a boot that is not `<guid>/<positive id>` is cannot
+    // tell, never a restart, whatever the pid answers.
+    let later = format!("{GUID}/2000");
+    for boot in [
+        "1000".to_string(),
+        format!("{GUID}/"),
+        format!("{GUID}/corrupt"),
+        format!("{GUID}/0"),
+        format!("{GUID}/-1"),
+        format!("{GUID}/1/2"),
+        "/1000".to_string(),
+    ] {
+        let odd = job("77:555", &boot);
+        assert!(
+            cannot(judge_job_session(&odd, Some(&later), gone)),
+            "{boot}"
+        );
+    }
+}
+
+/// A Windows session read where `job:` means nothing: no systemctl is asked
+/// (a `job:` unit is not found there, which would read as ended).
+#[test]
+fn a_job_unit_is_never_taken_for_a_systemd_scope() {
+    let mut session = job("4242:133000000000000000", &format!("{GUID}/1330"));
+    session.boot = None;
+    if cfg!(target_os = "linux") {
+        assert!(matches!(session_state(&session), ScopeState::CannotTell(_)));
+    }
 }

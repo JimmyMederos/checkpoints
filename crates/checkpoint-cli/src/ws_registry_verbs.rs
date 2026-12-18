@@ -630,8 +630,9 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
             use checkpoint_workspace::session::{session_state, ScopeState};
             lines.push(match session_state(session) {
                 ScopeState::Running { processes } => format!(
-                    "      in session since {} ({processes} process(es) in {})",
-                    session.started_at, session.unit
+                    "      in session since {} ({})",
+                    session.started_at,
+                    checkpoint_workspace::session::processes_in(processes, &session.unit)
                 ),
                 ScopeState::Ended => format!(
                     "      its session ({}) ended: released at the next stale reclaim",
@@ -769,8 +770,6 @@ pub(crate) fn cmd_ws_release(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    use checkpoint_workspace::session::{session_state, ScopeState};
-
     let selector = &parsed.positional[1];
     let undo = parsed.flag_bool("undo");
     let opened = resolve_store(parsed)?;
@@ -782,20 +781,15 @@ pub(crate) fn cmd_ws_release(
     } else {
         registry.resolve(selector)?
     };
-    // Taking a release back also takes back the release an ended session
-    // implies (PR #37 review, finding 2). A Windows session that began
-    // before Windows last started cannot be told ended (a copy of the machine
-    // could share the store); the person's word, either way, says it ended.
-    let mut restarted = None;
-    if let Some(current) = &record.session {
-        if checkpoint_workspace::session::restarted_since(current) {
-            restarted = Some(current.unit.clone());
-            registry.clear_ended_session(&record.workspace_id, &current.unit)?;
-        } else if undo && session_state(current) == ScopeState::Ended {
-            registry.clear_ended_session(&record.workspace_id, &current.unit)?;
-        }
-    }
-    let record = registry.set_released(&record.workspace_id, !undo)?;
+    // What the release clears of the session (`session::release_clears`)
+    // goes in its own update, which refuses a workspace that is not ready
+    // without changing anything.
+    let (clear, earlier_boot) = record.session.as_ref().map_or((None, None), |s| {
+        let (clear, earlier) = checkpoint_workspace::session::release_clears(s, undo);
+        (clear.map(str::to_owned), earlier.then(|| s.unit.clone()))
+    });
+    let (record, cleared) =
+        registry.set_released_clearing(&record.workspace_id, !undo, clear.as_deref())?;
     let mut doc = JsonObject::new();
     doc.set("schema", JsonValue::Int(REGISTRY_VIEW_SCHEMA));
     doc.set(
@@ -822,12 +816,21 @@ pub(crate) fn cmd_ws_release(
         ),
     };
     let mut lines = vec![line];
-    if let Some(unit) = restarted {
-        let note = format!(
-            "its session ({unit}) began before Windows last started: it is recorded as ended"
-        );
-        doc.set("session_ended", JsonValue::from(unit.as_str()));
-        lines.push(note);
+    if let Some(unit) = earlier_boot {
+        if cleared {
+            lines.push(format!(
+                "the session recorded by `ckpt ws run` in an earlier boot of this machine ({unit}) \
+                 was cleared on your say-so"
+            ));
+            doc.set("session_cleared", JsonValue::from(unit.as_str()));
+        } else if record.session.as_ref().is_some_and(|s| s.unit == unit) {
+            lines.push(format!(
+                "its session ({unit}) was recorded by `ckpt ws run` in an earlier boot of this \
+                 machine and is kept: whether it ended cannot be told. If nothing of it runs any \
+                 more, `ckpt ws release {}` clears it on your say-so",
+                record.name
+            ));
+        }
     }
     if let Some(os) = NO_SESSIONS_ON.filter(|_| undo && record.session.is_some()) {
         let note = format!(

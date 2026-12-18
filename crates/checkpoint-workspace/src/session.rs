@@ -25,12 +25,23 @@ use crate::registry::Session;
 pub enum ScopeState {
     /// The scope exists and is not finished: in session. `processes` is
     /// how many its `cgroup.procs` lists (0 while systemd is still
-    /// collecting it: still in session, H117).
-    Running { processes: u64 },
+    /// collecting it: still in session, H117); `None` when only the runner
+    /// was asked about (Linux before its scope exists, and Windows, whose
+    /// job only the runner can count).
+    Running { processes: Option<u64> },
     /// systemd has no such unit, or it is inactive with no process left.
     Ended,
     /// systemd could not be asked, or answered something not understood.
     CannotTell(String),
+}
+
+/// How a running session is described: `N process(es) in UNIT`, or
+/// `running in UNIT` when the count is not known.
+pub fn processes_in(processes: Option<u64>, unit: &str) -> String {
+    match processes {
+        Some(n) => format!("{n} process(es) in {unit}"),
+        None => format!("running in {unit}"),
+    }
 }
 
 /// `<pid>:<start time>` of process `pid` (`/proc/<pid>/stat` field 22,
@@ -115,7 +126,7 @@ pub fn session_state(session: &Session) -> ScopeState {
             ));
         }
         if session.runner.as_deref().is_some_and(runner_alive) {
-            return ScopeState::Running { processes: 1 };
+            return ScopeState::Running { processes: None };
         }
         scope_state(&session.unit)
     }
@@ -134,6 +145,23 @@ pub fn restarted_since(session: &Session) -> bool {
         let _ = session;
         false
     }
+}
+
+/// What `ws release` clears of `session` along with the release, in the
+/// same update: under `--undo` (keep the workspace) an ended session, whose
+/// implied release is taken back (PR #37 review, finding 2); under a plain
+/// release a Windows session of an earlier boot of this machine, on the
+/// person's word (a copy of the machine sharing the store could still run
+/// it). `--undo` never clears a session whose end is not known. Returns the
+/// unit to clear, and whether the session is of an earlier boot.
+pub fn release_clears(session: &Session, undo: bool) -> (Option<&str>, bool) {
+    let earlier_boot = restarted_since(session);
+    let clear = if earlier_boot {
+        !undo
+    } else {
+        undo && session_state(session) == ScopeState::Ended
+    };
+    (clear.then_some(session.unit.as_str()), earlier_boot)
 }
 
 #[cfg(windows)]
@@ -180,12 +208,12 @@ impl JobVerdict {
     #[cfg_attr(not(windows), allow(dead_code))]
     fn into_state(self) -> ScopeState {
         match self {
-            JobVerdict::Running => ScopeState::Running { processes: 1 },
+            JobVerdict::Running => ScopeState::Running { processes: None },
             JobVerdict::Ended => ScopeState::Ended,
             JobVerdict::Restarted => ScopeState::CannotTell(
-                "it began before Windows last started on this machine; if nothing of it runs \
-                 any more, `ckpt ws release` (or `ckpt ws release --undo`, to keep the workspace) \
-                 records that it ended"
+                "it was recorded by `ckpt ws run` in an earlier boot of this machine; a copy of \
+                 this machine that shares the store could still run it. If nothing of it runs \
+                 any more, `ckpt ws release` clears it on your say-so"
                     .to_string(),
             ),
             JobVerdict::CannotTell(why) => ScopeState::CannotTell(why),
@@ -198,14 +226,16 @@ impl JobVerdict {
 /// handle closes, and only the runner holds it; so the session is live
 /// exactly while the runner is.
 ///
-/// - Not recorded by a Windows `ws run` (no boot), a runner that cannot be
-///   read, this boot that cannot be read, or another installation's machine
-///   id: cannot tell. A pid means nothing there.
+/// - Not recorded by a Windows `ws run` (no boot), a runner that is not
+///   `<pid>:<creation time>`, a boot that is not `<guid>/<boot id>`, this
+///   boot that cannot be read, or another installation's machine id: cannot
+///   tell. A pid means nothing there.
 /// - The runner (same pid, same creation time) alive: running.
-/// - Another boot: [`JobVerdict::Restarted`], never ended.
-/// - Same boot: the pid gone, or held by a process created at another time,
-///   ended; a creation time that cannot be read, or a pid that cannot be
-///   asked about, cannot tell.
+/// - The pid gone, or held by a process created at another time: in the
+///   same boot, ended; in another boot of this machine,
+///   [`JobVerdict::Restarted`], never ended.
+/// - A pid that cannot be asked about, or whose creation time cannot be
+///   read: cannot tell, in any boot.
 ///
 /// `now_boot` is this boot (`<guid>/<boot id>`); `probe` asks about a pid.
 pub fn judge_job_session(
@@ -221,7 +251,7 @@ pub fn judge_job_session(
     };
     let runner = session.runner.as_deref().and_then(|runner| {
         let (pid, created) = runner.split_once(':')?;
-        Some((pid.parse::<u32>().ok()?, created))
+        Some((pid.parse::<u32>().ok()?, creation_time(created)?))
     });
     let Some((pid, created)) = runner else {
         return JobVerdict::CannotTell(format!(
@@ -229,37 +259,48 @@ pub fn judge_job_session(
             session.unit
         ));
     };
-    let Some(now) = now_boot else {
+    let Some((then_machine, then_boot)) = parse_boot(recorded) else {
+        return JobVerdict::CannotTell(format!("the session's boot is not understood: {recorded}"));
+    };
+    let Some((now_machine, now_boot)) = now_boot.and_then(parse_boot) else {
         return JobVerdict::CannotTell(
             "this machine's installation id or boot cannot be read".to_string(),
         );
-    };
-    let (Some((then_machine, then_boot)), Some((now_machine, now_boot))) =
-        (recorded.split_once('/'), now.split_once('/'))
-    else {
-        return JobVerdict::CannotTell(format!("the session's boot is not understood: {recorded}"));
     };
     if !then_machine.eq_ignore_ascii_case(now_machine) {
         return JobVerdict::CannotTell(format!(
             "it was recorded on another Windows installation ({then_machine})"
         ));
     }
-    let answer = probe(pid);
-    if answer == RunnerProbe::Present(Some(created.to_string())) {
-        return JobVerdict::Running;
-    }
-    if then_boot != now_boot {
-        return JobVerdict::Restarted;
-    }
-    match answer {
-        RunnerProbe::Absent | RunnerProbe::Present(Some(_)) => JobVerdict::Ended,
-        RunnerProbe::Present(None) => JobVerdict::CannotTell(format!(
-            "process {pid} runs, and when it was created cannot be read"
+    let gone = match probe(pid) {
+        RunnerProbe::Present(Some(now)) => match creation_time(&now) {
+            Some(now) if now == created => return JobVerdict::Running,
+            Some(_) => true,
+            None => false,
+        },
+        RunnerProbe::Absent => true,
+        RunnerProbe::Present(None) | RunnerProbe::Unknown => false,
+    };
+    match (gone, then_boot == now_boot) {
+        (true, true) => JobVerdict::Ended,
+        (true, false) => JobVerdict::Restarted,
+        (false, _) => JobVerdict::CannotTell(format!(
+            "process {pid} runs or cannot be asked about, and whether it is the one that \
+             started the session cannot be read"
         )),
-        RunnerProbe::Unknown => {
-            JobVerdict::CannotTell(format!("process {pid} cannot be asked about"))
-        }
     }
+}
+
+/// A process creation time as recorded (FILETIME ticks): a positive number.
+fn creation_time(text: &str) -> Option<u64> {
+    text.parse::<u64>().ok().filter(|&ticks| ticks > 0)
+}
+
+/// `<machine guid>/<boot id>`: a guid with no `/` and a positive boot id.
+fn parse_boot(text: &str) -> Option<(&str, i64)> {
+    let (machine, boot) = text.split_once('/')?;
+    let boot = boot.parse::<i64>().ok().filter(|&boot| boot > 0)?;
+    (!machine.is_empty()).then_some((machine, boot))
 }
 
 /// A fresh name for a session of `workspace_id`: the random part keeps a
@@ -327,7 +368,7 @@ pub fn settled_scope_state(unit: &str) -> ScopeState {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match scope_state(unit) {
-            ScopeState::Running { processes: 0 } if Instant::now() < deadline => {
+            ScopeState::Running { processes: Some(0) } if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             state => return state,
@@ -431,10 +472,10 @@ fn judge(show: &str, count: impl FnOnce(&str) -> Result<u64, String>) -> ScopeSt
     };
     match (active, processes) {
         ("active" | "activating" | "deactivating" | "reloading" | "refreshing", Ok(n)) => {
-            ScopeState::Running { processes: n }
+            ScopeState::Running { processes: Some(n) }
         }
         ("inactive" | "failed", Ok(0)) => ScopeState::Ended,
-        ("inactive" | "failed", Ok(n)) => ScopeState::Running { processes: n },
+        ("inactive" | "failed", Ok(n)) => ScopeState::Running { processes: Some(n) },
         (_, Err(why)) => {
             ScopeState::CannotTell(format!("the scope's processes could not be read: {why}"))
         }
@@ -472,16 +513,16 @@ mod tests {
         );
         assert_eq!(
             judge(&show("loaded", "active", "/a.scope"), two),
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         );
         assert_eq!(
             judge(&show("loaded", "active", "/a.scope"), none),
-            ScopeState::Running { processes: 0 },
+            ScopeState::Running { processes: Some(0) },
             "active but empty: systemd is still collecting it, still in session"
         );
         assert_eq!(
             judge(&show("loaded", "inactive", "/a.scope"), two),
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         );
     }
 
@@ -535,9 +576,12 @@ mod tests {
         let mut asked = 0;
         let state = ask_again_while_gone(3, |_| {
             asked += 1;
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         });
-        assert_eq!((state, asked), (ScopeState::Running { processes: 2 }, 1));
+        assert_eq!(
+            (state, asked),
+            (ScopeState::Running { processes: Some(2) }, 1)
+        );
     }
 
     #[test]
@@ -577,6 +621,9 @@ mod tests {
             runner: Some(format!("{pid}:1")),
             ..starting
         };
-        assert_ne!(session_state(&reused), ScopeState::Running { processes: 1 });
+        assert!(!matches!(
+            session_state(&reused),
+            ScopeState::Running { .. }
+        ));
     }
 }

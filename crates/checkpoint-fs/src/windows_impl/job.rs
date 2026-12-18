@@ -18,9 +18,10 @@ use std::ffi::{c_void, OsStr};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
@@ -186,8 +187,9 @@ impl JobChild {
     /// Wait up to `timeout` (for ever with `None`) for the command itself to
     /// exit: `Some(exit code)`, or `None` while it runs.
     pub fn wait(&self, timeout: Option<Duration>) -> io::Result<Option<u32>> {
+        // A timeout, however long, never becomes INFINITE (u32::MAX).
         let millis = timeout.map_or(INFINITE, |t| {
-            u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1)
+            u32::try_from(t.as_millis().min(u128::from(INFINITE - 1))).unwrap_or(INFINITE - 1)
         });
         // SAFETY: a wait on, and a query of, the process handle this owns.
         unsafe {
@@ -230,16 +232,20 @@ impl JobChild {
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts in the first usize
         // (64-bit Windows), then one usize per id.
         const _: () = assert!(size_of::<usize>() == 8);
+        /// More than any job of a `ws run` holds; the list is not grown past it.
+        const MOST: usize = 1 << 16;
         let mut room = 64usize;
         loop {
             let mut buffer = vec![0usize; 1 + room];
+            let bytes = u32::try_from(buffer.len() * size_of::<usize>())
+                .map_err(|_| io::Error::other("the job lists too many processes"))?;
             // SAFETY: a counted query into `buffer`, whose byte size is passed.
             let got = unsafe {
                 QueryInformationJobObject(
                     self.job.as_raw_handle(),
                     JobObjectBasicProcessIdList,
                     buffer.as_mut_ptr().cast(),
-                    (buffer.len() * size_of::<usize>()) as u32,
+                    bytes,
                     std::ptr::null_mut(),
                 )
             };
@@ -256,10 +262,14 @@ impl JobChild {
             if got == 0 && error.raw_os_error() != Some(234) {
                 return Err(error);
             }
-            if room >= 1 << 16 {
+            let wanted = usize::try_from(assigned)
+                .unwrap_or(usize::MAX)
+                .saturating_add(16)
+                .max(room * 2);
+            if room >= MOST || wanted > MOST {
                 return Err(io::Error::other("the job lists too many processes"));
             }
-            room = (assigned as usize + 16).max(room * 2);
+            room = wanted;
         }
     }
 
@@ -282,23 +292,58 @@ pub fn process_names(pids: &[u32]) -> HashMap<u32, String> {
 /// Console Ctrl-C and Ctrl-Break seen since [`hold_console_events`].
 static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
-/// What to do when the console closes, the user logs off or Windows shuts
-/// down, before this process is ended.
-type OnClose = Box<dyn Fn() + Send>;
-static ON_CLOSE: Mutex<Option<OnClose>> = Mutex::new(None);
+/// A console event, as [`hold_console_events`] hands it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    /// Ctrl-C or Ctrl-Break.
+    Interrupt,
+    /// The console is closing, the user logging off or Windows shutting
+    /// down: this process is ended once the handler returns.
+    Close,
+}
 
-/// While the command runs, Ctrl-C and Ctrl-Break are the command's: this
-/// process counts them ([`console_interrupts`]) and goes on. A closed
-/// console, a logoff or a shutdown run `on_close` first, then end this process
-/// as they would have. The handler is a function, not `NULL`, so the command
-/// does not inherit an "ignore Ctrl-C" flag.
-pub fn hold_console_events(on_close: OnClose) -> io::Result<()> {
-    *ON_CLOSE.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(on_close);
+/// What [`hold_console_events`] calls; for [`ConsoleEvent::Interrupt`] it
+/// returns whether this process goes on (`true`) or is ended as it would
+/// have been without a handler (`false`).
+pub type OnConsoleEvent = Arc<dyn Fn(ConsoleEvent) -> bool + Send + Sync>;
+
+static ON_EVENT: Mutex<Option<OnConsoleEvent>> = Mutex::new(None);
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// While held, console events go to `on_event` (called on the thread
+/// Windows starts for them). The handler is a function, not `NULL`, so a
+/// command started meanwhile does not inherit an "ignore Ctrl-C" flag.
+/// Dropping the guard unregisters it and drops `on_event`. One at a time:
+/// a second hold is refused.
+pub fn hold_console_events(on_event: OnConsoleEvent) -> io::Result<ConsoleEvents> {
+    if HELD.swap(true, Ordering::SeqCst) {
+        return Err(io::Error::other("console events are already held"));
+    }
+    *ON_EVENT.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(on_event);
     // SAFETY: registers a handler with the signature the API requires.
     if unsafe { SetConsoleCtrlHandler(Some(console_event), TRUE) } == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        *ON_EVENT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        HELD.store(false, Ordering::SeqCst);
+        return Err(error);
     }
-    Ok(())
+    Ok(ConsoleEvents { _held: () })
+}
+
+/// The console events held: [`hold_console_events`].
+#[derive(Debug)]
+#[must_use = "console events go back to Windows' default when this is dropped"]
+pub struct ConsoleEvents {
+    _held: (),
+}
+
+impl Drop for ConsoleEvents {
+    fn drop(&mut self) {
+        // SAFETY: unregisters the handler `hold_console_events` registered.
+        unsafe { SetConsoleCtrlHandler(Some(console_event), FALSE) };
+        *ON_EVENT.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        HELD.store(false, Ordering::SeqCst);
+    }
 }
 
 /// How many Ctrl-C and Ctrl-Break this process was sent so far.
@@ -307,17 +352,25 @@ pub fn console_interrupts() -> u64 {
 }
 
 extern "system" fn console_event(kind: u32) -> BOOL {
+    let on_event = ON_EVENT
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let Some(on_event) = on_event else {
+        return FALSE;
+    };
+    // No panic may cross this boundary.
     if kind == CTRL_C_EVENT || kind == CTRL_BREAK_EVENT {
         INTERRUPTS.fetch_add(1, Ordering::SeqCst);
-        return TRUE;
+        let goes_on =
+            std::panic::catch_unwind(AssertUnwindSafe(|| on_event(ConsoleEvent::Interrupt)));
+        return if goes_on.unwrap_or(false) {
+            TRUE
+        } else {
+            FALSE
+        };
     }
-    // Close, logoff, shutdown: no panic may cross this boundary.
-    let _ = std::panic::catch_unwind(|| {
-        let guard = ON_CLOSE.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(on_close) = guard.as_ref() {
-            on_close();
-        }
-    });
+    let _ = std::panic::catch_unwind(AssertUnwindSafe(|| on_event(ConsoleEvent::Close)));
     FALSE
 }
 

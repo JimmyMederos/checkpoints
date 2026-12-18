@@ -164,7 +164,8 @@ pub use holders::{
     HeldAs, Holder, HolderAnswer, HolderOptions, OpenCheck, RemovalCheck, Unanswered,
 };
 pub use job::{
-    command_line, console_interrupts, hold_console_events, process_names, spawn_in_job, JobChild,
+    command_line, console_interrupts, hold_console_events, process_names, spawn_in_job,
+    ConsoleEvent, ConsoleEvents, JobChild, OnConsoleEvent,
 };
 pub(crate) use newest_write::newest_write;
 pub use newest_write::NewestWrite;

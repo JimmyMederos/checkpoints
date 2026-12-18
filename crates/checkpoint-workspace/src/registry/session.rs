@@ -1,5 +1,24 @@
 //! The `ws run` session a record names.
 
+/// What [`super::Registry::end_session`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// The record names no such session (any more): nothing was written.
+    NotRecorded,
+    /// Cleared; the workspace is released (now, or by a release given while
+    /// the session ran).
+    Released,
+    /// Cleared; the workspace is kept (`ws release --undo` while it ran).
+    Kept,
+}
+
+impl SessionEnd {
+    /// Whether the session was cleared.
+    pub fn wrote(self) -> bool {
+        self != SessionEnd::NotRecorded
+    }
+}
+
 /// A `ws run` session: where its processes live (Linux: a systemd user
 /// scope; Windows: a job object its runner holds).
 #[derive(Debug, Clone, PartialEq, Eq)]

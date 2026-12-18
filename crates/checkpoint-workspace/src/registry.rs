@@ -96,7 +96,7 @@ mod streams;
 
 pub use forget::{split_rescue, KeptHead, SplitRescue};
 pub use owner::Owner;
-pub use session::Session;
+pub use session::{Session, SessionEnd};
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
 
@@ -113,6 +113,14 @@ pub const REGISTRY_SCHEMA: i64 = 1;
 /// object and strand the restore, H141). Every other state is written as
 /// schema 1, readable by every binary.
 pub const RESTORING_SCHEMA: i64 = 2;
+/// The schema a record is written with while it names a Windows `ws run`
+/// session (`session.boot` set). A binary that predates Windows sessions
+/// reads only schemas 1 and 2: it would take the session's `job:` name for a
+/// systemd scope that does not exist (ended) on Linux, or drop its boot when
+/// rewriting the record on Windows. It lists such a record as damaged
+/// instead and never acts on it. The record is written as schema 1 again
+/// once the session is cleared.
+pub const JOB_SESSION_SCHEMA: i64 = 3;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
 // Every `STATE_*` constant below needs a `RecordState` variant

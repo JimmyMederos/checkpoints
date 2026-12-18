@@ -200,17 +200,17 @@ impl Record {
         let mut o = JsonObject::new();
         o.set(
             "schema",
-            JsonValue::Int(
-                if self.state == STATE_RESTORING
-                    || self.state == STATE_CREATING
-                    || self.state == STATE_RECYCLING
-                    || self.state == STATE_RECYCLED
-                {
-                    RESTORING_SCHEMA
-                } else {
-                    REGISTRY_SCHEMA
-                },
-            ),
+            JsonValue::Int(if self.session.as_ref().is_some_and(|s| s.boot.is_some()) {
+                JOB_SESSION_SCHEMA
+            } else if self.state == STATE_RESTORING
+                || self.state == STATE_CREATING
+                || self.state == STATE_RECYCLING
+                || self.state == STATE_RECYCLED
+            {
+                RESTORING_SCHEMA
+            } else {
+                REGISTRY_SCHEMA
+            }),
         );
         o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
@@ -279,7 +279,10 @@ impl Record {
     pub fn from_json(value: &JsonValue) -> Result<Record, String> {
         let o = value.as_object().ok_or("not a JSON object")?;
         let schema = o.get("schema").and_then(JsonValue::as_int);
-        if schema != Some(REGISTRY_SCHEMA) && schema != Some(RESTORING_SCHEMA) {
+        if schema != Some(REGISTRY_SCHEMA)
+            && schema != Some(RESTORING_SCHEMA)
+            && schema != Some(JOB_SESSION_SCHEMA)
+        {
             return Err(format!("unsupported schema {schema:?}"));
         }
         let req = |key: &str| -> Result<String, String> {

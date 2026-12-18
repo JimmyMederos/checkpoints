@@ -455,20 +455,31 @@ pub fn plan(
         plan.blockers = blockers;
         return Ok(Plan::Fresh(Box::new(plan)));
     }
-    // A `ws run` session that is known to run: its agent may be writing, and
-    // may have left the tree without a handle in it. Only "running" refuses;
-    // a session whose end cannot be told leaves it to the holder scan, as
-    // before. A stale reclaim judges sessions itself (`stale/in-session`).
+    // A `ws run` session that runs, or may: its agent may be writing, and
+    // may have left the tree without a handle in it, so only a session shown
+    // to have ended lets the reclaim on (as `ws restore` and `ws new
+    // --recycle`). The engine looks again under the store lock before it
+    // writes anything. A stale reclaim judges sessions itself
+    // (`stale/in-session`, `stale/session-unknown`).
     if let Some(session) = record.session.as_ref().filter(|_| !options.stale) {
-        use crate::session::{session_state, ScopeState};
-        if let ScopeState::Running { .. } = session_state(session) {
-            blockers.push(Blocker::verdict(
+        use crate::session::{processes_in, session_state, ScopeState};
+        match session_state(session) {
+            ScopeState::Ended => {}
+            ScopeState::Running { processes } => blockers.push(Blocker::verdict(
                 "ws/session-active",
                 format!(
                     "{}'s `ws run` session is still running ({}); end it first, then reclaim",
+                    record.name,
+                    processes_in(processes, &session.unit)
+                ),
+            )),
+            ScopeState::CannotTell(why) => blockers.push(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "whether {}'s `ws run` session ({}) ended cannot be told: {why}",
                     record.name, session.unit
                 ),
-            ));
+            )),
         }
     }
     let store = registry.store();
@@ -797,6 +808,44 @@ pub(crate) fn history_blockers(
 
 /// Does `tree` or any directory above it hold a `.git`? (Used only to decide
 /// whether git being unavailable matters.)
+/// Under the store lock, before a reclaim writes its intent: what it planned
+/// on must still stand. A `ws run` session begun since stops it, plain
+/// (review B2) or stale (PR #37 review, finding 4), and so does a release
+/// taken back since a `--released-only` stale reclaim judged it
+/// (`stale` is `Some(released_only)` for a stale reclaim).
+pub(crate) fn changed_since_planned(
+    now: &Record,
+    planned: &Record,
+    stale: Option<bool>,
+) -> Result<(), CheckpointError> {
+    let began = now.session != planned.session;
+    let changed = match stale {
+        None if began => {
+            return Err(refusal(
+                "ws/session-active",
+                format!(
+                    "a `ws run` session of {} began after this reclaim looked at it; nothing \
+                     was written. End it first, then reclaim",
+                    now.name
+                ),
+                JsonObject::new(),
+            ))
+        }
+        None => return Ok(()),
+        Some(_) if began => "a `ws run` session began",
+        Some(true) if now.released_at.is_none() => "its release was taken back",
+        Some(_) => return Ok(()),
+    };
+    Err(refusal(
+        "ws/stale-changed",
+        format!(
+            "{} changed after it was judged ({changed}); nothing was written",
+            now.name
+        ),
+        JsonObject::new(),
+    ))
+}
+
 fn inside_a_repository(tree: &Path) -> bool {
     tree.ancestors()
         .any(|dir| !crate::staging::gone(&dir.join(".git")))

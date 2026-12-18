@@ -559,10 +559,10 @@ pub fn plan(
             ScopeState::Running { processes } => blockers.push(Blocker::verdict(
                 "ws/session-active",
                 format!(
-                    "{}'s `ws run` session is still running ({processes} process(es) in {}); \
-                     a restore under a running agent would hand it a tree mid-write. Stop it, \
-                     then restore",
-                    record.name, session.unit
+                    "{}'s `ws run` session is still running ({}); a restore under a running \
+                     agent would hand it a tree mid-write. Stop it, then restore",
+                    record.name,
+                    crate::session::processes_in(processes, &session.unit)
                 ),
             )),
             ScopeState::CannotTell(why) => blockers.push(Blocker::cannot_tell(

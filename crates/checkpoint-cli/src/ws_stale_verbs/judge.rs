@@ -151,8 +151,8 @@ pub(super) fn judge(
             ScopeState::Running { processes } => judged.reasons.push(Reason::skip(
                 "stale/in-session",
                 format!(
-                    "its `ws run` session is running ({} process(es) in {})",
-                    processes, current.unit
+                    "its `ws run` session is running ({})",
+                    session::processes_in(processes, &current.unit)
                 ),
             )),
             ScopeState::CannotTell(why) => judged.reasons.push(Reason::unknown(

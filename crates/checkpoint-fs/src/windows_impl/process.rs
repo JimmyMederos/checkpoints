@@ -1,12 +1,14 @@
-//! Windows process liveness probe for the store lock (`OpenProcess` +
-//! `GetExitCodeProcess` + `GetProcessTimes`). Part of the Windows backend,
-//! under its scoped `allow(unsafe_code)`.
+//! Windows process liveness probe for the store lock and `ws run` sessions
+//! (`OpenProcess` + `WaitForSingleObject` + `GetProcessTimes`). Part of the
+//! Windows backend, under its scoped `allow(unsafe_code)`.
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME,
+    STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, GetProcessTimes, OpenProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 /// What the OS says about a process id (the store lock's liveness probe).
@@ -22,15 +24,29 @@ pub enum ProcessProbe {
     Unknown,
 }
 
-/// Probe process `pid` with `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`,
-/// `GetExitCodeProcess` and `GetProcessTimes`: no child process, no shell,
-/// no locale. `ERROR_INVALID_PARAMETER` from `OpenProcess` is the documented
-/// "no such pid"; every other failure is [`ProcessProbe::Unknown`].
+/// Probe process `pid` with `OpenProcess`, a zero-length wait on it and
+/// `GetProcessTimes`: no child process, no shell, no locale.
+/// `ERROR_INVALID_PARAMETER` from `OpenProcess` is the documented "no such
+/// pid"; every other failure is [`ProcessProbe::Unknown`].
+///
+/// Exited is what the wait says (the process object is signalled), not an
+/// exit code: a process that exited with 259 (`STILL_ACTIVE`) is not alive.
+/// Where the right to wait is denied, the exit code is all there is to go
+/// by, and 259 reads as alive (never as gone).
 pub fn process_probe(pid: u32) -> ProcessProbe {
     // SAFETY: plain Win32 calls on a handle this function opens and closes;
     // every out-pointer is a local, initialised, correctly sized value.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let mut handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        let mut can_wait = true;
+        if handle.is_null() && GetLastError() == ERROR_ACCESS_DENIED {
+            can_wait = false;
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        }
         if handle.is_null() {
             return if GetLastError() == ERROR_INVALID_PARAMETER {
                 ProcessProbe::Absent
@@ -38,15 +54,27 @@ pub fn process_probe(pid: u32) -> ProcessProbe {
                 ProcessProbe::Unknown
             };
         }
-        let mut exit: u32 = 0;
-        if GetExitCodeProcess(handle, &mut exit) == 0 {
-            CloseHandle(handle);
-            return ProcessProbe::Unknown;
-        }
         // A handle can outlive its process; an exited one is not "alive".
-        if exit != STILL_ACTIVE as u32 {
-            CloseHandle(handle);
-            return ProcessProbe::Absent;
+        let exited = if can_wait {
+            match WaitForSingleObject(handle, 0) {
+                WAIT_OBJECT_0 => Some(true),
+                WAIT_TIMEOUT => Some(false),
+                _ => None,
+            }
+        } else {
+            let mut exit: u32 = 0;
+            (GetExitCodeProcess(handle, &mut exit) != 0).then_some(exit != STILL_ACTIVE as u32)
+        };
+        match exited {
+            None => {
+                CloseHandle(handle);
+                return ProcessProbe::Unknown;
+            }
+            Some(true) => {
+                CloseHandle(handle);
+                return ProcessProbe::Absent;
+            }
+            Some(false) => {}
         }
         let zero = FILETIME {
             dwLowDateTime: 0,

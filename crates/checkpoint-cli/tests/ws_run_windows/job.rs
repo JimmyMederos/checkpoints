@@ -84,6 +84,55 @@ fn a_grandchild_dies_with_its_runner_and_the_session_then_reads_ended() {
     assert!(session_of(&w, "w1").is_none());
 }
 
+/// Review A3: the end of a run is noted in the change journal, as a release
+/// is, so a stale reclaim shows the tree idle from then on without waiting
+/// for a second idle period.
+#[test]
+fn the_end_of_a_run_is_noted_for_the_idle_proof() {
+    let w = world("run-journal");
+    let tree = w.ws("w1");
+    let words = agent("pwd", &tree.join("written-by-the-run.txt"), &[]);
+    let out = w.ckpt(&run_args("w1", &[], &words));
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(tree.join("written-by-the-run.txt").exists());
+    assert!(released_at(&w, "w1").is_some());
+    let report = w.ckpt(&[
+        "ws",
+        "reclaim",
+        "--stale",
+        "--dry-run",
+        "--released-only",
+        "--idle",
+        "0s",
+        "--json",
+    ]);
+    assert!(
+        !report.stdout.contains("stale/age-unproven"),
+        "{}{}",
+        report.stdout,
+        report.stderr
+    );
+    let doc = report.json();
+    let row = support::get(&doc, &["workspaces"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| text(r, &["workspace", "name"]) == "w1")
+        .unwrap()
+        .clone();
+    // Quiet since the run ended (other reasons may skip it: they are not
+    // what this is about).
+    assert!(
+        row.as_object()
+            .unwrap()
+            .get("quiet_since")
+            .and_then(JsonValue::as_str)
+            .is_some(),
+        "{}",
+        report.stdout
+    );
+}
+
 /// No `BREAKAWAY_OK`: a member that asks to leave the job is refused.
 #[test]
 fn a_member_of_the_job_cannot_leave_it() {
