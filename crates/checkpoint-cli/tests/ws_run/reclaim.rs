@@ -17,6 +17,20 @@ fn blockers(sb: &Sandbox, name: &str) -> (i32, Vec<String>) {
     (out.code, codes)
 }
 
+/// The run, told to stop and waited for when the test is done with it,
+/// failed or not, before the sandbox goes.
+struct Reaped {
+    child: std::process::Child,
+    stop: std::path::PathBuf,
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.stop, "");
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
 fn a_plain_reclaim_is_refused_while_a_ws_run_session_runs() {
     if !user_systemd("reclaim-live-run") {
@@ -30,13 +44,16 @@ fn a_plain_reclaim_is_refused_while_a_ws_run_session_runs() {
         "while [ ! -e {} ]; do sleep 0.1; done",
         ws_sandbox::sh_quote(stop.to_str().unwrap())
     );
-    let mut run = sb
-        .command(&["ws", "run", "w1", "--", "sh", "-c", &script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut run = Reaped {
+        child: sb
+            .command(&["ws", "run", "w1", "--", "sh", "-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+        stop: stop.clone(),
+    };
     wait_until("the session to be recorded", || {
         session_of(&sb, &id).is_some()
     });
@@ -54,7 +71,7 @@ fn a_plain_reclaim_is_refused_while_a_ws_run_session_runs() {
     assert!(tree.join("src/lib.rs").exists(), "the tree is left alone");
 
     std::fs::write(&stop, "").unwrap();
-    assert!(run.wait().unwrap().success());
+    assert!(run.child.wait().unwrap().success());
     assert_eq!(session_of(&sb, &id), None);
     let (_, codes) = blockers(&sb, "w1");
     assert!(

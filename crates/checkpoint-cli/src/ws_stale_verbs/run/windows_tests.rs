@@ -8,7 +8,7 @@ fn touch(path: &Path) {
 }
 
 struct Folders {
-    base: PathBuf,
+    _base: checkpoint_testdir::TestDir,
     tree: PathBuf,
     first: PathBuf,
     second: PathBuf,
@@ -16,14 +16,12 @@ struct Folders {
 
 impl Folders {
     fn new(tag: &str) -> Folders {
-        let base =
-            std::env::temp_dir().join(format!("ckpt-find-program-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let base = checkpoint_testdir::TestDir::new(&format!("ckpt-find-program-{tag}"));
         let folders = Folders {
             tree: base.join("tree"),
             first: base.join("one"),
             second: base.join("two"),
-            base,
+            _base: base,
         };
         touch(&folders.first.join("tool.cmd"));
         touch(&folders.second.join("tool.exe"));
@@ -42,12 +40,6 @@ impl Folders {
 
     fn find(&self, name: &str) -> Found {
         find_program(name, &self.tree, Some(self.path()), None)
-    }
-}
-
-impl Drop for Folders {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
     }
 }
 
