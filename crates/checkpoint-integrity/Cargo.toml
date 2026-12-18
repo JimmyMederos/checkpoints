@@ -27,4 +27,5 @@ zeroize = { workspace = true }
 subtle = { workspace = true }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }

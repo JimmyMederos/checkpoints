@@ -20,12 +20,13 @@ use checkpoint_format::{sha256_hex, CheckpointError, JsonValue};
 use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::verify::{verify_store, VERIFY_DAMAGED, VERIFY_INTACT};
 use checkpoint_store::{init_store, EntropySource, Publisher};
+use checkpoint_testdir::TestDir;
 
 const FIXED_MS: u64 = 1_787_000_000_000;
 const ENV_CHILD_ROOT: &str = "CKPT_RS_CAS_REPAIR_ROOT";
 const ENV_CHILD_BYTES: &str = "CKPT_RS_CAS_REPAIR_BYTES";
 
-fn temp_dir(label: &str) -> PathBuf {
+fn temp_dir(label: &str) -> TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-casrepair-{label}-{}-{}",
@@ -34,12 +35,52 @@ fn temp_dir(label: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TestDir::adopt(path)
 }
 
-fn fresh_store(label: &str) -> PathBuf {
-    let dir = temp_dir(label);
-    let root = dir.join("store");
+/// A store at `<scratch>/store`; the whole scratch directory goes when this
+/// drops.
+struct Store {
+    root: PathBuf,
+    _scratch: TestDir,
+}
+
+impl Store {
+    fn in_scratch(scratch: TestDir) -> Store {
+        Store {
+            root: scratch.join("store"),
+            _scratch: scratch,
+        }
+    }
+}
+
+impl std::ops::Deref for Store {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl AsRef<Path> for Store {
+    fn as_ref(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// A child process killed and reaped when this drops, so a failing test
+/// never leaves it running (or holding its scratch directory).
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn fresh_store(label: &str) -> Store {
+    let root = Store::in_scratch(temp_dir(label));
     init_store(&root, "proj", "root", || FIXED_MS).unwrap();
     root
 }
@@ -238,14 +279,14 @@ fn copy_dir(from: &Path, to: &Path) {
 
 /// A verified-intact conformance store with one object damaged in place.
 /// Returns (store root, object path, ORIGINAL bytes).
-fn damaged_fixture(tag: &str) -> (PathBuf, PathBuf, Vec<u8>) {
+fn damaged_fixture(tag: &str) -> (Store, PathBuf, Vec<u8>) {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("checkpoint-conformance")
         .join("fixtures")
         .join("single-files");
-    let store = temp_dir(tag).join("store");
+    let store = Store::in_scratch(temp_dir(tag));
     copy_dir(&fixtures, &store);
     let reader = StoreReader::new(&store);
     let verdict = verify_store(&reader, None, true, || 0.0).unwrap();
@@ -309,24 +350,26 @@ fn kill_between_quarantine_and_republish_is_recoverable() {
     let signal = scratch.join("pause.signal");
     let release = scratch.join("pause.release");
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["cas_repair_child", "--exact", "--nocapture"])
-        .env(ENV_CHILD_ROOT, &store)
-        .env(ENV_CHILD_BYTES, &bytes_file)
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "cas:quarantined-before-republish")
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["cas_repair_child", "--exact", "--nocapture"])
+            .env(ENV_CHILD_ROOT, store.as_os_str())
+            .env(ENV_CHILD_BYTES, &bytes_file)
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", "cas:quarantined-before-republish")
+            .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+            .env("CHECKPOINT_PAUSE_RELEASE", &release)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     while !signal.exists() {
         assert!(Instant::now() < deadline, "child never reached the pause");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
 
     // The window's state: address empty, damaged bytes safely filed.
     assert!(!path.exists(), "address is empty, not half-written");

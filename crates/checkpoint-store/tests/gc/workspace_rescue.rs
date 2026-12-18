@@ -99,7 +99,6 @@ fn a_workspace_rescue_older_than_thirty_days_is_collectable_and_a_younger_one_is
         .unwrap();
     assert_eq!(workspace.get("max_age_days"), Some(&JsonValue::Int(30)));
     assert_eq!(workspace.get("retained"), Some(&JsonValue::Int(1)));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -116,7 +115,6 @@ fn age_runs_from_reclaim_not_from_the_workspaces_first_save() {
     let done = gc(&root, true, CLOCK);
     assert!(names(&rescue_report(&done), "closed").is_empty());
     assert!(head_exists(&root, "ws-0000000000000003"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -149,7 +147,6 @@ fn a_hundred_fresh_workspace_rescues_all_survive_while_the_count_cap_still_binds
     let object = report.as_object().unwrap();
     assert_eq!(object.get("stamped"), Some(&JsonValue::Int(12)));
     assert_eq!(object.get("counted"), Some(&JsonValue::Int(12)));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -166,7 +163,6 @@ fn a_live_workspace_head_is_never_closed_however_old() {
     let done = gc(&root, true, CLOCK);
     assert!(names(&rescue_report(&done), "closed").is_empty());
     assert!(head_exists(&root, "ws-00000000000000aa"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -177,7 +173,6 @@ fn a_promoted_workspace_rescue_is_a_pin_and_survives_its_age() {
     let done = gc(&root, true, CLOCK);
     assert!(names(&rescue_report(&done), "closed").is_empty());
     assert!(head_exists(&root, "ws-00000000000000bb"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -200,7 +195,6 @@ fn the_age_is_configurable_in_the_store_config() {
         vec!["ws-00000000000000c1"]
     );
     assert!(head_exists(&root, "ws-00000000000000c2"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -219,7 +213,6 @@ fn an_ordinary_head_that_merely_has_a_workspace_looking_name_stays_under_the_cou
     }
     let done = gc(&root, true, CLOCK);
     assert_eq!(names(&rescue_report(&done), "closed").len(), 2);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -251,7 +244,6 @@ fn a_workspace_rescue_with_an_unreadable_age_is_reported_not_closed() {
         .cloned();
     assert_eq!(reason, Some(JsonValue::from("malformed-head")));
     assert!(head_exists(&root, "ws-00000000000000dd"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -285,7 +277,7 @@ fn an_invalid_clock_refuses_before_recovery_or_closing_workspace_rescues() {
         for consented in [false, true] {
             let err = super::support::with_clock(bad_clock, || {
                 checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
-                    root: root.clone(),
+                    root: root.to_path_buf(),
                     consented,
                     project_id: None,
                 })
@@ -324,5 +316,4 @@ fn an_invalid_clock_refuses_before_recovery_or_closing_workspace_rescues() {
     let zero_preview = gc(&root, false, "0");
     assert!(names(&rescue_report(&zero_preview), "will_close").is_empty());
     assert!(head_exists(&root, "ws-00000000000000ee"));
-    std::fs::remove_dir_all(root).unwrap();
 }

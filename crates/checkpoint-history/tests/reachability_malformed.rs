@@ -179,7 +179,6 @@ fn collect_roots_reports_the_invalid_restore_intent_field() {
         detail.get("field"),
         Some(&JsonValue::from("lineage.target_id"))
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

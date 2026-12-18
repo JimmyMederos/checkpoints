@@ -13,3 +13,6 @@ publish.workspace = true
 [[bin]]
 name = "ckpt-holder-scan"
 path = "src/main.rs"
+
+[dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }

@@ -16,13 +16,14 @@ fn run(args: &[&[u8]]) -> (i32, String, String) {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = checkpoint_testdir::TestDir::adopt(dir);
     let output = Command::new(BIN)
         .current_dir(&dir)
         .args(args.iter().map(|a| OsStr::from_bytes(a)))
-        .env("HOME", &dir)
+        .env("HOME", dir.path())
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),

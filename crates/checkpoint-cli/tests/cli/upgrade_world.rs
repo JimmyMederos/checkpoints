@@ -174,7 +174,7 @@ fn out(mut command: Command) -> Out {
 
 impl Drop for Legacy {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        let _ = checkpoint_testdir::remove_tree(&self.dir);
     }
 }
 

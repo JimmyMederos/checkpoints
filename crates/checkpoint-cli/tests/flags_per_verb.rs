@@ -21,11 +21,11 @@ fn run(cwd: &std::path::Path, args: &[&str]) -> (i32, String, String) {
     )
 }
 
-fn scratch(tag: &str) -> std::path::PathBuf {
+fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!("ckpt-flags-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = checkpoint_testdir::remove_tree(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 /// Every command crossed with every flag it does not take: exit 2,

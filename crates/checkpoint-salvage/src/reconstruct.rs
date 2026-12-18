@@ -588,6 +588,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("recover-test-nonempty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(dir.clone());
         std::fs::write(dir.join("something"), b"x").unwrap();
         let result = ReconstructAuthority::<checkpoint_fs::PlatformDir>::acquire(&dir);
         std::fs::remove_dir_all(&dir).ok();

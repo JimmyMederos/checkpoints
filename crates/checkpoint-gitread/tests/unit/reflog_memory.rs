@@ -118,7 +118,7 @@ fn listed_names_retain_output_only_and_release_all_traversal_storage() {
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            checkpoint_testdir::remove_tree(&self.0).unwrap();
         }
     }
     std::fs::create_dir_all(std::env::temp_dir()).unwrap();

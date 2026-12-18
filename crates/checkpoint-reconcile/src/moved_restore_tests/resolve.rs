@@ -18,7 +18,7 @@ mod resolve_tests {
     }
     impl Drop for TempRoot {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
 
@@ -36,6 +36,7 @@ mod resolve_tests {
             std::env::temp_dir().join(format!("ckpt-restore-outside-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&outside);
         std::fs::create_dir_all(&outside).unwrap();
+        let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
         std::fs::write(outside.join("secret.txt"), b"x").unwrap();
         // inner is a REAL dir; swap it for a link to outside AFTER planning.
         std::fs::remove_dir_all(t.0.join("inner")).unwrap();

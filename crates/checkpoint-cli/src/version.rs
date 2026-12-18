@@ -144,7 +144,8 @@ mod tests {
 #[cfg(test)]
 mod build_script {
     use super::build_commit::{from_checkout, record};
-    use std::path::{Path, PathBuf};
+    use checkpoint_testdir::TestDir;
+    use std::path::Path;
     use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) -> bool {
@@ -169,11 +170,11 @@ mod build_script {
             .is_ok_and(|s| s.success())
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> TestDir {
         let dir = std::env::temp_dir().join(format!("ckpt-build-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = checkpoint_testdir::remove_tree(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TestDir::adopt(dir)
     }
 
     fn put(path: &Path, text: &str) {
@@ -182,7 +183,7 @@ mod build_script {
     }
 
     /// A repository laid out like this one: `<root>/crates/checkpoint-cli`.
-    fn checkout(tag: &str) -> Option<PathBuf> {
+    fn checkout(tag: &str) -> Option<TestDir> {
         let root = scratch(tag);
         put(
             &root.join("crates/checkpoint-cli/Cargo.toml"),
@@ -211,7 +212,6 @@ mod build_script {
         let found = from_checkout(&manifest).unwrap();
         assert_eq!(found.commit, format!("{clean}+dirty"));
         assert!(found.watch.iter().all(|path| path.exists()));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -230,7 +230,6 @@ mod build_script {
             "{:?}",
             found.watch
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -248,7 +247,6 @@ mod build_script {
         let (value, watch) = record(None, &manifest);
         assert_eq!(value.map(|v| v.len()), Some(12));
         assert!(!watch.is_empty());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -278,7 +276,5 @@ mod build_script {
             "[package]\n",
         );
         assert!(from_checkout(&plain.join("crates/checkpoint-cli")).is_none());
-        let _ = std::fs::remove_dir_all(&other);
-        let _ = std::fs::remove_dir_all(&plain);
     }
 }

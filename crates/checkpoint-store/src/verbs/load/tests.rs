@@ -17,6 +17,7 @@ const FIXED_MS: u64 = 1_787_000_000_000;
 
 struct Store {
     root: PathBuf,
+    _dir: checkpoint_testdir::TestDir,
 }
 
 impl Store {
@@ -28,9 +29,10 @@ impl Store {
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
         let _ = std::fs::remove_dir_all(&path);
+        let dir = checkpoint_testdir::TestDir::adopt(&path);
         let root = path.join("store");
         crate::init_store(&root, "proj", "root", || FIXED_MS).unwrap();
-        Store { root }
+        Store { root, _dir: dir }
     }
 
     fn publisher(&self) -> Publisher {
@@ -45,10 +47,6 @@ impl Store {
         heads_store(&self.publisher(), || FIXED_MS)
             .current()
             .unwrap()
-    }
-
-    fn drop(self) {
-        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
 
@@ -188,7 +186,7 @@ fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
         format!("Loading save file \"side\" at {a_serial}.")
     );
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -221,7 +219,7 @@ fn confirmed_load_moves_current_and_journals_inverse_forward() {
     let forward = row.get("forward").unwrap().as_object().unwrap();
     assert_eq!(forward.get("current"), Some(&JsonValue::from("main")));
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -263,7 +261,7 @@ fn load_returns_capture_provenance_not_lock_metadata() {
         .iter()
         .all(|notice| notice.get("code") != Some(&JsonValue::from("stale-lock-reclaimed"))));
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -290,7 +288,7 @@ fn stale_expect_tip_refuses_tip_moved_without_touching_anything() {
     assert_eq!(store.current_name().as_deref(), Some("side"));
     assert_eq!(store.journal_rows().len(), rows_before);
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -312,7 +310,7 @@ fn pruned_tip_says_so_in_the_ceremony_sentence() {
              keeps its own line)."
     );
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -320,5 +318,5 @@ fn unknown_head_refuses_missing() {
     let (store, ..) = store_with_side_current("unknown-head");
     let err = load(&store, "ghost", None, true).unwrap_err();
     assert_eq!(err.code, "head/missing");
-    store.drop();
+    drop(store);
 }

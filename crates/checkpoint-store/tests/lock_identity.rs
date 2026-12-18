@@ -4,16 +4,16 @@
 //! all. A lock may be taken over only from a holder that is PROVABLY dead.
 #![cfg(target_os = "linux")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use checkpoint_store::StoreLock;
 
-fn temp_root(tag: &str) -> PathBuf {
+fn temp_root(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!("ckpt-lock-identity-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 fn hostname() -> String {

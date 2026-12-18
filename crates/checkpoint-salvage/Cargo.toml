@@ -11,3 +11,6 @@ publish.workspace = true
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 sha2.workspace = true
+
+[dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }

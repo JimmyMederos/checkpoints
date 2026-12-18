@@ -699,6 +699,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("ckpt-ntfs-plain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&base);
         let base = canonicalize_plain(&base).unwrap();
         assert!(
             !base.to_string_lossy().starts_with(r"\\?\"),

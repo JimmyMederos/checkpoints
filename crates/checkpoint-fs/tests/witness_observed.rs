@@ -3,11 +3,11 @@
 
 use checkpoint_fs::PlatformRootedDir;
 
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!("ckpt-fs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 #[test]
@@ -35,5 +35,5 @@ fn observation_round_trips_and_refuses_a_replaced_file() {
     // Vanished: an answer, not an error.
     std::fs::remove_file(dir.join("f")).unwrap();
     assert!(root.witness_observed("f", &observed).unwrap().is_none());
-    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }

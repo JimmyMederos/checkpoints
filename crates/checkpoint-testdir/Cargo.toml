@@ -1,0 +1,11 @@
+[package]
+name = "checkpoint-testdir"
+description = "Test scratch directories that remove themselves, also when a test fails"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Test support only: every other crate takes it as a dev-dependency. It uses
+# the standard library and nothing else.
+[dependencies]

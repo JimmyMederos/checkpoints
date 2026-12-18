@@ -69,5 +69,4 @@ fn thousands_of_loose_candidates_neither_exhaust_descriptors_nor_survive_a_sweep
     assert_eq!(count(&swept.payload, "collectable"), BLOBS + RECORDS);
     assert_eq!(loose_files(&root.join("objects")), blobs_before);
     assert_eq!(loose_files(&root.join("records")), records_before);
-    std::fs::remove_dir_all(root).unwrap();
 }

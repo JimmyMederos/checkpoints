@@ -24,14 +24,8 @@ const LENIENT_PASSPHRASE: &str = "correct horse battery staple, correct horse ba
 const LEGACY_WARNING: &str = "ckpt: warning: sealed values opened only under the retired";
 
 struct World {
-    dir: PathBuf,
+    dir: checkpoint_testdir::TestDir,
     store: PathBuf,
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
 }
 
 /// How the sealing key is computed from the store's KDF block.
@@ -53,8 +47,9 @@ fn world_of(tag: &str, masters: Vec<Master>) -> World {
         std::process::id(),
         COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = checkpoint_testdir::remove_tree(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = checkpoint_testdir::TestDir::adopt(dir);
     let store = dir.join(".checkpoints");
     init_store(&store, "p", "p", || 1_767_225_600_000).unwrap();
     let publisher = Publisher::open(&store).unwrap();

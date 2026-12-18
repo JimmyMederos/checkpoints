@@ -202,7 +202,7 @@ impl Drop for Fixture {
         }
         #[cfg(windows)]
         clear_readonly(&self.root);
-        if let Err(error) = std::fs::remove_dir_all(&self.root) {
+        if let Err(error) = checkpoint_testdir::remove_tree(&self.root) {
             if std::thread::panicking() {
                 eprintln!("fixture cleanup failed at {}: {error}", self.root.display());
             } else {

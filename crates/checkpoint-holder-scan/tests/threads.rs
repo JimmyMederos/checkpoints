@@ -46,7 +46,32 @@ int main(int argc, char **argv) {
 }
 "#;
 
-fn scratch(tag: &str) -> PathBuf {
+/// A child that is killed and reaped when it drops, also when an assertion
+/// fails, so it is gone before the scratch directory (made earlier, so
+/// dropped later) is removed.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for Reaped {
+    type Target = Child;
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Reaped {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!(
         "ckpt-holder-threads-{tag}-{}-{}",
         std::process::id(),
@@ -56,7 +81,7 @@ fn scratch(tag: &str) -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    checkpoint_testdir::TestDir::adopt(dir.canonicalize().unwrap())
 }
 
 fn build(dir: &Path) -> Option<PathBuf> {
@@ -75,13 +100,13 @@ fn build(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Start the program and wait until its leader has exited.
-fn start(bin: &Path, tree: &Path, own_cwd: bool) -> Child {
+fn start(bin: &Path, tree: &Path, own_cwd: bool) -> Reaped {
     let mut command = Command::new(bin);
     command.arg(tree).current_dir("/");
     if own_cwd {
         command.arg("cwd");
     }
-    let child = command.spawn().unwrap();
+    let child = Reaped(command.spawn().unwrap());
     // The leader's cwd goes unreadable early in its exit, before the kernel
     // reports it as a zombie: wait for both, or a loaded machine can see
     // `State: R` in the gap.
@@ -105,12 +130,14 @@ fn a_thread_with_its_own_descriptor_table_is_read_too() {
     let tree = dir.join("tree");
     std::fs::create_dir_all(&tree).unwrap();
     let tree_bytes = tree.to_str().unwrap().as_bytes();
-    let mut child = Command::new(&bin)
-        .arg(&tree)
-        .arg("table")
-        .current_dir("/")
-        .spawn()
-        .unwrap();
+    let mut child = Reaped(
+        Command::new(&bin)
+            .arg(&tree)
+            .arg("table")
+            .current_dir("/")
+            .spawn()
+            .unwrap(),
+    );
     let pid = child.id();
     // Wait until the worker's own fd 3 names the tree.
     let ready = (0..300).any(|_| {
@@ -183,11 +210,13 @@ fn a_worker_thread_holds_the_tree_after_its_leader_exits() {
 #[test]
 fn a_process_that_holds_nothing_is_clear_and_a_vanished_one_is_gone() {
     let dir = scratch("clear");
-    let mut child = Command::new("sleep")
-        .arg("30")
-        .current_dir("/")
-        .spawn()
-        .unwrap();
+    let mut child = Reaped(
+        Command::new("sleep")
+            .arg("30")
+            .current_dir("/")
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(Duration::from_millis(50));
     let proc_dir = PathBuf::from(format!("/proc/{}", child.id()));
     assert_eq!(

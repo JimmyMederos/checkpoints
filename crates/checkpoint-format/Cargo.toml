@@ -30,3 +30,4 @@ ring.workspace = true
 [dev-dependencies]
 serde_json = { version = "1", default-features = false, features = ["std", "unbounded_depth"] }
 serde = { version = "1", default-features = false }
+checkpoint-testdir = { path = "../checkpoint-testdir" }

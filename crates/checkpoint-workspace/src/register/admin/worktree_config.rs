@@ -238,6 +238,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
+        let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
         std::fs::create_dir_all(&base).unwrap();
         let git = |args: &[&str]| {
             std::process::Command::new("git")

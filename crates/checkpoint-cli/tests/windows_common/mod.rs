@@ -60,7 +60,7 @@ impl Drop for Scratch {
         for junction in self.junctions.borrow().iter() {
             let _ = std::fs::remove_dir(junction);
         }
-        let _ = std::fs::remove_dir_all(&self.dir);
+        let _ = checkpoint_testdir::remove_tree(&self.dir);
     }
 }
 

@@ -545,7 +545,7 @@ mod tests {
         );
     }
 
-    fn temp_store(tag: &str) -> PathBuf {
+    fn temp_store(tag: &str) -> checkpoint_testdir::TestDir {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let root = std::env::temp_dir().join(format!(
             "ckpt-receipts-{tag}-{}-{}",
@@ -554,7 +554,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("gc")).unwrap();
-        root
+        checkpoint_testdir::TestDir::adopt(root)
     }
 
     #[test]

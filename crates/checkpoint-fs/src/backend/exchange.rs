@@ -144,16 +144,15 @@ where
 mod tests {
     use super::*;
     use crate::PlatformRootedDir;
-    use std::path::PathBuf;
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    fn temp_dir(tag: &str) -> checkpoint_testdir::TestDir {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p =
             std::env::temp_dir().join(format!("ckpt-exchange-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
-        p
+        checkpoint_testdir::TestDir::adopt(p)
     }
 
     #[test]

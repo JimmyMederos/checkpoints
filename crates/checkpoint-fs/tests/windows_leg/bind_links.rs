@@ -262,7 +262,7 @@ fn a_bind_link_to_another_volume_is_a_mount_boundary() {
     struct Remove(std::path::PathBuf);
     impl Drop for Remove {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
     std::fs::create_dir_all(outside.join("sub")).unwrap();

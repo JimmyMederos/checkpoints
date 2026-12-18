@@ -302,7 +302,7 @@ fn already_open_queries_still_refuse_zero_time_budgets() {
     struct TestRepo(PathBuf);
     impl Drop for TestRepo {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
+            checkpoint_testdir::remove_tree(&self.0).unwrap();
         }
     }
 

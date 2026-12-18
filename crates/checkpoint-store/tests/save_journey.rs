@@ -12,8 +12,9 @@ use checkpoint_store::lane_env::{EnvProviderSpec, RawEnvEntry};
 use checkpoint_store::save::{
     save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney, StateJourneySpec,
 };
+use checkpoint_testdir::TestDir;
 
-fn temp_dir(label: &str) -> PathBuf {
+fn temp_dir(label: &str) -> TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-journey-{label}-{}-{}",
@@ -21,7 +22,7 @@ fn temp_dir(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TestDir::adopt(path)
 }
 
 fn clock() -> String {
@@ -76,12 +77,15 @@ fn opens_a_v1_env_store_written_before_label_versioning() {
     assert_eq!(plaintext, b"fixture-value");
 }
 
+/// A store at `<scratch>/store`; the scratch directory goes when this drops.
 struct Store {
     root: PathBuf,
+    _scratch: TestDir,
 }
 impl Store {
     fn new(label: &str) -> Self {
-        let root = temp_dir(label).join("store");
+        let scratch = temp_dir(label);
+        let root = scratch.join("store");
         checkpoint_store::init_store(
             &root,
             "journey-project",
@@ -89,15 +93,13 @@ impl Store {
             || 1_767_225_600_000, // 2026-01-01T00:00:00Z
         )
         .unwrap();
-        Store { root }
+        Store {
+            root,
+            _scratch: scratch,
+        }
     }
     fn publisher(&self) -> checkpoint_store::Publisher {
         checkpoint_store::Publisher::open(&self.root).unwrap()
-    }
-}
-impl Drop for Store {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
 
@@ -136,7 +138,7 @@ fn three_lane_journey_publishes_files_env_and_state() {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
                 store_root: Some(store.root.clone()),
                 ..Default::default()
@@ -375,7 +377,6 @@ fn three_lane_journey_publishes_files_env_and_state() {
     assert!(violations.is_empty(), "plaintext leaked: {violations:?}");
 
     std::env::remove_var("JOURNEY_TEST_SECRET");
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 /// The no-key case runs through the REAL save_journey: the sentence is
@@ -399,7 +400,7 @@ fn env_without_key_refuses_before_any_publication() {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
                 store_root: Some(store.root.clone()),
                 ..Default::default()
@@ -458,7 +459,6 @@ fn env_without_key_refuses_before_any_publication() {
     );
 
     std::env::remove_var("JOURNEY_NOKEY_VAR");
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 /// Malformed STATE floors refuse BEFORE any capture/publication too.
@@ -476,7 +476,7 @@ fn malformed_state_floors_refuse_before_any_publication() {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
                 store_root: Some(store.root.clone()),
                 ..Default::default()
@@ -503,7 +503,6 @@ fn malformed_state_floors_refuse_before_any_publication() {
         cas_empty,
         "CAS must be untouched after a STATE preflight refusal"
     );
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 /// Plaintext canaries must never render through DEBUG formatting of the
@@ -564,7 +563,7 @@ fn unknown_parent_lane_is_carried_forward_verbatim() {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
                 store_root: Some(store.root.clone()),
                 ..Default::default()
@@ -592,7 +591,6 @@ fn unknown_parent_lane_is_carried_forward_verbatim() {
             .and_then(JsonValue::as_str),
         Some(published.hash.as_str())
     );
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 #[test]
@@ -608,7 +606,7 @@ fn unknown_explicit_parent_refuses_before_anything_publishes() {
         producer_version: "0.0.0",
         now: &clock,
         files: Some(FilesJourneySpec {
-            root_path: project.clone(),
+            root_path: project.to_path_buf(),
             request: CaptureRequest {
                 store_root: Some(store.root.clone()),
                 ..Default::default()
@@ -641,7 +639,6 @@ fn unknown_explicit_parent_refuses_before_anything_publishes() {
         .count()
         == 0;
     assert!(records_empty, "no record may exist after a parent refusal");
-    std::fs::remove_dir_all(&project).unwrap();
 }
 
 // -- helpers ---------------------------------------------------------------

@@ -803,7 +803,6 @@ fn incomplete_head_makes_other_heads_exclusive_storage_unknown() {
     assert_eq!(incomplete[1].retained_bytes, None);
     assert_eq!(incomplete[1].checkpoints, None);
     assert_eq!(incomplete[1].exclusive_bytes, None);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -826,7 +825,8 @@ fn store_resolve_and_log() {
     assert_eq!(resolved.id, chain[1].id);
 
     // An empty store refuses rather than inventing a starting point.
-    let empty = StoreReader::new(temp_store("empty"));
+    let empty_root = temp_store("empty");
+    let empty = StoreReader::new(&empty_root);
     let err = empty.resolve(None).unwrap_err();
     assert_eq!(err.code_string(), "store/empty");
 

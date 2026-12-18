@@ -5,11 +5,11 @@ mod harness;
 
 #[test]
 fn real_cli_smoke_comparison_checks_samples_content_and_receipts() {
-    let run = harness::smoke(
-        std::path::Path::new(env!("CARGO_BIN_EXE_ckpt")),
-        &std::env::temp_dir(),
-    )
-    .unwrap();
+    // The driver retains every run it makes; this parent takes it away when
+    // the test passes and keeps it, with its logs, for a diagnosis when the
+    // test fails.
+    let parent = checkpoint_testdir::TestDir::new("ckpt-perf-smoke").keep_on_failure();
+    let run = harness::smoke(std::path::Path::new(env!("CARGO_BIN_EXE_ckpt")), &parent).unwrap();
     assert!(run.join("SUCCESS").is_file());
     assert!(!run.join("FAILED.txt").exists());
     assert_eq!(

@@ -588,6 +588,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(dir.join("a")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         let control_dir = dir.join("control");
         std::fs::create_dir_all(&control_dir).unwrap();
         let rooted = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();
@@ -644,6 +645,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(dir.join("a")).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         std::fs::write(dir.join("a/k"), b"planned").unwrap();
         std::fs::write(dir.join("a").join(KELVIN), b"not planned").unwrap();
         let held = checkpoint_fs::PlatformRootedDir::open(&dir).unwrap();

@@ -36,7 +36,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
+        checkpoint_testdir::remove_tree(&self.0).unwrap();
     }
 }
 

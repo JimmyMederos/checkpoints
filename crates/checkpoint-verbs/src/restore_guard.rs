@@ -443,7 +443,7 @@ impl RestoreGuard {
 mod tests {
     use super::*;
 
-    fn store(tag: &str) -> PathBuf {
+    fn store(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "ckpt-guard-{tag}-{}-{}",
             std::process::id(),
@@ -453,7 +453,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     #[test]

@@ -12,6 +12,7 @@ fn a_junction_in_disposable_contents_is_unlinked_and_its_target_kept() {
     let outside = base.join("outside");
     std::fs::create_dir_all(staging.join("sub")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     std::fs::write(staging.join("sub").join("f.txt"), b"staged").unwrap();
     std::fs::write(outside.join("keep.txt"), b"OUTSIDE").unwrap();
     let made = std::process::Command::new("cmd")
@@ -64,7 +65,10 @@ impl Drop for Scratch {
             .arg(self.0.join("*"))
             .output();
         // `\\?\` so that `CON` and `trail.` left by a failing test go too.
-        let _ = std::fs::remove_dir_all(format!(r"\\?\{}", self.0.display()));
+        let _ = checkpoint_testdir::remove_tree(std::path::Path::new(&format!(
+            r"\\?\{}",
+            self.0.display()
+        )));
     }
 }
 

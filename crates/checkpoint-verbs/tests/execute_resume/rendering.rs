@@ -127,6 +127,7 @@ fn out_of_range_announced_total_refuses_with_typed_code() {
     // survives record_intent — it is NOT flattened into an opaque error.
     let dir = std::env::temp_dir().join(format!("ckpt-oob-intent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(dir.clone());
     let auth_root = dir.join("root");
     std::fs::create_dir_all(&auth_root).unwrap();
     let auth = authority(&auth_root);
@@ -599,7 +600,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
 struct TempDirGuard(std::path::PathBuf);
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
@@ -625,6 +626,7 @@ fn describe_delete_set_measures_the_real_resolved_landing_place() {
     use checkpoint_reconcile::describe::describe_delete_set;
     let dir = std::env::temp_dir().join(format!("ckpt-resolved-e2e-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(dir.clone());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("doomed.txt"), b"bye").unwrap();
     let authority = authority(&dir);

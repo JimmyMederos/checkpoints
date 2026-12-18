@@ -78,8 +78,6 @@ fn gc_plan_and_sweep_work_under_dt_unknown() {
     assert!(!BlobReader::new(&layout(&root))
         .has(&ContentHash::new(sha256_hex(packed_orphan)).unwrap())
         .unwrap());
-
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -141,8 +139,6 @@ fn gc_pending_recovery_works_under_dt_unknown() {
         run_dir.join("done.json").exists(),
         "pending run must be discovered and closed under DT_UNKNOWN"
     );
-
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -185,8 +181,6 @@ fn gc_receipt_prune_works_under_dt_unknown() {
         .unwrap();
     assert_eq!(pruned.len(), 2, "expected 2 pruned runs: {retention:?}");
     assert!(root.join("gc/receipt-overflow.jsonl").exists());
-
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -273,7 +267,6 @@ fn gc_receipt_prune_records_metadata_failure_as_skipped_without_failing_sweep() 
             2,
             "healthy overflow runs must still be pruned: {retention:?}"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     // Part 2: metadata failure inside removal_plan on an overflow run's child
@@ -358,7 +351,6 @@ fn gc_receipt_prune_records_metadata_failure_as_skipped_without_failing_sweep() 
             ledger_text.contains("gc-20260101000001000-00000001"),
             "pruned sibling run must be ledgered"
         );
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -393,8 +385,6 @@ fn gc_tmp_sweep_works_under_dt_unknown() {
         .and_then(JsonValue::as_array)
         .unwrap();
     assert_eq!(files.len(), 1);
-
-    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -405,7 +395,7 @@ fn repack_loose_works_under_dt_unknown() {
     let _unknown = force_unknown_entries();
 
     let dry = upgrade_store(&UpgradeRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         repack: true,
         dry_run: true,
     })
@@ -418,7 +408,7 @@ fn repack_loose_works_under_dt_unknown() {
     );
 
     let real = upgrade_store(&UpgradeRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         repack: true,
         dry_run: false,
     })
@@ -427,6 +417,4 @@ fn repack_loose_works_under_dt_unknown() {
     assert_eq!(real.objects.removed, dry.objects.small);
     assert!(real.objects.unrecognised.is_empty());
     assert!(!real.objects.packs.is_empty());
-
-    std::fs::remove_dir_all(&root).unwrap();
 }

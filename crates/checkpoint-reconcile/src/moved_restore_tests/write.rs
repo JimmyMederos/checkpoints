@@ -18,7 +18,7 @@ mod write_tests {
     }
     impl Drop for TempRoot {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
 
@@ -42,6 +42,7 @@ mod write_tests {
         // the deepest-existing-ancestor check must speak FIRST.
         let _ = std::fs::remove_dir_all(t.0.join("inner"));
         std::fs::create_dir_all(&outside).unwrap();
+        let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
         std::os::unix::fs::symlink(&outside, t.0.join("inner")).unwrap();
 
         let auth = authority(&t.0);
@@ -118,6 +119,7 @@ mod write_tests {
             let outside =
                 std::env::temp_dir().join(format!("ckpt-restore-wb-out-{}", std::process::id()));
             std::fs::create_dir_all(&outside).unwrap();
+            let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
             std::os::unix::fs::symlink(&outside, t.0.join("leak")).unwrap();
             match crate::write::observe_for_write(&auth, "leak/x.txt", None, &[]).unwrap() {
                 // R-G4-1: symlink descent is a TYPED refusal, not an

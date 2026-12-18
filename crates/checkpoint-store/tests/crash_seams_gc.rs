@@ -10,11 +10,23 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use checkpoint_store::{garbage_collect, GcRequest, GC_CRASH_POINTS};
+use checkpoint_testdir::TestDir;
 
 #[path = "crash_seams_gc/hardlink.rs"]
 mod hardlink;
 
 const CLOCK: &str = "4102444800000";
+
+/// A paused child killed and reaped when this drops, so a failing case never
+/// leaves it waiting on its pause (or holding the fixture).
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -29,7 +41,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-fn fixture(label: &str) -> PathBuf {
+fn fixture(label: &str) -> TestDir {
     let root = std::env::temp_dir().join(format!(
         "checkpoint-gc-crash-{label}-{}-{}-{}",
         std::process::id(),
@@ -45,6 +57,7 @@ fn fixture(label: &str) -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir(&root).unwrap();
+    let root = TestDir::adopt(root);
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../checkpoint-conformance/fixtures/full-lanes"),
@@ -202,30 +215,31 @@ fn one_case(seam: &str, scale: usize) {
             .filter(|path| path.exists())
             .collect::<Vec<_>>()
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn transition_kill_case(scale: usize) {
     let root = fixture(&format!("transition-{scale}"));
     let (records, blobs) = add_garbage(&root, scale, scale);
-    let signal = root.with_extension("transition-signal");
-    let release = root.with_extension("transition-release");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--probe", root.to_str().unwrap()])
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
-        .spawn()
-        .unwrap();
+    let signal = TestDir::adopt(root.with_extension("transition-signal"));
+    let release = TestDir::adopt(root.with_extension("transition-release"));
+    let mut child = Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--probe", root.to_str().unwrap()])
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
+            .env("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str())
+            .env("CHECKPOINT_PAUSE_RELEASE", release.as_os_str())
+            .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !signal.exists() {
         assert!(Instant::now() < deadline, "transition pause did not engage");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
     let runs = run_dirs(&root);
     assert_eq!(runs.len(), 1);
     let old_run = &runs[0];
@@ -248,8 +262,7 @@ fn transition_kill_case(scale: usize) {
         .unwrap()
         .next()
         .is_some());
-    let _ = std::fs::remove_file(signal);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(&signal);
 }
 
 fn recovery_publication_kill_case(scale: usize) {
@@ -279,17 +292,19 @@ fn recovery_publication_kill_case(scale: usize) {
         std::fs::rename(path, run_dir.join("removals").join(format!("blob-{id}"))).unwrap();
     }
     std::fs::write(run_dir.join("decisions.jsonl"), decisions).unwrap();
-    let signal = root.with_extension("recovery-signal");
-    let release = root.with_extension("recovery-release");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--probe", root.to_str().unwrap()])
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "gc:recovery-target-published")
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
-        .spawn()
-        .unwrap();
+    let signal = TestDir::adopt(root.with_extension("recovery-signal"));
+    let release = TestDir::adopt(root.with_extension("recovery-release"));
+    let mut child = Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--probe", root.to_str().unwrap()])
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", "gc:recovery-target-published")
+            .env("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str())
+            .env("CHECKPOINT_PAUSE_RELEASE", release.as_os_str())
+            .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !signal.exists() {
         assert!(
@@ -298,15 +313,14 @@ fn recovery_publication_kill_case(scale: usize) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
     assert_eq!(canonical.iter().filter(|path| path.exists()).count(), 1);
     resume(&root, &run_dir);
     for (path, bytes) in expected {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
-    let _ = std::fs::remove_file(signal);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_file(&signal);
 }
 
 const TIP: &str = "98415d06c14e0ee2492f8dfb17c09761fbac2a82542db4609cabba0c30b84d5d";
@@ -433,7 +447,6 @@ fn head_close_case(seam: &str, scale: usize) {
     assert_eq!(closed, removed_by_crash, "{seam}");
     // And the bound holds after the resume: exactly 8 rescue heads remain.
     assert_eq!(rescue_head_files(&root), 8, "{seam}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A finished run directory fabricated the way a real run leaves it.
@@ -518,7 +531,6 @@ fn overflow_case(scale: usize) {
         assert!(!root.join("gc").join(run).exists(), "{run} removed");
     }
     assert_eq!(run_dirs(&root).len(), 8);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A pack of `scale` old orphan blobs plus one object that is reachable
@@ -618,31 +630,32 @@ fn pack_case(seam: &str, scale: usize) {
     let reader = checkpoint_cas::BlobReader::new(&checkpoint_format::layout(&root));
     let set = reader.pack_set().unwrap();
     assert_eq!(set.object_count(), 1, "{seam}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A child GC paused at `gc:transition-staged-before-unlink` and killed
 /// there: the one object it moved out is stranded in its run's `removals/`.
 fn kill_at_transition(root: &Path, tag: &str) {
-    let signal = root.with_extension(format!("{tag}-signal"));
-    let release = root.with_extension(format!("{tag}-release"));
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--probe", root.to_str().unwrap()])
-        .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
-        .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
-        .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .env("CHECKPOINT_RS_NOW_MS", CLOCK)
-        .spawn()
-        .unwrap();
+    let signal = TestDir::adopt(root.with_extension(format!("{tag}-signal")));
+    let release = TestDir::adopt(root.with_extension(format!("{tag}-release")));
+    let mut child = Reaped(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--probe", root.to_str().unwrap()])
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env("CHECKPOINT_PAUSE_AT", "gc:transition-staged-before-unlink")
+            .env("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str())
+            .env("CHECKPOINT_PAUSE_RELEASE", release.as_os_str())
+            .env("CHECKPOINT_RS_NOW_MS", CLOCK)
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     while !signal.exists() {
         assert!(Instant::now() < deadline, "transition pause did not engage");
         std::thread::sleep(Duration::from_millis(10));
     }
-    child.kill().unwrap();
-    assert!(!child.wait().unwrap().success());
-    let _ = std::fs::remove_file(signal);
+    child.0.kill().unwrap();
+    assert!(!child.0.wait().unwrap().success());
+    let _ = std::fs::remove_file(&signal);
 }
 
 /// H130: two runs killed one after the other. The second recovers the
@@ -701,7 +714,6 @@ fn double_crash_case(seam: &str, scale: usize) {
     }
     // And GC is not wedged: a further run succeeds too.
     plain_resume(&root);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` finishes the old
@@ -831,7 +843,7 @@ fn pack_provenance_case() {
     std::env::remove_var("CHECKPOINT_CRASH_AT");
     std::env::set_var("CHECKPOINT_RS_NOW_MS", &now_str);
     garbage_collect(GcRequest {
-        root: root.clone(),
+        root: root.to_path_buf(),
         consented: true,
         project_id: None,
     })
@@ -888,7 +900,7 @@ fn pack_provenance_case() {
         let step_ms = now_ms + step * 1_000;
         std::env::set_var("CHECKPOINT_RS_NOW_MS", step_ms.to_string());
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -936,8 +948,6 @@ fn pack_provenance_case() {
         }),
         "expected receipts-overflowed retired finding for {dropped_id}: {findings:?}"
     );
-
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn main() {

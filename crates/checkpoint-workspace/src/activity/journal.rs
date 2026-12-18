@@ -541,6 +541,7 @@ mod tests {
     fn a_sample_is_written_beside_the_records_and_read_back() {
         let store = std::env::temp_dir().join(format!("ckpt-journal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&store);
+        let _cleanup = checkpoint_testdir::TestDir::adopt(store.clone());
         std::fs::create_dir_all(store.join(REGISTRY_DIR)).unwrap();
         assert_eq!(read(&store), []);
         add(&store, sample(10, HOUR));

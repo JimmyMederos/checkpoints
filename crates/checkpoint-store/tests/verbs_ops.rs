@@ -17,7 +17,7 @@ use checkpoint_store::{
 /// 2026-08-17T20:53:20.000Z → rescue/fork date stamps `0817` / `2026-08-17`.
 const FIXED_MS: u64 = 1_787_000_000_000;
 
-fn temp_root(label: &str) -> PathBuf {
+fn temp_root(label: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-verbs-{label}-{}-{}",
@@ -25,18 +25,24 @@ fn temp_root(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     let _ = std::fs::remove_dir_all(&path);
-    path.join("store")
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
+/// A store at `<scratch>/store`; the scratch directory goes when this drops.
 struct Store {
     root: PathBuf,
+    _scratch: checkpoint_testdir::TestDir,
 }
 
 impl Store {
     fn new(label: &str) -> Self {
-        let root = temp_root(label);
+        let scratch = temp_root(label);
+        let root = scratch.join("store");
         init_store(&root, "proj", "root", || FIXED_MS).unwrap();
-        Store { root }
+        Store {
+            root,
+            _scratch: scratch,
+        }
     }
 
     fn publisher(&self) -> Publisher {
@@ -67,10 +73,6 @@ impl Store {
 
     fn journal_rows(&self) -> Vec<JsonValue> {
         JournalReader::new(&self.root).scan().unwrap().rows
-    }
-
-    fn drop(self) {
-        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
 
@@ -220,7 +222,7 @@ fn rewound_save_mints_exactly_one_rescue_notices_loudly_and_snapshots_both_effec
         ))),
     );
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -249,7 +251,7 @@ fn clone_case_no_displacement_when_another_head_names_the_tip() {
     // Both lines live AND both are named.
     assert_eq!(store.head_names_on_disk().len(), 2);
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -263,7 +265,7 @@ fn rescue_name_collision_loop_takes_the_next_suffix_then_refuses_when_exhausted(
     });
     let receipt = save(&store, "c", "t3");
     assert_eq!(receipt.rescue_head.as_deref(), Some("pre-main-0817-2"));
-    store.drop();
+    drop(store);
 
     // Every candidate taken (base + -2 … -999 = the whole shared-bound loop)
     // refuses head/name-exhausted — AFTER the record landed, leaving the
@@ -313,7 +315,7 @@ fn rescue_name_collision_loop_takes_the_next_suffix_then_refuses_when_exhausted(
         Some(&JsonValue::from("checkpoint"))
     );
 
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -374,7 +376,7 @@ fn fork_creates_a_head_without_moving_anything_and_journals_the_exact_summary() 
             .get("side"),
         Some(&JsonValue::Null)
     );
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -412,7 +414,7 @@ fn fork_prefers_a_head_target_and_preserves_the_resolved_fact() {
             .and_then(|row| row.get("summary")),
         Some(&JsonValue::from("fork of main into \"side\""))
     );
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -455,7 +457,7 @@ fn fork_default_name_carries_provenance_and_set_current_moves_only_current() {
     .unwrap();
     assert!(second.loaded);
     store.with_heads(|heads| assert_eq!(heads.current().unwrap().as_deref(), Some("loaded")));
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -519,7 +521,7 @@ fn fork_refusals_bad_name_exists_and_unknown_record() {
 
     // And NOTHING was created by any refused attempt.
     assert!(store.read_head_json("anywhere").is_none());
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -571,7 +573,7 @@ fn delete_guards_fire_in_order_then_removal_journals_a_recreating_inverse() {
         lone.read_head_json("solo").is_some(),
         "refusal removed nothing"
     );
-    lone.drop();
+    drop(lone);
 
     // Happy path: plain removal + journal entry whose inverse recreates it.
     let receipt = delete_head(&store.publisher(), || FIXED_MS, "plain-fork", false).unwrap();
@@ -611,7 +613,7 @@ fn delete_guards_fire_in_order_then_removal_journals_a_recreating_inverse() {
         Some(&JsonValue::from(a.as_str())),
         "undo would RECREATE the head from this snapshot"
     );
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -727,7 +729,7 @@ fn overwrite_ceremony_refuses_unconfirmed_then_confirmed_flow_rescues_and_moves(
             .unwrap();
         assert!(heads.contains_key("main") && heads.contains_key("pre-main-0817"));
     }
-    store.drop();
+    drop(store);
 }
 
 #[test]
@@ -776,5 +778,5 @@ fn every_verb_wraps_in_the_real_store_lock() {
         );
     }
     holder.release().unwrap();
-    store.drop();
+    drop(store);
 }

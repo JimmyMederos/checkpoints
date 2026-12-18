@@ -60,7 +60,7 @@ pub(super) fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-pub(super) fn tempdir(tag: &str) -> PathBuf {
+pub(super) fn tempdir(tag: &str) -> checkpoint_testdir::TestDir {
     let dir = std::env::temp_dir().join(format!(
         "checkpoint-integrity-prove-{}-{}",
         std::process::id(),
@@ -68,7 +68,7 @@ pub(super) fn tempdir(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("tempdir");
-    dir
+    checkpoint_testdir::TestDir::adopt(dir)
 }
 
 pub(super) fn normalize_paths(value: &JsonValue, path: &str, token: &str) -> JsonValue {

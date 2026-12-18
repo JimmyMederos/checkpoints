@@ -362,6 +362,7 @@ mod tests {
             COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&root);
+        let root = checkpoint_testdir::TestDir::adopt(root);
         let heads_dir = root.join("heads");
         std::fs::create_dir_all(&heads_dir).unwrap();
         std::fs::write(
@@ -395,7 +396,5 @@ mod tests {
             .list()
             .expect_err("typed listing must also error on dir named *.json");
         assert_eq!(err.code_string(), typed_err.code_string());
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

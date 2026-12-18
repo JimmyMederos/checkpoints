@@ -17,4 +17,5 @@ sha2.workspace = true
 # Tests reuse checkpoint-format for hashing fixture bytes (the same identity
 # bytes the binary verifies with) — no new dependency, no new sharing.
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format" }

@@ -37,7 +37,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).expect("remove only owned source-scan scratch");
+        checkpoint_testdir::remove_tree(&self.0).expect("remove only owned source-scan scratch");
     }
 }
 

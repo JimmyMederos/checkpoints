@@ -670,7 +670,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn scratch(tag: &str) -> PathBuf {
+    pub(super) fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -681,7 +681,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tree/src")).unwrap();
         std::fs::write(dir.join("tree/src/lib.rs"), "fn a() {}\n").unwrap();
-        dir.canonicalize().unwrap()
+        checkpoint_testdir::TestDir::adopt(dir.canonicalize().unwrap())
+    }
+
+    /// A child killed and reaped when the test ends, also when it fails,
+    /// before the scratch it works in is removed (declare it after that).
+    #[cfg(target_os = "linux")]
+    pub(super) struct Reaped(pub(super) std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -710,30 +723,34 @@ mod tests {
         let dir = scratch("held");
         let tree = dir.join("tree");
         // cwd under the tree
-        let mut cwd = std::process::Command::new("sleep")
-            .arg("30")
-            .current_dir(tree.join("src"))
-            .spawn()
-            .unwrap();
+        let mut cwd = Reaped(
+            std::process::Command::new("sleep")
+                .arg("30")
+                .current_dir(tree.join("src"))
+                .spawn()
+                .unwrap(),
+        );
         // an open file under the tree, cwd elsewhere
-        let mut fd = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("exec 3<\"$0\"; exec sleep 30")
-            .arg(tree.join("src/lib.rs"))
-            .current_dir(&dir)
-            .spawn()
-            .unwrap();
+        let mut fd = Reaped(
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg("exec 3<\"$0\"; exec sleep 30")
+                .arg(tree.join("src/lib.rs"))
+                .current_dir(&dir)
+                .spawn()
+                .unwrap(),
+        );
         std::thread::sleep(Duration::from_millis(200));
         let seen = observe_here(&tree);
-        let _ = cwd.kill();
-        let _ = fd.kill();
-        let _ = cwd.wait();
-        let _ = fd.wait();
+        let _ = cwd.0.kill();
+        let _ = fd.0.kill();
+        let _ = cwd.0.wait();
+        let _ = fd.0.wait();
         let by_pid = |pid: u32| seen.holders.iter().find(|h| h.pid == pid).cloned();
-        let c = by_pid(cwd.id()).expect("cwd holder");
+        let c = by_pid(cwd.0.id()).expect("cwd holder");
         assert_eq!(c.how, "cwd");
         assert!(c.path.ends_with("/tree/src"), "{}", c.path);
-        let f = by_pid(fd.id()).expect("fd holder");
+        let f = by_pid(fd.0.id()).expect("fd holder");
         assert_eq!(f.how, "fd");
         assert!(f.path.ends_with("/tree/src/lib.rs"), "{}", f.path);
         // A sibling directory is not the tree.
@@ -761,7 +778,8 @@ mod tests {
         let file = tree.join("src/db.bin");
         std::fs::write(&file, vec![b'x'; 8192]).unwrap();
         let ready = dir.join("mapped.ready");
-        let mut child = std::process::Command::new("python3")
+        let mut child = Reaped(
+            std::process::Command::new("python3")
             .arg("-I")
             .arg("-c")
             // libc's mmap, not Python's (which keeps a duplicate descriptor):
@@ -781,7 +799,8 @@ mod tests {
             .arg(&ready)
             .current_dir(&dir)
             .spawn()
-            .unwrap();
+            .unwrap(),
+        );
         let started = std::time::Instant::now();
         while !ready.exists() {
             assert!(
@@ -791,12 +810,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let seen = observe_here(&tree);
-        let _ = child.kill();
-        let _ = child.wait();
+        let _ = child.0.kill();
+        let _ = child.0.wait();
         let held = seen
             .holders
             .iter()
-            .find(|h| h.pid == child.id())
+            .find(|h| h.pid == child.0.id())
             .expect("mapping holder");
         assert_eq!(held.how, "map");
         assert!(held.path.ends_with("/tree/src/db.bin"), "{}", held.path);

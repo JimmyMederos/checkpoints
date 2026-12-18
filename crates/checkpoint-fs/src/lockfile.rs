@@ -125,7 +125,7 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "ckpt-lockfile-{tag}-{}-{}",
             std::process::id(),
@@ -135,7 +135,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     #[test]
@@ -157,7 +157,6 @@ mod tests {
         );
         open_lock_file(&path, LockFileOpen::Read).unwrap();
         open_lock_file(&path, LockFileOpen::ReadWrite).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -174,6 +173,5 @@ mod tests {
                 "{how:?}: {error}"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

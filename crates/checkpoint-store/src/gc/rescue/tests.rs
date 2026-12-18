@@ -5,7 +5,7 @@
 use super::execute::{close_with_budget, decision_row, progress_row};
 use super::*;
 use crate::gc::receipts::{write_rows, PendingRun};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const TIP: &str = "98415d06c14e0ee2492f8dfb17c09761fbac2a82542db4609cabba0c30b84d5d";
 const OTHER: &str = "982971861fd429ef7b0ccccf101f0fb8094a54734ab130870c9c208a2480e938";
@@ -31,7 +31,7 @@ fn head_text(name: &str, id: &str, created: &str, rescue: bool, promoted: bool) 
 }
 
 /// A scratch copy of the full-lanes fixture with 10 stamped rescue heads.
-fn store(label: &str) -> PathBuf {
+fn store(label: &str) -> checkpoint_testdir::TestDir {
     let root = std::env::temp_dir().join(format!(
         "gc-rescue-unit-{label}-{}-{}-{}",
         std::process::id(),
@@ -46,6 +46,7 @@ fn store(label: &str) -> PathBuf {
             .unwrap()
             .as_nanos()
     ));
+    let root = checkpoint_testdir::TestDir::adopt(root);
     std::fs::create_dir(&root).unwrap();
     copy_tree(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -97,7 +98,10 @@ fn progress(root: &Path) -> Vec<(String, String, Option<String>)> {
 }
 
 /// Plan, let `change` run, then close; returns the root and the outcome.
-fn closing_after(label: &str, change: impl FnOnce(&Path)) -> (PathBuf, RescueOutcome) {
+fn closing_after(
+    label: &str,
+    change: impl FnOnce(&Path),
+) -> (checkpoint_testdir::TestDir, RescueOutcome) {
     let root = store(label);
     let authority = PlatformRootedDir::open(&root).unwrap();
     let reader = StoreReader::from_authority(&root, &authority).unwrap();
@@ -204,7 +208,6 @@ fn head_close_admits_what_fits_and_later_runs_make_progress() {
     assert!(!root
         .join(head_rel(&planned.close[1].name).unwrap())
         .exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -265,7 +268,7 @@ fn gc_syncs_the_run_and_gc_directory_entries_before_receipts() {
                 })
             };
             let result = garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             });
@@ -293,7 +296,6 @@ fn gc_syncs_the_run_and_gc_directory_entries_before_receipts() {
                     vec!["gc", "root"]
                 },
             );
-            std::fs::remove_dir_all(root).unwrap();
         }
     }
 }
@@ -328,7 +330,6 @@ fn a_head_whose_tip_moved_since_the_plan_is_skipped_and_the_other_still_closes()
             ("pre-main-01".into(), "closed".into(), None),
         ]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -342,17 +343,15 @@ fn a_head_promoted_since_the_plan_is_skipped() {
     });
     assert_eq!(skipped(&outcome), [("pre-main-00", "promoted")]);
     assert!(root.join("heads/pre-main-00.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn a_head_already_gone_is_skipped_with_a_reason_not_an_error() {
-    let (root, outcome) = closing_after("absent", |root| {
+    let (_root, outcome) = closing_after("absent", |root| {
         std::fs::remove_file(root.join("heads/pre-main-00.json")).unwrap();
     });
     assert_eq!(skipped(&outcome), [("pre-main-00", "already-absent")]);
     assert_eq!(outcome.closed.len(), 1);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -366,7 +365,6 @@ fn a_head_that_became_current_is_skipped() {
     });
     assert_eq!(skipped(&outcome), [("pre-main-00", "current")]);
     assert!(root.join("heads/pre-main-00.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -380,7 +378,6 @@ fn a_head_that_lost_its_stamp_is_skipped() {
     });
     assert_eq!(skipped(&outcome), [("pre-main-01", "not-a-rescue-head")]);
     assert!(root.join("heads/pre-main-01.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -393,7 +390,6 @@ fn an_unparseable_head_is_skipped_never_removed() {
         std::fs::read(root.join("heads/pre-main-00.json")).unwrap(),
         b"{ torn"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -458,7 +454,6 @@ fn reconcile_settles_decisions_an_interrupted_run_never_recorded() {
             ),
         ]
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -494,7 +489,7 @@ fn gc_refuses_to_update_pending_head_receipts_until_gc_syncs() {
     });
     let collect = || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: None,
         })
@@ -507,7 +502,6 @@ fn gc_refuses_to_update_pending_head_receipts_until_gc_syncs() {
     let after = std::fs::read_to_string(receipt).unwrap();
     assert!(after.as_bytes().starts_with(&before));
     assert!(after.contains("removed-by-interrupted-run"));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_store::{CreateOptions, HeadStore, MoveOptions};
+use checkpoint_testdir::TestDir;
 
 const FIXED_MS: u64 = 1_787_000_000_000; // 2026-08-17T20:53:20.000Z
 
-fn temp_root(label: &str) -> PathBuf {
+fn temp_root(label: &str) -> TestDir {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "ckpt-store-heads-{label}-{}-{}",
@@ -20,18 +21,25 @@ fn temp_root(label: &str) -> PathBuf {
         COUNTER.fetch_add(1, Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&path).unwrap();
-    path
+    TestDir::adopt(path)
 }
 
+/// A store at `<scratch>/store`. The scratch directory goes when this drops,
+/// with the permissions fault-injection tests took away given back first.
 struct Store {
     root: PathBuf,
+    _scratch: TestDir,
 }
 
 impl Store {
     fn new(label: &str) -> Self {
-        let root = temp_root(label).join("store");
+        let scratch = temp_root(label);
+        let root = scratch.join("store");
         checkpoint_store::init_store(&root, "proj", "root", || FIXED_MS).unwrap();
-        Store { root }
+        Store {
+            root,
+            _scratch: scratch,
+        }
     }
 
     fn with_heads<T>(&self, f: impl FnOnce(HeadStore<'_>) -> T) -> T {
@@ -42,24 +50,6 @@ impl Store {
     fn heads_bytes(&self, name: &str) -> Vec<u8> {
         let encoded = checkpoint_format::heads::head_filename(name).unwrap();
         std::fs::read(self.root.join("heads").join(encoded)).unwrap()
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            // Undo any chmod-000 left by fault-injection tests so removal works.
-            let _ = std::fs::set_permissions(
-                self.root.join("heads"),
-                std::fs::Permissions::from_mode(0o755),
-            );
-            let _ = std::fs::set_permissions(
-                self.root.join("current-head.json"),
-                std::fs::Permissions::from_mode(0o644),
-            );
-        }
-        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
 
@@ -78,7 +68,8 @@ fn permissions_are_enforced() -> bool {
 // not enforced in this environment and the test must skip rather than lie.
 #[cfg(unix)]
 fn nix_free_uid_is_zero() -> bool {
-    let probe = temp_root("perm-probe").join("probe");
+    let scratch = temp_root("perm-probe");
+    let probe = scratch.join("probe");
     std::fs::write(&probe, b"x").unwrap();
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
     let readable = std::fs::read(&probe).is_ok();

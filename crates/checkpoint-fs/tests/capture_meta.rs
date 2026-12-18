@@ -38,7 +38,7 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
@@ -118,6 +118,7 @@ fn symlink_target_is_verbatim_even_when_it_escapes_the_root() {
         std::process::id()
     ));
     std::fs::write(&outside, b"secret").unwrap();
+    let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
     std::os::unix::fs::symlink(&outside, base.path().join("escapes")).unwrap();
     std::os::unix::fs::symlink("relative-sibling", base.path().join("inside")).unwrap();
 

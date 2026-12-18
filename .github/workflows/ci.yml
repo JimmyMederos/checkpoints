@@ -163,6 +163,12 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
+      - name: Tests left nothing in their scratch
+        # The tmpfs above was empty and only the tests write to it; each test
+        # removes what it makes, also when it fails (#166). Runs only when
+        # every test passed: a failing test may keep its directory.
+        shell: bash
+        run: scripts/check-test-scratch.sh /tmp/ckpt-tests
       - name: Reference workbench workflow and lifecycle views
         shell: bash
         env:
