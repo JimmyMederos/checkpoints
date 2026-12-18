@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use checkpoint_format::{JsonObject, JsonValue, RecordId};
 use checkpoint_history::{HeadStoreReader, JournalReader, RecordStoreReader};
