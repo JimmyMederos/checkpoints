@@ -90,11 +90,13 @@ pub(crate) mod owner;
 mod reclaim_lock;
 mod records;
 mod release;
+mod session;
 mod state;
 mod streams;
 
 pub use forget::{split_rescue, KeptHead, SplitRescue};
 pub use owner::Owner;
+pub use session::Session;
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
 
@@ -577,21 +579,6 @@ pub struct GitRecord {
     pub common_dir: Option<String>,
     /// Standalone clone: the URL of `origin`, when there is one.
     pub remote: Option<String>,
-}
-
-/// A `ws run` session: the systemd user scope its processes live in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Session {
-    /// `ckpt-ws-<workspace id>-<random>.scope`.
-    pub unit: String,
-    pub started_at: String,
-    /// `<pid>:<start time>` of the `ckpt ws run` process that started it:
-    /// while that process lives the session is live, scope or no scope yet
-    /// (H119: the scope is created after the session is recorded).
-    pub runner: Option<String>,
-    /// `ws release --undo` while the session ran: its end is not a release
-    /// (the person keeps the workspace).
-    pub keep: bool,
 }
 
 /// What a reclaim has done and is about to do, durable in the record.

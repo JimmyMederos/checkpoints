@@ -455,6 +455,22 @@ pub fn plan(
         plan.blockers = blockers;
         return Ok(Plan::Fresh(Box::new(plan)));
     }
+    // A `ws run` session that is known to run: its agent may be writing, and
+    // may have left the tree without a handle in it. Only "running" refuses;
+    // a session whose end cannot be told leaves it to the holder scan, as
+    // before. A stale reclaim judges sessions itself (`stale/in-session`).
+    if let Some(session) = record.session.as_ref().filter(|_| !options.stale) {
+        use crate::session::{session_state, ScopeState};
+        if let ScopeState::Running { .. } = session_state(session) {
+            blockers.push(Blocker::verdict(
+                "ws/session-active",
+                format!(
+                    "{}'s `ws run` session is still running ({}); end it first, then reclaim",
+                    record.name, session.unit
+                ),
+            ));
+        }
+    }
     let store = registry.store();
     let looking = progress::step("looking at the tree and its repository");
     let status = workspace_status_against(&tree, store, Some(&head))?;

@@ -235,15 +235,16 @@ impl Record {
             o.set("released_at", opt(&self.released_at));
         }
         if let Some(session) = &self.session {
-            o.set(
-                "session",
-                JsonValue::Object(JsonObject::from([
-                    ("unit", JsonValue::from(session.unit.as_str())),
-                    ("started_at", JsonValue::from(session.started_at.as_str())),
-                    ("runner", opt(&session.runner)),
-                    ("keep", JsonValue::Bool(session.keep)),
-                ])),
-            );
+            let mut value = JsonObject::from([
+                ("unit", JsonValue::from(session.unit.as_str())),
+                ("started_at", JsonValue::from(session.started_at.as_str())),
+                ("runner", opt(&session.runner)),
+                ("keep", JsonValue::Bool(session.keep)),
+            ]);
+            if let Some(boot) = &session.boot {
+                value.set("boot", JsonValue::from(boot.as_str()));
+            }
+            o.set("session", JsonValue::Object(value));
         }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         if let Some(reclaim) = &self.reclaim {
@@ -327,6 +328,7 @@ impl Record {
                             .get("runner")
                             .and_then(JsonValue::as_str)
                             .map(str::to_owned),
+                        boot: s.get("boot").and_then(JsonValue::as_str).map(str::to_owned),
                         keep: s.get("keep") == Some(&JsonValue::Bool(true)),
                     })
                 }

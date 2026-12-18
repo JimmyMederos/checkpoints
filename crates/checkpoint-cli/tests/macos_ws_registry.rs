@@ -315,6 +315,7 @@ fn release_and_undo_preserve_git_locks_and_a_competing_registry_update() {
         unit: "ckpt-ws-c1-linux.scope".into(),
         started_at: AT.into(),
         runner: Some("1337:42".into()),
+        boot: None,
         keep: false,
     };
     registry

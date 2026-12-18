@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Windows: `ckpt ws run` runs** (HAZARDS W63-W66). The command, and everything it
+  starts, is in a job object that `ckpt ws run` holds: the workspace is in session
+  while it runs, and when it ends, however it ends, Windows ends what is left. What
+  the command leaves running is ended when it returns, and named; `--wait` (Windows
+  only) waits for it instead. Ctrl-C is the command's. A `.bat` or `.cmd` is refused
+  (run it through `cmd /c` yourself), and a program is never taken from the tree for a
+  bare name. A session from before Windows last started is not read as ended:
+  `ws release` says it ended. See [docs/CLI.md](docs/CLI.md#ws-run-on-windows).
+- **An ordinary `ws reclaim` refuses a workspace whose `ws run` session is known to
+  run** (`ws/session-active`, every system), also when nothing of the run holds a file
+  of the tree.
 - **Windows: `ckpt ws new --recycle` and `--recycle-from` run**, and `--continue` and
   `--abandon` of a recycle that stopped (HAZARDS W58-W62). The tree of a released
   workspace becomes the next one's, with its build output, after its files are saved.

@@ -546,6 +546,19 @@ impl Registry {
         runner: Option<String>,
         ended: Option<&str>,
     ) -> Result<Record, CheckpointError> {
+        self.begin_session_in(workspace_id, unit, runner, None, ended)
+    }
+
+    /// [`Self::begin_session`], with the boot the runner runs in (Windows:
+    /// [`Session::boot`]).
+    pub fn begin_session_in(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+        runner: Option<String>,
+        boot: Option<String>,
+        ended: Option<&str>,
+    ) -> Result<Record, CheckpointError> {
         let (record, ()) = self.update("ws run", workspace_id, |record| {
             if record.state != STATE_READY {
                 return Err(refusal(
@@ -586,6 +599,7 @@ impl Registry {
                 unit: unit.to_string(),
                 started_at: now_iso(),
                 runner: runner.clone(),
+                boot: boot.clone(),
                 keep: false,
             });
             record.released_at = None;

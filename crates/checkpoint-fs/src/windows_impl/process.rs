@@ -143,6 +143,36 @@ pub fn windows_boot_time() -> Option<i64> {
     (status >= 0 && written >= 16 && boot > UNIX_EPOCH_TICKS && boot <= now).then_some(boot)
 }
 
+/// This boot, in a form that a change of the wall clock does not move:
+/// `BootTime - BootTimeBias` from `SystemTimeOfDayInformation`, FILETIME
+/// ticks. Setting the clock adds the step to both (`KeSetSystemTime`), so the
+/// difference stays the time the boot began by the clock of then (DESIGN §13,
+/// the boot-id correction). `None` when the query fails or is shorter than
+/// the field. Not measured with a clock that was set: changing it is a system
+/// setting; the bias was 0 on the box. A wrong guess here can only make two
+/// readings of one boot differ, which reads as cannot-tell, never as ended.
+pub fn windows_boot_id() -> Option<i64> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemTimeOfDayInformation,
+    };
+    let mut info = [0i64; 6];
+    let mut written = 0u32;
+    // SAFETY: `info` is a live, aligned 48-byte out-buffer of the size passed.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SystemTimeOfDayInformation,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of_val(&info) as u32,
+            &mut written,
+        )
+    };
+    // BootTime [0], CurrentTime [1], TimeZoneBias [2], TimeZoneId and
+    // Reserved [3], BootTimeBias [4] (a u64), SleepTimeBias [5].
+    let (boot, now, bias) = (info[0], info[1], info[4]);
+    let id = boot.checked_sub(bias)?;
+    (status >= 0 && written >= 40 && boot > UNIX_EPOCH_TICKS && boot <= now && id > 0).then_some(id)
+}
+
 /// [`windows_boot_time`] in milliseconds since the Unix epoch.
 pub fn windows_boot_time_ms() -> Option<i64> {
     windows_boot_time().map(|ticks| (ticks - UNIX_EPOCH_TICKS) / 10_000)

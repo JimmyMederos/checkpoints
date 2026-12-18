@@ -201,6 +201,15 @@ enum Outcome {
     CannotTell(Unanswered),
 }
 
+/// The program names of `pids`, from one process snapshot (`ws run` names
+/// what its command left running). A pid that is gone or unnamed is left out.
+pub(crate) fn process_names(pids: &[u32]) -> std::collections::HashMap<u32, String> {
+    let running = processes::snapshot().unwrap_or_default();
+    pids.iter()
+        .filter_map(|pid| Some((*pid, running.get(pid)?.name.clone()?)))
+        .collect()
+}
+
 /// B7: ask every entry of `root`.
 pub(crate) fn scan_everything(root: &WinDir, options: HolderOptions) -> HolderAnswer {
     match scan(root, Look::Everything, options) {

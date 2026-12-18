@@ -1,9 +1,10 @@
-//! The `ckpt ws ...` verbs that do not run on Windows yet (`ws run`,
-//! `ws setup-holder-scan`) refuse there, early and without touching anything.
+//! The `ckpt ws ...` verbs that do not run on Windows (`ws setup-holder-scan`,
+//! a bare `ws`, an unknown one) refuse there, early and without touching
+//! anything.
 //!
 //! See `src/platform_scope.rs` and docs/HAZARDS.md, Windows. What runs there
 //! (`ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `verify`,
-//! `restore`, `reclaim`) is in the `ws_*_windows.rs` suites. These run the real
+//! `restore`, `reclaim`, `run`) is in the `ws_*_windows.rs` suites. These run the real
 //! binary and prove, for every refused subcommand, that:
 //!
 //! - it exits 1 with the refusal code `cli/unsupported-on-windows`, in plain
@@ -91,8 +92,8 @@ fn listing(dir: &Path) -> Vec<(String, u64)> {
 const WS_COMMANDS: &[&[&str]] = &[
     &["ws"],
     &["ws", "setup-holder-scan"],
-    &["ws", "run", "agent", "--", "cmd"],
-    &["ws", "run", "agent", "--json", "--", "cmd"],
+    &["ws", "no-such-verb"],
+    &["ws", "no-such-verb", "--json"],
 ];
 
 const COMMANDS_THAT_RUN: &[&[&str]] = &[
@@ -131,6 +132,9 @@ const COMMANDS_THAT_RUN: &[&[&str]] = &[
     &["ws", "reclaim", "--stale", "--yes", "--idle", "7d"],
     &["ws", "reclaim", "--stale", "--yes", "--grace", "7d"],
     &["ws", "reclaim", "--stale", "--yes", "--released-only"],
+    &["ws", "run", "agent", "--", "cmd"],
+    &["ws", "run", "agent", "--wait", "--", "cmd"],
+    &["ws", "run", "agent", "--json", "--", "cmd"],
 ];
 
 #[test]
@@ -197,8 +201,7 @@ fn the_refusal_does_not_depend_on_a_store_existing_or_on_flags() {
         &scratch.0,
         &[
             "ws",
-            "run",
-            "agent",
+            "no-such-verb",
             "--store",
             "no-such-store",
             "--lock-timeout",

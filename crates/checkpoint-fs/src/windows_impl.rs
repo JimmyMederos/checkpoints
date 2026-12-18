@@ -128,6 +128,8 @@ mod directory_entries;
 mod facts;
 #[path = "windows_impl/holders.rs"]
 mod holders;
+#[path = "windows_impl/job.rs"]
+mod job;
 #[path = "windows_impl/newest_write.rs"]
 mod newest_write;
 #[path = "windows_impl/owner.rs"]
@@ -161,11 +163,14 @@ pub(crate) use holders::{anything_open, scan_everything, scan_removal_blockers};
 pub use holders::{
     HeldAs, Holder, HolderAnswer, HolderOptions, OpenCheck, RemovalCheck, Unanswered,
 };
+pub use job::{
+    command_line, console_interrupts, hold_console_events, process_names, spawn_in_job, JobChild,
+};
 pub(crate) use newest_write::newest_write;
 pub use newest_write::NewestWrite;
 pub use owner::owner_is_mine;
 pub use process::{
-    process_probe, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
+    process_probe, windows_boot_id, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
     windows_uptime_ms, ProcessProbe,
 };
 pub(crate) use survey::{survey, survey_for_adoption};
