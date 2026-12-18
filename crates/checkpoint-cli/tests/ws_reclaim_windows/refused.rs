@@ -181,7 +181,7 @@ fn a_recycled_record_is_not_reclaimed() {
 fn what_windows_does_not_run_yet_is_refused() {
     let w = World::new("refused-verbs");
     let before = everything(&w.tree);
-    let out = w.sb.ckpt(&["ws", "run", "alpha", "--", "cmd"]);
+    let out = w.sb.ckpt(&["ws", "setup-holder-scan"]);
     assert_ne!(out.code, 0, "{}", out.stdout);
     assert!(
         out.stderr.contains("cli/unsupported-on-windows"),

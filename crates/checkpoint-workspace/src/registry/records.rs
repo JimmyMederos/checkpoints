@@ -200,17 +200,17 @@ impl Record {
         let mut o = JsonObject::new();
         o.set(
             "schema",
-            JsonValue::Int(
-                if self.state == STATE_RESTORING
-                    || self.state == STATE_CREATING
-                    || self.state == STATE_RECYCLING
-                    || self.state == STATE_RECYCLED
-                {
-                    RESTORING_SCHEMA
-                } else {
-                    REGISTRY_SCHEMA
-                },
-            ),
+            JsonValue::Int(if self.session.as_ref().is_some_and(|s| s.boot.is_some()) {
+                JOB_SESSION_SCHEMA
+            } else if self.state == STATE_RESTORING
+                || self.state == STATE_CREATING
+                || self.state == STATE_RECYCLING
+                || self.state == STATE_RECYCLED
+            {
+                RESTORING_SCHEMA
+            } else {
+                REGISTRY_SCHEMA
+            }),
         );
         o.set("workspace_id", JsonValue::from(self.workspace_id.as_str()));
         o.set("name", JsonValue::from(self.name.as_str()));
@@ -235,15 +235,16 @@ impl Record {
             o.set("released_at", opt(&self.released_at));
         }
         if let Some(session) = &self.session {
-            o.set(
-                "session",
-                JsonValue::Object(JsonObject::from([
-                    ("unit", JsonValue::from(session.unit.as_str())),
-                    ("started_at", JsonValue::from(session.started_at.as_str())),
-                    ("runner", opt(&session.runner)),
-                    ("keep", JsonValue::Bool(session.keep)),
-                ])),
-            );
+            let mut value = JsonObject::from([
+                ("unit", JsonValue::from(session.unit.as_str())),
+                ("started_at", JsonValue::from(session.started_at.as_str())),
+                ("runner", opt(&session.runner)),
+                ("keep", JsonValue::Bool(session.keep)),
+            ]);
+            if let Some(boot) = &session.boot {
+                value.set("boot", JsonValue::from(boot.as_str()));
+            }
+            o.set("session", JsonValue::Object(value));
         }
         o.set("marker_nonce", JsonValue::from(self.marker_nonce.as_str()));
         if let Some(reclaim) = &self.reclaim {
@@ -278,7 +279,10 @@ impl Record {
     pub fn from_json(value: &JsonValue) -> Result<Record, String> {
         let o = value.as_object().ok_or("not a JSON object")?;
         let schema = o.get("schema").and_then(JsonValue::as_int);
-        if schema != Some(REGISTRY_SCHEMA) && schema != Some(RESTORING_SCHEMA) {
+        if schema != Some(REGISTRY_SCHEMA)
+            && schema != Some(RESTORING_SCHEMA)
+            && schema != Some(JOB_SESSION_SCHEMA)
+        {
             return Err(format!("unsupported schema {schema:?}"));
         }
         let req = |key: &str| -> Result<String, String> {
@@ -327,6 +331,7 @@ impl Record {
                             .get("runner")
                             .and_then(JsonValue::as_str)
                             .map(str::to_owned),
+                        boot: s.get("boot").and_then(JsonValue::as_str).map(str::to_owned),
                         keep: s.get("keep") == Some(&JsonValue::Bool(true)),
                     })
                 }

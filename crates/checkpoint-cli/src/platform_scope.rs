@@ -37,9 +37,13 @@
 //!   workspace into the new one's, after it is saved (W58): they remove no file
 //!   that is not in the rescue and not the same still. `--sudo-scan` does nothing.
 //!
-//! Everything else is refused, so a verb or a flag of `ws new`, `ws reclaim`,
-//! `ws adopt`, `ws save` or `ws restore` added later is refused on Windows until it is
-//! listed here.
+//! - `ws run`, which runs a command in a workspace in a job object that its
+//!   runner holds, so that the session ends when the runner does (W63); it
+//!   deletes nothing. `--wait` waits for what the command left running.
+//!
+//! Everything else (`ws setup-holder-scan`, which is Linux's) is refused, so a
+//! verb or a flag of `ws new`, `ws reclaim`, `ws adopt`, `ws save`, `ws restore`
+//! or `ws run` added later is refused on Windows until it is listed here.
 //!
 //! On macOS the descriptor backend is new, and the gate allows
 //! `init`, `save`, `load`, `restore-files`, the history verbs (`undo`, `redo`,
@@ -158,7 +162,7 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
 /// The `ws` subcommands Windows runs.
 const WINDOWS_WS_SUBCOMMANDS: &[&str] = &[
     "new", "list", "status", "path", "release", "verify", "reclaim", "adopt", "save", "restore",
-    "forget",
+    "forget", "run",
 ];
 
 /// The flags Windows runs, besides the common ones, of the subcommands that
@@ -200,6 +204,7 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("adopt", &["name"]),
+    ("run", &["wait"]),
     ("forget", &["all-foreign", "dry-run", "yes"]),
     ("save", &[]),
     (
@@ -332,8 +337,8 @@ fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
                 "hint",
                 JsonValue::from(
                     "on Windows, `ckpt ws new`, `adopt`, `list`, `status`, `path`, `save`, `release`, `forget`, \
-                     `verify`, `reclaim` (of one workspace, or --stale, and --move-back) and `restore` run; \
-                     run the other workspace verbs on Linux",
+                     `verify`, `reclaim` (of one workspace, or --stale, and --move-back), `restore` and \
+                     `run` run; run the other workspace verbs on Linux",
                 ),
             ),
         ]),
@@ -355,7 +360,6 @@ mod tests {
         for words in [
             &["ws"][..],
             &["ws", "setup-holder-scan"],
-            &["ws", "run", "name", "--", "true"],
             &["ws", "no-such-verb"],
         ] {
             let error = refuse_unsupported_verbs_on(Platform::Windows, &parsed(words)).unwrap_err();
@@ -465,6 +469,10 @@ mod tests {
             &["ws", "release", "agent-1", "--undo"],
             &["ws", "forget", "agent-1", "--yes"],
             &["ws", "forget", "--all-foreign", "--dry-run"],
+            &["ws", "run", "agent-1", "--", "codex"],
+            &[
+                "ws", "run", "agent-1", "--wait", "--store", "s", "--", "x", "--later",
+            ],
         ] {
             assert!(
                 refuse_unsupported_verbs_on(Platform::Windows, &parsed(words)).is_ok(),

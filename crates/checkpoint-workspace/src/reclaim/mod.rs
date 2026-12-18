@@ -455,6 +455,33 @@ pub fn plan(
         plan.blockers = blockers;
         return Ok(Plan::Fresh(Box::new(plan)));
     }
+    // A `ws run` session that runs, or may: its agent may be writing, and
+    // may have left the tree without a handle in it, so only a session shown
+    // to have ended lets the reclaim on (as `ws restore` and `ws new
+    // --recycle`). The engine looks again under the store lock before it
+    // writes anything. A stale reclaim judges sessions itself
+    // (`stale/in-session`, `stale/session-unknown`).
+    if let Some(session) = record.session.as_ref().filter(|_| !options.stale) {
+        use crate::session::{processes_in, session_state, ScopeState};
+        match session_state(session) {
+            ScopeState::Ended => {}
+            ScopeState::Running { processes } => blockers.push(Blocker::verdict(
+                "ws/session-active",
+                format!(
+                    "{}'s `ws run` session is still running ({}); end it first, then reclaim",
+                    record.name,
+                    processes_in(processes, &session.unit)
+                ),
+            )),
+            ScopeState::CannotTell(why) => blockers.push(Blocker::cannot_tell(
+                "ws/cannot-tell",
+                format!(
+                    "whether {}'s `ws run` session ({}) ended cannot be told: {why}",
+                    record.name, session.unit
+                ),
+            )),
+        }
+    }
     let store = registry.store();
     let looking = progress::step("looking at the tree and its repository");
     let status = workspace_status_against(&tree, store, Some(&head))?;
@@ -777,6 +804,62 @@ pub(crate) fn history_blockers(
     }
 
     (blockers, vcs_facts)
+}
+
+/// Under the store lock, before a reclaim writes its intent: what it planned
+/// on must still stand. A `ws run` session begun since stops it, plain
+/// (review B2) or stale (PR #37 review, finding 4), and so does a release
+/// taken back since a `--released-only` stale reclaim judged it (`stale` is
+/// `Some(released_only)` for a stale reclaim). A session cleared meanwhile is
+/// not one that began.
+///
+/// The only session a plan lets through is one it judged ended; still on the
+/// record, it is cleared here, in the update that moves the record on. A
+/// reclaimed or quarantined record must not keep a Windows session: after a
+/// restart it would read as cannot-tell, and `ws restore` would refuse a
+/// record that `ws release` cannot touch (re-check of 99e087ee, finding 1).
+pub(crate) fn hold_to_plan(
+    now: &mut Record,
+    planned: &Record,
+    stale: Option<bool>,
+) -> Result<(), CheckpointError> {
+    let began = now.session.is_some() && now.session != planned.session;
+    let changed = match stale {
+        None if began => {
+            return Err(refusal(
+                "ws/session-active",
+                format!(
+                    "a `ws run` session of {} began after this reclaim looked at it; nothing \
+                     was written. End it first, then reclaim",
+                    now.name
+                ),
+                JsonObject::new(),
+            ))
+        }
+        None => None,
+        Some(_) if began => Some("a `ws run` session began"),
+        Some(true) if now.released_at.is_none() => Some("its release was taken back"),
+        Some(_) => None,
+    };
+    if let Some(changed) = changed {
+        return Err(refusal(
+            "ws/stale-changed",
+            format!(
+                "{} changed after it was judged ({changed}); nothing was written",
+                now.name
+            ),
+            JsonObject::new(),
+        ));
+    }
+    now.session = None;
+    Ok(())
+}
+
+/// The reclaim's last update: `reclaimed`, with no session (a record that an
+/// older build left `reclaiming` may still name one).
+pub(crate) fn mark_reclaimed(record: &mut Record) {
+    record.state = STATE_RECLAIMED.to_string();
+    record.session = None;
 }
 
 /// Does `tree` or any directory above it hold a `.git`? (Used only to decide

@@ -546,24 +546,22 @@ impl Registry {
         runner: Option<String>,
         ended: Option<&str>,
     ) -> Result<Record, CheckpointError> {
+        self.begin_session_in(workspace_id, unit, runner, None, ended)
+    }
+
+    /// [`Self::begin_session`], with the boot the runner runs in (Windows:
+    /// [`Session::boot`]).
+    pub fn begin_session_in(
+        &self,
+        workspace_id: &str,
+        unit: &str,
+        runner: Option<String>,
+        boot: Option<String>,
+        ended: Option<&str>,
+    ) -> Result<Record, CheckpointError> {
         let (record, ()) = self.update("ws run", workspace_id, |record| {
-            if record.state != STATE_READY {
-                return Err(refusal(
-                    "ws/not-ready",
-                    format!(
-                        "workspace {} is {}, not ready{}",
-                        record.name,
-                        record.state,
-                        if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
-                            use crate::reclaim::{move_back_command, selector};
-                            let back = move_back_command(&self.store, selector(record));
-                            format!("; {back} returns it")
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    detail([("state", JsonValue::from(record.state.as_str()))]),
-                ));
+            if let Some(refused) = self.not_ready_to_run(record) {
+                return Err(refused);
             }
             // A lock its own run left on it (stopped between its ready
             // record and its unlock) goes before the workspace is used.
@@ -586,6 +584,7 @@ impl Registry {
                 unit: unit.to_string(),
                 started_at: now_iso(),
                 runner: runner.clone(),
+                boot: boot.clone(),
                 keep: false,
             });
             record.released_at = None;
@@ -593,6 +592,30 @@ impl Registry {
             Ok(())
         })?;
         Ok(record)
+    }
+
+    /// `ws run`'s refusal of a workspace that is not ready (`None` when it
+    /// is), naming the way back for one in the trash area.
+    pub fn not_ready_to_run(&self, record: &Record) -> Option<CheckpointError> {
+        if record.state == STATE_READY {
+            return None;
+        }
+        Some(refusal(
+            "ws/not-ready",
+            format!(
+                "workspace {} is {}, not ready{}",
+                record.name,
+                record.state,
+                if record.state == STATE_QUARANTINED || record.state == STATE_HELD {
+                    use crate::reclaim::{move_back_command, selector};
+                    let back = move_back_command(&self.store, selector(record));
+                    format!("; {back} returns it")
+                } else {
+                    String::new()
+                }
+            ),
+            detail([("state", JsonValue::from(record.state.as_str()))]),
+        ))
     }
 
     /// The session in `unit` never started (its scope never ran the
@@ -617,37 +640,34 @@ impl Registry {
         .map(|_| ())
     }
 
-    /// Clear a session shown to have ended WITHOUT recording a release
-    /// (`ws release --undo`: the person keeps the workspace).
-    pub fn clear_ended_session(
+    /// The session in `unit` was seen to end: clear it and record the
+    /// release (if none is recorded), unless `ws release --undo` kept the
+    /// workspace while it ran. Only when that is still the record's session;
+    /// anything else is left alone. A release is noted in the change journal
+    /// (Windows), as [`Self::set_released`] does, so a stale reclaim can show
+    /// the tree idle from the end of the session on.
+    pub fn end_session(
         &self,
         workspace_id: &str,
         unit: &str,
-    ) -> Result<(), CheckpointError> {
-        self.update("ws release", workspace_id, |record| {
-            if record.session.as_ref().is_some_and(|s| s.unit == unit) {
-                record.session = None;
-            }
-            Ok(())
-        })
-        .map(|_| ())
-    }
-
-    /// The session in `unit` was seen to end: clear it and record the
-    /// release (if none is recorded). Only when that is still the record's
-    /// session; anything else is left alone. Returns whether it wrote.
-    pub fn end_session(&self, workspace_id: &str, unit: &str) -> Result<bool, CheckpointError> {
-        let (_, wrote) = self.update("ws run", workspace_id, |record| {
+    ) -> Result<SessionEnd, CheckpointError> {
+        let (record, ended) = self.update("ws run", workspace_id, |record| {
             if record.session.as_ref().is_none_or(|s| s.unit != unit) {
-                return Ok(false);
+                return Ok(SessionEnd::NotRecorded);
             }
             let keep = record.session.as_ref().is_some_and(|s| s.keep);
             record.session = None;
-            if record.released_at.is_none() && !keep {
+            if keep {
+                return Ok(SessionEnd::Kept);
+            }
+            if record.released_at.is_none() {
                 record.released_at = Some(now_iso());
             }
-            Ok(true)
+            Ok(SessionEnd::Released)
         })?;
-        Ok(wrote)
+        if ended == SessionEnd::Released {
+            crate::activity::journal::note(self, Path::new(&record.path));
+        }
+        Ok(ended)
     }
 }

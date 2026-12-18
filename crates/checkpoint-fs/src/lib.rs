@@ -210,12 +210,22 @@ pub use backend::windows_impl::{
     no_bind_link_on_the_way as windows_no_bind_link_on_the_way,
     owner_is_mine as windows_owner_is_mine, process_probe as windows_process_probe,
     system_folders as windows_system_folders, volume_facts as windows_volume_facts,
-    windows_boot_time, windows_boot_time_ms, windows_machine_guid, windows_uptime_ms,
-    workspace_admission as windows_workspace_admission, AdoptionSurvey, HeldAs, Holder,
-    HolderAnswer, HolderOptions, Newest, NewestWrite, NtfsFacts, OpenCheck, ProcessProbe,
+    windows_boot_id, windows_boot_time, windows_boot_time_ms, windows_machine_guid,
+    windows_uptime_ms, workspace_admission as windows_workspace_admission, AdoptionSurvey, HeldAs,
+    Holder, HolderAnswer, HolderOptions, Newest, NewestWrite, NtfsFacts, OpenCheck, ProcessProbe,
     RemovalCheck, Sampled, SystemFolders, TreeChanges, TreeSurvey, Unadmitted, Unanswered,
     UsnJournal, VolumeFacts, STREAM_MARKS,
 };
+
+/// `ws run` on Windows: a command in a job object of its own, and the
+/// console events its runner holds (DESIGN §6).
+#[cfg(windows)]
+pub mod windows_job {
+    pub use crate::backend::windows_impl::{
+        command_line, console_interrupts, hold_console_events, process_names, spawn_in_job,
+        ConsoleEvent, ConsoleEvents, JobChild, OnConsoleEvent,
+    };
+}
 
 /// The Windows handle-relative backend (`windows-sys`; the U2 unsafe module).
 #[cfg(windows)]

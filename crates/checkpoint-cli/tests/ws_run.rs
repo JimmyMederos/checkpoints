@@ -8,6 +8,8 @@
 #![cfg(target_os = "linux")]
 #![allow(dead_code)]
 
+#[path = "ws_run/reclaim.rs"]
+mod reclaim;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 

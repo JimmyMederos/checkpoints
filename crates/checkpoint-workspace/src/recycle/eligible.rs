@@ -263,8 +263,9 @@ pub(super) fn quick_check(
                 return Err(fail(
                     "ws/session-active",
                     format!(
-                        "{}'s `ws run` session is still running ({processes} process(es) in {})",
-                        record.name, session.unit
+                        "{}'s `ws run` session is still running ({})",
+                        record.name,
+                        crate::session::processes_in(processes, &session.unit)
                     ),
                 ))
             }

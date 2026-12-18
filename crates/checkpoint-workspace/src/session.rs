@@ -1,10 +1,16 @@
-//! `ws run` sessions: a workspace's processes in a systemd user scope of
-//! their own, so the operating system, not the agent, says when the
+//! `ws run` sessions: a workspace's processes kept together by the
+//! operating system, so the operating system, not the agent, says when the
 //! workspace stops being used (docs/HAZARDS.md, "Agent sessions").
 //!
-//! Read-only here: [`scope_state`] asks the user's systemd about a scope
-//! and reads its `cgroup.procs` (readable by the user even for processes
-//! that forbid inspection). Starting a scope is the CLI's (`systemd-run`).
+//! Linux: a systemd user scope. Read-only here: [`scope_state`] asks the
+//! user's systemd about a scope and reads its `cgroup.procs` (readable by the
+//! user even for processes that forbid inspection). Starting a scope is the
+//! CLI's (`systemd-run`).
+//!
+//! Windows: a job object that the `ckpt ws run` process (the runner) holds
+//! and is not a member of, which kills what is left in it when the runner
+//! ends (`checkpoint_fs::windows_job`). The session is live exactly while the
+//! runner is: [`judge_job_session`].
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,12 +25,23 @@ use crate::registry::Session;
 pub enum ScopeState {
     /// The scope exists and is not finished: in session. `processes` is
     /// how many its `cgroup.procs` lists (0 while systemd is still
-    /// collecting it: still in session, H117).
-    Running { processes: u64 },
+    /// collecting it: still in session, H117); `None` when only the runner
+    /// was asked about (Linux before its scope exists, and Windows, whose
+    /// job only the runner can count).
+    Running { processes: Option<u64> },
     /// systemd has no such unit, or it is inactive with no process left.
     Ended,
     /// systemd could not be asked, or answered something not understood.
     CannotTell(String),
+}
+
+/// How a running session is described: `N process(es) in UNIT`, or
+/// `running in UNIT` when the count is not known.
+pub fn processes_in(processes: Option<u64>, unit: &str) -> String {
+    match processes {
+        Some(n) => format!("{n} process(es) in {unit}"),
+        None => format!("running in {unit}"),
+    }
 }
 
 /// `<pid>:<start time>` of process `pid` (`/proc/<pid>/stat` field 22,
@@ -38,12 +55,36 @@ pub fn process_identity(pid: u32) -> Option<String> {
     Some(format!("{pid}:{start}"))
 }
 
-/// This process's identity, for [`Session::runner`].
+/// This process's identity, for [`Session::runner`]: on Windows its pid and
+/// creation time (FILETIME ticks).
 pub fn own_identity() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        match checkpoint_fs::windows_process_probe(pid) {
+            checkpoint_fs::ProcessProbe::Present(Some(created)) => Some(format!("{pid}:{created}")),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
     process_identity(std::process::id())
 }
 
+/// The boot this process runs in, for [`Session::boot`]: Windows only,
+/// `<machine guid>/<boot id>`. `None` elsewhere, or when it cannot be read.
+pub fn own_boot() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let guid = checkpoint_fs::windows_machine_guid()?;
+        let boot = checkpoint_fs::windows_boot_id()?;
+        Some(format!("{guid}/{boot}"))
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 /// Is the `ckpt ws run` process named by `runner` still alive?
+#[cfg(not(windows))]
 fn runner_alive(runner: &str) -> bool {
     runner
         .split_once(':')
@@ -52,37 +93,233 @@ fn runner_alive(runner: &str) -> bool {
         .is_some_and(|now| now == runner)
 }
 
-/// This system, when it has no systemd: a record from Linux may still name a
-/// session, and nothing here can tell its state.
-pub const NO_SESSIONS_ON: Option<&str> = if cfg!(target_os = "linux") {
+/// This system, when `ws run` sessions cannot be judged on it: a record from
+/// Linux or Windows may still name a session, and nothing here can tell its
+/// state.
+pub const NO_SESSIONS_ON: Option<&str> = if cfg!(any(target_os = "linux", windows)) {
     None
 } else if cfg!(target_os = "macos") {
     Some("macOS")
 } else {
-    Some("Windows")
+    Some("this system")
 };
 
-/// The session's state: in session while the `ckpt ws run` that started it
-/// lives (from before its scope exists until its command returns), and
-/// after that while its scope holds a process.
+/// The session's state. Linux: in session while the `ckpt ws run` that
+/// started it lives (from before its scope exists until its command
+/// returns), and after that while its scope holds a process. Windows: in
+/// session while its runner lives ([`judge_job_session`]).
 pub fn session_state(session: &Session) -> ScopeState {
     if let Some(os) = NO_SESSIONS_ON {
-        return ScopeState::CannotTell(format!(
-            "{os} cannot establish whether a systemd session ended"
-        ));
+        return ScopeState::CannotTell(format!("{os} cannot establish whether a session ended"));
     }
-    if session.runner.as_deref().is_some_and(runner_alive) {
-        return ScopeState::Running { processes: 1 };
+    #[cfg(windows)]
+    {
+        windows_job_state(session).into_state()
     }
-    scope_state(&session.unit)
+    #[cfg(not(windows))]
+    {
+        // A session that Windows recorded has no scope to ask about.
+        if session.boot.is_some() || !session.unit.ends_with(".scope") {
+            return ScopeState::CannotTell(format!(
+                "{} was recorded by `ckpt ws run` on Windows; Linux cannot tell whether it ended",
+                session.unit
+            ));
+        }
+        if session.runner.as_deref().is_some_and(runner_alive) {
+            return ScopeState::Running { processes: None };
+        }
+        scope_state(&session.unit)
+    }
 }
 
-/// A fresh scope name for `workspace_id`: the random part keeps a name from
-/// ever being reused for a later session (H117).
+/// Did Windows start again since the session began on this machine, so that
+/// only that keeps its end from being known (a person may say it ended:
+/// `ws release`)? Always `false` elsewhere.
+pub fn restarted_since(session: &Session) -> bool {
+    #[cfg(windows)]
+    {
+        windows_job_state(session) == JobVerdict::Restarted
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = session;
+        false
+    }
+}
+
+/// What `ws release` clears of `session` along with the release, in the
+/// same update:
+/// - a session shown to have ended, with or without `--undo` (under
+///   `--undo` its implied release is taken back, PR #37 review, finding 2;
+///   either way a Windows record goes back to schema 1, and nothing is left
+///   to read as an earlier boot's after a restart);
+/// - under a plain release only, a Windows session of an earlier boot of
+///   this machine, on the person's word (a copy of the machine sharing the
+///   store could still run it).
+///
+/// `--undo` never clears a session whose end is not known (an earlier
+/// boot's, or one that cannot be told). Returns the unit to clear, and
+/// whether the session is of an earlier boot.
+pub fn release_clears(session: &Session, undo: bool) -> (Option<&str>, bool) {
+    let earlier_boot = restarted_since(session);
+    let clear = if earlier_boot {
+        !undo
+    } else {
+        session_state(session) == ScopeState::Ended
+    };
+    (clear.then_some(session.unit.as_str()), earlier_boot)
+}
+
+#[cfg(windows)]
+fn windows_job_state(session: &Session) -> JobVerdict {
+    use checkpoint_fs::ProcessProbe;
+    let now = own_boot();
+    judge_job_session(
+        session,
+        now.as_deref(),
+        |pid| match checkpoint_fs::windows_process_probe(pid) {
+            ProcessProbe::Absent => RunnerProbe::Absent,
+            ProcessProbe::Present(created) => RunnerProbe::Present(created),
+            ProcessProbe::Unknown => RunnerProbe::Unknown,
+        },
+    )
+}
+
+/// What a look at a process id answered (Windows' `ProcessProbe`, here so
+/// that the rule below is tested on every system).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunnerProbe {
+    /// No such process.
+    Absent,
+    /// A live process, with its creation time when it could be read.
+    Present(Option<String>),
+    /// It could not be asked.
+    Unknown,
+}
+
+/// The Windows answer about a session ([`judge_job_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobVerdict {
+    Running,
+    Ended,
+    /// Windows started again on this machine since the session began. Every
+    /// process of that boot is gone here, but a copy of this machine (the same
+    /// installation id) that shares the store could still run it, so it is
+    /// not read as ended; a person may say so.
+    Restarted,
+    CannotTell(String),
+}
+
+impl JobVerdict {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn into_state(self) -> ScopeState {
+        match self {
+            JobVerdict::Running => ScopeState::Running { processes: None },
+            JobVerdict::Ended => ScopeState::Ended,
+            JobVerdict::Restarted => ScopeState::CannotTell(
+                "it was recorded by `ckpt ws run` in an earlier boot of this machine; a copy of \
+                 this machine that shares the store could still run it. If nothing of it runs \
+                 any more, `ckpt ws release` clears it on your say-so"
+                    .to_string(),
+            ),
+            JobVerdict::CannotTell(why) => ScopeState::CannotTell(why),
+        }
+    }
+}
+
+/// The Windows rule (DESIGN §6, with the boot correction of §13). The job
+/// that holds the session's processes is killed by the kernel when its one
+/// handle closes, and only the runner holds it; so the session is live
+/// exactly while the runner is.
+///
+/// - Not recorded by a Windows `ws run` (no boot), a runner that is not
+///   `<pid>:<creation time>`, a boot that is not `<guid>/<boot id>`, this
+///   boot that cannot be read, or another installation's machine id: cannot
+///   tell. A pid means nothing there.
+/// - The runner (same pid, same creation time) alive: running.
+/// - The pid gone, or held by a process created at another time: in the
+///   same boot, ended; in another boot of this machine,
+///   [`JobVerdict::Restarted`], never ended.
+/// - A pid that cannot be asked about, or whose creation time cannot be
+///   read: cannot tell, in any boot.
+///
+/// `now_boot` is this boot (`<guid>/<boot id>`); `probe` asks about a pid.
+pub fn judge_job_session(
+    session: &Session,
+    now_boot: Option<&str>,
+    probe: impl FnOnce(u32) -> RunnerProbe,
+) -> JobVerdict {
+    let Some(recorded) = session.boot.as_deref() else {
+        return JobVerdict::CannotTell(format!(
+            "{} was not recorded by `ckpt ws run` on Windows",
+            session.unit
+        ));
+    };
+    let runner = session.runner.as_deref().and_then(|runner| {
+        let (pid, created) = runner.split_once(':')?;
+        Some((pid.parse::<u32>().ok()?, creation_time(created)?))
+    });
+    let Some((pid, created)) = runner else {
+        return JobVerdict::CannotTell(format!(
+            "the process that started {} is not recorded in a form Windows can ask about",
+            session.unit
+        ));
+    };
+    let Some((then_machine, then_boot)) = parse_boot(recorded) else {
+        return JobVerdict::CannotTell(format!("the session's boot is not understood: {recorded}"));
+    };
+    let Some((now_machine, now_boot)) = now_boot.and_then(parse_boot) else {
+        return JobVerdict::CannotTell(
+            "this machine's installation id or boot cannot be read".to_string(),
+        );
+    };
+    if !then_machine.eq_ignore_ascii_case(now_machine) {
+        return JobVerdict::CannotTell(format!(
+            "it was recorded on another Windows installation ({then_machine})"
+        ));
+    }
+    let gone = match probe(pid) {
+        RunnerProbe::Present(Some(now)) => match creation_time(&now) {
+            Some(now) if now == created => return JobVerdict::Running,
+            Some(_) => true,
+            None => false,
+        },
+        RunnerProbe::Absent => true,
+        RunnerProbe::Present(None) | RunnerProbe::Unknown => false,
+    };
+    match (gone, then_boot == now_boot) {
+        (true, true) => JobVerdict::Ended,
+        (true, false) => JobVerdict::Restarted,
+        (false, _) => JobVerdict::CannotTell(format!(
+            "process {pid} runs or cannot be asked about, and whether it is the one that \
+             started the session cannot be read"
+        )),
+    }
+}
+
+/// A process creation time as recorded (FILETIME ticks): a positive number.
+fn creation_time(text: &str) -> Option<u64> {
+    text.parse::<u64>().ok().filter(|&ticks| ticks > 0)
+}
+
+/// `<machine guid>/<boot id>`: a guid with no `/` and a positive boot id.
+fn parse_boot(text: &str) -> Option<(&str, i64)> {
+    let (machine, boot) = text.split_once('/')?;
+    let boot = boot.parse::<i64>().ok().filter(|&boot| boot > 0)?;
+    (!machine.is_empty()).then_some((machine, boot))
+}
+
+/// A fresh name for a session of `workspace_id`: the random part keeps a
+/// name from ever being reused for a later session (H117). Linux: the
+/// scope's; Windows: `job:<random>`.
 pub fn new_unit(workspace_id: &str) -> Result<String, CheckpointError> {
     let bytes = random_bytes_from(&GetrandomSource, 6)?;
     let random: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("ckpt-ws-{workspace_id}-{random}.scope"))
+    Ok(if cfg!(windows) {
+        format!("job:{random}")
+    } else {
+        format!("ckpt-ws-{workspace_id}-{random}.scope")
+    })
 }
 
 /// Is a user systemd reachable (what `ws run` needs)? `Err` says why not.
@@ -137,7 +374,7 @@ pub fn settled_scope_state(unit: &str) -> ScopeState {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match scope_state(unit) {
-            ScopeState::Running { processes: 0 } if Instant::now() < deadline => {
+            ScopeState::Running { processes: Some(0) } if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
             }
             state => return state,
@@ -241,16 +478,20 @@ fn judge(show: &str, count: impl FnOnce(&str) -> Result<u64, String>) -> ScopeSt
     };
     match (active, processes) {
         ("active" | "activating" | "deactivating" | "reloading" | "refreshing", Ok(n)) => {
-            ScopeState::Running { processes: n }
+            ScopeState::Running { processes: Some(n) }
         }
         ("inactive" | "failed", Ok(0)) => ScopeState::Ended,
-        ("inactive" | "failed", Ok(n)) => ScopeState::Running { processes: n },
+        ("inactive" | "failed", Ok(n)) => ScopeState::Running { processes: Some(n) },
         (_, Err(why)) => {
             ScopeState::CannotTell(format!("the scope's processes could not be read: {why}"))
         }
         (other, _) => ScopeState::CannotTell(format!("the scope is {other}")),
     }
 }
+
+#[cfg(test)]
+#[path = "session/job_tests.rs"]
+mod job_tests;
 
 #[cfg(test)]
 mod tests {
@@ -278,16 +519,16 @@ mod tests {
         );
         assert_eq!(
             judge(&show("loaded", "active", "/a.scope"), two),
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         );
         assert_eq!(
             judge(&show("loaded", "active", "/a.scope"), none),
-            ScopeState::Running { processes: 0 },
+            ScopeState::Running { processes: Some(0) },
             "active but empty: systemd is still collecting it, still in session"
         );
         assert_eq!(
             judge(&show("loaded", "inactive", "/a.scope"), two),
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         );
     }
 
@@ -341,37 +582,27 @@ mod tests {
         let mut asked = 0;
         let state = ask_again_while_gone(3, |_| {
             asked += 1;
-            ScopeState::Running { processes: 2 }
+            ScopeState::Running { processes: Some(2) }
         });
-        assert_eq!((state, asked), (ScopeState::Running { processes: 2 }, 1));
+        assert_eq!(
+            (state, asked),
+            (ScopeState::Running { processes: Some(2) }, 1)
+        );
     }
 
     #[test]
     fn unit_names_are_fresh_each_time() {
         let a = new_unit("ws-0011").unwrap();
         let b = new_unit("ws-0011").unwrap();
-        assert!(
-            a.starts_with("ckpt-ws-ws-0011-") && a.ends_with(".scope"),
-            "{a}"
-        );
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn only_linux_is_asked_about_a_session() {
-        let session = Session {
-            unit: "ckpt-ws-test-never-created.scope".into(),
-            started_at: "now".into(),
-            runner: Some("1:1".into()),
-            keep: false,
-        };
-        assert_eq!(NO_SESSIONS_ON.is_none(), cfg!(target_os = "linux"));
-        if let Some(os) = NO_SESSIONS_ON {
-            let ScopeState::CannotTell(why) = session_state(&session) else {
-                panic!("{os} told the state of a session");
-            };
-            assert!(why.starts_with(os), "{why}");
+        if cfg!(windows) {
+            assert!(a.starts_with("job:") && a.len() == 16, "{a}");
+        } else {
+            assert!(
+                a.starts_with("ckpt-ws-ws-0011-") && a.ends_with(".scope"),
+                "{a}"
+            );
         }
+        assert_ne!(a, b);
     }
 
     // Process identities come from /proc.
@@ -383,6 +614,7 @@ mod tests {
             unit: "ckpt-ws-test-never-created.scope".into(),
             started_at: "now".into(),
             runner: Some(mine.clone()),
+            boot: None,
             keep: false,
         };
         assert!(matches!(
@@ -395,6 +627,9 @@ mod tests {
             runner: Some(format!("{pid}:1")),
             ..starting
         };
-        assert_ne!(session_state(&reused), ScopeState::Running { processes: 1 });
+        assert!(!matches!(
+            session_state(&reused),
+            ScopeState::Running { .. }
+        ));
     }
 }

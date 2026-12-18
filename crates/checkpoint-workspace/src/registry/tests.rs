@@ -9,6 +9,8 @@ use super::*;
 mod git_exclude_concurrency;
 #[path = "tests/names.rs"]
 mod names;
+#[path = "tests/sessions.rs"]
+mod sessions;
 
 struct Sandbox(PathBuf);
 
@@ -185,6 +187,7 @@ fn record_round_trips_through_json() {
             unit: "ckpt-ws-ws-00ff-0123.scope".into(),
             started_at: "2026-10-21T00:00:00.000Z".into(),
             runner: Some("123:456".into()),
+            boot: None,
             keep: true,
         }),
         marker_nonce: "n".into(),
@@ -784,9 +787,15 @@ fn a_session_marks_the_workspace_in_use_and_its_end_releases_it() {
     assert_eq!(err.code, "ws/session-active");
 
     // Ending another unit changes nothing; ending ours releases.
-    assert!(!registry.end_session(&id, "ckpt-ws-b.scope").unwrap());
+    assert!(!registry
+        .end_session(&id, "ckpt-ws-b.scope")
+        .unwrap()
+        .wrote());
     assert!(registry.resolve(&id).unwrap().session.is_some());
-    assert!(registry.end_session(&id, "ckpt-ws-a.scope").unwrap());
+    assert_eq!(
+        registry.end_session(&id, "ckpt-ws-a.scope").unwrap(),
+        SessionEnd::Released
+    );
     let ended = registry.resolve(&id).unwrap();
     assert_eq!(ended.session, None);
     assert!(ended.released_at.is_some());

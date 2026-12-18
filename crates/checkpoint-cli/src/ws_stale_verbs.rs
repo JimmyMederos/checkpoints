@@ -287,7 +287,7 @@ pub(crate) fn cmd_ws_reclaim_stale(
                 let mut judged_record = j.record.clone();
                 if let (Some(unit), "candidate") = (&j.ended_session, j.verdict()) {
                     match registry.end_session(&j.record.workspace_id, unit) {
-                        Ok(true) => judged_record.session = None,
+                        Ok(ended) if ended.wrote() => judged_record.session = None,
                         // Someone else changed the session since: not taken,
                         // and said so.
                         _ => {

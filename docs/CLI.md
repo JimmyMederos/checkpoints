@@ -56,7 +56,8 @@ Exit 4, store busy: `lock/timeout`.
 Every other refusal exits 1.
 
 On Windows `ckpt ws new`, `ws list`, `ws status`, `ws path`,
-`ws release`, `ws forget`, `ws verify`, `ws adopt`, `ws save`, `ws restore` and
+`ws release`, `ws forget`, `ws verify`, `ws adopt`, `ws save`, `ws restore`,
+`ws run` ([below](#ws-run-on-windows)) and
 `ws reclaim` (with every flag; `--sudo-scan` does nothing there) run; every other
 `ckpt ws ...` command refuses `cli/unsupported-on-windows` (exit 1) before it
 looks for a store, takes a lock or reads a tree. A fresh `ws new` there always
@@ -1481,7 +1482,22 @@ On macOS, release and undo write only the APFS store's workspace registry.
 Git worktree locks stay in place. macOS cannot establish whether an imported
 systemd session ended, so undo keeps the session and sets its `keep` field.
 The JSON listing and undo receipt report `session_state: "unknown"` when
-such a session is present. Windows says the same of such a session.
+such a session is present.
+
+On Windows a session that `ckpt ws run` recorded in an earlier boot of this
+machine, its runner shown gone, cannot be told ended (a copy of the machine
+with the same installation id could share the store). A plain `ws release`
+takes your word for it: it clears the session in the same update that
+records the release, and says "the session recorded by `ckpt ws run` in an
+earlier boot of this machine (…) was cleared on your say-so"
+(`session_cleared` in the receipt names it). `ws release --undo` keeps the
+workspace and clears only a session shown to have ended in this boot, never
+an earlier boot's or one whose end cannot be told; it says how to clear one.
+Either form clears a session shown to have ended (on Windows the record is
+schema 1 again, and nothing is left to read as an earlier boot's after a
+restart). A refusal (`ws/not-ready`) changes nothing, the session included.
+Any other session whose end cannot be told (another installation's,
+Linux's, one whose runner cannot be asked about) is left as it is.
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
 writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,
@@ -1572,7 +1588,13 @@ before the plan until the run returns; a second one refuses with `ws/busy`,
 exit 1, before it looks, and changes nothing. A look (`--dry-run`, or a run
 without `--yes`) takes no lock (HAZARDS.md H170).
 
-An ordinary `ckpt ws reclaim <workspace>` refuses a quarantined workspace
+An ordinary `ckpt ws reclaim <workspace>` refuses a workspace whose `ws run`
+session runs (`ws/session-active` in the plan, every system) or whose end
+cannot be told (`ws/cannot-tell`, exit 3), as `ws restore` and `ws new
+--recycle` do; only a session shown to have ended lets it on, and a session
+begun after it looked stops it under the store lock before it writes anything
+(`ws/session-active`). So the command of a `ws run` cannot reclaim its own
+workspace: it must exit first. It also refuses a quarantined workspace
 (`ws/quarantined`, with `due_at`) or a held one (`ws/stale-held`), and a run
 that resumes a stale reclaim interrupted before its quarantine was recorded
 finishes the quarantine instead of deleting. `ckpt ws reclaim <workspace>
@@ -1591,7 +1613,8 @@ On Windows `--stale` and `--move-back` do the same, with these differences
 - **Idle is shown, not read from the files.** Every time of a file can be set
   back on NTFS, so an old time proves nothing. NTFS gives each change the next
   number of the volume's change journal, and ckpt writes down how far the
-  journal is at `ws new`, at `ws release` and at each `--stale --yes` (in
+  journal is at `ws new`, at `ws release`, at the end of a `ws run` that
+  releases the workspace and at each `--stale --yes` (in
   `workspaces/change-journal.json`). A tree is idle when its newest change time
   is older than `--idle` and no entry has a higher number than one written down
   that long ago (`quiet_since` in its row). `stale/recent-change` also names an
@@ -1625,8 +1648,11 @@ On Windows `--stale` and `--move-back` do the same, with these differences
 - **The 120 seconds** that a command waits for programs which do not let go are
   for all its workspaces together. Once they are used up it begins no other
   workspace, and the action says so (`ws/cannot-tell`).
-- **A recorded `ws run` session** cannot be judged on Windows:
-  `stale/session-unknown`, never ended.
+- **A `ws run` session** is in session while its `ckpt ws run` runs
+  (`stale/in-session`) and ended after that, in the same boot. One from an
+  earlier boot of this machine, of another installation, of Linux, or whose
+  runner cannot be asked about is `stale/session-unknown`, never ended (see
+  `ws run` below).
 - **`--move-back`** looks at the path first, and names the programs when
   Windows refuses the move (`ws/in-use`, nothing changed). If the Git
   lock could not be removed, `note` gives the command that does.
@@ -2531,10 +2557,94 @@ Processes that tmux, `systemd-run` or a container runtime start outside the
 scope are not part of the session (HAZARDS H118).
 
 Refusals: `ws/run-unsupported` (no reachable user systemd), `ws/not-ready`
-(a quarantined or held workspace names `--move-back`), `ws/marker-mismatch`
+(a quarantined or held workspace names `--move-back`; one being created,
+`creating`, is refused too), `ws/marker-mismatch`
 (the tree is missing, moved or not this workspace's), `ws/session-active`
-(a session is still running), `ws/run-failed` (systemd-run could not be
-run; nothing is recorded).
+(a session is still running), `ws/cannot-tell` (whether the earlier session
+ended cannot be told), `ws/run-failed` (systemd-run could not be
+run; nothing is recorded). `--wait` is refused (`cli/usage`): it is Windows'.
+
+### `ws run` on Windows
+
+The command runs in a job object that `ckpt ws run` creates and holds and is
+not a member of (HAZARDS W63 to W66). Everything the command starts is in the
+job, and cannot leave it (`CREATE_BREAKAWAY_FROM_JOB` is refused). When the
+last handle of the job closes, which happens when `ckpt ws run` ends, however
+it ends, Windows ends every process in it. So the session is live exactly
+while `ckpt ws run` is:
+
+- The record's `session` has `unit` `job:<random>` (the job has no name),
+  `runner` (pid and creation time of `ckpt ws run`) and `boot` (the
+  installation id and the time this boot began, which setting the clock does
+  not move).
+- The runner alive is in session; gone in the same boot is ended (the next
+  look records the release). A record with such a session is written with
+  schema 3, so ckpt 0.1.1 and older list it as damaged and leave it alone
+  ([STORE-FORMAT.md](STORE-FORMAT.md) §12); without one it is schema 1 again.
+- Recorded in an earlier boot of this machine, with its runner shown gone:
+  cannot-tell, never ended, since a copy of this machine (a cloned VM, an
+  image that was not generalized) has the same installation id and could
+  share the store over a network folder; nothing here tells the two apart.
+  A plain `ckpt ws release <ws>` clears it on your say-so, in the same update
+  that records the release ("the session recorded by `ckpt ws run` in an
+  earlier boot of this machine (…) was cleared on your say-so";
+  `session_cleared` in `--json`); `ws release --undo` keeps the workspace and
+  clears only a session shown to have ended in this boot, never an earlier
+  boot's or one whose end cannot be told. A
+  reclaim (plain or stale) clears the ended session it judged in the update
+  that moves the record on, so a reclaimed or quarantined record keeps none.
+  A runner that cannot be asked about, or whose
+  creation time cannot be read, a `runner` or `boot` that is not understood,
+  another installation's session, or Linux's: cannot-tell in any boot, and
+  nothing clears it.
+- When the command returns, what it left running is named on stderr and
+  ended, and the workspace is released. With `--wait` (Windows only) ckpt
+  waits for it instead; a Ctrl-C while it waits ends it.
+- Ctrl-C and Ctrl-Break while the command runs are the command's: ckpt goes
+  on, and records the end when the command returns. Before the command
+  exists, a Ctrl-C ends ckpt (exit `0xC000013A`) and leaves nothing recorded:
+  at once before ckpt begins to record the session, and, while it records it
+  (it may be waiting for the store lock), once it has, taking it back first.
+  A console closed while the session is recorded waits the same way. A
+  closed console, a logoff or a
+  shutdown: ckpt ends the job and records the end before Windows ends ckpt
+  (it waits for the store lock 1.5 s at most then: Windows ends a console
+  program 5 s after it is told; an end not recorded is read as one once ckpt
+  is gone). Should Windows refuse ckpt its console handler, ckpt says so and
+  goes on: Ctrl-C then ends ckpt along with the command.
+- The program is found as `cmd.exe` finds it, said out loud: a name with a
+  folder (`.\tools\x`, `C:\bin\x.exe`) is that file, a relative one in the tree; a
+  bare name is looked for in each folder of `PATH` in order, never in the
+  tree. A name whose extension is in `PATHEXT` is taken as it is; any other
+  is tried with each extension of `PATHEXT`. The first file found decides:
+  an `.exe` or `.com` runs; a `.bat` or `.cmd` is refused
+  (`ws/run-unsupported`: `cmd.exe` reads their arguments by rules of its own,
+  CVE-2024-24576; `ckpt ws run <ws> -- cmd /c <script> ...` takes that on
+  yourself); anything else exits 126; nothing found exits 127. Only absolute
+  folders of `PATH` are searched: a relative one (`.`, `bin`, `\bin`,
+  `C:bin`) would be the tree's or ckpt's own. A `PATHEXT` that lists no
+  extension is taken as its default, and an explicit `.exe`, `.com`, `.bat` or
+  `.cmd` is known whatever `PATHEXT` says. A name relative to a drive's current
+  folder (`E:tool.exe`) is refused (`cli/usage`), and a `:` anywhere else
+  names a stream, not a program (127). A program path over 259 characters, or
+  a workspace folder over 258, is refused (`ws/run-unsupported`): ckpt is not
+  long-path aware, and `CreateProcess` takes no longer ones. None of these
+  records a session: everything that can refuse does so before the session is
+  recorded. Programs that npm installs (`codex`, say) are often `.cmd`
+  files: run the `.exe` they start, or go through `cmd /c`.
+- Each argument reaches the command as typed (quoted for the C runtime's
+  reading; `%` and `$` mean nothing).
+- The exit code is the command's, as Windows gives it (a command that Ctrl-C
+  ended exits `0xC000013A`).
+- `ws list`, `--stale` and the refusals say `running in job:<…>`: only the
+  runner can count the job's processes.
+- Refusals on Windows also: `ws/run-unsupported` when ckpt cannot read its
+  own process's creation time, or this machine's installation id or boot
+  (without them a later look could not tell whether the session ended);
+  `ws/run-failed` when `CreateProcess` fails other than "not found" (127) or
+  "not a program" (126), after taking the beginning back.
+- Work the command hands to COM, WMI, the Task Scheduler or a service is not
+  in the job (HAZARDS W64): the holder scan and the idle time still apply.
 
 With `--released-only`, a workspace that passes every check except its
 release is reported `approve` (`ASK` in text): `ckpt ws release <workspace>`

@@ -12,7 +12,22 @@ impl Registry {
         workspace_id: &str,
         released: bool,
     ) -> Result<Record, CheckpointError> {
-        let (record, ()) = self.update("ws release", workspace_id, |record| {
+        self.set_released_clearing(workspace_id, released, None)
+            .map(|(record, _)| record)
+    }
+
+    /// [`Self::set_released`] that, in the same update, also clears the
+    /// session in `clear` when it is still the record's: one the caller
+    /// showed to be over (ended, or, on the person's word, from an earlier
+    /// boot of this machine). A refusal changes nothing, the session
+    /// included. Returns the record and whether the session was cleared.
+    pub fn set_released_clearing(
+        &self,
+        workspace_id: &str,
+        released: bool,
+        clear: Option<&str>,
+    ) -> Result<(Record, bool), CheckpointError> {
+        let (record, cleared) = self.update("ws release", workspace_id, |record| {
             if record.state != STATE_READY {
                 let mut details = detail([
                     ("workspace_id", JsonValue::from(record.workspace_id.as_str())),
@@ -38,6 +53,12 @@ impl Registry {
             // The Git admin path needs a rooted unlink before macOS can use it.
             #[cfg(not(target_os = "macos"))]
             let _ = crate::restore::git::clear_own_ready_lock(record);
+            let cleared = clear.is_some_and(|unit| {
+                record.session.as_ref().is_some_and(|s| s.unit == unit)
+            });
+            if cleared {
+                record.session = None;
+            }
             if !released {
                 record.released_at = None;
             } else if record.released_at.is_none() {
@@ -48,13 +69,13 @@ impl Registry {
             if let Some(session) = record.session.as_mut() {
                 session.keep = !released;
             }
-            Ok(())
+            Ok(cleared)
         })?;
         // From here on the tree is to be left alone, and a stale reclaim must
         // be able to show that it was (Windows).
         if released {
             crate::activity::journal::note(self, Path::new(&record.path));
         }
-        Ok(record)
+        Ok((record, cleared))
     }
 }

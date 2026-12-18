@@ -115,7 +115,7 @@ impl Sandbox {
         dir
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BIN);
         command
             .current_dir(self.project())

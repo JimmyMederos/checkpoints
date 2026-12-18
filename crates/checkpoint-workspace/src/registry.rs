@@ -90,11 +90,13 @@ pub(crate) mod owner;
 mod reclaim_lock;
 mod records;
 mod release;
+mod session;
 mod state;
 mod streams;
 
 pub use forget::{split_rescue, KeptHead, SplitRescue};
 pub use owner::Owner;
+pub use session::{Session, SessionEnd};
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
 
@@ -111,6 +113,14 @@ pub const REGISTRY_SCHEMA: i64 = 1;
 /// object and strand the restore, H141). Every other state is written as
 /// schema 1, readable by every binary.
 pub const RESTORING_SCHEMA: i64 = 2;
+/// The schema a record is written with while it names a Windows `ws run`
+/// session (`session.boot` set). A binary that predates Windows sessions
+/// reads only schemas 1 and 2: it would take the session's `job:` name for a
+/// systemd scope that does not exist (ended) on Linux, or drop its boot when
+/// rewriting the record on Windows. It lists such a record as damaged
+/// instead and never acts on it. The record is written as schema 1 again
+/// once the session is cleared.
+pub const JOB_SESSION_SCHEMA: i64 = 3;
 /// The backend recorded for a tree that was registered rather than created.
 pub const BACKEND_ADOPTED: &str = "adopted";
 // Every `STATE_*` constant below needs a `RecordState` variant
@@ -577,21 +587,6 @@ pub struct GitRecord {
     pub common_dir: Option<String>,
     /// Standalone clone: the URL of `origin`, when there is one.
     pub remote: Option<String>,
-}
-
-/// A `ws run` session: the systemd user scope its processes live in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Session {
-    /// `ckpt-ws-<workspace id>-<random>.scope`.
-    pub unit: String,
-    pub started_at: String,
-    /// `<pid>:<start time>` of the `ckpt ws run` process that started it:
-    /// while that process lives the session is live, scope or no scope yet
-    /// (H119: the scope is created after the session is recorded).
-    pub runner: Option<String>,
-    /// `ws release --undo` while the session ran: its end is not a release
-    /// (the person keeps the workspace).
-    pub keep: bool,
 }
 
 /// What a reclaim has done and is about to do, durable in the record.

@@ -65,13 +65,16 @@ checkpoint-workspace = { path = "../checkpoint-workspace", features = ["test-sea
 [target.'cfg(windows)'.dev-dependencies]
 # The reclaim tests share checkpoint-fs's test children that hold a tree
 # (tests/support/holder.rs): programs that map, load, lease or watch a file in
-# it. Test-only; the version and the features are checkpoint-fs's own.
+# it. Test-only; the version and the features are checkpoint-fs's own, but for
+# the console's (`ws_run_windows.rs`: Ctrl-C to a console, a pseudo console
+# closed).
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_AppLocker",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
