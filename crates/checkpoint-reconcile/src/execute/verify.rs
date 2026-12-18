@@ -320,7 +320,7 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "ckpt-verify-{tag}-{}-{}",
             std::process::id(),
@@ -330,7 +330,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     fn authority(dir: &std::path::Path, folds: bool) -> crate::LiveTreeAuthority {

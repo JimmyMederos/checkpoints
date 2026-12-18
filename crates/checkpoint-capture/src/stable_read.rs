@@ -497,6 +497,7 @@ mod buffer_tests {
         std::fs::create_dir_all(std::env::temp_dir()).unwrap();
         let path = std::env::temp_dir().join(format!("ckpt-retry-capacity-{}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(path.clone());
         let file = path.join("file");
         std::fs::write(&file, vec![0; 4096]).unwrap();
         struct Grow {

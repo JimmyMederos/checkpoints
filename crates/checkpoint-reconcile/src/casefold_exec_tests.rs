@@ -16,7 +16,7 @@ impl Drop for Scratch {
             .args(["-R", "u+rwx"])
             .arg(&self.0)
             .status();
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
@@ -29,11 +29,12 @@ fn scratch(tag: &str, dirs: &[&str]) -> (Scratch, std::path::PathBuf) {
             .unwrap()
             .as_nanos()
     ));
+    let scratch = Scratch(base.clone());
     for dir in dirs {
         std::fs::create_dir_all(base.join(dir)).unwrap();
     }
     std::fs::create_dir_all(&base).unwrap();
-    (Scratch(base.clone()), base)
+    (scratch, base)
 }
 
 fn authority(root: &std::path::Path) -> LiveTreeAuthority {

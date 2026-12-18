@@ -214,7 +214,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if self.owns_tree {
-            let _ = fs::remove_dir_all(&self.tree);
+            let _ = checkpoint_testdir::remove_tree(&self.tree);
         }
     }
 }

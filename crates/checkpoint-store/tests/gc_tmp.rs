@@ -94,7 +94,6 @@ fn a_sweep_removes_only_old_engine_staging_files() {
         .filter(|e| e.file_name().to_string_lossy().starts_with("swept-"))
         .collect();
     assert!(husks.is_empty());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -110,7 +109,6 @@ fn a_young_staging_file_is_never_touched() {
     assert!(cleanup(&outcome.payload).is_none());
     assert!(root.join("tmp").join(OLD_PACK).exists());
     assert!(root.join("tmp").join(OLD_LOOSE).exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -126,7 +124,6 @@ fn a_preview_reports_but_deletes_nothing() {
     assert_eq!(report.get("swept"), Some(&JsonValue::Bool(false)));
     assert!(root.join("tmp").join(OLD_PACK).exists());
     assert!(root.join("tmp").join(OLD_LOOSE).exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -144,7 +141,6 @@ fn a_staging_named_symlink_is_left_alone_and_its_target_survives() {
     assert!(cleanup(&outcome.payload).is_none());
     assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(std::fs::read(&outside).unwrap(), b"precious");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -187,7 +183,6 @@ fn a_leftover_swept_husk_is_reclaimed_not_skipped() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert!(remaining.is_empty(), "leftover tmp entries: {remaining:?}");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -200,7 +195,7 @@ fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
     let payload = b"stale staging payload bytes";
     std::fs::write(&stale_path, payload).unwrap();
 
-    let outside = root.with_extension("tmp-backup");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("tmp-backup"));
     std::fs::create_dir_all(&outside).unwrap();
     let backup = outside.join(stale_name);
     std::fs::hard_link(&stale_path, &backup).unwrap();
@@ -214,8 +209,6 @@ fn hard_linked_stale_staging_file_keeps_outside_copy_intact() {
         payload,
         "hard-linked outside copy of stale temp file must keep its bytes intact"
     );
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -240,5 +233,4 @@ fn leftover_tmp_sweep_removal_marker_is_reclaimed_and_foreign_marker_is_kept() {
         b"foreign",
         "markers not owned by tmp_sweep must not be deleted"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -106,7 +106,6 @@ fn recovery_repairs_swept_logs_even_without_removal_markers() {
             "{run}"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -181,7 +180,6 @@ fn the_newest_eight_finished_runs_stay_and_older_ones_are_ledgered_then_removed(
     let unreadable = explain_missing_object(&fs, &root, "blob", &"c".repeat(64));
     assert_eq!(unreadable.state, GONE_UNREADABLE);
     std::fs::write(root.join(LEDGER), good).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -215,7 +213,6 @@ fn the_pruning_run_reports_what_it_pruned_and_kept() {
         .lines
         .iter()
         .any(|line| line.starts_with("Pruned 1 old GC receipt run(s), keeping the newest 8;")));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -261,7 +258,6 @@ fn a_full_overflow_ledger_keeps_the_old_run_and_reports_the_skip() {
     assert_eq!(std::fs::metadata(ledger_path).unwrap().len(), limit);
     assert!(root.join("gc").join(oldest).join("swept.jsonl").is_file());
     assert_eq!(run_dirs(&root).len(), 9);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -317,7 +313,6 @@ fn unfinished_and_unreadable_runs_are_never_removed() {
         .collect();
     assert!(!ledgered.contains(&"aab-garbage-done".to_string()));
     assert!(!ledgered.contains(&"aaa-unfinished".to_string()));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -339,14 +334,13 @@ fn a_run_with_an_unexpected_entry_is_kept_and_not_ledgered() {
         !root.join(LEDGER).exists(),
         "no ledger row for a run that was not removed"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn pruning_never_follows_a_symlinked_run_entry() {
     let root = fixture();
-    let outside = root.with_extension("outside");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("outside"));
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("keep.txt"), b"mine").unwrap();
     std::fs::write(
@@ -362,6 +356,4 @@ fn pruning_never_follows_a_symlinked_run_entry() {
     assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"mine");
     assert!(outside.join("done.json").exists());
     assert!(root.join("gc/zz-linked").exists());
-    std::fs::remove_dir_all(&outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

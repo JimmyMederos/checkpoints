@@ -74,6 +74,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 # Test-only digests of published bytes (tests/promote_hardening.rs).
 sha2.workspace = true

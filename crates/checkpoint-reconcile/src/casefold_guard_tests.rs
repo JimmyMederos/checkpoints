@@ -423,6 +423,7 @@ fn the_live_authority_probes_each_touched_directory_once_and_never_caches() {
             .as_nanos()
     ));
     std::fs::create_dir_all(base.join("src/a")).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&base);
     std::fs::create_dir_all(base.join("box/sub")).unwrap();
     let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
     let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
@@ -555,6 +556,7 @@ fn a_live_unproven_root_lists_touched_directories_and_counts_specials() {
             .as_nanos()
     ));
     std::fs::create_dir_all(base.join("2026/Empty")).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&base);
     let rooted = checkpoint_fs::PlatformRootedDir::open(&base).unwrap();
     let mut authority = LiveTreeAuthority::from_rooted(rooted, &base).unwrap();
     authority.per_dir_casefold = false;

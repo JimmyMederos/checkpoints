@@ -83,7 +83,6 @@ fn dry_run_lists_the_heads_that_will_be_closed_and_touches_nothing() {
         before
     );
     assert!(!root.join("gc").exists(), "a dry run writes no receipts");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn names_empty(report: &JsonObject, key: &str) -> bool {
@@ -125,7 +124,6 @@ fn dry_run_preview_counts_what_closing_would_free() {
         vec![only],
         "the record only the oldest rescue head held"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -240,7 +238,6 @@ fn consented_run_closes_oldest_beyond_the_bound_and_frees_their_records_in_the_s
     // The staged (witnessed) removal is kept under the run, emptied.
     let staged = run.join("head-removals/pre-main-oldest.json");
     assert_eq!(std::fs::metadata(staged).unwrap().len(), 0);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -254,7 +251,6 @@ fn nothing_closes_at_or_under_the_bound_and_no_head_receipts_are_written() {
     ));
     assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 9);
     assert!(!only_run(&root).join("heads.jsonl").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -296,7 +292,6 @@ fn current_and_promoted_rescue_heads_are_exempt_and_do_not_count() {
     assert_eq!(names(&report, "closed"), vec!["pre-main-00"]);
     assert!(root.join("heads/pre-main-pinned.json").exists());
     assert!(root.join("heads/pre-main-here.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -331,7 +326,7 @@ fn store_json_retention_overrides_the_default_and_malformed_retention_refuses_be
     for consented in [false, true] {
         let err = super::support::with_clock(CLOCK, || {
             checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented,
                 project_id: None,
             })
@@ -351,7 +346,6 @@ fn store_json_retention_overrides_the_default_and_malformed_retention_refuses_be
             .get("limit"),
         Some(&JsonValue::Int(8))
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -366,7 +360,7 @@ fn an_unreadable_head_refuses_as_cannot_assess_before_any_effect() {
     for consented in [false, true] {
         let err = super::support::with_clock(CLOCK, || {
             checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented,
                 project_id: None,
             })
@@ -378,7 +372,6 @@ fn an_unreadable_head_refuses_as_cannot_assess_before_any_effect() {
     }
     assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 11);
     assert!(!root.join("gc").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -387,7 +380,7 @@ fn a_foreign_project_assertion_refuses_before_any_head_is_closed() {
     add_rescue_heads(&root, 10);
     let err = super::support::with_clock(CLOCK, || {
         checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: Some("someone/else".to_string()),
         })
@@ -395,7 +388,6 @@ fn a_foreign_project_assertion_refuses_before_any_head_is_closed() {
     .unwrap_err();
     assert_eq!(err.code, "store/foreign-store");
     assert_eq!(std::fs::read_dir(root.join("heads")).unwrap().count(), 11);
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -413,7 +405,6 @@ fn a_head_named_by_an_in_flight_restore_intent_is_never_closed() {
     // 10 stamped, one exempt (the intent's) => 9 counted => exactly one over.
     assert_eq!(closed, vec!["pre-main-01"]);
     assert!(root.join("heads/pre-main-00.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -436,7 +427,7 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
         for consented in [false, true] {
             let error = with_clock(CLOCK, || {
                 garbage_collect(GcRequest {
-                    root: root.clone(),
+                    root: root.to_path_buf(),
                     consented,
                     project_id: None,
                 })
@@ -452,7 +443,6 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
             assert!(!root.join("gc").exists());
         }
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -483,7 +473,6 @@ fn unknown_head_keys_ride_through_readers_and_the_stamp_survives_a_real_checkpoi
         .unwrap()
         .iter()
         .any(|root| format!("{root:?}").contains("pre-main-x")));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn open_restore_intent(root: &std::path::Path, phase: &str, ids: [&str; 3], later_head: &str) {
@@ -540,7 +529,6 @@ fn the_target_and_every_rescue_of_an_open_restore_survive_collection() {
             "{id} should be garbage once the restore is complete"
         );
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn checkpoint_store_test_record(root: &std::path::Path, nonce: i64) -> String {
@@ -564,7 +552,6 @@ fn the_rescue_heads_of_later_passes_are_never_closed_while_the_restore_is_open()
     let closed = names(&rescue_report(&outcome), "closed");
     assert!(!closed.contains(&"pre-main-00".to_string()), "{closed:?}");
     assert!(root.join("heads/pre-main-00.json").exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -573,7 +560,7 @@ fn hard_linked_expired_rescue_head_keeps_outside_copy_intact() {
     add_rescue_heads(&root, 9);
     let oldest = root.join("heads/pre-main-00.json");
     let original_bytes = std::fs::read(&oldest).unwrap();
-    let outside = root.with_extension("head-backup");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("head-backup"));
     std::fs::create_dir_all(&outside).unwrap();
     let backup_head = outside.join("pre-main-00.json");
     std::fs::hard_link(&oldest, &backup_head).unwrap();
@@ -589,6 +576,4 @@ fn hard_linked_expired_rescue_head_keeps_outside_copy_intact() {
         original_bytes,
         "hard-linked outside copy of closed rescue head must keep its bytes intact"
     );
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }

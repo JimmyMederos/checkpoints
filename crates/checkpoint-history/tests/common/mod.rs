@@ -10,7 +10,7 @@
 //! others use as dead code; the allowance is module-wide on purpose.
 #![allow(dead_code)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use checkpoint_format::canonical::canonical_bytes;
 use checkpoint_format::heads::head_filename;
@@ -18,6 +18,7 @@ use checkpoint_format::layout::{layout, StorePaths};
 use checkpoint_format::records::{compute_id, compute_integrity};
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::RecordStoreReader;
+use checkpoint_testdir::TestDir;
 
 /// A minted record: its id and the exact object that was written.
 /// (Not every consuming test binary reads every field.)
@@ -49,8 +50,9 @@ impl Get for JsonObject {
     }
 }
 
-/// A unique temporary store root, created with the layout directories.
-pub fn temp_store(tag: &str) -> PathBuf {
+/// A unique temporary store root, created with the layout directories and
+/// removed when the returned guard drops.
+pub fn temp_store(tag: &str) -> TestDir {
     let root = std::env::temp_dir().join(format!(
         "ckpt-history-test-{}-{}-{}-{}",
         tag,
@@ -68,6 +70,7 @@ pub fn temp_store(tag: &str) -> PathBuf {
     ));
     let paths = layout(&root);
     std::fs::create_dir(&root).unwrap();
+    let root = TestDir::adopt(root);
     for dir in [
         &paths.objects_dir,
         &paths.records_dir,

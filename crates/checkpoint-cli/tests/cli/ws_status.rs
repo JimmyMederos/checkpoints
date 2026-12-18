@@ -59,7 +59,7 @@ impl Drop for Project {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(self.0.join("locked"), fs::Permissions::from_mode(0o755));
         }
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 

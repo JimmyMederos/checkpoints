@@ -108,6 +108,15 @@ fn artifacts() -> PathBuf {
     root
 }
 
+/// Artifacts under the temporary directory go when the campaign passes and
+/// stay, for a diagnosis, when it fails. Under CKPT_KILL_ARTIFACTS the
+/// operator chose where they go, and they stay.
+fn artifacts_guard(root: &std::path::Path) -> Option<checkpoint_testdir::TestDir> {
+    env::var_os("CKPT_KILL_ARTIFACTS")
+        .is_none()
+        .then(|| checkpoint_testdir::TestDir::adopt(root).keep_on_failure())
+}
+
 // Validate the uncrashed fixture. A killed Git helper may legitimately cause
 // the production command to fall back to another path during recovery.
 fn assert_fixture_path(world: &World) {
@@ -137,6 +146,7 @@ pub fn mechanics() {
         return;
     }
     let artifacts = artifacts();
+    let _artifacts_guard = artifacts_guard(&artifacts);
     let mut command = std::process::Command::new("python3");
     command
         .arg(concat!(
@@ -216,6 +226,7 @@ pub fn run() {
     }
     let scope = Scope::read();
     let artifacts = artifacts();
+    let _artifacts_guard = artifacts_guard(&artifacts);
     let start = Instant::now();
     let mut failures = Vec::new();
     let mut killed = 0;

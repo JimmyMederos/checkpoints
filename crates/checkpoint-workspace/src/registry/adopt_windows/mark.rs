@@ -328,6 +328,7 @@ mod tests {
     fn the_slower_of_two_stores_leaves_nothing_behind() {
         let at = std::env::temp_dir().join(format!("ckpt-half-marked-{}", std::process::id()));
         std::fs::create_dir_all(&at).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(at.clone());
         let dir = PlatformRootedDir::open(&at).unwrap();
         let held = Held::new(&at, &at, Some(b"old".to_vec()), None);
         let half = |staged: &str| {

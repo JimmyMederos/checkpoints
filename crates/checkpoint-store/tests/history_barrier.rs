@@ -15,7 +15,7 @@ fn undo_and_redo_retry_the_head_barrier_before_appending() {
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
     let scratch = Scratch(root);

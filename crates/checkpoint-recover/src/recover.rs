@@ -706,7 +706,7 @@ mod tests {
         struct Fixture(std::path::PathBuf);
         impl Drop for Fixture {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = checkpoint_testdir::remove_tree(&self.0);
             }
         }
         static NEXT: AtomicU64 = AtomicU64::new(0);

@@ -41,18 +41,18 @@ fn gc_with_change_between_passes(
     root: &Path,
     between: impl FnOnce(),
 ) -> Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError> {
-    let signal = root.with_extension("marker-signal");
-    let release = root.with_extension("marker-release");
-    std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-    std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+    let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("marker-signal"));
+    let release = checkpoint_testdir::TestDir::adopt(root.with_extension("marker-release"));
+    std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+    std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
     let child = paused_gc(root.to_path_buf(), PAUSE);
     wait_for(&signal);
     between();
     std::fs::write(&release, b"release\n").unwrap();
     let result = child.join().unwrap();
     clear_pause_env();
-    let _ = std::fs::remove_file(signal);
-    let _ = std::fs::remove_file(release);
+    let _ = std::fs::remove_file(&signal);
+    let _ = std::fs::remove_file(&release);
     result
 }
 
@@ -115,7 +115,6 @@ fn marker_overwritten_in_place_between_passes_refuses() {
             );
             assert_refused_open(result, &run_dir, &format!("same_length={same_length}"));
             assert_eq!(std::fs::read(&marker).unwrap(), foreign);
-            std::fs::remove_dir_all(root).unwrap();
         });
     }
 }
@@ -140,7 +139,6 @@ fn stranded_marker_arriving_between_passes_refuses() {
         assert_refused_open(result, &run_dir, "late stranded marker");
         assert_eq!(std::fs::read(&marker).unwrap(), late);
         assert!(!root.join("objects").join(&id[..2]).join(&id).exists());
-        std::fs::remove_dir_all(root).unwrap();
     });
 }
 
@@ -162,7 +160,6 @@ fn empty_blob_marker_arriving_between_passes_refuses() {
         });
         assert_refused_open(result, &run_dir, "late empty-blob marker");
         assert!(marker.is_file());
-        std::fs::remove_dir_all(root).unwrap();
     });
 }
 
@@ -185,6 +182,5 @@ fn unchanged_markers_between_passes_still_recover() {
 
         gc_with_change_between_passes(&root, || {}).unwrap();
         assert!(run_dir.join("done.json").is_file());
-        std::fs::remove_dir_all(root).unwrap();
     });
 }

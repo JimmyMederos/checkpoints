@@ -28,7 +28,7 @@ fn collect(fixture: &Fixture) -> JsonObject {
     let _clock = Clock(std::env::var_os("CHECKPOINT_RS_NOW_MS"));
     std::env::set_var("CHECKPOINT_RS_NOW_MS", NOW);
     garbage_collect(GcRequest {
-        root: fixture.root.clone(),
+        root: fixture.root.to_path_buf(),
         consented: true,
         project_id: Some(PROJECT.to_string()),
     })

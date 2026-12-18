@@ -88,6 +88,7 @@ mod tests {
         let dir = std::env::temp_dir();
         let file = dir.join(format!("ckpt-identity-{}", std::process::id()));
         std::fs::write(&file, b"x").unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&file);
         for path in [&file, &dir] {
             let opened = {
                 use std::os::windows::fs::OpenOptionsExt;

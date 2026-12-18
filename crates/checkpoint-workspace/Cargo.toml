@@ -31,6 +31,7 @@ checkpoint-gitread = { path = "../checkpoint-gitread" }
 checkpoint-holder-scan = { path = "../checkpoint-holder-scan" }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-dt-unknown"] }
 
 [target.'cfg(windows)'.dev-dependencies]

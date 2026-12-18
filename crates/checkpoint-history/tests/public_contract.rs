@@ -38,8 +38,9 @@ fn retained_store_authority_constructor_is_frozen() {
 
 #[test]
 fn retained_store_authority_rejects_a_mismatched_logical_root() {
-    let base =
-        std::env::temp_dir().join(format!("history-authority-contract-{}", std::process::id()));
+    let base = checkpoint_testdir::TestDir::adopt(
+        std::env::temp_dir().join(format!("history-authority-contract-{}", std::process::id())),
+    );
     let one = base.join("one");
     let two = base.join("two");
     fs::create_dir_all(&one).unwrap();
@@ -50,7 +51,6 @@ fn retained_store_authority_rejects_a_mismatched_logical_root() {
         Err(error) => error,
     };
     assert_eq!(error.code, "fs/root-identity-changed");
-    fs::remove_dir_all(base).unwrap();
 }
 
 #[test]

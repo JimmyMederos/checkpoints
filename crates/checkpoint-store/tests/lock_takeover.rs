@@ -65,6 +65,8 @@ mod imp {
         dir: PathBuf,
         root: PathBuf,
         log: PathBuf,
+        /// Removes `dir` on every way out, an early `Err` included.
+        _scratch: checkpoint_testdir::TestDir,
     }
 
     impl Run {
@@ -72,11 +74,17 @@ mod imp {
             let dir =
                 std::env::temp_dir().join(format!("ckpt-lock-takeover-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
+            let scratch = checkpoint_testdir::TestDir::adopt(&dir);
             let root = dir.join("store");
             std::fs::create_dir_all(&root).unwrap();
             let log = dir.join("log");
             std::fs::write(&log, "").unwrap();
-            Run { dir, root, log }
+            Run {
+                dir,
+                root,
+                log,
+                _scratch: scratch,
+            }
         }
 
         fn spawn(&self, name: &str, armed: bool) -> Child {
@@ -207,6 +215,7 @@ mod imp {
             if all_done || Instant::now() > deadline {
                 for (_, child) in children.iter_mut() {
                     let _ = child.kill();
+                    let _ = child.wait();
                 }
                 break;
             }

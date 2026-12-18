@@ -729,8 +729,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 
 - U1. Ordinary crates are `#![forbid(unsafe_code)]`: `checkpoint-format`,
   `-cas`, `-history`, `-capture`, `-reconcile`, `-integrity`, `-store`, `-diff`,
-  `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli` and
-  `checkpoint-conformance`, and so are the binary roots (`src/main.rs`,
+  `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli`, `-testdir` (test
+  support) and `checkpoint-conformance`, and so are the binary roots (`src/main.rs`,
   `src/bin/*.rs`) of every crate. A change that needs unsafe in one of them
   does not compile.
 - U2. `checkpoint-fs` is `#![deny(unsafe_code)]` with three scoped exceptions.

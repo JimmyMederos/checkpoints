@@ -11,7 +11,7 @@ use checkpoint_fs::PlatformDir;
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_fs::PublishOptions;
 
-fn root() -> PathBuf {
+fn root() -> checkpoint_testdir::TestDir {
     let path = std::env::temp_dir().join(format!(
         "checkpoint-removal-witness-{}-{}-{}",
         std::process::id(),
@@ -27,7 +27,7 @@ fn root() -> PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir(&path).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn no_replace_publication_never_clobbers_an_existing_canonical_name() {
         .unwrap()
         .next()
         .is_none());
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -75,7 +75,7 @@ fn witnessed_regular_file_is_removed_and_parent_is_synced() {
             .len(),
         0
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn same_name_attacker_replacement_is_never_deleted_or_certified() {
     assert_eq!(error.code, "fs/file-identity-changed");
     assert_eq!(std::fs::read(path.join("victim")).unwrap(), b"attacker");
     assert!(!path.join("gc/run/removals/victim").exists());
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn crash_stranded_transition_restores_before_a_fresh_decision() {
         .unwrap());
     assert_eq!(std::fs::read(path.join("victim")).unwrap(), b"owned");
     assert!(!path.join("gc/run/removals/victim").exists());
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn recovery_conflict_preserves_both_names_and_refuses() {
         std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
         b"owned"
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn final_effect_follows_retained_transition_not_a_same_name_replacement() {
         b"owned",
         "finish_staged_removal must never truncate the old inode"
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -188,7 +188,7 @@ fn atomic_stage_and_restore_never_replace_a_racing_destination() {
         std::fs::read(path.join("gc/run/removals/victim")).unwrap(),
         b"planted"
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -229,8 +229,8 @@ fn hard_linked_staged_removal_swaps_marker_without_truncating_shared_inode() {
         b"shared-payload",
         "hard link created at staged path just before swap must keep its bytes intact"
     );
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 /// A platform directory without the atomic exchange (`replace_verified`
@@ -362,7 +362,7 @@ fn discarded_staging_is_removed_when_entry_open_is_unsupported() {
         !path.join("tmp").join(&name).exists(),
         "dropped staging must be removed through the by-name fallback"
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 fn refuses_without_exchange_and_cleans_marker<const FORWARD_ENTRY: bool>() {
@@ -394,5 +394,5 @@ fn refuses_without_exchange_and_cleans_marker<const FORWARD_ENTRY: bool>() {
         markers.is_empty(),
         "temp marker must be cleaned up on error"
     );
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }

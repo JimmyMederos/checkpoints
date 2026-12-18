@@ -116,7 +116,7 @@ impl Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.root.parent().unwrap());
+        let _ = checkpoint_testdir::remove_tree(self.root.parent().unwrap());
     }
 }
 

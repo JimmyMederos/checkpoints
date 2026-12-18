@@ -139,6 +139,7 @@ version = "0.1.1"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
  "sha2",
 ]
 
@@ -148,6 +149,7 @@ version = "0.1.1"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
 ]
 
 [[package]]
@@ -164,6 +166,7 @@ dependencies = [
  "checkpoint-reconcile",
  "checkpoint-salvage",
  "checkpoint-store",
+ "checkpoint-testdir",
  "checkpoint-verbs",
  "checkpoint-workspace",
  "rustix",
@@ -180,6 +183,7 @@ dependencies = [
  "checkpoint-history",
  "checkpoint-integrity",
  "checkpoint-store",
+ "checkpoint-testdir",
 ]
 
 [[package]]
@@ -193,12 +197,14 @@ dependencies = [
  "checkpoint-integrity",
  "checkpoint-reconcile",
  "checkpoint-store",
+ "checkpoint-testdir",
 ]
 
 [[package]]
 name = "checkpoint-format"
 version = "0.1.1"
 dependencies = [
+ "checkpoint-testdir",
  "ring",
  "serde",
  "serde_json",
@@ -213,6 +219,7 @@ dependencies = [
  "cap-std",
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
  "getrandom",
  "libc",
  "nix",
@@ -227,6 +234,7 @@ name = "checkpoint-gitread"
 version = "0.1.1"
 dependencies = [
  "checkpoint-fs",
+ "checkpoint-testdir",
  "miniz_oxide",
  "sha1-checked",
  "sha1dc",
@@ -239,11 +247,15 @@ dependencies = [
  "checkpoint-cas",
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
 ]
 
 [[package]]
 name = "checkpoint-holder-scan"
 version = "0.1.1"
+dependencies = [
+ "checkpoint-testdir",
+]
 
 [[package]]
 name = "checkpoint-integrity"
@@ -256,6 +268,7 @@ dependencies = [
  "checkpoint-fs",
  "checkpoint-history",
  "checkpoint-reconcile",
+ "checkpoint-testdir",
  "getrandom",
  "hkdf",
  "scrypt",
@@ -273,6 +286,7 @@ dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
  "checkpoint-history",
+ "checkpoint-testdir",
  "sha2",
 ]
 
@@ -282,6 +296,7 @@ version = "0.1.1"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
  "sha2",
 ]
 
@@ -291,6 +306,7 @@ version = "0.1.1"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
+ "checkpoint-testdir",
  "sha2",
 ]
 
@@ -304,10 +320,15 @@ dependencies = [
  "checkpoint-fs",
  "checkpoint-history",
  "checkpoint-integrity",
+ "checkpoint-testdir",
  "getrandom",
  "sha2",
  "zeroize",
 ]
+
+[[package]]
+name = "checkpoint-testdir"
+version = "0.1.1"
 
 [[package]]
 name = "checkpoint-verbs"
@@ -321,6 +342,7 @@ dependencies = [
  "checkpoint-integrity",
  "checkpoint-reconcile",
  "checkpoint-store",
+ "checkpoint-testdir",
  "rustix",
  "sha2",
 ]
@@ -338,6 +360,7 @@ dependencies = [
  "checkpoint-holder-scan",
  "checkpoint-reconcile",
  "checkpoint-store",
+ "checkpoint-testdir",
  "windows-sys 0.59.0",
 ]
 

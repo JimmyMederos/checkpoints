@@ -3,11 +3,9 @@
 //! and it retries through a write handle only when the filesystem refused to
 //! flush through a read handle.
 
-use std::path::PathBuf;
-
 use checkpoint_fs::{PlatformRootedDir, SyncVerified};
 
-fn root(tag: &str) -> PathBuf {
+fn root(tag: &str) -> checkpoint_testdir::TestDir {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "checkpoint-sync-verified-{tag}-{}-{}",
@@ -16,7 +14,7 @@ fn root(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(path.join("sub")).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 fn id_of(path: &std::path::Path) -> checkpoint_fs::FileId {
@@ -59,7 +57,7 @@ fn flushes_the_file_that_still_has_the_expected_identity() {
     perms.set_readonly(false);
     std::fs::set_permissions(&readonly, perms).unwrap();
     drop(authority);
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 #[test]
@@ -100,7 +98,7 @@ fn reports_identity_changed_for_a_replaced_or_missing_file() {
     );
     drop(original);
     drop(authority);
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 /// A backend whose read handles cannot be flushed: `open_file` hands out an
@@ -249,6 +247,6 @@ mod read_fsync_refused {
         assert_eq!(WRITE_OPENS.load(Ordering::SeqCst), before);
         drop(held);
         drop(authority);
-        std::fs::remove_dir_all(path).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }

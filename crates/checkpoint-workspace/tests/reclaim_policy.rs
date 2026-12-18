@@ -46,6 +46,7 @@ fn save_project(store: &Path, project: &Path) {
 fn a_plan_without_a_status_cannot_start_a_reclaim_and_nothing_is_touched() {
     let base = std::env::temp_dir().join(format!("ckpt-ws-nostatus-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     let project = base.join("project");
     let tree = base.join("tree");
     std::fs::create_dir_all(&project).unwrap();
@@ -93,6 +94,7 @@ fn a_plan_without_a_status_cannot_start_a_reclaim_and_nothing_is_touched() {
 fn a_linked_prototype_record_is_refused_by_plan_and_execute() {
     let base = std::env::temp_dir().join(format!("ckpt-ws-linkedproto-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     let project = base.join("project");
     let tree = base.join("tree");
     std::fs::create_dir_all(&project).unwrap();

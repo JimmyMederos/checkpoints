@@ -17,6 +17,7 @@ checkpoint-fs = { path = "../checkpoint-fs" }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 # Integration tests build golden payloads against the format's value model
 # and recompute sha256 digests independently.
 checkpoint-format = { path = "../checkpoint-format" }

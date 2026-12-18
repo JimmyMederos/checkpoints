@@ -100,7 +100,7 @@ impl SwappableStore {
 
 impl Drop for SwappableStore {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.base);
+        let _ = checkpoint_testdir::remove_tree(&self.base);
     }
 }
 

@@ -161,6 +161,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("ckpt-real-path-{}", std::process::id()));
         let long = base.join("a long folder name");
         std::fs::create_dir_all(&long).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&base);
         let real = real_path(&long).unwrap();
         assert!(
             !real.to_string_lossy().starts_with(r"\\?\"),

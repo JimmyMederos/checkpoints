@@ -579,11 +579,11 @@ fn macos_name_semantics_prefers_pathconf_before_probing() {
 }
 
 #[cfg(target_os = "linux")]
-fn dir(tag: &str) -> std::path::PathBuf {
+fn dir(tag: &str) -> checkpoint_testdir::TestDir {
     let path = std::env::temp_dir().join(format!("ckpt-probe-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).unwrap();
-    path
+    checkpoint_testdir::TestDir::adopt(path)
 }
 
 /// W24, third review: the probe answered "exact" when it had nothing to
@@ -619,7 +619,7 @@ fn the_case_probe_never_answers_exact_without_evidence() {
     assert_eq!(probe(&lettered), Some(false));
 
     for path in [empty, digits, non_ascii, lettered] {
-        let _ = std::fs::remove_dir_all(path);
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -634,7 +634,7 @@ fn hard_links_are_not_case_folding_when_the_flag_query_fails() {
     std::fs::hard_link(path.join("alpha"), path.join("ALPHA")).unwrap();
     let dir = StdDir::open_root(&path).unwrap();
     let semantics = NameSemantics::for_linux_directory(Err(Errno::IO), false, || dir.case_probe());
-    std::fs::remove_dir_all(path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
 
     assert!(!semantics.case_insensitive, "{semantics:?}");
     assert!(semantics.may_fold_case, "{semantics:?}");

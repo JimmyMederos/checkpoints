@@ -107,6 +107,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let odd = OsStr::from_bytes(b"d\xe9");
         std::fs::create_dir_all(base.join(odd)).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&base);
         std::fs::write(base.join(odd).join(OsStr::from_bytes(b"f\xff")), "bytes").unwrap();
         std::os::unix::fs::symlink(odd, base.join("link")).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -129,6 +130,6 @@ mod tests {
             .look_inside(OsStr::new("gone"), budget(4))
             .unwrap()
             .is_none());
-        std::fs::remove_dir_all(base).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

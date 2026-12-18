@@ -249,7 +249,7 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn repo(label: &str) -> PathBuf {
+    fn repo(label: &str) -> checkpoint_testdir::TestDir {
         let base = std::env::temp_dir().join(format!("ckpt-config-{label}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -260,7 +260,7 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        base
+        checkpoint_testdir::TestDir::adopt(base)
     }
 
     fn git(base: &Path, args: &[&str]) {
@@ -295,7 +295,7 @@ mod tests {
             gitio::files_ref_backend(&base.join(".git")),
             Answer::Yes("files".into())
         );
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Finding 4: a `gitdir:` include reached only through an include that
@@ -321,7 +321,7 @@ mod tests {
         // Relative to the repository's config file, as git resolves it.
         std::fs::rename(&outer, base.join(".git/outer.inc")).unwrap();
         assert!(matches!(gitdir_include(&base), Answer::Yes(k) if k.contains("gitdir:")));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -334,7 +334,7 @@ mod tests {
         git(&base, &["config", "core.sparseCheckout", "false"]);
         git(&base, &["config", "extensions.partialClone", "origin"]);
         assert!(matches!(unsupported_layout(&base, &common), Answer::Yes(_)));
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
     /// A relative include inside a symlinked include file resolves from the
     /// symlink's directory, as git resolves it (re-review follow-up): the
@@ -367,7 +367,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(gitdir_include(&base), Answer::No);
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Sparse checkout or a promisor remote set behind an include that is
@@ -402,7 +402,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(unsupported_layout(&base, &common), Answer::No, "{body:?}");
-            let _ = std::fs::remove_dir_all(base);
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 
@@ -414,7 +414,7 @@ mod tests {
         assert!(
             matches!(unsupported_layout(&base, &common), Answer::Yes(w) if w.contains("promisor"))
         );
-        let _ = std::fs::remove_dir_all(base);
+        let _ = std::fs::remove_dir_all(&base);
     }
     /// Finding 1 of the third implementation check: one file reached
     /// through two symlinks in different directories, whose relative
@@ -470,7 +470,7 @@ mod tests {
                     matches!(&found, Answer::Yes(w) if w.contains(what)),
                     "{what}, inactive first {inactive_first}: {found:?}"
                 );
-                let _ = std::fs::remove_dir_all(base);
+                let _ = std::fs::remove_dir_all(&base);
             }
         }
     }

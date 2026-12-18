@@ -30,7 +30,9 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.root.parent().expect("world has a generated parent"));
+        let _ = checkpoint_testdir::remove_tree(
+            self.root.parent().expect("world has a generated parent"),
+        );
     }
 }
 

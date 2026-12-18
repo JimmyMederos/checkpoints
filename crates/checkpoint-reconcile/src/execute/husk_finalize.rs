@@ -425,7 +425,7 @@ mod tests {
         checkpoint_fs::PlatformRootedDir::open(control).unwrap()
     }
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "ckpt-finalize-{tag}-{}-{:?}",
             std::process::id(),
@@ -433,7 +433,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     /// H132: `complete` is recorded only after the barrier, and never when

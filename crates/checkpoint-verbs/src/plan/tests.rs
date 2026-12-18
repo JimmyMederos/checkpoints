@@ -51,7 +51,7 @@ mod cases {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            let _ = checkpoint_testdir::remove_tree(&self.path);
         }
     }
 
@@ -130,8 +130,10 @@ mod cases {
     #[test]
     fn floors_inside_root_keeps_inside_drops_equal_and_outside() {
         let root = unique_temp("floor-root");
+        let _root = checkpoint_testdir::TestDir::adopt(root.clone());
         let inside = root.join("state/floor.json");
-        let outside = unique_temp("floor-outside").join("f.json");
+        let outside = checkpoint_testdir::TestDir::adopt(unique_temp("floor-outside"));
+        let outside = outside.join("f.json");
 
         let mk = |p: &str| {
             JsonValue::Object(JsonObject::from([("path", JsonValue::from(p.to_string()))]))

@@ -120,9 +120,20 @@ impl TempRoot {
     }
 }
 
+/// A probe child killed and reaped when this drops, so a failing case never
+/// leaves it parked at its pause point.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
@@ -199,7 +210,7 @@ fn main() {
         let files = TempRoot::new("engaged-files");
         let signal = files.0.join("signal-engaged");
         let release = files.0.join("release-engaged");
-        let mut child = spawn_probe(
+        let mut child = Reaped(spawn_probe(
             &root,
             &[
                 ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
@@ -207,7 +218,8 @@ fn main() {
                 ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
                 ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
             ],
-        );
+        ));
+        let child = &mut child.0;
         // Wait for the ENGAGEMENT SIGNAL, never guess from a sleep.
         {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);

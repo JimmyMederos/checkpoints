@@ -38,6 +38,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let real = dir.join("real");
         std::fs::create_dir_all(&real).unwrap();
+        let _dir_guard = checkpoint_testdir::TestDir::adopt(&dir);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
         // The handle arrives WITNESSED from checkpoint-fs; the token mints

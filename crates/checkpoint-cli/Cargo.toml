@@ -54,6 +54,7 @@ checkpoint-workspace = { path = "../checkpoint-workspace" }
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }

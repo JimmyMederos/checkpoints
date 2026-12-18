@@ -68,6 +68,7 @@ name = "g4_conf_runner"
 harness = false
 
 [dev-dependencies]
+checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }
 checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }

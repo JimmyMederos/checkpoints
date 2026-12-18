@@ -116,7 +116,6 @@ fn preview_lists_packed_collectables_and_withholds_young_ones_by_index_time() {
         vec![sha256_hex(&c)]
     );
     assert!(readable(&root, &a), "a preview deletes nothing");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -175,7 +174,6 @@ fn sweep_rewrites_the_pack_keeps_survivors_and_writes_per_object_receipts() {
     let again = gc(&root, true).unwrap();
     let sweep = again.payload.get("sweep").unwrap().as_object().unwrap();
     assert_eq!(sweep.get("swept_objects"), Some(&JsonValue::Int(0)));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -186,7 +184,6 @@ fn a_pack_of_only_garbage_is_removed_without_a_replacement() {
     gc(&root, true).unwrap();
     assert!(packs(&root).is_empty());
     assert!(!readable(&root, &a));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -206,7 +203,6 @@ fn a_duplicate_across_loose_and_pack_loses_every_copy() {
     gc(&root, true).unwrap();
     assert!(!loose.exists());
     assert!(!readable(&root, &a));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -227,7 +223,6 @@ fn a_damaged_survivor_refuses_the_sweep_before_anything_is_removed() {
     assert_eq!(err.code, "gc/cannot-assess");
     assert!(pack.exists(), "the damaged pack is untouched");
     assert!(readable(&root, &a), "nothing was swept");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -246,7 +241,6 @@ fn an_unreadable_pack_makes_the_plan_refuse() {
         assert_eq!(err.code, "gc/cannot-assess");
     }
     assert!(pack.exists());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -255,22 +249,21 @@ fn an_unknown_file_in_the_pack_directory_makes_the_plan_refuse() {
     write_pack(&root, &[(b"x\n", old())]);
     std::fs::write(root.join("objects/pack/README"), b"hi").unwrap();
     assert_eq!(gc(&root, false).unwrap_err().code, "gc/cannot-assess");
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn run_paused_at_planned_before_receipts(
     root: &Path,
     while_paused: impl FnOnce(),
 ) -> Result<checkpoint_store::GcOutcome, checkpoint_format::CheckpointError> {
-    let signal = root.with_extension("pack-signal");
-    let release = root.with_extension("pack-release");
+    let signal = checkpoint_testdir::TestDir::adopt(root.with_extension("pack-signal"));
+    let release = checkpoint_testdir::TestDir::adopt(root.with_extension("pack-release"));
     let _ = std::fs::remove_file(&signal);
     let _ = std::fs::remove_file(&release);
     let result = support::with_clock(NOW, || {
         std::env::set_var("CHECKPOINT_ALLOW_PAUSE_POINTS", "1");
         std::env::set_var("CHECKPOINT_PAUSE_AT", "gc:planned-before-receipts");
-        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", &release);
+        std::env::set_var("CHECKPOINT_PAUSE_SIGNAL", signal.as_os_str());
+        std::env::set_var("CHECKPOINT_PAUSE_RELEASE", release.as_os_str());
         let root_clone = root.to_path_buf();
         let child = std::thread::spawn(move || {
             garbage_collect(GcRequest {
@@ -340,7 +333,6 @@ fn truncated_file_at_survivor_pack_name_refuses_and_keeps_original_pack() {
         readable(&root, &survivor),
         "reachable survivor must remain readable from the original pack"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -378,7 +370,6 @@ fn dangling_symlink_at_survivor_pack_name_refuses_and_keeps_original_pack() {
         readable(&root, &survivor),
         "reachable survivor must remain readable from the original pack"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -396,7 +387,7 @@ fn symlink_to_valid_pack_at_survivor_pack_name_refuses_and_keeps_original_pack()
     let orphan = b"old orphan for valid-target symlink test\n".to_vec();
     let original_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
     let (survivor_bytes, survivor_pack_name) = encode_pack(&[(&survivor, old())]);
-    let outside = root.with_extension("outside-pack");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("outside-pack"));
     std::fs::write(&outside, &survivor_bytes).unwrap();
     let survivor_pack_path = root.join(format!("objects/pack/{survivor_pack_name}.pack"));
 
@@ -418,8 +409,7 @@ fn symlink_to_valid_pack_at_survivor_pack_name_refuses_and_keeps_original_pack()
         readable(&root, &survivor),
         "reachable survivor must remain readable from the original pack"
     );
-    std::fs::remove_file(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_file(&outside).unwrap();
 }
 
 #[test]
@@ -460,7 +450,6 @@ fn corrupt_body_pack_with_valid_index_at_survivor_name_refuses_and_keeps_origina
         readable(&root, &survivor),
         "reachable survivor must remain readable from the original pack"
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -492,7 +481,6 @@ fn valid_existing_survivor_pack_is_reused_after_verification() {
     assert!(survivor_pack_path.is_file());
     assert!(readable(&root, &survivor));
     assert!(!readable(&root, &orphan));
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -502,7 +490,7 @@ fn hard_linked_old_pack_keeps_outside_copy_intact() {
     let orphan = b"old orphan in hard-linked pack\n".to_vec();
     let old_pack = write_pack(&root, &[(&orphan, old()), (&survivor, old())]);
     let old_pack_bytes = std::fs::read(&old_pack).unwrap();
-    let outside = root.with_extension("pack-backup");
+    let outside = checkpoint_testdir::TestDir::adopt(root.with_extension("pack-backup"));
     std::fs::create_dir_all(&outside).unwrap();
     let backup_pack = outside.join("old.pack");
     std::fs::hard_link(&old_pack, &backup_pack).unwrap();
@@ -518,8 +506,6 @@ fn hard_linked_old_pack_keeps_outside_copy_intact() {
         old_pack_bytes,
         "hard-linked outside copy of old pack must keep its bytes intact"
     );
-    std::fs::remove_dir_all(outside).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -552,7 +538,6 @@ fn recovery_refuses_corrupt_pack_at_canonical_name_and_keeps_stranded_copy() {
         assert_eq!(err.code, "pack/existing-unverified", "{err}");
         assert_eq!(std::fs::read(&staged).unwrap(), good);
         assert!(!root.join("gc/gc-stranded-truncated/done.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 2. Corrupt body with valid index at canonical pack name refuses.
@@ -577,7 +562,6 @@ fn recovery_refuses_corrupt_pack_at_canonical_name_and_keeps_stranded_copy() {
             "{err}"
         );
         assert_eq!(std::fs::read(&staged).unwrap(), good);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     // 3. Non-empty temp marker in removals/ is refused; 0-byte temp marker is tolerated.
@@ -595,6 +579,5 @@ fn recovery_refuses_corrupt_pack_at_canonical_name_and_keeps_stranded_copy() {
         std::fs::write(&bad_marker, b"").unwrap();
         gc(&root, true).expect("0-byte leftover temp marker should recover cleanly");
         assert!(root.join(format!("objects/pack/{name}.pack")).is_file());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

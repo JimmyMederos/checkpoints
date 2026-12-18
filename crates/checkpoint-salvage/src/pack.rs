@@ -418,6 +418,7 @@ mod walk_tests {
     fn an_entry_length_near_the_top_of_u64_stops_the_walk() {
         let dir = std::env::temp_dir().join(format!("ckpt-salvage-walk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(dir.clone());
         let path = dir.join("p.pack");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(MAGIC);

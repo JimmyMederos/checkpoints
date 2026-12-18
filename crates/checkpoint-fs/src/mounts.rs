@@ -343,7 +343,7 @@ mod tests {
         // Nothing is mounted beneath a fresh scratch directory.
         let dir = std::env::temp_dir().join(format!("ckpt-fs-mounts-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&dir);
         assert_eq!(nested_mounts(&dir).unwrap(), Vec::<String>::new());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -56,6 +56,7 @@ fn run(op: &str, virtual_path: &Path, backing: &Path, flags: u32) -> String {
     let script =
         std::env::temp_dir().join(format!("ckpt-bindlink-{}-{call}.ps1", std::process::id()));
     std::fs::write(&script, SCRIPT).unwrap();
+    let _script_guard = checkpoint_testdir::TestDir::adopt(&script);
     let out = Command::new("powershell")
         .args([
             "-NoProfile",

@@ -133,7 +133,7 @@ mod tests {
     use super::LockOpen;
     use crate::PlatformRootedDir;
 
-    fn scratch(tag: &str) -> std::path::PathBuf {
+    fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!(
             "ckpt-rooted-lock-{tag}-{}-{}",
             std::process::id(),
@@ -143,7 +143,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     #[test]
@@ -213,7 +213,7 @@ mod tests {
         // open block, and that fails here promptly instead of hanging the
         // suite (as `restore_guard`'s FIFO test does).
         let (done, finished) = std::sync::mpsc::channel();
-        let at = dir.clone();
+        let at = dir.to_path_buf();
         std::thread::spawn(move || {
             let root = PlatformRootedDir::open(&at).unwrap();
             for name in ["link", "dangling", "null", "subdir", "fifo"] {

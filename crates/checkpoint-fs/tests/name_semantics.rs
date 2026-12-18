@@ -130,6 +130,7 @@ fn an_ordinary_linux_directory_has_posix_names() {
     let dir = std::env::temp_dir().join(format!("ckpt-names-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("Sub")).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&dir);
     std::fs::write(dir.join("Readme.txt"), b"x").unwrap();
     let semantics = checkpoint_fs::name_semantics_at(&dir);
     let _ = std::fs::remove_dir_all(&dir);
@@ -152,6 +153,7 @@ fn an_apfs_directory_reports_its_case_rule() {
     let dir = std::env::temp_dir().join(format!("ckpt-apfs-names-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _guard = checkpoint_testdir::TestDir::adopt(&dir);
     let empty_semantics = StdRootedDir::open(&dir).unwrap().name_semantics();
     std::fs::write(dir.join("Readme.txt"), b"x").unwrap();
     let semantics = StdRootedDir::open(&dir).unwrap().name_semantics();
@@ -180,7 +182,7 @@ fn apfs_native_lookups_agree_with_the_component_policy() {
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = checkpoint_testdir::remove_tree(&self.0);
         }
     }
     let scratch = Scratch(dir);

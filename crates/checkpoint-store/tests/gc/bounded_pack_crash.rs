@@ -55,5 +55,4 @@ pub(super) fn run() {
         .all(|row| row.get("id").and_then(JsonValue::as_str) == Some(admitted)));
     assert!(orphans.iter().all(|id| !readable(&root, id)));
     assert!(readable(&root, &survivor));
-    std::fs::remove_dir_all(root).unwrap();
 }

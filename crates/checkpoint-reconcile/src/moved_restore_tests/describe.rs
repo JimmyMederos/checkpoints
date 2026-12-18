@@ -17,10 +17,11 @@ mod describe_tests {
         LiveTreeAuthority::from_rooted(rooted, root).unwrap()
     }
 
-    fn temp(tag: &str) -> std::path::PathBuf {
+    /// A fresh path (not yet created); removed when the guard drops.
+    fn temp(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!("ckpt-desc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -235,6 +236,7 @@ mod describe_tests {
                 std::env::temp_dir().join(format!("ckpt-abort-out-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&outside);
             std::fs::create_dir_all(&outside).unwrap();
+            let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
             std::os::unix::fs::symlink(&outside, dir.join("swap")).unwrap();
             let auth = authority(&dir);
             let entries = vec![
@@ -410,6 +412,7 @@ mod describe_tests {
                 std::env::temp_dir().join(format!("ckpt-cantell-out-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&outside);
             std::fs::create_dir_all(&outside).unwrap();
+            let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
             std::os::unix::fs::symlink(&outside, dir.join("swap")).unwrap();
             let auth = authority(&dir);
             let a = describe_delete_set(
@@ -607,6 +610,7 @@ mod describe_tests {
                 std::env::temp_dir().join(format!("ckpt-race-out-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&outside);
             std::fs::create_dir_all(&outside).unwrap();
+            let _outside_guard = checkpoint_testdir::TestDir::adopt(&outside);
 
             // Deterministic race: observe FIRST (metadata sees a regular
             // file), THEN swap the parent to a symlink, THEN measure.

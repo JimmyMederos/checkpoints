@@ -510,6 +510,7 @@ mod tests {
     #[test]
     fn pruning_syncs_child_removals_before_unsealing_a_run() {
         let root = std::env::temp_dir().join(format!("gc-prune-sync-{}", std::process::id()));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         let run = root.join("gc").join("finished");
         let removals = run.join("removals");
         std::fs::create_dir_all(&removals).unwrap();
@@ -551,6 +552,5 @@ mod tests {
         assert!(!run.exists());
         drop(hook);
         assert!(synced.load(std::sync::atomic::Ordering::Relaxed));
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

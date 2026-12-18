@@ -85,6 +85,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
+        let _guard = checkpoint_testdir::TestDir::adopt(&root);
         let tree = b"/owned-fixture-tree";
         let make = |name: &str| {
             let proc = root.join(name);
@@ -131,6 +132,6 @@ mod tests {
         assert_eq!(judge_processes(&dirs, tree), serial);
         assert_eq!(judge_processes(&dirs[..4], tree), serial[..4]);
         assert!(judge_processes(&[], tree).is_empty());
-        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

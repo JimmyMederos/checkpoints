@@ -66,7 +66,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = checkpoint_testdir::remove_tree(&self.0);
     }
 }
 
@@ -105,8 +105,9 @@ fn workspaces(doc: &JsonValue) -> &[JsonValue] {
 #[test]
 fn adopt_and_list_need_a_store_and_sane_arguments() {
     let dir = std::env::temp_dir().join(format!("ckpt-ws-registry-nostore-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
+    let _ = checkpoint_testdir::remove_tree(&dir);
     fs::create_dir_all(&dir).unwrap();
+    let dir = checkpoint_testdir::TestDir::adopt(dir);
     for args in [&["ws", "list"][..], &["ws", "adopt", "."][..]] {
         let out = Command::new(BIN)
             .current_dir(&dir)

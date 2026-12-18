@@ -277,7 +277,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    fn temp(label: &str) -> std::path::PathBuf {
+    fn temp(label: &str) -> checkpoint_testdir::TestDir {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "ckpt-ws-mounts-{label}-{}-{}",
@@ -285,7 +285,7 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     // A real mount needs root, so the device comparison is injected: the
@@ -325,7 +325,7 @@ mod tests {
             None
         );
         assert_eq!(find_nested_mount(&root, &device_of).unwrap(), None);
-        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -354,7 +354,7 @@ mod tests {
         if !readable {
             assert_eq!(outcome.unwrap_err().0, "sealed");
         }
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_dir_all(other);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
     }
 }

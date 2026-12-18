@@ -476,6 +476,7 @@ mod tests {
     #[test]
     fn bounded_sweep_reports_withheld_receipts_it_could_not_write() {
         let root = std::env::temp_dir().join(format!("ckpt-withheld-cap-{}", std::process::id()));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         let shard = root.join("objects").join("bb");
         std::fs::create_dir_all(&shard).unwrap();
         let blobs = (1..=3)
@@ -526,12 +527,12 @@ mod tests {
             done.as_object().unwrap().get("withheld_receipts_omitted"),
             outcome.get("withheld_receipts_omitted")
         );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn the_receipt_budget_bounds_removals_and_a_fresh_run_continues() {
         let root = std::env::temp_dir().join(format!("ckpt-gc-receipt-cap-{}", std::process::id()));
+        let root = checkpoint_testdir::TestDir::adopt(root);
         std::fs::create_dir_all(root.join("records").join("aa")).unwrap();
         std::fs::create_dir_all(root.join("objects").join("bb")).unwrap();
         let record_id = "a".repeat(64);
@@ -592,6 +593,5 @@ mod tests {
                 assert!(bytes.len() <= limit, "{run}/{file}");
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

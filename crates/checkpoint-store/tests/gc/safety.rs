@@ -23,7 +23,7 @@ fn malformed_late_root_projects_gc_cannot_assess_before_receipts_or_deletion() {
     for consented in [false, true] {
         let error = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented,
                 project_id: None,
             })
@@ -38,7 +38,6 @@ fn malformed_late_root_projects_gc_cannot_assess_before_receipts_or_deletion() {
         assert_eq!(std::fs::read(&record).unwrap(), record_before);
         assert_eq!(std::fs::read(&blob).unwrap(), blob_before);
     }
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -52,7 +51,7 @@ fn symlink_candidate_refuses_instead_of_becoming_garbage() {
     symlink(root.join("store.json"), root.join("objects/aa").join(name)).unwrap();
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: false,
             project_id: None,
         })
@@ -64,7 +63,6 @@ fn symlink_candidate_refuses_instead_of_becoming_garbage() {
         .join(name)
         .symlink_metadata()
         .is_ok());
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -85,7 +83,7 @@ fn malformed_record_and_blob_names_use_the_candidate_inventory_refusal() {
         std::fs::write(&path, b"hostile").unwrap();
         let error = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -105,7 +103,6 @@ fn malformed_record_and_blob_names_use_the_candidate_inventory_refusal() {
         assert_eq!(detail.get("found").and_then(JsonValue::as_str), Some(found));
         assert_eq!(std::fs::read(path).unwrap(), b"hostile");
         assert!(!root.join("gc").exists());
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -125,7 +122,7 @@ fn missing_or_malformed_store_config_refuses_before_gc_receipts() {
         }
         let error = with_clock("4102444800000", || {
             garbage_collect(GcRequest {
-                root: root.clone(),
+                root: root.to_path_buf(),
                 consented: true,
                 project_id: None,
             })
@@ -135,7 +132,6 @@ fn missing_or_malformed_store_config_refuses_before_gc_receipts() {
         assert!(!root.join("gc").exists());
         assert_eq!(std::fs::read(record).unwrap(), record_before);
         assert_eq!(std::fs::read(blob).unwrap(), blob_before);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -147,7 +143,7 @@ fn explicit_foreign_project_refuses_before_gc_receipts_or_deletion() {
     let blob_before = std::fs::read(&blob).unwrap();
     let error = with_clock("4102444800000", || {
         garbage_collect(GcRequest {
-            root: root.clone(),
+            root: root.to_path_buf(),
             consented: true,
             project_id: Some("foreign/project".to_string()),
         })
@@ -157,5 +153,4 @@ fn explicit_foreign_project_refuses_before_gc_receipts_or_deletion() {
     assert!(!root.join("gc").exists());
     assert_eq!(std::fs::read(record).unwrap(), record_before);
     assert_eq!(std::fs::read(blob).unwrap(), blob_before);
-    std::fs::remove_dir_all(root).unwrap();
 }

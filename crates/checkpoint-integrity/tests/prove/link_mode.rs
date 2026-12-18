@@ -170,7 +170,7 @@ fn link_entry(path: &str, target: &str) -> JsonObject {
 
 /// Mint the link+mode drill store: one file with a 0o600 claim and one link
 /// pointing at it. Returns (work, store, record unused).
-fn links_modes_store(tag: &str) -> (PathBuf, PathBuf) {
+fn links_modes_store(tag: &str) -> (checkpoint_testdir::TestDir, PathBuf) {
     let work = tempdir(tag);
     let store_root = work.join("store");
     std::fs::create_dir_all(&store_root).expect("store dir");

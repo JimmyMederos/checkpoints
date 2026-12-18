@@ -166,12 +166,12 @@ mod tests {
         move |name| names.contains(&name)
     }
 
-    fn temp(tag: &str) -> PathBuf {
+    fn temp(tag: &str) -> checkpoint_testdir::TestDir {
         let dir =
             std::env::temp_dir().join(format!("ckpt-ws-starter-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        checkpoint_testdir::TestDir::adopt(dir)
     }
 
     #[test]

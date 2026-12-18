@@ -688,6 +688,7 @@ mod sudoers_tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
+        let _tmp_guard = checkpoint_testdir::TestDir::adopt(&tmp);
         for case in cases {
             let rule = sudoers_rule(case, 1000, checkpoint_workspace::activity::HOLDER_SCAN_PATH);
             std::fs::write(&tmp, &rule).unwrap();

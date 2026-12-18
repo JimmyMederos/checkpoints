@@ -276,6 +276,7 @@ mod tests {
         let outside = base.join("outside");
         std::fs::create_dir_all(&actual).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
         let actual = std::fs::canonicalize(actual).unwrap();
         let root = actual.join("data");
         symlink(&outside, &root).unwrap();
@@ -302,6 +303,7 @@ mod tests {
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&store).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(store.clone());
         let tree = store.join("tree");
         // Nothing at the path: by path, nothing blocks.
         assert!(interrupted_restore_blocker(&Registry::open(&store), &tree).is_none());
@@ -343,6 +345,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&store);
         std::fs::create_dir_all(store.join("restore")).unwrap();
+        let _cleanup = checkpoint_testdir::TestDir::adopt(store.clone());
         let tree = store.join("tree");
         let record = store
             .join("restore")

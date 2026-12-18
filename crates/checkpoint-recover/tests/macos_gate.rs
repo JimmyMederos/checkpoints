@@ -8,6 +8,7 @@ fn recovering_into_a_directory_refuses_on_macos() {
     let base = std::env::temp_dir().join(format!("ckpt-recover-gate-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
+    let _cleanup = checkpoint_testdir::TestDir::adopt(base.clone());
     let out = base.join("out");
     let argv: Vec<String> = ["--store", "no-store-here", "--ref", "1", "--out"]
         .iter()

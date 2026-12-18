@@ -44,7 +44,7 @@ impl Temp {
 
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        let _ = checkpoint_testdir::remove_tree(&self.root);
     }
 }
 
