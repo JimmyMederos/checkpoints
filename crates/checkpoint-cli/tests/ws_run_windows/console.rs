@@ -75,9 +75,14 @@ fn ctrl_c_during_wait_ends_what_was_left_and_records_the_end() {
     assert!(released_at(&w, "w1").is_some());
 }
 
-/// The console's window closed: Windows ends the processes of the console,
-/// the runner after it ended the job and recorded the end. What the command
-/// left has no console (review A4): only the job ends it.
+/// The console closed: Windows tells each process of the console, and
+/// ckpt's handler ends the job and records the end. The console is a pseudo
+/// console the test holds ([`super::pty`]): closing it sends the
+/// `CTRL_CLOSE_EVENT` a closed terminal window sends, with no window needed
+/// (on GitHub's hosted runner, a `WM_CLOSE` posted to the console's window
+/// never closed it). The command left the
+/// console first, so the close reaches ckpt while the command runs; what
+/// the command left has no console (review A4): only the job ends them.
 #[test]
 fn a_closed_console_ends_the_job_and_the_session_reads_ended() {
     let w = world("run-close");
@@ -85,21 +90,25 @@ fn a_closed_console_ends_the_job_and_the_session_reads_ended() {
     let at = strays.at(&w.base, "agent");
     let grand = strays.at(&w.base, "agent.grand");
     let words = agent("close", &at, &[]);
-    let runner = started(&w, &run_args("w1", &[], &words), CREATE_NEW_CONSOLE);
+    let console = super::pty::Pty::start(&w.ckpt_command(&run_args("w1", &[], &words)));
     let left = pid_at(&grand);
-    let out = finished(runner);
-    let nowindow = {
-        let mut name = at.as_os_str().to_owned();
-        name.push(".nowindow");
-        PathBuf::from(name)
-    };
-    assert!(!nowindow.exists(), "the console had no window to close");
-    assert_ne!(out.code, 98, "the window did not close: {}", out.stderr);
+    let command = pid_at(&at);
+    assert!(alive(command) && alive(left));
+    let closed = Instant::now();
+    let (code, shown) = console.close();
+    // Windows ends ckpt 5 s after the close: an exit that late says the
+    // handler was still at work, an earlier one that it gave up.
+    let shown = format!(
+        "ckpt exited {:?} after the close; it showed {shown}",
+        closed.elapsed()
+    );
+    assert_ne!(code, 98, "the close never reached ckpt: {shown}");
+    assert_eq!(code, STATUS_CONTROL_C_EXIT, "{shown}");
     gone(left);
-    gone(pid_at(&at));
+    gone(command);
     // Recorded by the runner as the console closed (W65).
-    assert_eq!(session_of(&w, "w1"), None);
-    assert!(released_at(&w, "w1").is_some());
+    assert_eq!(session_of(&w, "w1"), None, "{shown}");
+    assert!(released_at(&w, "w1").is_some(), "{shown}");
     let out = w.ckpt(&["ws", "run", "w1", "--", "cmd", "/c", "exit", "0"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }

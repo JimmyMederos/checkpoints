@@ -7,7 +7,8 @@
 //!   a time, `--undo`.
 //! - `job`: what the command leaves running is ended, or waited for
 //!   (`--wait`); it dies with its runner; it cannot leave the job.
-//! - `console`: Ctrl-C to the console, and a console that is closed.
+//! - `console`: Ctrl-C to the console, and a console that is closed
+//!   (`pty`: a pseudo console the test holds and closes).
 //! - `judged`: another boot, a workspace being created, and reclaim, recycle
 //!   and restore while a run is live.
 //!
@@ -33,6 +34,8 @@ mod console;
 mod job;
 #[path = "ws_run_windows/judged.rs"]
 mod judged;
+#[path = "ws_run_windows/pty.rs"]
+mod pty;
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -365,16 +368,13 @@ mod child {
                 std::thread::sleep(Duration::from_secs(30));
                 std::process::exit(99);
             }
-            // Leaves one that has no console, then closes its console's
-            // window.
+            // Leaves one that has no console, leaves the console itself,
+            // and runs on for the test to close the console.
             "close" => {
                 spawn(&with(at, ".grand"), "sleep", DETACHED_PROCESS);
                 super::pid_at(&with(at, ".grand"));
+                leave_console();
                 std::fs::write(at, std::process::id().to_string()).unwrap();
-                if !close_console() {
-                    std::fs::write(with(at, ".nowindow"), "").unwrap();
-                    std::process::exit(97);
-                }
                 std::thread::sleep(Duration::from_secs(30));
                 std::process::exit(98);
             }
@@ -436,21 +436,15 @@ mod child {
         assert_ne!(sent, 0, "{}", std::io::Error::last_os_error());
     }
 
-    /// Close this console's window, and leave the console: the command
-    /// still runs when ckpt hears of the close, so it is ckpt's handler, not
-    /// the command's end, that ends the job and records the end. (Windows
-    /// tells a console's processes one at a time; were the command told
-    /// first, its end would wake ckpt before the close reached it.)
-    fn close_console() -> bool {
-        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleWindow};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-        // SAFETY: no pointers; the window, when there is one, is this
-        // console's, and WM_CLOSE takes no parameters.
-        unsafe {
-            let window = GetConsoleWindow();
-            let posted = !window.is_null() && PostMessageW(window, WM_CLOSE, 0, 0) != 0;
-            FreeConsole();
-            posted
-        }
+    /// Leave this console before the test closes it: the command still
+    /// runs when ckpt hears of the close, so it is ckpt's handler, not the
+    /// command's end, that ends the job and records the end. (Windows tells
+    /// a console's processes one at a time; were the command told first,
+    /// its end would wake ckpt before the close reached it.)
+    fn leave_console() {
+        use windows_sys::Win32::System::Console::FreeConsole;
+        // SAFETY: no pointers; it detaches this process from its console.
+        let left = unsafe { FreeConsole() };
+        assert_ne!(left, 0, "{}", std::io::Error::last_os_error());
     }
 }
