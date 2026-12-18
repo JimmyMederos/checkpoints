@@ -81,7 +81,6 @@ fn scratch(tag: &str) -> checkpoint_testdir::TestDir {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let dir = checkpoint_testdir::TestDir::adopt(dir);
     checkpoint_testdir::TestDir::adopt(dir.canonicalize().unwrap())
 }
 
