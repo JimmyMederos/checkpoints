@@ -2477,8 +2477,9 @@ recycle), then the recycle as `--recycle` does (the same checks, the
 warmest tree first) and takes a tree only when the estimate
 says the recycle pays off:
 
-1. A tree carrying fewer than 16 entries of build output (what
-   `.ckptignore` names) is never taken: `ws/recycle-no-output`. The count
+1. A tree carrying fewer than 16 entries of build output (what its
+   policy names: `.ckptignore`, or the [detected build
+   output](#detected-build-output)) is never taken: `ws/recycle-no-output`. The count
    decides, the same on every system, never the size, which the plan does
    not always measure: `cargo new` and one `cargo build` already leave 23
    files, and real build output thousands.
