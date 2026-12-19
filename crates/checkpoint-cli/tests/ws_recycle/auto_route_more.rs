@@ -1,7 +1,8 @@
 //! More of the route `ws new` takes with no route flag (review round 1 of
 //! PR #172): refusals at plan time, a run stopped after it changed the
 //! tree, several candidates, two runs at once, a folder only a new tree
-//! needs, and the project's build time read badly.
+//! needs, the project's build time read badly, and build output ckpt
+//! detects with no `.ckptignore`.
 
 use super::auto_route::{considered, route, still_released, warm};
 use super::*;
@@ -352,3 +353,92 @@ fn many_small_outputs_count_as_build_output() {
         assert!(bytes < 1 << 20, "{bytes}");
     }
 }
+
+/// A project with no `.ckptignore` anywhere, so the policy is the one
+/// ckpt detects (#170), and a released `agent-1` at `c1` holding a large
+/// ignored `build/` without any toolchain fingerprint.
+fn detected_world(tag: &str) -> (World, String, PathBuf) {
+    let w = World::new(tag);
+    let proj = w.proj();
+    write(&proj, ".gitignore", "target/\nbuild/\n");
+    as_committed(&w);
+    w.git(&proj, &["add", "-A"]);
+    w.git(&proj, &["commit", "-q", "-m", "c1"]);
+    let c1 = head(&w, "HEAD");
+    assert!(!proj.join(".ckptignore").exists(), "no starter file here");
+    let out = ck(&w, &["save", "-m", "project"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    ok(&w, &["ws", "new", "agent-1", "--rev", &c1, "--no-sync"]);
+    let ws = w.ws("agent-1");
+    for i in 0..40 {
+        write(&ws, &format!("build/notes/n{i:02}.md"), "by hand\n");
+    }
+    (w, c1, ws)
+}
+
+/// With no `.ckptignore`, build output ckpt detects counts toward the gate:
+/// a tree whose only build output is a detected `target/` is recycled, and
+/// only the detected entries are counted (not the larger ignored `build/`
+/// that no toolchain marks).
+#[test]
+fn detected_build_output_is_worth_recycling_on_the_automatic_route() {
+    if !sudo_ok("detected_build_output_is_worth_recycling_on_the_automatic_route") {
+        return;
+    }
+    let (w, c1, ws) = detected_world("route-detected");
+    write(&ws, "target/CACHEDIR.TAG", CACHEDIR_TAG);
+    for i in 0..20 {
+        write(&ws, &format!("target/debug/deps/u{i:02}.o"), "object\n");
+    }
+    ok(&w, &["ws", "release", "agent-1"]);
+    let built = identity(&ws.join("target/debug/deps/u00.o"));
+    let args = ["ws", "new", "agent-2", "--rev", &c1, "--sudo-scan"];
+
+    let preview = ck(&w, &[&args[..], &["--dry-run"]].concat());
+    assert_eq!(preview.code, 0, "{}{}", preview.stdout, preview.stderr);
+    assert!(
+        preview
+            .stdout
+            .contains("policy: auto-detected build output (1 root; "),
+        "{}",
+        preview.stdout
+    );
+
+    let doc = ok(&w, &args);
+    assert_eq!(text(route(&doc), &["taken"]), "recycled", "{doc:?}");
+    assert_eq!(text(route(&doc), &["by"]), "ckpt");
+    let carried = get(&doc, &["route", "estimate", "carried_files"])
+        .as_int()
+        .unwrap();
+    assert!((16..40).contains(&carried), "{carried}: {doc:?}");
+    assert_eq!(identity(&ws.join("target/debug/deps/u00.o")), built);
+    assert!(!ws.join("build").exists(), "not build output: rescued");
+}
+
+/// The same tree without the fingerprint: what git ignores is not build
+/// output ckpt would carry, so the automatic route makes a fresh tree and
+/// says the tree carries none, and the released tree stays as it was.
+#[test]
+fn ignored_files_ckpt_does_not_detect_are_not_worth_recycling() {
+    if !sudo_ok("ignored_files_ckpt_does_not_detect_are_not_worth_recycling") {
+        return;
+    }
+    let (w, c1, ws) = detected_world("route-undetected");
+    ok(&w, &["ws", "release", "agent-1"]);
+    let doc = ok(&w, &["ws", "new", "agent-2", "--rev", &c1, "--sudo-scan"]);
+    assert_eq!(text(route(&doc), &["taken"]), "fresh", "{doc:?}");
+    let rows = considered(&doc);
+    assert_eq!(
+        text(row(&rows, "agent-1"), &["code"]),
+        "ws/recycle-no-output"
+    );
+    assert_eq!(
+        get(&doc, &["route", "warm_build_lost"]).as_bool(),
+        Some(false)
+    );
+    still_released(&w, &ws);
+    assert!(ws.join("build/notes/n00.md").exists());
+}
+
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+    # This file is a cache directory tag created by cargo.\n";
