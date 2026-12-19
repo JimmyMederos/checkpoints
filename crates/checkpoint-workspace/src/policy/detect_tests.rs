@@ -300,6 +300,47 @@ fn a_fingerprint_on_a_repository_or_above_one_is_not_build_output() {
     assert_eq!(paths(&detect(&dir)), Vec::<String>::new());
 }
 
+/// H2's other shapes of history count as much as its names: a bare
+/// repository or a Checkpoints store, at a fingerprinted directory's root or
+/// anywhere below it, means it is not output.
+#[test]
+fn a_bare_repository_or_a_store_inside_output_is_not_build_output() {
+    let dir = temp("bare");
+    repo(&dir, "mirror/\ncache/\nstash/\n");
+    // A bare repository marked as a cache at its own root.
+    let mirror = dir.join("mirror");
+    std::fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "-q", "--bare"]);
+    write(&dir, "mirror/CACHEDIR.TAG", CACHEDIR_TAG);
+    // One deep inside a cache.
+    write(&dir, "cache/CACHEDIR.TAG", CACHEDIR_TAG);
+    let deep = dir.join("cache/a/b/fork.git");
+    std::fs::create_dir_all(&deep).unwrap();
+    git(&deep, &["init", "-q", "--bare"]);
+    // A Checkpoints store inside a cache.
+    write(&dir, "stash/CACHEDIR.TAG", CACHEDIR_TAG);
+    write(&dir, "stash/old/store.json", "{}");
+    for part in ["heads", "records", "objects"] {
+        std::fs::create_dir_all(dir.join("stash/old").join(part)).unwrap();
+    }
+    assert_eq!(paths(&detect(&dir)), Vec::<String>::new());
+}
+
+/// With the budget spent nothing is detected, an EMPTY output directory
+/// included (opening one is work too): what is past the budget is saved.
+#[test]
+fn a_spent_budget_detects_nothing_not_even_an_empty_directory() {
+    let dir = temp("spent");
+    repo(&dir, "node_modules/\nbin/\nobj/\n");
+    write(&dir, "package.json", "{}");
+    std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    write(&dir, "App.csproj", "<Project/>");
+    write(&dir, "obj/project.assets.json", "{}");
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    assert_eq!(paths(&detect(&dir)), ["/bin", "/node_modules", "/obj"]);
+    assert_eq!(paths(&detect_within(&dir, 0)), Vec::<String>::new());
+}
+
 /// The budget counts every entry looked at, not only the directories
 /// listed, so a wide ignored directory cannot make detection unbounded.
 /// What is past the budget is not detected (saved, never freed).

@@ -266,3 +266,160 @@ fn a_quarantine_killed_while_freeing_detected_output_finishes() {
         rescue_is_the_work(&sb, &id, &sb.0.join("recovered"));
     }
 }
+
+/// Every file any rescue of `id` holds, as `(path, content)`: the head and,
+/// for a split rescue, each part the record names.
+fn everything_rescued(sb: &Sandbox, id: &str) -> Vec<(String, String)> {
+    let record = sb.record(id);
+    let mut tips: Vec<String> = get(&record, &["reclaim", "rescue_checkpoints"])
+        .as_array()
+        .map(|tips| {
+            tips.iter()
+                .filter_map(|t| t.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    tips.push(id.to_string());
+    let mut all = Vec::new();
+    for (n, tip) in tips.iter().enumerate() {
+        all.extend(sb.restored(tip, &sb.0.join(format!("part-{n}"))));
+    }
+    all
+}
+
+/// A purge killed once its delete began, then something written where the
+/// freed output was before the next sweep finishes the delete: that file is
+/// saved before it is deleted. Killed again after that save (the rescue now
+/// in two parts), a second file is saved the same way. Before, the finishing
+/// delete read the detected roots back from the rescue and deleted both
+/// unsaved.
+#[test]
+fn a_purge_killed_mid_delete_saves_what_appears_where_the_output_was() {
+    if !sudo_ok("auto purge killed mid-delete") {
+        return;
+    }
+    let (sb, _tree, id) = world("stale-auto-mid-delete");
+    let out = sweep(&sb, || sb.ckpt(&sweep_args("0s")));
+    assert_eq!(
+        result(&out, "w1"),
+        "quarantined",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let held = quarantined_tree(&sb);
+    let seam = "ws-reclaim:mid-delete";
+    let written = [
+        ("target/irreplaceable-after-free.txt", "DO NOT LOSE ME\n"),
+        ("target/debug/second-after-split.txt", "NOR ME\n"),
+    ];
+    for (path, body) in written {
+        let out = sweep(&sb, || sb.ckpt_crash(seam, &sweep_args("0s")));
+        assert!(
+            out.stdout.contains(&format!("CRASH-POINT {seam}")),
+            "{path}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        assert_eq!(
+            get(&sb.record(&id), &["reclaim", "delete_started"]),
+            &JsonValue::Bool(true)
+        );
+        write(&held, path, body);
+    }
+
+    let out = sweep(&sb, || sb.ckpt(&sweep_args("0s")));
+    assert_eq!(result(&out, "w1"), "purged", "{}{}", out.stdout, out.stderr);
+    assert!(!held.exists());
+    let rescued = everything_rescued(&sb, &id);
+    for (path, body) in written {
+        assert!(
+            rescued.iter().any(|(p, b)| p == path && b == body),
+            "{path} deleted unsaved: {:?}",
+            rescued.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A purge whose delete stops on a file written where the freed output was
+/// (`ws/changed-after-verify`, which says that running it again saves what
+/// changed): running it again saves that file before deleting it.
+#[test]
+fn a_purge_stopped_by_a_new_file_saves_it_when_run_again() {
+    if !sudo_ok("auto purge stopped by a new file") {
+        return;
+    }
+    let (sb, _tree, id) = world("stale-auto-changed");
+    let out = sweep(&sb, || sb.ckpt(&sweep_args("0s")));
+    assert_eq!(
+        result(&out, "w1"),
+        "quarantined",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let held = quarantined_tree(&sb);
+
+    let signal = sb.0.join("pause.signal");
+    let release = sb.0.join("pause.release");
+    let mut stopped = None;
+    for _ in 0..20 {
+        let _ = fs::remove_file(&signal);
+        let mut child = sb
+            .command(&sweep_args("0s"))
+            .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
+            .env(
+                "CHECKPOINT_PAUSE_AT",
+                "ws-reclaim:deleting-recorded-before-delete",
+            )
+            .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
+            .env("CHECKPOINT_PAUSE_RELEASE", &release)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn ckpt");
+        let started = std::time::Instant::now();
+        while !signal.exists() && child.try_wait().unwrap().is_none() {
+            assert!(started.elapsed().as_secs() < 120, "the purge never paused");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let paused = signal.exists();
+        if paused {
+            write(&held, "target/written-during-purge.txt", "SAVE ME PLEASE\n");
+            fs::write(&release, "").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let out = Out {
+            code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        if paused || !left_alone(&out) {
+            stopped = Some(out);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let out = stopped.expect("every sweep was left alone");
+    assert!(
+        out.stdout.contains("ws/changed-after-verify"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(held.join("target/written-during-purge.txt").exists());
+
+    let out = sb.ckpt(&["ws", "reclaim", "w1", "--yes", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!held.exists());
+    assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
+    let rescued = everything_rescued(&sb, &id);
+    assert!(
+        rescued
+            .iter()
+            .any(|(path, body)| path == "target/written-during-purge.txt"
+                && body == "SAVE ME PLEASE\n"),
+        "deleted unsaved: {:?}",
+        rescued.iter().map(|(p, _)| p).collect::<Vec<_>>()
+    );
+}

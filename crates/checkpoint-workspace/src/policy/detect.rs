@@ -15,9 +15,10 @@
 //!   directory: not a link, not a junction, not any other reparse point;
 //! - it carries a toolchain fingerprint, itself a regular file ([`Kind`]),
 //!   read through the held tree without following links;
-//! - neither it nor anything below it is version-control metadata (`.git`,
-//!   `.jj`, `.sl`, `.hg`, ...) or a workspace marker: a repository's working
-//!   files are never build output, whatever marks the directory.
+//! - neither it nor anything below it is version-control metadata as H2
+//!   tells it (`.git`, `.jj`, `.sl`, `.hg`, ..., a workspace marker, a bare
+//!   repository, a Checkpoints store): a repository's working files are
+//!   never build output, whatever marks the directory.
 //!
 //! Each root becomes an ANCHORED pattern (`/src/Foo/obj`), so the matching of
 //! a `.ckptignore` applies unchanged. Nested roots count (a monorepo's
@@ -34,7 +35,7 @@ use std::path::Path;
 use checkpoint_fs::PlatformRootedDir;
 
 use crate::git;
-use crate::observe::is_metadata_name;
+use crate::observe::{is_metadata_name, is_repository_listing};
 
 /// The toolchain fingerprints. Each one is a file the toolchain itself
 /// writes, never one a person would.
@@ -262,22 +263,34 @@ impl Look<'_> {
         }
     }
 
-    /// Does the directory at `rel` hold version-control metadata (or a
-    /// workspace marker), among its own entries or, with `deep`, anywhere
-    /// below? `None`: it could not be read, or the budget ran out. Links are
-    /// not followed.
+    /// Does the directory at `rel` hold version-control metadata, among its
+    /// own entries or, with `deep`, anywhere below? Metadata is what H2
+    /// protects, by H2's own tests: a metadata name (`.git`, `.jj`, a
+    /// workspace marker, ...), or a directory laid out as a bare repository
+    /// or a Checkpoints store. `None`: it could not be read, or the budget
+    /// ran out. Every directory opened and every entry read is spent from
+    /// the budget, an empty directory included. Links, junctions and other
+    /// reparse points are not followed.
     fn metadata_in(&mut self, rel: &str, deep: bool) -> Option<bool> {
         let mut pending = vec![self.tree.join(rel)];
         while let Some(dir) = pending.pop() {
+            self.budget = self.budget.checked_sub(1)?;
+            let mut names: Vec<(String, bool)> = Vec::new();
             for entry in std::fs::read_dir(&dir).ok()? {
                 let entry = entry.ok()?;
                 self.budget = self.budget.checked_sub(1)?;
-                if is_metadata_name(&entry.file_name().to_string_lossy()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_metadata_name(&name) {
                     return Some(true);
                 }
-                if deep && entry.file_type().ok()?.is_dir() {
+                let is_dir = entry.file_type().ok()?.is_dir();
+                if deep && is_dir && real_dir(&entry.path()) {
                     pending.push(entry.path());
                 }
+                names.push((name, is_dir));
+            }
+            if is_repository_listing(&names) {
+                return Some(true);
             }
         }
         Some(false)
@@ -362,7 +375,7 @@ fn confirmed_by_git(tree: &Path, found: Vec<DetectedRoot>) -> Vec<DetectedRoot> 
 
 impl Look<'_> {
     /// The fingerprint of the directory at `rel`, if it has one.
-    fn fingerprint(&self, rel: &str) -> Option<DetectedRoot> {
+    fn fingerprint(&mut self, rel: &str) -> Option<DetectedRoot> {
         let tree = self.tree;
         let (parent, name) = match rel.rsplit_once('/') {
             Some((parent, name)) => (tree.join(parent), name),
@@ -383,7 +396,7 @@ impl Look<'_> {
             return found(Kind::Node, "package.json beside it".to_string());
         }
         if name == "obj" || name == "bin" {
-            if let Some(project) = project_file(&parent) {
+            if let Some(project) = self.project_file(&parent) {
                 let assets = parent.join("obj").join("project.assets.json");
                 if real_dir(&parent.join("obj")) && regular_file(&assets) {
                     return if name == "obj" {
@@ -426,6 +439,30 @@ impl Look<'_> {
             .is_some_and(|bytes| bytes == prefix)
     }
 
+    /// The name of an MSBuild project file in `dir` (the first in name
+    /// order). Every entry read is spent from the budget; when it runs out
+    /// there is none.
+    fn project_file(&mut self, dir: &Path) -> Option<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).ok()? {
+            self.budget = self.budget.checked_sub(1)?;
+            let Ok(name) = entry.ok()?.file_name().into_string() else {
+                continue;
+            };
+            let project = [".csproj", ".fsproj", ".vbproj"].iter().any(|ext| {
+                name.len() > ext.len()
+                    && name
+                        .get(name.len() - ext.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            });
+            if project && regular_file(&dir.join(&name)) {
+                names.push(name);
+            }
+        }
+        names.sort();
+        names.into_iter().next()
+    }
+
     /// Up to `most` leading bytes of the regular file at `rel`, opened
     /// through the held tree: no component is followed if it is a link, and
     /// anything but a regular file (a fifo put there) is refused, not read.
@@ -435,26 +472,6 @@ impl Look<'_> {
         file.take(most).read_to_end(&mut bytes).ok()?;
         Some(bytes)
     }
-}
-
-/// The name of an MSBuild project file in `dir` (the first in name order).
-fn project_file(dir: &Path) -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            [".csproj", ".fsproj", ".vbproj"].iter().any(|ext| {
-                name.len() > ext.len()
-                    && name
-                        .get(name.len() - ext.len()..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
-            })
-        })
-        .filter(|name| regular_file(&dir.join(name)))
-        .collect();
-    names.sort();
-    names.into_iter().next()
 }
 
 /// Every directory from the tree's root down to `rel` is a real one.

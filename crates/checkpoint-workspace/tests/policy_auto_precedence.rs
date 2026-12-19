@@ -180,3 +180,61 @@ fn an_unreadable_tree_ckptignore_is_refused_never_detected_past() {
         assert_eq!(err.code, "ws/policy-unreadable", "{err:?}");
     }
 }
+
+/// A project `.ckptignore` that cannot be read (no permission) is refused,
+/// never taken as absent and detected past.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_project_ckptignore_is_refused_never_detected_past() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_dir, base) = layout("chmod");
+    let project = base.join("project");
+    let store = project.join(".checkpoints");
+    checkpoint_store::init_store(&store, "demo", "demo", now).unwrap();
+    write(&project, ".ckptignore", "notes/\n");
+    save_project(&store, &project, None);
+    let file = project.join(".ckptignore");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&file).is_ok() {
+        eprintln!("SKIPPED: running as a user that reads mode 000 files");
+        return;
+    }
+    let got = resolve(&base.join("tree"), &store);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let err = got.unwrap_err();
+    assert_eq!(err.code, "ws/policy-unreadable", "{err:?}");
+
+    // The tree's own, the same.
+    let tree_file = base.join("tree/.ckptignore");
+    write(&base.join("tree"), ".ckptignore", "");
+    std::fs::set_permissions(&tree_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let got = resolve(&base.join("tree"), &store);
+    std::fs::set_permissions(&tree_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(got.unwrap_err().code, "ws/policy-unreadable");
+}
+
+/// A `.ckptignore` whose bytes are not UTF-8 is still a `.ckptignore`: it
+/// applies (read lossily), and nothing is detected.
+#[test]
+fn a_ckptignore_that_is_not_utf8_still_turns_detection_off() {
+    let (_dir, base) = layout("non-utf8");
+    let tree = base.join("tree");
+    let project = base.join("project");
+    let store = project.join(".checkpoints");
+    checkpoint_store::init_store(&store, "demo", "demo", now).unwrap();
+    std::fs::write(project.join(".ckptignore"), b"\xff\xfe notes-\x80/\n").unwrap();
+    save_project(&store, &project, None);
+    let policy = resolve(&tree, &store).unwrap();
+    assert_eq!(policy.source, PolicySource::Project, "{policy:?}");
+    assert!(policy.roots.is_empty());
+    assert!(!policy
+        .ignore
+        .patterns()
+        .iter()
+        .any(|p| p.contains("target")));
+
+    std::fs::write(tree.join(".ckptignore"), b"\xc3\x28\n").unwrap();
+    let policy = resolve(&tree, &store).unwrap();
+    assert_eq!(policy.source, PolicySource::Tree, "{policy:?}");
+    assert!(policy.roots.is_empty());
+}

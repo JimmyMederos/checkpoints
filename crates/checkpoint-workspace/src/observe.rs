@@ -287,6 +287,14 @@ pub(crate) fn aside_names(root: &Path, walked: &Walked, look_inside: bool) -> Ve
     found
 }
 
+/// Does a directory listing these entries (name, is a directory) hold
+/// history H2 protects by its layout: a bare repository or a Checkpoints
+/// store? Metadata NAMES among the entries are [`is_metadata_name`]'s.
+pub(crate) fn is_repository_listing(names: &[(String, bool)]) -> bool {
+    let entries = || names.iter().map(|(name, is_dir)| (name.as_str(), *is_dir));
+    looks_like_store(entries()) || looks_like_bare_repo(entries())
+}
+
 /// Does a directory holding these entries look like a BARE git repository
 /// (`HEAD` beside `objects/` and `refs/`, no `.git` around it)? Its history
 /// is as unique as a working repository's.

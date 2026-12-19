@@ -5,17 +5,42 @@ use crate::policy::{PolicySource, AUTO_SOURCE};
 use checkpoint_capture::IgnoreSet;
 
 impl Run<'_> {
-    /// The policy for checking the tree in the trash area: the one this run
-    /// began with, or, for a resumed run, the one resolved now, which must be
-    /// the one recorded when the reclaim began. Detected build output that a
-    /// quarantine has begun to free is the one exception ([`Self::freed_auto`]).
-    pub(super) fn trash_policy(&self, tree: &Path) -> Result<ResolvedPolicy, CheckpointError> {
+    /// The ONE answer to "what does this run judge the tree in the trash
+    /// area by", for every step that verifies, saves or deletes it: the
+    /// quarantine and its resume, the purge (`purging`), the history checks
+    /// and the last look, and the settling of a delete already under way
+    /// (`deleting`, given the rescue it was recorded against).
+    ///
+    /// - A stale reclaim under detected build output that has begun to free
+    ///   that output is judged by [`Self::freed_auto`], whichever step asks,
+    ///   a delete under way included.
+    /// - Otherwise a delete under way judges by the policy its rescue was
+    ///   made under, read back from the rescue (the tree's own `.ckptignore`
+    ///   may already be deleted).
+    /// - Otherwise: the policy this run began with, or, for a resumed run,
+    ///   the one resolved now, which must be the one recorded when the
+    ///   reclaim began.
+    pub(super) fn trash_policy(
+        &self,
+        tree: &Path,
+        deleting: Option<&str>,
+    ) -> Result<ResolvedPolicy, CheckpointError> {
+        if let Some(recorded) = deleting {
+            return match self.freed_auto()? {
+                Some(freed) => Ok(freed),
+                None => self.rescue_policy(recorded),
+            };
+        }
         if let Some(policy) = &self.policy {
             return Ok(policy.clone());
         }
         let policy = policy::resolve(tree, &self.store)?;
-        if let Some(freed) = self.freed_auto(&policy)? {
-            return Ok(freed);
+        // A `.ckptignore` that appeared since is a changed policy, refused
+        // as ever (its hash is never an auto policy's).
+        if !matches!(policy.source, PolicySource::Tree | PolicySource::Project) {
+            if let Some(freed) = self.freed_auto()? {
+                return Ok(freed);
+            }
         }
         if policy.hash != self.record.policy_hash {
             let trash = self
@@ -27,7 +52,13 @@ impl Run<'_> {
                 .record
                 .policy_hash
                 .as_deref()
-                .map_or("no policy".to_string(), |h| format!("sha256 {h}"));
+                .map_or("no policy".to_string(), |h| {
+                    if h.starts_with(policy::AUTO_HASH_PREFIX) {
+                        h.to_string()
+                    } else {
+                        format!("sha256 {h}")
+                    }
+                });
             return Err(refusal(
                 "ws/policy-changed",
                 format!(
@@ -51,20 +82,18 @@ impl Run<'_> {
     /// A stale reclaim under an auto-detected policy that has begun to free
     /// the detected output. Detecting again would find the output, and the
     /// fingerprints that made it output, gone; so the policy is the one the
-    /// rescue was made under, read back from it and checked against the
-    /// record. While the free is under way (a quarantine resumed after a
+    /// FIRST rescue was made under, read back from it and checked against
+    /// the record. While the free is under way (a quarantine resumed after a
     /// crash in it) the recorded roots stay ignored, so that it can finish.
-    /// Once it is done (quarantined, purging) nothing is ignored at all: the
-    /// rescue holds everything that was not output, so a tree that matches
-    /// it under no policy holds nothing new, under the roots that were output
-    /// included, and anything there now is held, never deleted unsaved.
+    /// Once it is done (quarantined, purging, deleting) nothing is ignored
+    /// at all: the rescue holds everything that was not output, so a tree
+    /// that matches it under no policy holds nothing new, under the roots
+    /// that were output included, and anything there now is held by a purge
+    /// or saved by a delete under way, never deleted unsaved.
     ///
-    /// A `.ckptignore` that appeared since is a changed policy, refused as
-    /// ever: `None` here, then the hash comparison.
-    fn freed_auto(&self, now: &ResolvedPolicy) -> Result<Option<ResolvedPolicy>, CheckpointError> {
-        if matches!(now.source, PolicySource::Tree | PolicySource::Project) {
-            return Ok(None);
-        }
+    /// The first rescue, not the latest: a delete under way that saved what
+    /// appeared saved it under no policy, as a second checkpoint.
+    fn freed_auto(&self) -> Result<Option<ResolvedPolicy>, CheckpointError> {
         let Some(info) = self.current().reclaim.filter(|info| info.op == self.op) else {
             return Ok(None);
         };
@@ -72,15 +101,29 @@ impl Run<'_> {
         if !(done || info.freeing_started) || info.ignore_digest.is_none() {
             return Ok(None);
         }
-        let Some(tip) = info.rescue_checkpoint.as_deref() else {
+        let Some(first) = info
+            .rescue_checkpoints
+            .first()
+            .or(info.rescue_checkpoint.as_ref())
+        else {
             return Ok(None);
         };
-        let rescued = self.rescue_policy(tip)?;
-        let recorded = policy::auto_hash(rescued.ignore.patterns());
-        if rescued.ignore.source() != Some(AUTO_SOURCE)
-            || self.record.policy_hash.as_deref() != Some(recorded.as_str())
-        {
+        let rescued = self.rescue_policy(first)?;
+        if rescued.ignore.source() != Some(AUTO_SOURCE) {
             return Ok(None);
+        }
+        let recorded = policy::auto_hash(rescued.ignore.patterns());
+        if self.record.policy_hash.as_deref() != Some(recorded.as_str()) {
+            return Err(refusal(
+                "ws/cannot-tell",
+                format!(
+                    "the rescue of {} was made under detected build output, but not the \
+                     output its record says it began under, so what may be deleted cannot \
+                     be decided; nothing more was deleted",
+                    self.record.name
+                ),
+                JsonObject::new(),
+            ));
         }
         let ignore = if done {
             IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), Vec::new())

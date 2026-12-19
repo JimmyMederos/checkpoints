@@ -1496,8 +1496,9 @@ output itself. A directory is build output only when all of these hold:
 - it, and every directory above it in the tree, is a real directory: not a
   link, junction or other reparse point. The fingerprint is a regular file;
 - neither it nor anything below it is version-control metadata (`.git`,
-  `.jj`, `.sl`, `.hg`, `.svn`, ...) or a workspace marker: a repository's
-  working files are never build output, whatever marks its directory;
+  `.jj`, `.sl`, `.hg`, `.svn`, ..., a bare repository, a Checkpoints store)
+  or a workspace marker: a repository's working files are never build
+  output, whatever marks its directory;
 - it carries a toolchain fingerprint:
 
 | Toolchain | Directory | Fingerprint |
@@ -1520,7 +1521,7 @@ directory with no fingerprint, ckpt looks up to 3 levels down (Visual
 Studio's CMake builds sit at `out/build/<preset>`), and no link or junction is
 followed. Each root becomes an anchored pattern (`/src/Foo/obj`), matched
 exactly as a `.ckptignore` line is. Detection looks at no more than 2,000,000
-directory entries in all (a root's whole subtree is looked through for a
+directories and entries in all (a root's whole subtree is looked through for a
 repository). When git is missing or fails, the tree is not in a repository,
 a directory cannot be read or the budget runs out, that output is not
 detected: it is project data, saved.
@@ -1537,10 +1538,11 @@ tracked file modified, or an untracked file git does not ignore, under a root
 refuses; so does a repository nested in one; and the same policy drives the
 rescue, the measurement and the delete
 ([HAZARDS.md](HAZARDS.md#workspace-reclaim) H202). A stale reclaim frees the
-detected output when it quarantines the tree, fingerprints included; its
-purge then judges by the policy the rescue was made under, ignoring nothing,
-so anything that appeared where the output was holds the tree instead of
-being deleted. A directory that a
+detected output when it quarantines the tree, fingerprints included; from
+then on it judges by the policy the rescue was made under, ignoring nothing,
+so anything that appeared where the output was holds the tree at the purge,
+and is saved before it is deleted when a purge's delete stopped and is run
+again. A directory that a
 toolchain marked is build output by this rule even if you keep real work in
 it; the plan lists every root before `--yes`, and a `.ckptignore` (even an
 empty one) turns detection off.

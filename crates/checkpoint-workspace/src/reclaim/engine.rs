@@ -814,7 +814,7 @@ impl<'a> Run<'a> {
                 return Err(quarantine_pending(&self.store, &self.record));
             }
             self.check_trash_restore(&trash)?;
-            self.policy = Some(self.trash_policy(&trash.path)?);
+            self.policy = Some(self.trash_policy(&trash.path, None)?);
             return self.quarantine(trash, recorded_tip);
         }
         // The history checks the plan made were made BEFORE the tree moved
@@ -822,7 +822,7 @@ impl<'a> Run<'a> {
         // landed since. Ask again, on the tree where it now stands. Not once
         // a delete is under way: files already gone would read as edits.
         if !resumed_deleting {
-            self.policy = Some(self.trash_policy(&trash.path)?);
+            self.policy = Some(self.trash_policy(&trash.path, None)?);
             self.recheck_history(&trash)?;
         }
         // Prove the tree against the rescue, saving what a still-running
@@ -998,11 +998,7 @@ impl<'a> Run<'a> {
         // The RESOLVED policy (possibly inherited from the project), not
         // whatever `.ckptignore` the tree itself holds: it decides what is
         // ignored, so it decides what the delete may remove unaccounted.
-        let policy = if deleting {
-            self.rescue_policy(recorded)?
-        } else {
-            self.trash_policy(&trash.path)?
-        };
+        let policy = self.trash_policy(&trash.path, deleting.then_some(recorded))?;
         let _step = progress::step("comparing the moved tree with the save");
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
@@ -1145,7 +1141,7 @@ impl<'a> Run<'a> {
         // A changed policy is the policy-changed refusal as it stands (the
         // tree stays in the trash, with its way out); not a reason to move it.
         let _step = progress::step("looking at the moved tree and its repository");
-        let policy = self.trash_policy(&trash.path)?;
+        let policy = self.trash_policy(&trash.path, None)?;
         let status =
             match workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
             {
@@ -1283,7 +1279,7 @@ impl<'a> Run<'a> {
     /// reclaiming record (the rescue is already final) and says so.
     fn last_look(&self, trash: &Trash) -> Result<Option<String>, CheckpointError> {
         let _step = progress::step("looking at the tree and its repository again");
-        let policy = self.trash_policy(&trash.path)?;
+        let policy = self.trash_policy(&trash.path, None)?;
         let status =
             workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
                 .map_err(|err| {

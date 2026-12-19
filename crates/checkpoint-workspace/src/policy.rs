@@ -38,7 +38,8 @@
 //! starts with the one its plan showed, and a resumed reclaim with the hash
 //! recorded when it began; any difference refuses before a byte is deleted.
 //! A detected policy has a hash too: of its patterns, in order, under a
-//! fixed header ([`auto_hash`]), so the same check covers it.
+//! fixed header, marked so no file's hash can equal it ([`auto_hash`]), so
+//! the same check covers it.
 
 pub mod detect;
 
@@ -204,7 +205,7 @@ impl ResolvedPolicy {
     /// ```text
     /// { "source": "tree" | "project" | "auto" | "none",
     ///   "file": "<abs path>" | null,
-    ///   "inherited": bool, "hash": "<sha256>" | null, "patterns": n,
+    ///   "inherited": bool, "hash": "<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
     ///   "roots": [{ "path": "/src/Foo/obj", "kind": "dotnet-obj",
     ///               "fingerprint": "<in words>" }],
     ///   "note": "<why the project file was not used>" | null,
@@ -372,17 +373,21 @@ pub fn resolve_in(
 /// `.ckptignore` records `.ckptignore`).
 pub const AUTO_SOURCE: &str = "auto-detected build output";
 
-/// The hash of a detected policy: sha256 of a fixed header line, then each
-/// pattern on a line of its own: the bytes of a `.ckptignore` that would
-/// ignore exactly the same paths.
+/// The hash of a detected policy: `auto-sha256:` and the sha256 of a fixed
+/// header line, then each pattern on a line of its own. The prefix keeps it
+/// apart from every `.ckptignore`'s hash (bare hex): no file, whatever its
+/// bytes, records the same policy hash as a detection.
 pub fn auto_hash(patterns: &[String]) -> String {
     let mut text = String::from("# ckpt auto-detected build output, v1\n");
     for pattern in patterns {
         text.push_str(pattern);
         text.push('\n');
     }
-    sha256_hex(text.as_bytes())
+    format!("{AUTO_HASH_PREFIX}{}", sha256_hex(text.as_bytes()))
 }
+
+/// What begins the hash of a detected policy ([`auto_hash`]).
+pub const AUTO_HASH_PREFIX: &str = "auto-sha256:";
 
 /// [`resolve_in`] for a path, as a typed refusal.
 pub fn resolve(tree: &Path, store: &Path) -> Result<ResolvedPolicy, CheckpointError> {
@@ -519,6 +524,18 @@ fn toolchain_warning(tree: &Path, fix_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No `.ckptignore`, whatever its bytes, records the hash of a detected
+    /// policy, not even one holding the very text a detection hashes.
+    #[test]
+    fn a_detected_policys_hash_is_never_a_files() {
+        let patterns = vec!["/target".to_string()];
+        let text = "# ckpt auto-detected build output, v1\n/target\n";
+        let auto = auto_hash(&patterns);
+        assert!(auto.starts_with(AUTO_HASH_PREFIX), "{auto}");
+        assert_ne!(auto, sha256_hex(text.as_bytes()));
+        assert!(!sha256_hex(text.as_bytes()).contains(':'));
+    }
 
     fn temp(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!("ckpt-ws-policy-{tag}-{}", std::process::id()));
