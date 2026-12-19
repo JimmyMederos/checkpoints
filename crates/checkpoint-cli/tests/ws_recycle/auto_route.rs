@@ -7,17 +7,17 @@
 use super::*;
 
 /// Build output worth recycling (over 1 MiB) in the tree at `ws`.
-fn warm(ws: &Path) {
+pub(super) fn warm(ws: &Path) {
     let dir = ws.join("target/debug/deps");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("libbig.rlib"), vec![7u8; 2 << 20]).unwrap();
 }
 
-fn route(doc: &checkpoint_format::JsonValue) -> &checkpoint_format::JsonValue {
+pub(super) fn route(doc: &checkpoint_format::JsonValue) -> &checkpoint_format::JsonValue {
     get(doc, &["route"])
 }
 
-fn considered(doc: &checkpoint_format::JsonValue) -> Vec<checkpoint_format::JsonValue> {
+pub(super) fn considered(doc: &checkpoint_format::JsonValue) -> Vec<checkpoint_format::JsonValue> {
     get(doc, &["route", "considered"])
         .as_array()
         .unwrap()
@@ -25,7 +25,7 @@ fn considered(doc: &checkpoint_format::JsonValue) -> Vec<checkpoint_format::Json
 }
 
 /// The released `agent-1` is still released and ready, at its path.
-fn still_released(w: &World, ws: &Path) {
+pub(super) fn still_released(w: &World, ws: &Path) {
     let record = record_by_name(w, "agent-1");
     assert_eq!(text(&record, &["state"]), "ready");
     assert!(!get(&record, &["released_at"]).is_null());
@@ -194,11 +194,23 @@ fn quick_builds_are_not_worth_a_recycle_and_need_no_deep_look() {
     assert!(get(&doc, &["route", "next"]).as_array().unwrap().is_empty());
     still_released(&w, &ws);
 
-    // 0: never worth it, the same commit included.
+    // 0: the automatic recycle is off. No tree is looked at, so none is
+    // said to be lost, even one a check would refuse.
     w.git(&w.proj(), &["config", "ckpt.buildSeconds", "0"]);
+    w.git(&w.proj(), &["config", "core.symlinks", "false"]);
     let doc = ok(&w, &["ws", "new", "agent-3", "--rev", &c1, "--dry-run"]);
     assert_eq!(text(route(&doc), &["taken"]), "fresh");
-    assert_eq!(text(&considered(&doc)[0], &["code"]), "ws/recycle-slower");
+    assert!(considered(&doc).is_empty(), "{doc:?}");
+    assert_eq!(
+        get(&doc, &["route", "warm_build_lost"]).as_bool(),
+        Some(false)
+    );
+    assert_eq!(
+        text(route(&doc), &["reason"]),
+        "ckpt.buildSeconds is 0, so ckpt does not recycle on its own (--recycle does)"
+    );
+    let out = ck(&w, &["ws", "new", "agent-3", "--rev", &c1, "--dry-run"]);
+    assert!(!out.stdout.contains("NOT recycled"), "{}", out.stdout);
 }
 
 #[test]
@@ -400,6 +412,21 @@ fn a_recycle_stopped_before_it_changed_anything_becomes_a_fresh_tree() {
         "{reason}"
     );
     assert!(reason.contains("[ws/recycle-in-use]"), "{reason}");
+    // The recycle imported the commit before it stopped; the fresh tree
+    // is planned after that, so it does not import it again.
+    assert_eq!(get(&doc, &["imported"]).as_bool(), Some(false), "{doc:?}");
+    // The tree's row says what stopped it: not eligible any more.
+    let rows = considered(&doc);
+    let row = rows
+        .iter()
+        .find(|r| text(r, &["name"]) == "agent-1")
+        .expect("agent-1 was considered");
+    assert_eq!(text(row, &["code"]), "ws/recycle-in-use", "{row:?}");
+    assert_eq!(get(row, &["eligible"]).as_bool(), Some(false));
+    assert_eq!(
+        get(&doc, &["route", "warm_build_lost"]).as_bool(),
+        Some(true)
+    );
     still_released(&w, &ws);
     assert_eq!(snapshot(&ws), before, "the released tree changed");
     assert_ne!(w.ws("agent-2"), ws);

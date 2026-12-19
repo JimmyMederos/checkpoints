@@ -484,3 +484,58 @@ mod tests {
         assert!(unadmitted(parent, Ok(None)).is_ok());
     }
 }
+
+/// The names ckpt writes at the root of a new tree: the marker, and the
+/// gitfile's temporary (`register::admin::write_gitfile`). A commit that
+/// tracks one would have that file overwritten or removed, so `ws new`
+/// refuses it while planning, before anything is recorded or written.
+/// Compared exactly, or under the NTFS fold where the new tree's
+/// filesystem folds case (NTFS opens `.CHECKPOINT-WORKSPACE` for the
+/// marker; a case-sensitive Linux tree holds both).
+pub(super) fn refuse_tracked_reserved(
+    project: &Path,
+    commit: &str,
+    case_insensitive: bool,
+) -> Result<(), CheckpointError> {
+    let reserved = [
+        crate::registry::MARKER_FILE,
+        crate::register::admin::GITFILE_TEMP,
+    ];
+    // `--full-tree`: the commit's root, whatever directory of the
+    // repository the project (and so git's working directory) is.
+    let out = git_run(
+        project,
+        &["ls-tree", "-z", "--name-only", "--full-tree", commit],
+    )
+    .map_err(|e| {
+        fail(
+            "ws/new-not-git",
+            format!(
+                "listing the root of commit {commit} failed ({})",
+                e.reason()
+            ),
+        )
+    })?;
+    for raw in out.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = String::from_utf8_lossy(raw);
+        let hit = reserved.iter().find(|r| {
+            if case_insensitive {
+                checkpoint_fs::ntfs::same_name_any_case(&name, r)
+            } else {
+                name == **r
+            }
+        });
+        if let Some(hit) = hit {
+            return Err(fail(
+                "ws/new-marker-tracked",
+                format!(
+                    "commit {} tracks {name}, a name ckpt writes at the root of every new \
+                     workspace ({hit}); registering a worktree of it would overwrite or remove \
+                     a tracked file; nothing was changed",
+                    short(commit)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}

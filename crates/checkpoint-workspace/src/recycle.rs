@@ -132,8 +132,8 @@ mod util;
 #[cfg(windows)]
 mod windows;
 
-pub use eligible::{plan, preview, tool_state_notes};
-pub use execute::execute;
+pub use eligible::{plan, plan_from, preview, tool_state_notes};
+pub use execute::{execute, execute_or_stop, Stopped};
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
 use {eligible::*, execute::*, staged::*, times::PlacingTime, util::*};
@@ -181,10 +181,10 @@ pub struct RecycleRequest {
     pub choice: Choice,
     /// Read the processes the holder scan could not inspect through `sudo -n`.
     pub sudo_scan: bool,
-    /// `ws new` chose the route itself: a tree is taken only when the
-    /// estimate says the recycle pays off ([`cost`]); one that does not is
-    /// passed over ([`PASSED_OVER`]).
-    pub automatic: bool,
+    /// `ws new` chose the route itself, with the project's build time: a
+    /// tree is taken only when the estimate says the recycle pays off
+    /// ([`cost`]); one that does not is passed over ([`PASSED_OVER`]).
+    pub automatic: Option<cost::BuildSeconds>,
 }
 
 /// A tree the automatic route passed over because it carries too little
@@ -227,7 +227,25 @@ impl Considered {
         }
     }
 
-    /// Passed over by the automatic route's estimate (it could be recycled).
+    /// `eligible`: `true` when every check passed (a tree the estimate passed
+    /// over after them included), `false` when one refused, `null` for a
+    /// tree the estimate passed over before its checks ran.
+    fn eligible_json(&self) -> JsonValue {
+        match &self.refusal {
+            None => JsonValue::Bool(true),
+            Some(_) if self.passed_over() => {
+                let checked = self.estimate.as_ref().is_some_and(|e| e.carried.is_some());
+                if checked {
+                    JsonValue::Bool(true)
+                } else {
+                    JsonValue::Null
+                }
+            }
+            Some(_) => JsonValue::Bool(false),
+        }
+    }
+
+    /// Passed over by the automatic route's estimate, not refused by a check.
     pub fn passed_over(&self) -> bool {
         self.refusal
             .as_ref()
@@ -249,11 +267,7 @@ impl Considered {
                 self.drift
                     .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64)),
             ),
-            // A tree the estimate passed over could be recycled.
-            (
-                "eligible",
-                JsonValue::Bool(self.refusal.is_none() || self.passed_over()),
-            ),
+            ("eligible", self.eligible_json()),
             (
                 "code",
                 self.refusal

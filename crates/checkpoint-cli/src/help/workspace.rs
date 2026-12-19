@@ -72,7 +72,7 @@ pub(super) const NEW: Verb = Verb {
     summary: "a new workspace: a git worktree from the store, faster than git",
     usage: &[
         "ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach] [--fresh]",
-        "    [--path <dir>] [--sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
+        "    [--path <dir>] [--sync | --no-sync] [--sudo-scan] [--threads <n>] [--dry-run] [...]",
         "ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]",
         "ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]",
         "ckpt ws new <name> --continue | --abandon",

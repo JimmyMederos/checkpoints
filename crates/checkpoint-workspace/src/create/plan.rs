@@ -28,6 +28,20 @@ pub fn preview(registry: &Registry, request: NewRequest) -> Result<NewPlan, Chec
     plan_inner(registry, request, true, true)
 }
 
+/// The automatic route of `ws new`: [`plan`] (or [`preview`]) when no
+/// workspace of the project is released, else [`plan_source`] (no target:
+/// `released` is set and the caller plans a recycle from it). Whether one
+/// is released comes from the listing every plan reads anyway, so a
+/// project with nothing to recycle pays nothing more, and a recycle is not
+/// refused for a reason only a new tree has (its default folder, say).
+pub fn plan_auto(
+    registry: &Registry,
+    request: NewRequest,
+    preview: bool,
+) -> Result<NewPlan, CheckpointError> {
+    plan_inner_auto(registry, request, true, preview, true)
+}
+
 /// [`plan`] without a target: the revision, the branch, the repository, the
 /// tree and how its files would come (`ws new --recycle` puts them into a
 /// tree that exists). `target` is empty.
@@ -45,6 +59,16 @@ fn plan_inner(
     with_target: bool,
     preview: bool,
 ) -> Result<NewPlan, CheckpointError> {
+    plan_inner_auto(registry, request, with_target, preview, false)
+}
+
+fn plan_inner_auto(
+    registry: &Registry,
+    request: NewRequest,
+    with_target: bool,
+    preview: bool,
+    auto: bool,
+) -> Result<NewPlan, CheckpointError> {
     if preview && request.resume != Resume::No {
         return Err(fail(
             "cli/usage",
@@ -59,6 +83,8 @@ fn plan_inner(
     let released = listing.records.iter().any(|r| {
         r.state == STATE_READY && r.released_at.is_some() && r.project_id == request.project_id
     });
+    // The automatic route with something released plans the source only.
+    let with_target = with_target && !(auto && released);
     let interrupted = listing
         .records
         .iter()
@@ -926,61 +952,6 @@ pub(crate) fn refuse_unregistrable(
         )),
         Answer::Unknown(why) => Err(unanswered(why)),
     }
-}
-
-/// The names ckpt writes at the root of a new tree: the marker, and the
-/// gitfile's temporary (`register::admin::write_gitfile`). A commit that
-/// tracks one would have that file overwritten or removed, so `ws new`
-/// refuses it while planning, before anything is recorded or written.
-/// Compared exactly, or under the NTFS fold where the new tree's
-/// filesystem folds case (NTFS opens `.CHECKPOINT-WORKSPACE` for the
-/// marker; a case-sensitive Linux tree holds both).
-fn refuse_tracked_reserved(
-    project: &Path,
-    commit: &str,
-    case_insensitive: bool,
-) -> Result<(), CheckpointError> {
-    let reserved = [
-        crate::registry::MARKER_FILE,
-        crate::register::admin::GITFILE_TEMP,
-    ];
-    // `--full-tree`: the commit's root, whatever directory of the
-    // repository the project (and so git's working directory) is.
-    let out = git_run(
-        project,
-        &["ls-tree", "-z", "--name-only", "--full-tree", commit],
-    )
-    .map_err(|e| {
-        fail(
-            "ws/new-not-git",
-            format!(
-                "listing the root of commit {commit} failed ({})",
-                e.reason()
-            ),
-        )
-    })?;
-    for raw in out.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let name = String::from_utf8_lossy(raw);
-        let hit = reserved.iter().find(|r| {
-            if case_insensitive {
-                checkpoint_fs::ntfs::same_name_any_case(&name, r)
-            } else {
-                name == **r
-            }
-        });
-        if let Some(hit) = hit {
-            return Err(fail(
-                "ws/new-marker-tracked",
-                format!(
-                    "commit {} tracks {name}, a name ckpt writes at the root of every new \
-                     workspace ({hit}); registering a worktree of it would overwrite or remove \
-                     a tracked file; nothing was changed",
-                    short(commit)
-                ),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// `path` canonical, in the plain form ([`checkpoint_fs::ntfs::canonicalize_plain`]).
