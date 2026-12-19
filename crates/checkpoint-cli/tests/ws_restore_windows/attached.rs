@@ -14,12 +14,21 @@ fn status(tree: &Path) -> String {
 
 /// Git may change line ends as it writes a file. Nothing here goes through Git:
 /// every byte is the checkpoint's, and the status is the one it was.
+///
+/// `core.autocrlf` is set before `ws new` checks the tree out, so the tree's
+/// bytes are what Git writes under it. Set afterwards, the tree would hold
+/// what the machine's own setting wrote (ckpt runs Git with the system
+/// configuration, where Git for Windows sets `autocrlf=true`, and this test's
+/// `git` without it): CRLF files whose blobs are LF, which `autocrlf=false`
+/// calls modified. The status before the reclaim hides that only while Git
+/// trusts the index's stat data (files written a tick before the index), and
+/// the restored index, read from the commit, has none, so the two statuses
+/// differed on a slow runner.
 #[test]
 fn line_ends_are_as_they_were() {
     for auto in ["true", "input", "false"] {
-        let w = World::new("attached-crlf");
+        let w = World::configured("attached-crlf", &[("core.autocrlf", auto)]);
         let project = w.sb.project();
-        git(&project, &["config", "core.autocrlf", auto]);
         write(&w.tree, "src/crlf.txt", "one\r\ntwo\r\n");
         write(&w.tree, "src/mixed.txt", "one\r\ntwo\n");
         git(&w.tree, &["add", "src/crlf.txt"]);
