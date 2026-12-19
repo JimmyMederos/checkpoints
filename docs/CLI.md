@@ -2424,7 +2424,11 @@ path, or a slot folder of `<project>.ws`).
   (`recycle`), `commit`, `branch`, `resumed`, `removed`, `written`, `kept`,
   `rehashed` (files whose content was read again, because their stat had moved
   or says too little; on Windows all that were kept), `synced_files` (files whose
-  bytes were made durable before they were placed), `rescue_checkpoints`, `carried {files, bytes, roots}`,
+  bytes were made durable before they were placed), `barriers {files,
+  directories, filesystems, total}` (the durability barriers the run asked
+  for, `fsync` and its kin, from the start of its planning; git's own are not
+  counted: a slow run with few of them waited on the disk, not on ckpt),
+  `rescue_checkpoints`, `carried {files, bytes, roots}`,
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
   `git`, `elapsed_ms` (milliseconds per step: `plan` is the new commit's

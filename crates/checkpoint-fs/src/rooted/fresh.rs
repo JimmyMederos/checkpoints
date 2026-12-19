@@ -723,6 +723,7 @@ impl<D: DirHandle> FreshDir<'_, D> {
                 .map_err(|e| io_err(e, "set file time", rel))?;
         }
         if sync {
+            crate::barriers::file();
             file.sync_all().map_err(|e| io_err(e, "sync file", rel))?;
         }
         let _ = self.tree;

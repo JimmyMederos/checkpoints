@@ -433,6 +433,7 @@ pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&lock)?;
+    checkpoint_fs::barriers::file();
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // The lock is this run's own: one that stays would stop every later git
@@ -465,6 +466,7 @@ pub(super) fn sync_path(path: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
+    checkpoint_fs::barriers::file();
     #[cfg(windows)]
     {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {

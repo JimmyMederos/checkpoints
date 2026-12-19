@@ -211,6 +211,7 @@ pub(super) fn sync_file_verified(
             if file_id(&writable)? != expected_id {
                 return Ok(SyncVerified::IdentityChanged);
             }
+            crate::barriers::file();
             writable.sync_all()?;
             return Ok(SyncVerified::Synced);
         }
@@ -282,6 +283,7 @@ pub(super) fn sync_file_verified(
         if file_id(&writable)? != expected_id {
             return Ok(SyncVerified::IdentityChanged);
         }
+        crate::barriers::file();
         writable.sync_all()?;
         Ok(SyncVerified::Synced)
     })();

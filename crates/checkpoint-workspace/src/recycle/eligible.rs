@@ -30,6 +30,7 @@ fn plan_inner(
     preview: bool,
 ) -> Result<Planned, CheckpointError> {
     let started = Instant::now();
+    let barriers_from = SyncCounts::now();
     if request.new.path.is_some() {
         return Err(fail(
             "ws/recycle-path",
@@ -133,6 +134,7 @@ fn plan_inner(
                     tool_state,
                     steps,
                     started,
+                    barriers_from,
                     source,
                 })));
             }

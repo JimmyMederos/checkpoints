@@ -11,6 +11,7 @@ pub fn execute(
 ) -> Result<RecycleReport, CheckpointError> {
     // `total` is the whole run, planning included.
     let started = plan.started;
+    let barriers_from = plan.barriers_from;
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
@@ -121,14 +122,16 @@ pub fn execute(
         }
     };
     run.timings.push(("total", ms(started)));
-    Ok(report(
+    let mut report = report(
         run,
         git,
         false,
         plan.considered,
         plan.carried,
         plan.tool_state,
-    ))
+    );
+    report.barriers = SyncCounts::now().since(barriers_from);
+    Ok(report)
 }
 
 /// A failure before the clearing began leaves the tree as it was: the old
@@ -331,6 +334,7 @@ pub(super) fn report(
         kept: run.counts.kept,
         rehashed: run.counts.rehashed,
         synced: run.counts.synced,
+        barriers: SyncCounts::default(),
         carried,
         considered,
         git,

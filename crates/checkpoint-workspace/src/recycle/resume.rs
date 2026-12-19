@@ -22,7 +22,8 @@ pub fn resume(
     abandon: bool,
     sudo_scan: bool,
 ) -> Result<RecycleReport, CheckpointError> {
-    resume_run(registry, ident, request, abandon, sudo_scan).map_err(|err| {
+    let barriers_from = SyncCounts::now();
+    let mut report = resume_run(registry, ident, request, abandon, sudo_scan).map_err(|err| {
         let listed = registry.list().ok();
         let stopped = listed.and_then(|all| {
             let mut all = all.records.into_iter();
@@ -32,7 +33,9 @@ pub fn resume(
             Some(r) => crate::create::with_the_way_on(registry, &r.workspace_id, err),
             None => err,
         }
-    })
+    })?;
+    report.barriers = SyncCounts::now().since(barriers_from);
+    Ok(report)
 }
 
 fn resume_run(
@@ -279,6 +282,7 @@ pub(super) fn not_begun(store: &Path, new: Record, from: RecycledFrom) -> Recycl
         kept: 0,
         rehashed: 0,
         synced: 0,
+        barriers: SyncCounts::default(),
         rescue: Vec::new(),
         carried: (0, 0, Vec::new()),
         considered: Vec::new(),
@@ -431,6 +435,7 @@ pub(super) fn abandon_run(
         kept: 0,
         rehashed: 0,
         synced: 0,
+        barriers: SyncCounts::default(),
         rescue,
         carried: (0, 0, Vec::new()),
         considered: Vec::new(),

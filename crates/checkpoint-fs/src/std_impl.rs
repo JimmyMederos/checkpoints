@@ -798,6 +798,7 @@ impl DirHandle for StdDir {
         // fsync on a directory handle is a real POSIX guarantee (R5).
         #[cfg(feature = "test-directory-sync")]
         crate::directory_sync_test::before_sync(self)?;
+        crate::barriers::directory();
         self.file.sync_all()?;
         Ok(true)
     }
@@ -807,6 +808,7 @@ impl DirHandle for StdDir {
         // syncfs(2) on the held descriptor: the filesystem this handle is on,
         // never one named by a path. Since Linux 5.8 it also reports a
         // writeback error met by any earlier write on that filesystem.
+        crate::barriers::filesystem();
         retry_on_intr(|| rustix::fs::syncfs(&self.file)).map_err(io::Error::from)?;
         Ok(true)
     }

@@ -92,6 +92,7 @@ use std::time::Instant;
 use checkpoint_capture::{Boundary, StatStamp};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::barriers::SyncCounts;
 use checkpoint_fs::{EntryKind, PlatformRootedDir, PublishOptions};
 use checkpoint_gitread::{GitRepo, Oid, MODE_GITLINK};
 use checkpoint_history::StoreReader;
@@ -285,6 +286,8 @@ pub struct RecyclePlan {
     pub steps: Vec<(&'static str, u64)>,
     /// When the planning began: the report's `total` counts from here.
     pub started: Instant,
+    /// The durability barriers asked for before the planning began.
+    pub barriers_from: SyncCounts,
 }
 
 impl RecyclePlan {
@@ -361,6 +364,9 @@ pub struct RecycleReport {
     pub rehashed: u64,
     /// Files whose bytes were made durable before they were placed.
     pub synced: u64,
+    /// The durability barriers this run asked for, from the start of its
+    /// planning (or of the resume) to its report; git's own are not counted.
+    pub barriers: SyncCounts,
     pub rescue: Vec<String>,
     pub carried: (u64, u64, Vec<String>),
     pub considered: Vec<Considered>,
@@ -400,6 +406,7 @@ impl RecycleReport {
         o.set("kept", JsonValue::Int(self.kept as i64));
         o.set("rehashed", JsonValue::Int(self.rehashed as i64));
         o.set("synced_files", JsonValue::Int(self.synced as i64));
+        o.set("barriers", barriers_json(&self.barriers));
         o.set("rescue_checkpoints", strings(&self.rescue));
         o.set("carried", carried_json(&self.carried));
         o.set("considered", considered_json(&self.considered));
@@ -413,6 +420,15 @@ impl RecycleReport {
         o.set("notes", strings(&self.notes));
         JsonValue::Object(o)
     }
+}
+
+fn barriers_json(counts: &SyncCounts) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("files", JsonValue::Int(counts.files as i64)),
+        ("directories", JsonValue::Int(counts.directories as i64)),
+        ("filesystems", JsonValue::Int(counts.filesystems as i64)),
+        ("total", JsonValue::Int(counts.total() as i64)),
+    ]))
 }
 
 fn opt(text: Option<&str>) -> JsonValue {

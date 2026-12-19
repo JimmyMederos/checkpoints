@@ -320,6 +320,7 @@ impl Run<'_> {
                     #[cfg(not(windows))]
                     let opened = open(rel);
                     let done = opened.and_then(|file| {
+                        checkpoint_fs::barriers::file();
                         file.sync_data()
                             .map_err(|e| not_durable(rel, e.to_string()))
                     });
