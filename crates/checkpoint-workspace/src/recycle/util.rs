@@ -155,37 +155,82 @@ pub(super) fn sync_dirs<'a>(
 /// 0.23-0.29 s.
 pub(super) const BARRIER_THREADS: usize = 64;
 
-/// Run `each` on every one of `items`, up to [`BARRIER_THREADS`] at once.
-/// It returns only when every call that began has ended, so each barrier
-/// that succeeded is complete before what follows (a phase record, a
-/// rename) is done. After a failure no new call begins, and the first
-/// failure is returned.
+/// Open files each barrier thread may hold at once: a file or a directory,
+/// and the parents a rooted open walks through.
+const FILES_PER_THREAD: u64 = 4;
+
+/// Open files left to the rest of the process (git pipes, the store's lock,
+/// the holder scan, the standard streams).
+const FILES_KEPT: u64 = 64;
+
+/// How many barrier threads `nofile` (the soft open-file limit) allows: at
+/// most [`BARRIER_THREADS`], at least one, and never so many that they could
+/// use more than the limit less [`FILES_KEPT`] (review of d027d844, finding 4:
+/// 64 threads under `nofile=128` ran out of descriptors).
+pub(super) fn barrier_threads_for(nofile: Option<u64>) -> usize {
+    let Some(nofile) = nofile else {
+        return BARRIER_THREADS;
+    };
+    let room = nofile.saturating_sub(FILES_KEPT) / FILES_PER_THREAD;
+    usize::try_from(room)
+        .unwrap_or(usize::MAX)
+        .clamp(1, BARRIER_THREADS)
+}
+
+/// Run `each` on every one of `items`, on up to [`barrier_threads_for`] the
+/// process's open-file limit at once, the calling thread among them. It
+/// returns only when every call that began has ended, so each barrier that
+/// succeeded is complete before what follows (a phase record, a rename) is
+/// done. After a failure no new call begins, and the first failure is
+/// returned: no item is ever passed over. A thread that cannot be started
+/// only means fewer at once (the calling thread does the work if none can).
 pub(super) fn in_parallel<T: Sync>(
     items: &[T],
     each: impl Fn(&T) -> Result<(), CheckpointError> + Sync,
 ) -> Result<(), CheckpointError> {
+    in_parallel_on(
+        barrier_threads_for(checkpoint_fs::barriers::open_file_limit()),
+        items,
+        each,
+    )
+}
+
+/// [`in_parallel`] on at most `threads` threads.
+fn in_parallel_on<T: Sync>(
+    threads: usize,
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), CheckpointError> + Sync,
+) -> Result<(), CheckpointError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    if items.len() <= 1 {
+    if items.len() <= 1 || threads <= 1 {
         return items.iter().try_for_each(each);
     }
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
-    std::thread::scope(|scope| {
-        for _ in 0..BARRIER_THREADS.min(items.len()) {
-            scope.spawn(|| {
-                while !stop.load(Ordering::SeqCst) {
-                    let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) else {
-                        break;
-                    };
-                    if let Err(err) = each(item) {
-                        stop.store(true, Ordering::SeqCst);
-                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.get_or_insert(err);
-                    }
-                }
-            });
+    let work = || {
+        while !stop.load(Ordering::SeqCst) {
+            let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                break;
+            };
+            if let Err(err) = each(item) {
+                stop.store(true, Ordering::SeqCst);
+                let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                slot.get_or_insert(err);
+            }
         }
+    };
+    std::thread::scope(|scope| {
+        // The calling thread is one of them.
+        for _ in 1..threads.min(items.len()) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
     });
     match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
         Some(err) => Err(err),
@@ -653,4 +698,69 @@ pub(super) fn checkout_manifest(
             )
         })?;
     crate::create::manifest_for_checkout(&manifest, umask)
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A low open-file limit means fewer threads, never none and never more
+    /// than the limit can hold (review of d027d844, finding 4).
+    #[test]
+    fn the_open_file_limit_bounds_the_threads() {
+        assert_eq!(barrier_threads_for(None), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(1 << 20)), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(1024)), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(128)), 16);
+        assert_eq!(barrier_threads_for(Some(64)), 1);
+        assert_eq!(barrier_threads_for(Some(0)), 1);
+        for nofile in [70, 100, 128, 200, 256, 300] {
+            let threads = barrier_threads_for(Some(nofile)) as u64;
+            assert!(
+                threads * FILES_PER_THREAD + FILES_KEPT <= nofile.max(68),
+                "{nofile}"
+            );
+        }
+    }
+
+    /// Every item is done once, whatever the number of threads.
+    #[test]
+    fn every_item_is_done_once() {
+        for threads in [1, 2, 7, 64] {
+            let items: Vec<usize> = (0..500).collect();
+            let done: Vec<AtomicUsize> = (0..500).map(|_| AtomicUsize::new(0)).collect();
+            in_parallel_on(threads, &items, |i| {
+                done[*i].fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                done.iter().all(|d| d.load(Ordering::SeqCst) == 1),
+                "{threads}"
+            );
+        }
+    }
+
+    /// A failure is returned, after every call that began has ended; the
+    /// items after it are not reported as done.
+    #[test]
+    fn a_failure_is_returned_and_nothing_is_passed_over_silently() {
+        for threads in [1, 4, 64] {
+            let items: Vec<usize> = (0..300).collect();
+            let running = AtomicUsize::new(0);
+            let err = in_parallel_on(threads, &items, |i| {
+                running.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                running.fetch_sub(1, Ordering::SeqCst);
+                if *i == 150 {
+                    return Err(fail("ws/recycle-not-durable", "no"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.code, "ws/recycle-not-durable", "{threads}");
+            assert_eq!(running.load(Ordering::SeqCst), 0, "{threads}");
+        }
+    }
 }

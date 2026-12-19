@@ -29,6 +29,21 @@ pub fn filesystem() {
     FILESYSTEMS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// This process's soft limit on open files (`RLIMIT_NOFILE`), or `None` when
+/// there is none, it cannot be read, or the system has no such limit
+/// (Windows). Work that issues barriers from many threads at once sizes its
+/// pool by it, so it never runs out of descriptors (EMFILE) on the way.
+pub fn open_file_limit() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        rustix::process::getrlimit(rustix::process::Resource::Nofile).current
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 /// Barriers asked for so far (or between two readings).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncCounts {
