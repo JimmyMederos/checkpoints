@@ -236,9 +236,8 @@ impl Run<'_> {
                     .unwrap_or_default(),
             );
         }
-        for dir in &touched {
-            sync_directory(tree, dir)?;
-        }
+        let touched: Vec<String> = touched.into_iter().collect();
+        in_parallel(&touched, |dir| sync_directory(tree, dir))?;
         if !same_tree(parent) {
             return Err(fail(
                 "ws/recycle-tree-changed",
@@ -270,19 +269,19 @@ impl Run<'_> {
 
     /// Make the bytes of every file at `paths` (relative to `dir`) durable:
     /// writeback is started for all of them first, then each is opened,
-    /// `fdatasync`ed and closed by one of a few threads, so no more than that
-    /// many are open at once. Any file that cannot be opened or synced is an
+    /// `fdatasync`ed and closed by one of [`BARRIER_THREADS`] threads, so no
+    /// more than that many are open at once. Any file that cannot be opened or synced is an
     /// error (`ws/recycle-not-durable`), never skipped (review round 3,
     /// finding 2). Never a filesystem-wide sync, which waits for every dirty
     /// page of the disk, other processes' builds included. Measured on 544
     /// files (round 2): one at a time 1.7-2.2 s; 8 threads 0.9 s (1.05 s right
     /// after a build); writeback started first, then 8 threads, 0.25-0.54 s
-    /// (0.26 s right after a build). Returns how many were synced.
+    /// (0.26 s right after a build); 64 threads instead of 8 took 300 files
+    /// from 1.0 s to 0.25 s. Returns how many were synced.
     pub(super) fn sync_files(
         dir: &PlatformRootedDir,
         paths: &[String],
     ) -> Result<u64, CheckpointError> {
-        const THREADS: usize = 8;
         let not_durable = |rel: &str, why: String| {
             fail(
                 "ws/recycle-not-durable",
@@ -300,46 +299,23 @@ impl Run<'_> {
         for rel in paths {
             checkpoint_fs::start_writeback(&open(rel)?);
         }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
         let synced = std::sync::atomic::AtomicU64::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..THREADS.min(paths.len()) {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let Some(rel) = paths.get(i) else { break };
-                    // Windows flushes only through a handle with write
-                    // access (DESIGN B9); elsewhere the read handle does.
-                    #[cfg(windows)]
-                    let opened = dir
-                        .open_regular_file_write(rel)
-                        .map_err(|e| not_durable(rel, e.message))
-                        .and_then(|f| {
-                            f.ok_or_else(|| not_durable(rel, "it is not there".to_string()))
-                        });
-                    #[cfg(not(windows))]
-                    let opened = open(rel);
-                    let done = opened.and_then(|file| {
-                        checkpoint_fs::barriers::file();
-                        file.sync_data()
-                            .map_err(|e| not_durable(rel, e.to_string()))
-                    });
-                    match done {
-                        Ok(()) => {
-                            synced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Err(err) => {
-                            let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
-                            slot.get_or_insert(err);
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-        if let Some(err) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
-            return Err(err);
-        }
+        in_parallel(paths, |rel| {
+            // Windows flushes only through a handle with write access
+            // (DESIGN B9); elsewhere the read handle does.
+            #[cfg(windows)]
+            let file = dir
+                .open_regular_file_write(rel)
+                .map_err(|e| not_durable(rel, e.message))?
+                .ok_or_else(|| not_durable(rel, "it is not there".to_string()))?;
+            #[cfg(not(windows))]
+            let file = open(rel)?;
+            checkpoint_fs::barriers::file();
+            file.sync_data()
+                .map_err(|e| not_durable(rel, e.to_string()))?;
+            synced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })?;
         Ok(synced.into_inner())
     }
 }

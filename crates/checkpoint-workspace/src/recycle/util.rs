@@ -112,7 +112,8 @@ pub(super) fn sync_directory(dir: &PlatformRootedDir, rel: &str) -> Result<(), C
     ))
 }
 
-/// fsync the directory holding each of `paths` (and the root).
+/// fsync the directory holding each of `paths` (and the root), all of them
+/// before it returns ([`in_parallel`]).
 pub(super) fn sync_dirs<'a>(
     tree: &PlatformRootedDir,
     paths: impl Iterator<Item = &'a str>,
@@ -126,17 +127,64 @@ pub(super) fn sync_dirs<'a>(
             at = up;
         }
     }
-    for dir in dirs {
+    let dirs: Vec<String> = dirs.into_iter().collect();
+    in_parallel(&dirs, |dir| {
         // A directory the clearing removed is gone: nothing to sync there.
         if dir.is_empty()
             || tree
-                .metadata(&dir)?
+                .metadata(dir)?
                 .is_some_and(|m| m.kind == EntryKind::Dir)
         {
-            sync_directory(tree, &dir)?;
+            sync_directory(tree, dir)?;
         }
+        Ok(())
+    })
+}
+
+/// How many durability barriers a recycle has in flight at once. A
+/// journaling filesystem commits flushes that wait together in one journal
+/// commit, so they cost little more than one. Measured on an ext4 NVMe disk:
+/// 300 directory fsyncs one at a time 1.9-3.3 s, 8 at once 0.53-0.64 s, 64
+/// at once 0.09-0.11 s; 300 file fdatasyncs 8 at once 1.0-1.1 s, 64 at once
+/// 0.23-0.29 s.
+pub(super) const BARRIER_THREADS: usize = 64;
+
+/// Run `each` on every one of `items`, up to [`BARRIER_THREADS`] at once.
+/// It returns only when every call that began has ended, so each barrier
+/// that succeeded is complete before what follows (a phase record, a
+/// rename) is done. After a failure no new call begins, and the first
+/// failure is returned.
+pub(super) fn in_parallel<T: Sync>(
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), CheckpointError> + Sync,
+) -> Result<(), CheckpointError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    if items.len() <= 1 {
+        return items.iter().try_for_each(each);
     }
-    Ok(())
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..BARRIER_THREADS.min(items.len()) {
+            scope.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                        break;
+                    };
+                    if let Err(err) = each(item) {
+                        stop.store(true, Ordering::SeqCst);
+                        let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                        slot.get_or_insert(err);
+                    }
+                }
+            });
+        }
+    });
+    match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// The entries are one file: the same bytes and the same permission bits, which
