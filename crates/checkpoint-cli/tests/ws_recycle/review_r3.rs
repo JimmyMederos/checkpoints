@@ -7,8 +7,8 @@ use super::*;
 /// R3-A: `sync_files` opened every placed file at once and dropped the ones
 /// it could not open (EMFILE included), so under a low open-file limit most
 /// placed files were never fdatasync'ed, yet the run succeeded. Run under
-/// `prlimit --nofile=128`: the run either refuses, or reports every
-/// regular file it placed as synced (`synced_files`).
+/// `prlimit --nofile=128`: the run succeeds and reports every regular file
+/// it placed as synced (`synced_files`).
 #[cfg(target_os = "linux")]
 #[test]
 fn review_r3_sync_silently_skips_files_it_cannot_open() {
@@ -58,9 +58,10 @@ fn review_r3_sync_silently_skips_files_it_cannot_open() {
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
-    if output.status.code() != Some(0) {
-        return; // a refusal is honest
-    }
+    // The barrier threads are bounded by the open-file limit, so the run
+    // has the descriptors it needs and succeeds (review of d027d844,
+    // finding 4: 64 threads under this limit ran out of them).
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
     let doc = checkpoint_format::parse_json(&stdout).unwrap();
     let int = |key: &str| get(&doc, &[key]).as_int().unwrap();
     // c1 -> c2 writes two links (main-link, keep/k00.txt), which hold no

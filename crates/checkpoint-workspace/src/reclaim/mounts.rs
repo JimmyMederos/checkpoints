@@ -81,12 +81,12 @@ pub struct Hit {
 /// The most offenders one walk collects before it stops looking for more.
 const MAX_HITS: usize = 64;
 
-/// The first directory beneath `root` whose device differs from the root's,
-/// as a `/`-separated relative path. `Err` names the first directory that
-/// could not be read, so the scan is never silently partial.
+/// The first directory beneath `root` (by path) whose device differs from
+/// the root's, as a `/`-separated relative path. `Err` names a directory
+/// that could not be read, so the scan is never silently partial.
 pub fn find_nested_mount(
     root: &Path,
-    device: &dyn Fn(&Metadata) -> Option<u64>,
+    device: &(dyn Fn(&Metadata) -> Option<u64> + Sync),
 ) -> Result<Option<String>, (String, io::Error)> {
     Ok(find_nested_mounts_with(root, device, &|_| Ok(None))?
         .into_iter()
@@ -96,24 +96,35 @@ pub fn find_nested_mount(
 
 /// Every directory beneath `root` (up to a cap) that is the root of a mount
 /// by the kernel's attribute (`mount_root`) or on another device than the
-/// root's (`device`), without entering it. Symlinks are never followed.
+/// root's (`device`), without entering it, sorted by path. Symlinks are never
+/// followed. The directories are read by several threads at once (on a cold
+/// cache each one's inode is a disk read); every one is looked at, as
+/// before, unless a directory cannot be read or the cap is reached.
 pub fn find_nested_mounts_with(
     root: &Path,
-    device: &dyn Fn(&Metadata) -> Option<u64>,
-    mount_root: &dyn Fn(&Path) -> io::Result<Option<bool>>,
+    device: &(dyn Fn(&Metadata) -> Option<u64> + Sync),
+    mount_root: &(dyn Fn(&Path) -> io::Result<Option<bool>> + Sync),
 ) -> Result<Vec<Hit>, (String, io::Error)> {
-    let mut hits = Vec::new();
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
     let Some(root_device) = std::fs::symlink_metadata(root)
         .map_err(|e| (String::new(), e))
         .map(|m| device(&m))?
     else {
-        return Ok(hits);
+        return Ok(Vec::new());
     };
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| (rel.clone(), e))?;
+    let stack = Mutex::new(vec![(root.to_path_buf(), String::new())]);
+    // Directories queued or being read; zero means the walk is done.
+    let pending = AtomicUsize::new(1);
+    let stop = AtomicBool::new(false);
+    let hits: Mutex<Vec<Hit>> = Mutex::new(Vec::new());
+    let failed: Mutex<Option<(String, io::Error)>> = Mutex::new(None);
+    // One directory: its subdirectories are judged, and the ordinary ones
+    // queued.
+    let read = |dir: &Path, rel: &str| -> Result<(), (String, io::Error)> {
+        let entries = std::fs::read_dir(dir).map_err(|e| (rel.to_string(), e))?;
         for entry in entries {
-            let entry = entry.map_err(|e| (rel.clone(), e))?;
+            let entry = entry.map_err(|e| (rel.to_string(), e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let here = if rel.is_empty() {
                 name
@@ -137,20 +148,57 @@ pub fn find_nested_mounts_with(
             };
             if let Some(cause) = cause {
                 // Not entered: whatever is beneath is not this tree's.
+                let mut hits = hits.lock().unwrap_or_else(|p| p.into_inner());
                 hits.push(Hit { path: here, cause });
                 if hits.len() >= MAX_HITS {
-                    return Ok(hits);
+                    stop.store(true, Ordering::SeqCst);
+                    return Ok(());
                 }
                 continue;
             }
-            stack.push((entry.path(), here));
+            pending.fetch_add(1, Ordering::SeqCst);
+            stack
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((entry.path(), here));
         }
+        Ok(())
+    };
+    let threads = checkpoint_capture::stat_cache::default_threads().max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let job = stack.lock().unwrap_or_else(|p| p.into_inner()).pop();
+                let Some((dir, rel)) = job else {
+                    if pending.load(Ordering::SeqCst) == 0 {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                    continue;
+                };
+                if let Err(err) = read(&dir, &rel) {
+                    stop.store(true, Ordering::SeqCst);
+                    failed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert(err);
+                }
+                pending.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    if let Some(err) = failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        return Err(err);
     }
+    let mut hits = hits.into_inner().unwrap_or_else(|p| p.into_inner());
+    hits.sort_by(|a, b| a.path.cmp(&b.path));
+    hits.truncate(MAX_HITS);
     Ok(hits)
 }
 
-/// What a scan of one tree found. Never partial: a part that could not be
-/// read is recorded, not skipped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Findings {
     /// Mount points beneath the root (relative, sorted): from the mount

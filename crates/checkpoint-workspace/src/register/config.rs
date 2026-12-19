@@ -168,8 +168,13 @@ fn place(file: &Option<PathBuf>) -> String {
 
 /// The first `gitdir:` condition in the include closure, matched now or
 /// not. Yes: the key and the file that holds it.
+#[cfg(all(test, unix))]
 pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
-    match closure(root) {
+    gitdir_in(&closure(root))
+}
+
+fn gitdir_in(closure: &Answer<Vec<Row>>) -> Answer<String> {
+    match closure {
         Answer::Yes(rows) => rows
             .iter()
             .find(|(_, key, _)| is_gitdir_condition(key))
@@ -177,7 +182,7 @@ pub(crate) fn gitdir_include(root: &Path) -> Answer<String> {
                 Answer::Yes(format!("{key}, in {}", place(file)))
             }),
         Answer::No => Answer::No,
-        Answer::Unknown(why) => Answer::Unknown(why),
+        Answer::Unknown(why) => Answer::Unknown(why.clone()),
     }
 }
 
@@ -215,7 +220,29 @@ fn layout_key(key: &str, value: &Option<String>) -> Option<&'static str> {
 /// partial clone or a promisor remote, in effect now (`root`'s typed
 /// answers) or set anywhere in the include closure, whatever the include's
 /// condition. Yes: what it is, in words.
+#[cfg(all(test, unix))]
 pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
+    unsupported_layout_and_gitdir(root, common).0
+}
+
+/// `unsupported_layout` and `gitdir_include` from one read of the include
+/// closure, not one each (each is a git run per file of it). When the layout
+/// is answered before the closure is read, the second answer is `No`: the
+/// caller stops at the first.
+pub(crate) fn unsupported_layout_and_gitdir(
+    root: &Path,
+    common: &Path,
+) -> (Answer<String>, Answer<String>) {
+    let early = early_layout(root, common);
+    if !matches!(early, Answer::No) {
+        return (early, Answer::No);
+    }
+    let closure = closure(root);
+    (layout_in(&closure), gitdir_in(&closure))
+}
+
+/// What the typed answers in effect at `root` say of the layout.
+fn early_layout(root: &Path, common: &Path) -> Answer<String> {
     match gitio::config_bool(root, "core.sparsecheckout") {
         Answer::Yes(()) => {
             return Answer::Yes("sparse checkout is on (core.sparseCheckout)".into())
@@ -232,7 +259,12 @@ pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
         Answer::No => {}
         Answer::Unknown(why) => return Answer::Unknown(why),
     }
-    match closure(root) {
+    Answer::No
+}
+
+/// A layout key set anywhere in the include closure.
+fn layout_in(closure: &Answer<Vec<Row>>) -> Answer<String> {
+    match closure {
         Answer::Yes(rows) => rows
             .iter()
             .find_map(|(file, key, value)| {
@@ -240,7 +272,7 @@ pub(crate) fn unsupported_layout(root: &Path, common: &Path) -> Answer<String> {
             })
             .map_or(Answer::No, Answer::Yes),
         Answer::No => Answer::No,
-        Answer::Unknown(why) => Answer::Unknown(why),
+        Answer::Unknown(why) => Answer::Unknown(why.clone()),
     }
 }
 

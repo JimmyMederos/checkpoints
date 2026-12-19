@@ -876,7 +876,9 @@ pub(crate) fn refuse_unregistrable(
         }
         Answer::Unknown(why) => return Err(unanswered(why)),
     }
-    match crate::register::config::unsupported_layout(project, common_dir) {
+    let (layout, gitdir) =
+        crate::register::config::unsupported_layout_and_gitdir(project, common_dir);
+    match layout {
         Answer::No => {}
         Answer::Yes(what) => {
             return Err(refusal(
@@ -899,7 +901,7 @@ pub(crate) fn refuse_unregistrable(
         }
         Answer::Unknown(why) => return Err(unanswered(why)),
     }
-    match crate::register::config::gitdir_include(project) {
+    match gitdir {
         Answer::No => Ok(()),
         Answer::Yes(key) => Err(refusal(
             if restore {

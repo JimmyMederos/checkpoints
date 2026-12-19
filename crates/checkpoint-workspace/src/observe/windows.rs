@@ -113,7 +113,8 @@ fn resolve(
 
 /// Count files and bytes beneath each pruned path of the tree at `root`,
 /// and note any protected metadata, aside names and bind links beneath them.
-pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
+/// The sizes come with the listing here, so they are always measured.
+pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow], _sizes: bool) -> Measured {
     let mut roots: Vec<IgnoredRoot> = pruned
         .iter()
         .map(|row| IgnoredRoot {

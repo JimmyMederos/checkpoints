@@ -433,6 +433,7 @@ pub(super) fn sync_dir(dir: &WinDir) -> io::Result<bool> {
         Err(e) if e.raw_os_error() == Some(5) => return Ok(false),
         Err(e) => return Err(e),
     };
+    crate::barriers::directory();
     // Safety: the handle is live and has write access to the directory.
     if unsafe { FlushFileBuffers(writable.as_raw_handle() as HANDLE) } == 0 {
         return Err(io::Error::last_os_error());

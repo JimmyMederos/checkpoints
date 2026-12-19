@@ -288,6 +288,7 @@ impl StoreLock {
 fn sync_root_dir(root: &Path) -> Result<(), CheckpointError> {
     #[cfg(unix)]
     {
+        checkpoint_fs::barriers::directory();
         std::fs::File::open(root)
             .and_then(|dir| dir.sync_all())
             .map_err(|e| io_err(e, "sync store root dir", &root.display().to_string()))

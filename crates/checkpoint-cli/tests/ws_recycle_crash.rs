@@ -35,6 +35,8 @@ use support::{snapshot, text, write, Entry, World};
 mod copied;
 #[path = "ws_recycle_crash/moved.rs"]
 mod moved;
+#[path = "ws_recycle_crash/rescue_save.rs"]
+mod rescue_save;
 #[path = "ws_recycle_crash/restored.rs"]
 mod restored;
 #[path = "ws_recycle_crash/review.rs"]

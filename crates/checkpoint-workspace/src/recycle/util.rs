@@ -4,9 +4,15 @@ use super::*;
 
 /// The rescue a recycled record keeps, in the shape `ws restore` reads.
 pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &str) -> ReclaimInfo {
+    // The totals were recorded from the proof of the first rescue checkpoint
+    // (an empty tree's are zero, and so are those of a record written before
+    // they were: those are read again).
     let first = info.rescue_checkpoints.first().cloned().unwrap_or_default();
-    let (saved_files, saved_bytes) = crate::reclaim::manifest_totals(store, &first)
-        .unwrap_or((info.saved_files, info.saved_bytes));
+    let (saved_files, saved_bytes) = if info.saved_files > 0 {
+        (info.saved_files, info.saved_bytes)
+    } else {
+        crate::reclaim::manifest_totals(store, &first).unwrap_or((0, 0))
+    };
     ReclaimInfo {
         op: info.op.clone(),
         phase: PHASE_DONE.to_string(),
@@ -112,7 +118,8 @@ pub(super) fn sync_directory(dir: &PlatformRootedDir, rel: &str) -> Result<(), C
     ))
 }
 
-/// fsync the directory holding each of `paths` (and the root).
+/// fsync the directory holding each of `paths` (and the root), all of them
+/// before it returns ([`in_parallel`]).
 pub(super) fn sync_dirs<'a>(
     tree: &PlatformRootedDir,
     paths: impl Iterator<Item = &'a str>,
@@ -126,17 +133,109 @@ pub(super) fn sync_dirs<'a>(
             at = up;
         }
     }
-    for dir in dirs {
+    let dirs: Vec<String> = dirs.into_iter().collect();
+    in_parallel(&dirs, |dir| {
         // A directory the clearing removed is gone: nothing to sync there.
         if dir.is_empty()
             || tree
-                .metadata(&dir)?
+                .metadata(dir)?
                 .is_some_and(|m| m.kind == EntryKind::Dir)
         {
-            sync_directory(tree, &dir)?;
+            sync_directory(tree, dir)?;
         }
+        Ok(())
+    })
+}
+
+/// How many durability barriers a recycle has in flight at once. A
+/// journaling filesystem commits flushes that wait together in one journal
+/// commit, so they cost little more than one. Measured on an ext4 NVMe disk:
+/// 300 directory fsyncs one at a time 1.9-3.3 s, 8 at once 0.53-0.64 s, 64
+/// at once 0.09-0.11 s; 300 file fdatasyncs 8 at once 1.0-1.1 s, 64 at once
+/// 0.23-0.29 s.
+pub(super) const BARRIER_THREADS: usize = 64;
+
+/// Open files each barrier thread may hold at once: a file or a directory,
+/// and the parents a rooted open walks through.
+const FILES_PER_THREAD: u64 = 4;
+
+/// Open files left to the rest of the process (git pipes, the store's lock,
+/// the holder scan, the standard streams).
+const FILES_KEPT: u64 = 64;
+
+/// How many barrier threads `nofile` (the soft open-file limit) allows: at
+/// most [`BARRIER_THREADS`], at least one, and never so many that they could
+/// use more than the limit less [`FILES_KEPT`] (review of d027d844, finding 4:
+/// 64 threads under `nofile=128` ran out of descriptors).
+pub(super) fn barrier_threads_for(nofile: Option<u64>) -> usize {
+    let Some(nofile) = nofile else {
+        return BARRIER_THREADS;
+    };
+    let room = nofile.saturating_sub(FILES_KEPT) / FILES_PER_THREAD;
+    usize::try_from(room)
+        .unwrap_or(usize::MAX)
+        .clamp(1, BARRIER_THREADS)
+}
+
+/// Run `each` on every one of `items`, on up to [`barrier_threads_for`] the
+/// process's open-file limit at once, the calling thread among them. It
+/// returns only when every call that began has ended, so each barrier that
+/// succeeded is complete before what follows (a phase record, a rename) is
+/// done. After a failure no new call begins, and the first failure is
+/// returned: no item is ever passed over. A thread that cannot be started
+/// only means fewer at once (the calling thread does the work if none can).
+pub(super) fn in_parallel<T: Sync>(
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), CheckpointError> + Sync,
+) -> Result<(), CheckpointError> {
+    in_parallel_on(
+        barrier_threads_for(checkpoint_fs::barriers::open_file_limit()),
+        items,
+        each,
+    )
+}
+
+/// [`in_parallel`] on at most `threads` threads.
+fn in_parallel_on<T: Sync>(
+    threads: usize,
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), CheckpointError> + Sync,
+) -> Result<(), CheckpointError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    if items.len() <= 1 || threads <= 1 {
+        return items.iter().try_for_each(each);
     }
-    Ok(())
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: std::sync::Mutex<Option<CheckpointError>> = std::sync::Mutex::new(None);
+    let work = || {
+        while !stop.load(Ordering::SeqCst) {
+            let Some(item) = items.get(next.fetch_add(1, Ordering::SeqCst)) else {
+                break;
+            };
+            if let Err(err) = each(item) {
+                stop.store(true, Ordering::SeqCst);
+                let mut slot = failed.lock().unwrap_or_else(|p| p.into_inner());
+                slot.get_or_insert(err);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        // The calling thread is one of them.
+        for _ in 1..threads.min(items.len()) {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, work)
+                .is_err()
+            {
+                break;
+            }
+        }
+        work();
+    });
+    match failed.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// The entries are one file: the same bytes and the same permission bits, which
@@ -326,19 +425,22 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
     // git syncs the ref files it writes (2.36+); the directories their
     // renames went into are synced here in every case (review round 4,
     // finding 2), and on an older git the files too.
-    let git_dir = PathBuf::from(crate::create::git_text(git_run(
-        root,
-        &["rev-parse", "--absolute-git-dir"],
-    )?));
+    // Both directories in one question when a branch ref was written.
+    let branch_ref = args.iter().find(|a| a.starts_with("refs/heads/"));
+    let mut asked = vec!["rev-parse", "--absolute-git-dir"];
+    if branch_ref.is_some() {
+        asked.extend(["--path-format=absolute", "--git-common-dir"]);
+    }
+    let said = crate::create::git_text(git_run(root, &asked)?);
+    let mut said = said.lines().map(|line| PathBuf::from(line.trim()));
+    let missing = || crate::git::GitError::Io("git did not say where the repository is".into());
+    let git_dir = said.next().ok_or_else(missing)?;
     if !modern {
         fsync(&git_dir.join("HEAD"))?;
     }
     fsync(&git_dir)?;
-    if let Some(full) = args.iter().find(|a| a.starts_with("refs/heads/")) {
-        let common = PathBuf::from(crate::create::git_text(git_run(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?));
+    if let Some(full) = branch_ref {
+        let common = said.next().ok_or_else(missing)?;
         let file = common.join(full);
         // A packed ref has no loose file (`packed-refs` holds it).
         if file.exists() {
@@ -433,6 +535,7 @@ pub(super) fn replace_index(admin: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&lock)?;
+    checkpoint_fs::barriers::file();
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     // The lock is this run's own: one that stays would stop every later git
@@ -465,6 +568,7 @@ pub(super) fn sync_path(path: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
+    checkpoint_fs::barriers::file();
     #[cfg(windows)]
     {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -594,4 +698,69 @@ pub(super) fn checkout_manifest(
             )
         })?;
     crate::create::manifest_for_checkout(&manifest, umask)
+}
+
+#[cfg(test)]
+mod barrier_pool_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A low open-file limit means fewer threads, never none and never more
+    /// than the limit can hold (review of d027d844, finding 4).
+    #[test]
+    fn the_open_file_limit_bounds_the_threads() {
+        assert_eq!(barrier_threads_for(None), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(1 << 20)), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(1024)), BARRIER_THREADS);
+        assert_eq!(barrier_threads_for(Some(128)), 16);
+        assert_eq!(barrier_threads_for(Some(64)), 1);
+        assert_eq!(barrier_threads_for(Some(0)), 1);
+        for nofile in [70, 100, 128, 200, 256, 300] {
+            let threads = barrier_threads_for(Some(nofile)) as u64;
+            assert!(
+                threads * FILES_PER_THREAD + FILES_KEPT <= nofile.max(68),
+                "{nofile}"
+            );
+        }
+    }
+
+    /// Every item is done once, whatever the number of threads.
+    #[test]
+    fn every_item_is_done_once() {
+        for threads in [1, 2, 7, 64] {
+            let items: Vec<usize> = (0..500).collect();
+            let done: Vec<AtomicUsize> = (0..500).map(|_| AtomicUsize::new(0)).collect();
+            in_parallel_on(threads, &items, |i| {
+                done[*i].fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                done.iter().all(|d| d.load(Ordering::SeqCst) == 1),
+                "{threads}"
+            );
+        }
+    }
+
+    /// A failure is returned, after every call that began has ended; the
+    /// items after it are not reported as done.
+    #[test]
+    fn a_failure_is_returned_and_nothing_is_passed_over_silently() {
+        for threads in [1, 4, 64] {
+            let items: Vec<usize> = (0..300).collect();
+            let running = AtomicUsize::new(0);
+            let err = in_parallel_on(threads, &items, |i| {
+                running.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_micros(50));
+                running.fetch_sub(1, Ordering::SeqCst);
+                if *i == 150 {
+                    return Err(fail("ws/recycle-not-durable", "no"));
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(err.code, "ws/recycle-not-durable", "{threads}");
+            assert_eq!(running.load(Ordering::SeqCst), 0, "{threads}");
+        }
+    }
 }

@@ -296,6 +296,7 @@ impl<D: DirHandle> RootedDir<D> {
             file.set_len(start)
                 .map_err(|e| io_err(e, "roll back failed append", rel))?;
             if durable {
+                crate::barriers::file();
                 file.sync_all()
                     .map_err(|e| io_err(e, "sync append rollback", rel))?;
             }

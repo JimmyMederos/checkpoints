@@ -264,6 +264,7 @@ impl DirHandle for CapDir {
             .read(true)
             .custom_flags(OFlags::DIRECTORY.bits() as i32)
             .open(format!("/proc/self/fd/{fd}"))?;
+        crate::barriers::directory();
         readable.sync_all()?;
         Ok(true)
     }

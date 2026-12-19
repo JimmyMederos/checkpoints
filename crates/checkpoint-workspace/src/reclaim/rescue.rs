@@ -34,7 +34,7 @@ use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue, Sto
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::StoreReader;
-use checkpoint_reconcile::manifest::ManifestEntry;
+use checkpoint_reconcile::manifest::{ManifestEntry, TreeManifest};
 use checkpoint_store::save::{
     captured_files_lane_with_notices, checkpoint_if_changed,
     checkpoint_if_changed_and_tag_workspace, CheckpointArgs,
@@ -132,6 +132,27 @@ pub(crate) fn save_and_tag(
         tree,
         policy,
         TagTransaction::Separate,
+    )
+}
+
+/// [`save_and_tag`], with the checkpoint and its head's tag published under
+/// one store lock (as `ws save` does), not one lock each: a recycle's rescue,
+/// one lock round fewer. A crash between the two (`ws-save:saved-head-untagged`)
+/// leaves what it left before: the checkpoint published, its head not tagged.
+pub(crate) fn save_and_tag_once(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    workspace_id: &str,
+    tree: &Path,
+    policy: &ResolvedPolicy,
+) -> Result<SaveReceipt, CheckpointError> {
+    save_and_tag_with_transaction(
+        registry,
+        ident,
+        workspace_id,
+        tree,
+        policy,
+        TagTransaction::Combined,
     )
 }
 
@@ -403,6 +424,9 @@ fn git_head(tree: &Path) -> Option<String> {
 pub(crate) struct TreeCheck {
     pub saved: Saved,
     pub walked: Walked,
+    /// The head's checkpoint and the manifest the tree was compared with,
+    /// for a caller that asked to keep it ([`check_tree_keeping`]).
+    pub held: Option<(String, TreeManifest)>,
 }
 
 /// Walk `root` under `policy` (the one the save used) and say whether the project data
@@ -414,6 +438,28 @@ pub(crate) fn check_tree(
     head: &str,
     expect: Option<checkpoint_fs::HandleIdentity>,
     policy: &ResolvedPolicy,
+) -> Result<TreeCheck, CheckpointError> {
+    check_tree_inner(store, root, head, expect, policy, false)
+}
+
+/// [`check_tree`], keeping the head's manifest it read (`held`), so the
+/// caller need not read it from the store again.
+pub(crate) fn check_tree_keeping(
+    store: &Path,
+    root: &Path,
+    head: &str,
+    policy: &ResolvedPolicy,
+) -> Result<TreeCheck, CheckpointError> {
+    check_tree_inner(store, root, head, None, policy, true)
+}
+
+fn check_tree_inner(
+    store: &Path,
+    root: &Path,
+    head: &str,
+    expect: Option<checkpoint_fs::HandleIdentity>,
+    policy: &ResolvedPolicy,
+    keep: bool,
 ) -> Result<TreeCheck, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store);
@@ -443,9 +489,17 @@ pub(crate) fn check_tree(
         return Ok(TreeCheck {
             saved: Saved::CannotTell { reason },
             walked,
+            held: None,
         });
     }
     let loaded = saved::load_head_named(&store_root, Some(head));
+    let held = match &loaded {
+        saved::Loaded::Ready(head) if keep => {
+            let (checkpoint, manifest) = head.checkpoint_manifest();
+            Some((checkpoint.to_string(), manifest.clone()))
+        }
+        _ => None,
+    };
     let (saved, unreadable) = saved::check(
         loaded,
         &store_root,
@@ -467,7 +521,11 @@ pub(crate) fn check_tree(
             ),
         }
     };
-    Ok(TreeCheck { saved, walked })
+    Ok(TreeCheck {
+        saved,
+        walked,
+        held,
+    })
 }
 
 /// What reading the objects back proved.

@@ -41,6 +41,7 @@ pub(crate) mod advice;
 pub mod cleanup;
 pub mod delete;
 mod engine;
+mod history;
 pub mod mounts;
 pub mod progress;
 mod quarantine_status;
@@ -65,13 +66,14 @@ pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
     undisclosed_streams, MovedBack, ReclaimReport, StaleOptions,
 };
-pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
+pub(crate) use engine::{identity_text, manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 #[cfg(windows)]
 pub(crate) use progress::step as progress_step;
 #[cfg(windows)]
 pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
-    check_tree, marker_agrees, require_live, require_project_head, save_and_tag, verify_objects,
+    check_tree, check_tree_keeping, marker_agrees, require_live, require_project_head,
+    save_and_tag_once, verify_objects,
 };
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
@@ -88,12 +90,12 @@ pub fn who_uses(tree: &Path) -> Option<Blocker> {
 pub(crate) fn free_to_recycle(tree: &Path, whole: bool, name_them: bool) -> Option<Blocker> {
     tree_checks::free_to_recycle(tree, whole, name_them)
 }
+pub(crate) use history::history_blockers;
 pub use tree_checks::{Holding, InUse, NamedStreams, NoAnswer};
 pub use vcs::{
     blockers as vcs_blockers, Blocker, GitReclaim, Storage, VcsReclaim, CANNOT_TELL_CODES,
 };
 
-use crate::git::Vcs;
 use crate::registry::{
     Record, Registry, STATE_DAMAGED, STATE_READY, STATE_RECLAIMED, STATE_RECLAIMING,
 };
@@ -148,6 +150,10 @@ pub struct ReclaimOptions {
     /// pick up a stale reclaim that stopped before its move. An ordinary
     /// reclaim refuses one (H113).
     pub stale: bool,
+    /// The plan is a recycle's (`ws new --recycle`): the tree and the
+    /// ignored output in it stay where they are, so that output is looked at
+    /// by name, not measured (its bytes are reported as zero).
+    pub recycle: bool,
 }
 
 /// What the rescue will have to do.
@@ -484,7 +490,11 @@ pub fn plan(
     }
     let store = registry.store();
     let looking = progress::step("looking at the tree and its repository");
-    let status = workspace_status_against(&tree, store, Some(&head))?;
+    let status = if options.recycle {
+        crate::status::workspace_status_names(&tree, store, Some(&head))?
+    } else {
+        workspace_status_against(&tree, store, Some(&head))?
+    };
 
     // Cannot tell: any unreadable path (or a head that cannot be compared).
     if status.classification.is_cannot_tell() {
@@ -615,7 +625,8 @@ pub fn plan(
         ));
     }
     // Version control, and the history that sits where the walk does not look.
-    let (history, vcs_facts) = history_blockers(&tree, &status, options.keep_branch);
+    let (history, vcs_facts) =
+        history_blockers(&tree, &status, options.keep_branch, options.recycle);
     plan.vcs = vcs_facts;
     blockers.extend(history);
     drop(looking);
@@ -630,180 +641,6 @@ pub fn plan(
     plan.status = Some(status);
     plan.blockers = blockers;
     Ok(Plan::Fresh(Box::new(plan)))
-}
-
-/// The refusals about HISTORY that exists nowhere else: version-control
-/// metadata hidden under an ignored path, tracked files git was told not to
-/// watch or that have uncommitted edits under an ignored path, untracked
-/// files git does not ignore under an ignored path, and the repository's own
-/// state (unpushed commits and the rest). The plan asks them before anything is written; a reclaim asks them
-/// again after the tree has moved into the trash, because a commit or an edit
-/// can land in between.
-/// Returns the blockers and the version-control facts behind them.
-pub(crate) fn history_blockers(
-    tree: &Path,
-    status: &WorkspaceStatus,
-    keep_branch: bool,
-) -> (Vec<Blocker>, VcsReclaim) {
-    let mut blockers: Vec<Blocker> = Vec::new();
-    // Protected metadata beneath an IGNORED path: the walk prunes the
-    // directory above it, so a nested repository there is never listed and
-    // would be deleted with its history. Its own refusal, naming the path.
-    if !status.protected_in_ignored.is_empty() {
-        blockers.push(Blocker::verdict(
-            "ws/nested-vcs-ignored",
-            format!(
-                "version-control metadata inside an ignored directory would be deleted \
-                 without rescue, and its history exists nowhere else unless you know it \
-                 does: {}. The ignore policy ignores the directory above it, so it is neither \
-                 saved nor looked at; push or move the repository out, or stop ignoring \
-                 its directory",
-                status
-                    .protected_in_ignored
-                    .iter()
-                    .take(5)
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-    }
-    // An entry left at a private aside name by a removal or a restore that
-    // stopped, anywhere, ignored paths included: its original name is
-    // recorded nowhere, so it can be neither rescued as itself nor deleted
-    // as build output (H136).
-    if !status.aside.is_empty() {
-        blockers.push(Blocker::verdict(
-            "ws/aside-entry",
-            delete::aside_message(&status.aside, tree),
-        ));
-    }
-    // A file git tracks, beneath an ignored path, with uncommitted changes.
-    // Ignored content is removed without rescue because git (or nobody) has
-    // it; a tracked file whose working copy differs from the commit is the
-    // one case where the working copy is the only copy. Git status is
-    // already in hand, so cross-reference it with the ignored roots.
-    if let Vcs::Git(facts) = &status.vcs {
-        let under_ignored = |path: &str| {
-            let roots = &status.classification.ignored_roots;
-            // real-path: both repo-relative, as git spells them.
-            roots.iter().any(|root| {
-                path == root.path
-                    || path
-                        .strip_prefix(root.path.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-        };
-        // Files git was told not to watch (skip-worktree, assume-unchanged)
-        // hide their edits from `git status`, so "no modified paths" proves
-        // nothing about them: under an ignored path they are refused as they
-        // stand.
-        let mut hidden: Vec<&str> = facts
-            .hidden
-            .iter()
-            .map(String::as_str)
-            .filter(|path| under_ignored(path))
-            .collect();
-        hidden.sort_unstable();
-        if !hidden.is_empty() {
-            blockers.push(Blocker::verdict(
-                "ws/hidden-changes-ignored",
-                format!(
-                    "{} tracked file(s) under an ignored path are marked skip-worktree or \
-                     assume-unchanged, so git cannot show whether they were edited, and \
-                     the ignore policy keeps them out of the rescue: {}. Clear the flag \
-                     (`git update-index --no-skip-worktree` / `--no-assume-unchanged`) and \
-                     commit any edit, or stop ignoring their directory",
-                    hidden.len(),
-                    hidden
-                        .iter()
-                        .take(5)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
-        }
-        let mut edited: Vec<&str> = facts
-            .view
-            .modified
-            .iter()
-            .map(String::as_str)
-            .filter(|path| under_ignored(path))
-            .collect();
-        edited.sort_unstable();
-        if !edited.is_empty() {
-            blockers.push(Blocker::verdict(
-                "ws/modified-tracked-ignored",
-                format!(
-                    "{} tracked file(s) under an ignored path have changes git does not hold, \
-                     and the ignore policy keeps them out of the rescue, so deleting the tree \
-                     would lose them: {}. Commit them, or stop ignoring their directory",
-                    edited.len(),
-                    edited
-                        .iter()
-                        .take(5)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
-        }
-        // An untracked file git does not ignore, beneath a path `.ckptignore`
-        // ignores, is in no commit and in no rescue. `.ckptignore` is looser
-        // than git's rules (an unanchored name matches in any directory, and
-        // a trailing `/` matches a file too), so `build/` can cover a source
-        // package called `build` that git sees as new work (H123).
-        let mut untracked: Vec<&str> = facts
-            .untracked_paths
-            .iter()
-            .map(String::as_str)
-            .filter(|path| under_ignored(path.trim_end_matches('/')))
-            .collect();
-        untracked.sort_unstable();
-        if !untracked.is_empty() {
-            blockers.push(Blocker::verdict(
-                "ws/untracked-ignored",
-                format!(
-                    "{} untracked file(s) under an ignored path are in no commit, and \
-                     the ignore policy keeps them out of the rescue, so deleting the tree would \
-                     lose them: {}. A `.ckptignore` line matches a name in any directory, not only \
-                     at the root. Commit them or move them out of the ignored path; if they \
-                     are build output, add them to `.gitignore` as well",
-                    untracked.len(),
-                    untracked
-                        .iter()
-                        .take(5)
-                        .copied()
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
-        }
-    }
-    // Version control.
-    let vcs_facts = vcs::probe(tree);
-    blockers.extend(vcs::blockers(&vcs_facts, keep_branch));
-    // The status's own git facts gate the checks above (H3 reads them). When
-    // they could not be obtained for a tree that is, or appears to be, a
-    // repository (git failing on a corrupt index, say), the tracked-and-edited
-    // question is unanswered, so this is "cannot tell", not "nothing found".
-    if let Vcs::Unknown { reason } = &status.vcs {
-        let git_absent = reason.contains("not found");
-        if (!git_absent || inside_a_repository(tree))
-            && !blockers.iter().any(|b| b.code == "ws/vcs-unknown")
-        {
-            blockers.push(Blocker::cannot_tell(
-                "ws/vcs-unknown",
-                format!(
-                    "the version-control state could not be read ({reason}), so edits git \
-                     tracks but has not committed cannot be ruled out"
-                ),
-            ));
-        }
-    }
-
-    (blockers, vcs_facts)
 }
 
 /// Under the store lock, before a reclaim writes its intent: what it planned
@@ -860,13 +697,6 @@ pub(crate) fn hold_to_plan(
 pub(crate) fn mark_reclaimed(record: &mut Record) {
     record.state = STATE_RECLAIMED.to_string();
     record.session = None;
-}
-
-/// Does `tree` or any directory above it hold a `.git`? (Used only to decide
-/// whether git being unavailable matters.)
-fn inside_a_repository(tree: &Path) -> bool {
-    tree.ancestors()
-        .any(|dir| !crate::staging::gone(&dir.join(".git")))
 }
 
 /// `Err`, unless `error` says that nothing is at `path`.

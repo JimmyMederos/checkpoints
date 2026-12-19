@@ -149,6 +149,7 @@ fn lock_for(
     }) {
         Ok(mut file) => {
             use std::io::Write as _;
+            checkpoint_fs::barriers::file();
             file.write_all(reason.as_bytes())
                 .and_then(|()| file.sync_all())
                 .map_err(|err| format!("the lock could not be written: {err}"))

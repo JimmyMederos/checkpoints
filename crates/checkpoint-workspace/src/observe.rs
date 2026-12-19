@@ -97,7 +97,24 @@ pub fn observe(
     root: &Path,
     policy: &Policy,
 ) -> Result<Walked, CheckpointError> {
-    observe_inner(rooted, Some(root), policy)
+    observe_inner(rooted, Some(root), policy, true)
+}
+
+/// Whether [`observe_names`] measures the ignored roots' bytes all the same:
+/// Windows and macOS read each entry's size with its name.
+pub const NAMES_CARRY_SIZES: bool = cfg!(any(windows, target_os = "macos"));
+
+/// [`observe`], counting the files beneath the ignored roots by name only:
+/// their bytes are not measured (zero), which on Linux spares a `stat` of
+/// every file in them. Every name is still listed, so what the walk finds
+/// beneath them (metadata, aside names, mounts) is the same. Elsewhere it
+/// is [`observe`].
+pub fn observe_names(
+    rooted: &PlatformRootedDir,
+    root: &Path,
+    policy: &Policy,
+) -> Result<Walked, CheckpointError> {
+    observe_inner(rooted, Some(root), policy, false)
 }
 
 /// [`observe`] without measuring what the walk pruned: the files a save
@@ -107,14 +124,18 @@ pub fn observe_files(
     rooted: &PlatformRootedDir,
     policy: &Policy,
 ) -> Result<Walked, CheckpointError> {
-    observe_inner(rooted, None, policy)
+    observe_inner(rooted, None, policy, true)
 }
 
 fn observe_inner(
     rooted: &PlatformRootedDir,
     measure_under: Option<&Path>,
     policy: &Policy,
+    sizes: bool,
 ) -> Result<Walked, CheckpointError> {
+    // macOS measures through its own walk, which reads sizes with names.
+    #[cfg(target_os = "macos")]
+    let _ = sizes;
     let started_at_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128);
@@ -139,7 +160,7 @@ fn observe_inner(
         #[cfg(target_os = "macos")]
         Some(path) => darwin::measure_ignored(rooted, path, &observed.ignored),
         #[cfg(not(target_os = "macos"))]
-        Some(root) => measure_ignored(root, &observed.ignored),
+        Some(root) => measure_ignored(root, &observed.ignored, sizes),
         None => Measured {
             roots: observed
                 .ignored
@@ -280,7 +301,7 @@ pub(crate) fn aside_names(root: &Path, walked: &Walked, look_inside: bool) -> Ve
                 kind: EntryKind::Unknown,
             })
             .collect();
-        found.extend(measure_ignored(root, &rows).aside);
+        found.extend(measure_ignored(root, &rows, false).aside);
     }
     found.sort_by(|a, b| checkpoint_capture::utf16_code_unit_cmp(a, b));
     found.dedup();

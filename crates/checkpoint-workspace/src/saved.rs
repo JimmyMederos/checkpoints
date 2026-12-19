@@ -222,7 +222,13 @@ pub struct Head {
 }
 
 impl Head {
+    /// The head's checkpoint and its files manifest.
+    pub(crate) fn checkpoint_manifest(&self) -> (&str, &TreeManifest) {
+        (&self.checkpoint, &self.manifest)
+    }
+
     /// The root identity the head's checkpoint was captured from.
+    #[cfg(windows)]
     pub(crate) fn root_id(&self) -> Option<&str> {
         self.manifest.root_id()
     }
@@ -237,37 +243,9 @@ pub fn load_head(store_root: &Path) -> Loaded {
 /// [`load_head`] for a named head (a workspace's own save line) instead of
 /// the store's current one. A head that does not exist is `no_head`.
 pub fn load_head_named(store_root: &Path, name: Option<&str>) -> Loaded {
-    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Loaded::Answer(Saved::NoStore),
-        Err(err) => {
-            return Loaded::Answer(why("the store config could not be read", err.code));
-        }
-    }
-    let reader = StoreReader::new(store_root);
-    if let Some(name) = name {
-        match reader.heads.exists(name) {
-            Ok(true) => {}
-            Ok(false) => return Loaded::Answer(Saved::NoHead),
-            Err(err) => {
-                return Loaded::Answer(why(
-                    "the workspace head could not be looked up",
-                    &err.code_string(),
-                ));
-            }
-        }
-    }
-    let head = match reader.resolve(name) {
-        Ok(head) => head,
-        Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => {
-            return Loaded::Answer(Saved::NoHead)
-        }
-        Err(err) => {
-            return Loaded::Answer(why(
-                "the current head could not be resolved",
-                &err.code_string(),
-            ));
-        }
+    let (reader, head) = match resolve_head(store_root, name) {
+        Ok(found) => found,
+        Err(answer) => return Loaded::Answer(answer),
     };
     match load_manifest(&reader, &head.id) {
         Ok(manifest) => Loaded::Ready(Box::new(Head {
@@ -277,6 +255,67 @@ pub fn load_head_named(store_root: &Path, name: Option<&str>) -> Loaded {
         })),
         Err(reason) => Loaded::Answer(Saved::CannotTell { reason }),
     }
+}
+
+/// The store's head `name` (or current head), resolved to its checkpoint, or
+/// the answer that needs no comparison.
+fn resolve_head(
+    store_root: &Path,
+    name: Option<&str>,
+) -> Result<(StoreReader, checkpoint_history::Resolution), Saved> {
+    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(Saved::NoStore),
+        Err(err) => {
+            return Err(why("the store config could not be read", err.code));
+        }
+    }
+    let reader = StoreReader::new(store_root);
+    if let Some(name) = name {
+        match reader.heads.exists(name) {
+            Ok(true) => {}
+            Ok(false) => return Err(Saved::NoHead),
+            Err(err) => {
+                return Err(why(
+                    "the workspace head could not be looked up",
+                    &err.code_string(),
+                ));
+            }
+        }
+    }
+    match reader.resolve(name) {
+        Ok(head) => Ok((reader, head)),
+        Err(HistoryError::Checkpoint(err)) if err.code == "store/empty" => Err(Saved::NoHead),
+        Err(err) => Err(why(
+            "the current head could not be resolved",
+            &err.code_string(),
+        )),
+    }
+}
+
+/// The root identity the store's current head checkpoint was captured from
+/// (its manifest's `root_id`). The head is resolved every time; the
+/// identity is read from its manifest once per checkpoint in a process (a
+/// checkpoint never changes), not on every policy lookup: a large tree's
+/// manifest is tens of megabytes.
+pub(crate) fn head_root_id(store_root: &Path) -> Result<Option<String>, Saved> {
+    use std::sync::{Mutex, OnceLock};
+    type Known = HashMap<(std::path::PathBuf, String), Option<String>>;
+    static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
+    let (reader, head) = resolve_head(store_root, None)?;
+    let key = (store_root.to_path_buf(), head.id.clone());
+    let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = known.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return Ok(found.clone());
+    }
+    let manifest =
+        load_manifest(&reader, &head.id).map_err(|reason| Saved::CannotTell { reason })?;
+    let root_id = manifest.root_id().map(str::to_string);
+    known
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(key, root_id.clone());
+    Ok(root_id)
 }
 
 /// Say whether `entries` (the project data under `root`) is already

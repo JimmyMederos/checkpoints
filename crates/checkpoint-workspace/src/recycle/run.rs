@@ -181,55 +181,60 @@ impl Run<'_> {
     }
 
     /// The old record becomes `recycled` (its rescue stamped first, as a
-    /// reclaimed one's), then the new one `ready`.
+    /// reclaimed one's), then the new one `ready`: in that order, each
+    /// durable before the next, under one store lock.
     pub(super) fn finish(&mut self) -> Result<(), CheckpointError> {
-        if self.old.state == STATE_RECYCLING {
-            let head = self.head();
-            let id = self.old.workspace_id.clone();
-            self.registry.with_store_lock("ws-recycle", || {
-                let publisher = Publisher::open(&self.store)?;
-                HeadStore::new(&publisher).stamp_workspace_rescue(&head, &id)?;
-                Ok(())
-            })?;
-            let now = now_iso();
-            let store = self.store.clone();
-            let counts = self.counts;
-            let op = self.info().op.clone();
-            let (record, ()) = self.registry.update("ws-recycle", &id, |r| {
-                if r.state != STATE_RECYCLING || r.recycle.as_ref().map(|i| &i.op) != Some(&op) {
-                    return Err(fail(
-                        "ws/busy",
-                        "the recycling record changed under this run",
-                    ));
-                }
-                let info = r.recycle.as_mut().expect("checked above");
-                info.phase = RECYCLE_DONE.to_string();
-                info.finished_at = Some(now.clone());
-                info.removed = counts.removed.max(info.removed);
-                info.written = counts.written.max(info.written);
-                info.kept = counts.kept.max(info.kept);
-                r.reclaim = Some(reclaim_info(info, &store, &now, &r.path));
-                r.rescue_head = Some(head.clone());
-                r.state = STATE_RECYCLED.to_string();
-                r.session = None;
-                r.last_seen_at = now.clone();
-                Ok(())
-            })?;
-            self.old = record;
-        }
-        crash_point("ws-recycle:old-recycled-new-unready");
-        let op = self
+        let head = self.head();
+        let old_id = self.old.workspace_id.clone();
+        let recycling = self.old.state == STATE_RECYCLING;
+        let store = self.store.clone();
+        let counts = self.counts;
+        let old_op = self.info().op.clone();
+        let new_op = self
             .new
             .create
             .as_ref()
             .map(|c| c.op.clone())
             .unwrap_or_default();
         let policy = crate::policy::effective_hash(&self.tree_path, &self.store);
-        let now = now_iso();
-        let (record, ()) = self
-            .registry
-            .update("ws-recycle", &self.new.workspace_id, |r| {
-                if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&op) {
+        let registry = self.registry;
+        let new_id = self.new.workspace_id.clone();
+        // The old record as written, even when the new one's update fails.
+        let mut old = None;
+        let written = registry.with_store_lock("ws-recycle", || {
+            if recycling {
+                let publisher = Publisher::open(&store)?;
+                HeadStore::new(&publisher).stamp_workspace_rescue(&head, &old_id)?;
+                crash_point("ws-recycle:rescue-stamped-records-unfinished");
+                let now = now_iso();
+                let (record, ()) = registry.update_locked("ws-recycle", &old_id, |r| {
+                    if r.state != STATE_RECYCLING
+                        || r.recycle.as_ref().map(|i| &i.op) != Some(&old_op)
+                    {
+                        return Err(fail(
+                            "ws/busy",
+                            "the recycling record changed under this run",
+                        ));
+                    }
+                    let info = r.recycle.as_mut().expect("checked above");
+                    info.phase = RECYCLE_DONE.to_string();
+                    info.finished_at = Some(now.clone());
+                    info.removed = counts.removed.max(info.removed);
+                    info.written = counts.written.max(info.written);
+                    info.kept = counts.kept.max(info.kept);
+                    r.reclaim = Some(reclaim_info(info, &store, &now, &r.path));
+                    r.rescue_head = Some(head.clone());
+                    r.state = STATE_RECYCLED.to_string();
+                    r.session = None;
+                    r.last_seen_at = now.clone();
+                    Ok(())
+                })?;
+                old = Some(record);
+            }
+            crash_point("ws-recycle:old-recycled-new-unready");
+            let now = now_iso();
+            let (new, ()) = registry.update_locked("ws-recycle", &new_id, |r| {
+                if r.state != STATE_CREATING || r.create.as_ref().map(|c| &c.op) != Some(&new_op) {
                     return Err(fail(
                         "ws/busy",
                         "the new workspace's record changed under this run",
@@ -245,7 +250,12 @@ impl Run<'_> {
                 }
                 Ok(())
             })?;
-        self.new = record;
+            Ok(new)
+        });
+        if let Some(old) = old {
+            self.old = old;
+        }
+        self.new = written?;
         Ok(())
     }
 
@@ -263,7 +273,10 @@ impl Run<'_> {
                     self.prove_resumed()?;
                 }
             }
-            let diff = self.diff()?;
+            let diff = match self.judged.take() {
+                Some(diff) if !resumed => diff,
+                _ => self.diff()?,
+            };
             self.record_anew(&diff)?;
             self.stage(&diff)?;
             if phase == RECYCLE_INTENT {
@@ -361,7 +374,7 @@ impl Run<'_> {
     pub(super) fn prove_intent_again(&mut self) -> Result<(), CheckpointError> {
         self.prove_whole()?;
         let tip = self.proof.as_ref().expect("just proven").tip.clone();
-        let totals = crate::reclaim::manifest_totals(&self.store, &tip).unwrap_or((0, 0));
+        let totals = crate::reclaim::totals_of(&self.proof.as_ref().expect("just proven").manifest);
         self.update_old(|r| {
             if let Some(info) = r.recycle.as_mut() {
                 info.rescue_checkpoints = vec![tip.clone()];

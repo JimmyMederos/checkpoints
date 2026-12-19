@@ -43,6 +43,7 @@ impl<D: DirHandle> RootedDir<D> {
         };
         file.write_all(bytes)
             .map_err(|error| io_err(error, "write exclusive file", rel))?;
+        crate::barriers::file();
         file.sync_all()
             .map_err(|error| io_err(error, "sync exclusive file", rel))?;
         dir.sync_dir()
@@ -333,6 +334,7 @@ impl<D: DirHandle> RootedDir<D> {
         })?;
         let marker_id = crate::backend::file_id(&marker_file)
             .map_err(|e| io_err(e, "witness removal marker", &staged.staged_rel))?;
+        crate::barriers::file();
         let sync_res = marker_file.sync_all();
         drop(marker_file);
         if let Err(e) = sync_res {

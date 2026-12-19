@@ -103,9 +103,32 @@ impl Registry {
         held: Option<&PlatformRootedDir>,
         command: &str,
         workspace_id: &str,
+        f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.locked(command, || self.update_held(held, command, workspace_id, f))
+    }
+
+    /// [`Self::update`] by a caller that already holds the store lock
+    /// ([`Self::with_store_lock`]), so that several records change under
+    /// one lock.
+    pub(crate) fn update_locked<T>(
+        &self,
+        command: &str,
+        workspace_id: &str,
+        mut f: impl FnMut(&mut Record) -> Result<T, CheckpointError>,
+    ) -> Result<(Record, T), CheckpointError> {
+        self.update_held(None, command, workspace_id, |record, _| f(record))
+    }
+
+    /// The read-modify-write itself; the caller holds the store lock.
+    fn update_held<T>(
+        &self,
+        held: Option<&PlatformRootedDir>,
+        command: &str,
+        workspace_id: &str,
         mut f: impl FnMut(&mut Record, &Listing) -> Result<T, CheckpointError>,
     ) -> Result<(Record, T), CheckpointError> {
-        self.locked(command, || {
+        {
             let listing = self.list()?;
             let mut record = listing
                 .records
@@ -167,6 +190,6 @@ impl Registry {
                 self.heal_marker(&record);
             }
             Ok((record, value))
-        })
+        }
     }
 }

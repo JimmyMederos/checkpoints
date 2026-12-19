@@ -487,6 +487,7 @@ impl<D: DirHandle> StagedPublication<'_, D> {
     /// many staged files concurrently (it takes `&self`), BEFORE promoting
     /// any of them. Does not consume or alter the staging.
     pub fn sync_file(&self) -> Result<(), CheckpointError> {
+        crate::barriers::file();
         self.staged_file
             .sync_all()
             .map_err(|e| io_err(e, "fsync file", &self.staging))

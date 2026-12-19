@@ -9,7 +9,9 @@ pub fn execute(
     ident: &StoreIdentity,
     plan: RecyclePlan,
 ) -> Result<RecycleReport, CheckpointError> {
-    let started = Instant::now();
+    // `total` is the whole run, planning included.
+    let started = plan.started;
+    let barriers_from = plan.barriers_from;
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
@@ -82,6 +84,7 @@ pub fn execute(
         checkout,
         policy,
         proof: None,
+        judged: None,
         placed: HashMap::new(),
         time: None,
         counts: Counts::default(),
@@ -96,11 +99,11 @@ pub fn execute(
     run.timings.push(("rescue", ms(t)));
     let tip = run.proof.as_ref().expect("proven").tip.clone();
     info.rescue_checkpoints = vec![tip.clone()];
-    let totals = crate::reclaim::manifest_totals(&store, &tip).unwrap_or((0, 0));
+    let totals = crate::reclaim::totals_of(&run.proof.as_ref().expect("proven").manifest);
     info.saved_files = totals.0;
     info.saved_bytes = totals.1;
     // The layout is judged on the proof before anything is recorded.
-    run.diff()?;
+    run.judged = Some(run.diff()?);
     // 3. Intent: both records, under one store lock.
     let t = Instant::now();
     let (old, new) = begin(registry, &plan.old, &new, &info)?;
@@ -119,18 +122,17 @@ pub fn execute(
             ));
         }
     };
-    run.timings.push((
-        "total",
-        started.elapsed().as_millis() as u64 + source.plan_ms,
-    ));
-    Ok(report(
+    run.timings.push(("total", ms(started)));
+    let mut report = report(
         run,
         git,
         false,
         plan.considered,
         plan.carried,
         plan.tool_state,
-    ))
+    );
+    report.barriers = SyncCounts::now().since(barriers_from);
+    Ok(report)
 }
 
 /// A failure before the clearing began leaves the tree as it was: the old
@@ -313,7 +315,7 @@ pub(super) fn report(
     git: GitOutcome,
     resumed: bool,
     considered: Vec<Considered>,
-    carried: (u64, u64, Vec<String>),
+    carried: (u64, Option<u64>, Vec<String>),
     tool_state: Vec<String>,
 ) -> RecycleReport {
     let info = run.old.recycle.clone();
@@ -333,6 +335,7 @@ pub(super) fn report(
         kept: run.counts.kept,
         rehashed: run.counts.rehashed,
         synced: run.counts.synced,
+        barriers: SyncCounts::default(),
         carried,
         considered,
         git,

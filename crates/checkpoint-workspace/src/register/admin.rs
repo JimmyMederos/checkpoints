@@ -643,6 +643,7 @@ pub(crate) fn exclude_marker(common: &Path) -> Result<(), String> {
             .open(&path)
     })
     .and_then(|mut f| {
+        checkpoint_fs::barriers::file();
         f.write_all(format!("{lead}{marker}\n").as_bytes())
             .and_then(|()| f.sync_all())
     })

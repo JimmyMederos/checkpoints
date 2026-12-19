@@ -179,9 +179,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-new:abandon-unregistered",
     "ws-new:abandon-cleared",
     "ws-new:abandon-unrecorded",
-    // `ckpt ws new --recycle`: a released tree turned into a new workspace in
-    // place. Proven in checkpoint-cli's `ws_recycle_crash.rs` (see
-    // WS_RECYCLE_CRASH_POINTS).
+    // `ckpt ws new --recycle`: a released tree made a new workspace in place.
+    // Proven in checkpoint-cli's `ws_recycle_crash.rs` (WS_RECYCLE_CRASH_POINTS).
     "ws-recycle:intent-recorded",
     "ws-recycle:staged-tree-untouched",
     "ws-recycle:clearing-recorded",
@@ -192,6 +191,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
+    "ws-recycle:rescue-stamped-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
     "fs:aside-checked-before-unlink",
     // `ckpt materialize` (checkpoint-reconcile's fresh-tree writer): a tree
@@ -293,9 +293,9 @@ pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
+    "ws-recycle:rescue-stamped-records-unfinished",
     "ws-recycle:old-recycled-new-unready",
-    // The guarded removal's window between its last look and its unlink
-    // (checkpoint-fs), killed under a recycle's clearing.
+    // The guarded removal's last look before its unlink, under a recycle's clearing.
     "fs:aside-checked-before-unlink",
 ];
 

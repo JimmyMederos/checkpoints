@@ -2423,17 +2423,31 @@ path, or a slot folder of `<project>.ws`).
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,
-  written and kept, the carried build output's size, the rescue and the
+  written and kept, the carried build output (its size on Windows and macOS;
+  on Linux it is counted by name only, which spares reading every file's
+  inode), the rescue and the
   command that restores it, the time of each step, notes and tool state.
   `--json`: `schema` (1), `dry_run`, `action` (`recycled` | `abandoned`),
   `workspace` (the new record), `recycled_from` (the old one), `method`
   (`recycle`), `commit`, `branch`, `resumed`, `removed`, `written`, `kept`,
   `rehashed` (files whose content was read again, because their stat had moved
   or says too little; on Windows all that were kept), `synced_files` (files whose
-  bytes were made durable before they were placed), `rescue_checkpoints`, `carried {files, bytes, roots}`,
+  bytes were made durable before they were placed), `barriers {files,
+  directories, filesystems, total}` (the durability barriers the run asked
+  for, `fsync` and its kin, from the start of its planning; git's own are not
+  counted: a slow run with few of them waited on the disk, not on ckpt),
+  `rescue_checkpoints`, `carried {files, bytes, roots}` (`bytes` is `null`
+  where it was not measured: on Linux the carried output is counted by name,
+  without reading each file's size, so `bytes` is `null` there whenever
+  `files` is not 0; elsewhere, and for a run that carries nothing, it is the
+  size; the text output then says "size not measured"; count the carried
+  output by `files`),
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
-  `git`, `elapsed_ms`, `tool_state`, `notes`. `--dry-run` prints the plan
+  `git`, `elapsed_ms` (milliseconds per step: `plan` is the new commit's
+  plan, `plan.candidates` counts from the start of planning, so it includes
+  `plan`, and `total` is the whole run, planning included), `tool_state`,
+  `notes`. `--dry-run` prints the plan
   (`recycle_from`, `drift`, `rescue`, `carried`, `policy`, `considered`,
   `tool_state`) and writes nothing. Exit 0, 1 for a refusal, 3 when the holder
   scan or the tree cannot be read.
