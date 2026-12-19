@@ -120,7 +120,12 @@ fn status_names_the_detected_policy_and_each_root() {
     assert_eq!(get(&doc, &["policy", "file"]), &JsonValue::Null);
     assert_eq!(int(&doc, &["policy", "patterns"]), 4);
     assert_eq!(roots(&doc), want_roots());
-    assert_eq!(text(&doc, &["policy", "hash"]).len(), 64);
+    // Marked as a detection's: no `.ckptignore`'s hash (bare hex) equals it.
+    let hash = text(&doc, &["policy", "hash"]);
+    let hex = hash
+        .strip_prefix("auto-sha256:")
+        .unwrap_or_else(|| panic!("{hash}"));
+    assert_eq!(hex.len(), 64, "{hash}");
     // 7 files of build output; .env, .claude/, notes/ and build/ are data.
     assert_eq!(int(&doc, &["classes", "ignored", "files"]), 7, "{doc:?}");
     assert_eq!(
