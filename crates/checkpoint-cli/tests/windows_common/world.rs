@@ -46,6 +46,13 @@ pub type Entry = (&'static str, u32, u64, Vec<u8>);
 
 impl World {
     pub fn new(tag: &str) -> World {
+        World::configured(tag, &[])
+    }
+
+    /// [`World::new`] with `config` set in the project's repository before
+    /// anything is committed or checked out: `ckpt ws new` checks the tree
+    /// out under it.
+    pub fn configured(tag: &str, config: &[(&str, &str)]) -> World {
         let sb = Sandbox::new(tag);
         let project = sb.project();
         write(
@@ -56,6 +63,9 @@ impl World {
         write(&project, ".ckptignore", "build/\n");
         write(&project, "src/main.rs", "fn main() {}\n");
         git(&project, &["init", "-q", "-b", "main"]);
+        for (key, value) in config {
+            git(&project, &["config", key, value]);
+        }
         git(&project, &["add", "-A"]);
         git(&project, &["commit", "-q", "-m", "one"]);
         with_origin(&sb, &project, "project");
