@@ -9,6 +9,41 @@ pub fn execute(
     ident: &StoreIdentity,
     plan: RecyclePlan,
 ) -> Result<RecycleReport, CheckpointError> {
+    execute_or_stop(registry, ident, plan).map_err(|stopped| stopped.error)
+}
+
+/// Why a recycle did not finish, and whether it left everything as it was.
+#[derive(Debug)]
+pub struct Stopped {
+    pub error: CheckpointError,
+    /// Nothing of the tree was changed and no record of this run is left:
+    /// the old workspace is the released one it was and the new name is
+    /// free. Decided by this run while it held both workspaces' locks
+    /// (nothing recorded yet, or the records put back under the store lock),
+    /// never by a later look. `false`: an interrupted recycle stays for
+    /// `--continue` or `--abandon`.
+    pub untouched: bool,
+}
+
+/// [`execute`], saying whether a failure left everything as it was.
+pub fn execute_or_stop(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    plan: RecyclePlan,
+) -> Result<RecycleReport, Stopped> {
+    let recorded = std::cell::Cell::new(false);
+    execute_inner(registry, ident, plan, &recorded).map_err(|error| Stopped {
+        error,
+        untouched: !recorded.get(),
+    })
+}
+
+fn execute_inner(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    plan: RecyclePlan,
+    recorded: &std::cell::Cell<bool>,
+) -> Result<RecycleReport, CheckpointError> {
     let started = Instant::now();
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
@@ -103,7 +138,7 @@ pub fn execute(
     run.diff()?;
     // 3. Intent: both records, under one store lock.
     let t = Instant::now();
-    let (old, new) = begin(registry, &plan.old, &new, &info)?;
+    let (old, new) = begin(registry, &plan.old, &new, &info, recorded)?;
     run.old = old;
     run.new = new;
     run.timings.push(("intent", ms(t)));
@@ -111,7 +146,10 @@ pub fn execute(
     let git = match run.drive(false) {
         Ok(git) => git,
         Err(err) => {
-            let err = undo_if_untouched(&run, err);
+            let (err, put_back) = undo_if_untouched_told(&run, err);
+            if put_back {
+                recorded.set(false);
+            }
             return Err(crate::create::with_the_way_on(
                 registry,
                 &run.new.workspace_id,
@@ -137,6 +175,11 @@ pub fn execute(
 /// workspace goes back to `ready` (released), the new record and the
 /// staging go. After it, the record stays for `--continue` / `--abandon`.
 pub(super) fn undo_if_untouched(run: &Run<'_>, err: CheckpointError) -> CheckpointError {
+    undo_if_untouched_told(run, err).0
+}
+
+/// [`undo_if_untouched`], and whether the records were put back.
+fn undo_if_untouched_told(run: &Run<'_>, err: CheckpointError) -> (CheckpointError, bool) {
     let current = run.registry.list().ok().and_then(|l| {
         l.records
             .into_iter()
@@ -149,31 +192,37 @@ pub(super) fn undo_if_untouched(run: &Run<'_>, err: CheckpointError) -> Checkpoi
             })
     });
     if !untouched {
-        return err;
+        return (err, false);
     }
     match let_go_untouched(run) {
-        Ok(left) => refusal(
-            err.code,
-            format!(
-                "{}; the tree was not changed and {} is a released workspace again{}",
-                err.message,
-                run.old.name,
-                // (Not twice, if it is what stopped the run.)
-                left.filter(|left| !err.message.starts_with(left.as_str()))
-                    .map(|left| format!(". {left}"))
-                    .unwrap_or_default()
+        Ok(left) => (
+            refusal(
+                err.code,
+                format!(
+                    "{}; the tree was not changed and {} is a released workspace again{}",
+                    err.message,
+                    run.old.name,
+                    // (Not twice, if it is what stopped the run.)
+                    left.filter(|left| !err.message.starts_with(left.as_str()))
+                        .map(|left| format!(". {left}"))
+                        .unwrap_or_default()
+                ),
+                err.detail.clone(),
             ),
-            err.detail.clone(),
+            true,
         ),
-        Err(also) => refusal(
-            err.code,
-            format!(
-                "{}; the tree was not changed, but the records could not be put back ({}): {}",
-                err.message,
-                also.message,
-                run.command("--abandon")
+        Err(also) => (
+            refusal(
+                err.code,
+                format!(
+                    "{}; the tree was not changed, but the records could not be put back ({}): {}",
+                    err.message,
+                    also.message,
+                    run.command("--abandon")
+                ),
+                err.detail.clone(),
             ),
-            err.detail.clone(),
+            false,
         ),
     }
 }
@@ -223,6 +272,7 @@ pub(super) fn begin(
     old: &Record,
     new: &Record,
     info: &RecycleInfo,
+    recorded: &std::cell::Cell<bool>,
 ) -> Result<(Record, Record), CheckpointError> {
     registry.with_store_lock("ws-recycle", || {
         let listing = registry.list()?;
@@ -302,6 +352,7 @@ pub(super) fn begin(
         // The new record first: a crash between the two leaves a `creating`
         // record whose old workspace is untouched, which `--continue` and
         // `--abandon` both drop.
+        recorded.set(true);
         registry.write_locked(&new)?;
         registry.write_locked(&now)?;
         Ok((now, new))

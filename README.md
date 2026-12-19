@@ -20,10 +20,10 @@ repository. It does not back up `.git`.
   start a new line of work from one, or pull a few files out of another line.
   Content is stored by SHA-256, so unchanged content is never stored twice.
 - **Agent workspaces** (Linux, experimental):
-  - `ws new` creates a Git worktree for an agent.
+  - `ws new` creates a Git worktree for an agent. When a released tree's
+    build output would make the next build sooner, it reuses that tree in
+    place instead, after saving the previous agent's files.
   - `ws release` marks it finished.
-  - `ws new --recycle` reuses a released tree in place. It keeps the tree's
-    build output and saves the previous agent's files first.
   - `ws reclaim` frees the disk, but only after the tree's valuable files are
     saved and verified.
   - `ws restore` brings a reclaimed tree back.
@@ -118,7 +118,8 @@ ckpt ws new agent-1                  # a new Git worktree, in a neutral slot fol
 ckpt ws run agent-1 -- codex         # run the agent; the tree is released when it exits
 ckpt ws release agent-1              # or release it by hand
 
-ckpt ws new agent-2 --recycle        # reuse a released tree and its build output
+ckpt ws new agent-2 --sudo-scan      # reuses agent-1's tree and build output when that pays off
+ckpt ws new agent-4 --fresh          # always a fresh tree; --recycle always reuses one
 ckpt ws reclaim --stale --dry-run --sudo-scan   # what a cleanup would free, and why
 ckpt ws restore agent-1 --dry-run    # bring a reclaimed tree back (--yes to do it)
 
@@ -139,6 +140,11 @@ ckpt ws list                         # every registered tree
   `bin/`, a CMake build or a Python venv). Other git-ignored files, such as
   `.env` or notes, are saved. See
   [`docs/CLI.md`](docs/CLI.md#detected-build-output).
+- **Which route `ws new` takes** is in its output (`route`): it recycles a
+  released tree when the estimated build saving beats the extra time of the
+  switch, and makes a fresh tree otherwise, or when anything stops the
+  recycle. Tell it how long your builds take with `git config
+  ckpt.buildSeconds 90` ([details](docs/CLI.md#when-ckpt-chooses-the-route)).
 - **Scope:** the design is for cooperating agents under one account on a local
   filesystem. It does not defend against a hostile process.
 

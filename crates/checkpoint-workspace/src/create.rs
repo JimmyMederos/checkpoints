@@ -121,10 +121,11 @@ pub(crate) use execute::{checkpoint_for, real_store};
 pub(crate) use fast::GitChecked;
 pub(crate) use held::MOST;
 pub(crate) use plan::{manifest_for_checkout, plan_source, refuse_unregistrable};
-pub use plan::{plan, preview};
+pub use plan::{plan, plan_auto, preview};
 pub(crate) use reach::{some, with_the_way_on};
 #[cfg(windows)]
 pub(crate) use target::admit_parent;
+use target::refuse_tracked_reserved;
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
 #[cfg(windows)]
@@ -217,6 +218,9 @@ pub struct NewPlan {
     pub resume: Option<Record>,
     /// Of a resume: where its repository is now.
     pub(crate) reach: reach::Reach,
+    /// A workspace of the project is ready and released (one a recycle
+    /// could take), as the plan's listing of the registry found.
+    pub released: bool,
     pub notes: Vec<String>,
     /// Milliseconds spent planning (revision, tree, attributes, cache).
     pub plan_ms: u64,
