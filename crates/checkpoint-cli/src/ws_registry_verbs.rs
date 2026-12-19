@@ -669,7 +669,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
         match &row.status {
             Some(Ok(status)) => {
                 let class = &status.classification;
-                lines.push(format!("      {}", status.policy.describe()));
+                lines.extend(status.policy.lines().iter().map(|l| format!("      {l}")));
                 lines.extend(
                     status
                         .policy

@@ -8,9 +8,12 @@
 //! policy of a tree is therefore, in this order:
 //!
 //! 1. the tree's own `.ckptignore`, if the file exists (an empty file is a
-//!    decision to ignore nothing, not an absence);
+//!    decision to ignore nothing, not an absence, and turns detection off);
 //! 2. otherwise the project's `.ckptignore`, at the store's project root;
-//! 3. otherwise none (everything is project data), with a warning when the
+//! 3. otherwise the build output the tree's toolchains made, recognised by
+//!    git ignoring it AND a toolchain fingerprint ([`detect`]), each
+//!    directory an anchored pattern;
+//! 4. otherwise none (everything is project data), with a warning when the
 //!    tree visibly holds toolchain output that this would store.
 //!
 //! # The project root
@@ -34,6 +37,11 @@
 //! records. A reclaim compares the policy it resolved at the moment it
 //! starts with the one its plan showed, and a resumed reclaim with the hash
 //! recorded when it began; any difference refuses before a byte is deleted.
+//! A detected policy has a hash too: of its patterns, in order, under a
+//! fixed header, marked so no file's hash can equal it ([`auto_hash`]), so
+//! the same check covers it.
+
+pub mod detect;
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +53,7 @@ use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 
 use crate::saved::{self, Loaded};
 use crate::starter;
+use detect::DetectedRoot;
 
 /// The directory name `ckpt init` gives a store inside its project.
 const STORE_DIR: &str = ".checkpoints";
@@ -56,6 +65,8 @@ pub enum PolicySource {
     Tree,
     /// The project's `.ckptignore`, at the store's project root.
     Project,
+    /// No `.ckptignore`; the build output detected in the tree.
+    Auto,
     /// No `.ckptignore` found: everything is project data.
     None,
 }
@@ -68,8 +79,11 @@ pub struct ResolvedPolicy {
     pub source: PolicySource,
     /// The effective file, absolute.
     pub file: Option<PathBuf>,
-    /// sha256 of the effective file's bytes (what the registry records).
+    /// sha256 of the effective file's bytes, or of a detected policy's
+    /// patterns (what the registry records).
     pub hash: Option<String>,
+    /// The detected build output, for [`PolicySource::Auto`]; else empty.
+    pub roots: Vec<DetectedRoot>,
     /// Why the project's file was not used, when the tree had none.
     pub note: Option<String>,
     /// Set only when there is no policy and the tree holds toolchain output.
@@ -103,6 +117,32 @@ impl From<PolicyUnreadable> for CheckpointError {
 }
 
 impl ResolvedPolicy {
+    /// The policy a rescue checkpoint was made under, read back from it.
+    pub(crate) fn read_back(ignore: IgnoreSet, hash: Option<String>) -> ResolvedPolicy {
+        ResolvedPolicy {
+            ignore,
+            source: PolicySource::None,
+            file: None,
+            hash,
+            roots: Vec::new(),
+            note: Some("read back from the rescue checkpoint".to_string()),
+            warning: None,
+        }
+    }
+
+    /// No policy, with why (`status` when the ignore file cannot be read).
+    pub(crate) fn none_because(note: String) -> ResolvedPolicy {
+        ResolvedPolicy {
+            ignore: IgnoreSet::none(),
+            source: PolicySource::None,
+            file: None,
+            hash: None,
+            roots: Vec::new(),
+            note: Some(note),
+            warning: None,
+        }
+    }
+
     /// Is this the same effective policy (same file, same bytes)?
     pub fn same_as(&self, other: &ResolvedPolicy) -> bool {
         self.file == other.file && self.hash == other.hash
@@ -121,6 +161,14 @@ impl ResolvedPolicy {
             (PolicySource::Tree, Some(file)) => {
                 format!("policy: {} (the tree's own)", file.display())
             }
+            (PolicySource::Auto, _) => format!(
+                "policy: auto-detected build output ({} root{}{})",
+                self.roots.len(),
+                if self.roots.len() == 1 { "" } else { "s" },
+                self.note
+                    .as_deref()
+                    .map_or(String::new(), |note| format!("; {note}"))
+            ),
             _ => match &self.note {
                 Some(note) => format!("policy: none ({note})"),
                 None => {
@@ -130,11 +178,36 @@ impl ResolvedPolicy {
         }
     }
 
+    /// What the ignored files are ignored by, in words: `.ckptignore`,
+    /// `auto-detected build output`, or `no policy`.
+    pub fn basis(&self) -> &'static str {
+        match self.source {
+            PolicySource::Tree | PolicySource::Project => IGNORE_FILE,
+            PolicySource::Auto => "auto-detected build output",
+            PolicySource::None => "no policy",
+        }
+    }
+
+    /// [`Self::describe`], then one indented line per detected root with
+    /// its fingerprint: what a plan or a status prints.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = vec![self.describe()];
+        lines.extend(
+            self.roots
+                .iter()
+                .map(|root| format!("  {}  ({})", root.pattern(), root.fingerprint)),
+        );
+        lines
+    }
+
     /// The `policy` object of the `--json` documents (additive to schema 1):
     ///
     /// ```text
-    /// { "source": "tree" | "project" | "none", "file": "<abs path>" | null,
-    ///   "inherited": bool, "hash": "<sha256>" | null, "patterns": n,
+    /// { "source": "tree" | "project" | "auto" | "none",
+    ///   "file": "<abs path>" | null,
+    ///   "inherited": bool, "hash": "<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
+    ///   "roots": [{ "path": "/src/Foo/obj", "kind": "dotnet-obj",
+    ///               "fingerprint": "<in words>" }],
     ///   "note": "<why the project file was not used>" | null,
     ///   "warning": "<one line>" | null }
     /// ```
@@ -146,6 +219,7 @@ impl ResolvedPolicy {
                 JsonValue::from(match self.source {
                     PolicySource::Tree => "tree",
                     PolicySource::Project => "project",
+                    PolicySource::Auto => "auto",
                     PolicySource::None => "none",
                 }),
             ),
@@ -155,6 +229,21 @@ impl ResolvedPolicy {
             (
                 "patterns",
                 JsonValue::Int(i64::try_from(self.ignore.patterns().len()).unwrap_or(i64::MAX)),
+            ),
+            (
+                "roots",
+                JsonValue::Array(
+                    self.roots
+                        .iter()
+                        .map(|root| {
+                            JsonValue::Object(JsonObject::from([
+                                ("path", JsonValue::from(root.pattern())),
+                                ("kind", JsonValue::from(root.kind.name())),
+                                ("fingerprint", JsonValue::from(root.fingerprint.as_str())),
+                            ]))
+                        })
+                        .collect(),
+                ),
             ),
             ("note", text(self.note.as_deref())),
             ("warning", text(self.warning.as_deref())),
@@ -197,6 +286,7 @@ pub fn resolve_in(
                 source: PolicySource::Tree,
                 file: Some(own_path),
                 hash: Some(sha256_hex(&bytes)),
+                roots: Vec::new(),
                 note: None,
                 warning: None,
             });
@@ -207,6 +297,10 @@ pub fn resolve_in(
 
     // 2. the project's file.
     let mut note = None;
+    // Detection runs only when it is KNOWN that no `.ckptignore` applies. A
+    // project root that cannot be confirmed may hold one (an empty one opts
+    // out of detection), so then nothing is detected: everything is saved.
+    let mut no_file_applies = true;
     match project_root(&tree, store) {
         Ok(Some(project)) => {
             let project_path = project.join(IGNORE_FILE);
@@ -218,6 +312,7 @@ pub fn resolve_in(
                         source: PolicySource::Project,
                         file: Some(project_path),
                         hash: Some(sha256_hex(&bytes)),
+                        roots: Vec::new(),
                         note: None,
                         warning: None,
                     });
@@ -233,20 +328,66 @@ pub fn resolve_in(
         }
         // The tree is the project root itself: nothing to inherit from.
         Ok(None) => {}
-        Err(why) => note = Some(format!("no .ckptignore in the tree; {why}")),
+        Err(why) => {
+            no_file_applies = false;
+            note = Some(format!(
+                "no .ckptignore in the tree; {why}, so its .ckptignore cannot be read and build \
+                 output is not detected either"
+            ));
+        }
     }
 
-    // 3. none.
+    // 3. the build output detected in the tree.
+    let roots = if no_file_applies {
+        detect::detect(&tree)
+    } else {
+        Vec::new()
+    };
+    if !roots.is_empty() {
+        let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
+        return Ok(ResolvedPolicy {
+            hash: Some(auto_hash(&patterns)),
+            ignore: IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), patterns),
+            source: PolicySource::Auto,
+            file: None,
+            roots,
+            note,
+            warning: None,
+        });
+    }
+
+    // 4. none.
     let fix_dir = fix_dir(&tree, store);
     Ok(ResolvedPolicy {
         ignore: IgnoreSet::none(),
         source: PolicySource::None,
         file: None,
         hash: None,
+        roots: Vec::new(),
         warning: toolchain_warning(&tree, &fix_dir),
         note,
     })
 }
+
+/// The `source` a capture under a detected policy records (where a
+/// `.ckptignore` records `.ckptignore`).
+pub const AUTO_SOURCE: &str = "auto-detected build output";
+
+/// The hash of a detected policy: `auto-sha256:` and the sha256 of a fixed
+/// header line, then each pattern on a line of its own. The prefix keeps it
+/// apart from every `.ckptignore`'s hash (bare hex): no file, whatever its
+/// bytes, records the same policy hash as a detection.
+pub fn auto_hash(patterns: &[String]) -> String {
+    let mut text = String::from("# ckpt auto-detected build output, v1\n");
+    for pattern in patterns {
+        text.push_str(pattern);
+        text.push('\n');
+    }
+    format!("{AUTO_HASH_PREFIX}{}", sha256_hex(text.as_bytes()))
+}
+
+/// What begins the hash of a detected policy ([`auto_hash`]).
+pub const AUTO_HASH_PREFIX: &str = "auto-sha256:";
 
 /// [`resolve_in`] for a path, as a typed refusal.
 pub fn resolve(tree: &Path, store: &Path) -> Result<ResolvedPolicy, CheckpointError> {
@@ -352,11 +493,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// toolchain `ckpt init` recognises: the marker (`Cargo.toml`) and the
 /// directory it implies (`target/`) both exist at the tree root.
 fn toolchain_warning(tree: &Path, fix_dir: &Path) -> Option<String> {
-    let exists = |rel: &str| std::fs::symlink_metadata(tree.join(rel)).is_ok();
     let mut found: Vec<(String, &'static str)> = Vec::new();
-    for detected in starter::detect(&exists) {
+    for detected in starter::detect(&starter::root_names(tree)) {
         for pattern in detected.patterns {
-            let dir = pattern.trim_end_matches('/');
+            let dir = pattern.trim_matches('/');
             let is_dir = std::fs::symlink_metadata(tree.join(dir))
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
@@ -384,6 +524,18 @@ fn toolchain_warning(tree: &Path, fix_dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No `.ckptignore`, whatever its bytes, records the hash of a detected
+    /// policy, not even one holding the very text a detection hashes.
+    #[test]
+    fn a_detected_policys_hash_is_never_a_files() {
+        let patterns = vec!["/target".to_string()];
+        let text = "# ckpt auto-detected build output, v1\n/target\n";
+        let auto = auto_hash(&patterns);
+        assert!(auto.starts_with(AUTO_HASH_PREFIX), "{auto}");
+        assert_ne!(auto, sha256_hex(text.as_bytes()));
+        assert!(!sha256_hex(text.as_bytes()).contains(':'));
+    }
 
     fn temp(tag: &str) -> checkpoint_testdir::TestDir {
         let dir = std::env::temp_dir().join(format!("ckpt-ws-policy-{tag}-{}", std::process::id()));

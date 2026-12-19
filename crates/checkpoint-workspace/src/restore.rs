@@ -244,7 +244,7 @@ impl RestorePlan {
             })
             .unwrap_or_default();
         format!(
-            "what .ckptignore names (build output, caches) was never in the rescue and is not \
+            "what the ignore policy named (build output, caches) was never in the rescue and is not \
              restored{freed}: rebuild it. Empty directories, {} are not restored either",
             if cfg!(windows) {
                 "access lists, attributes (read-only, hidden), named data streams and times"

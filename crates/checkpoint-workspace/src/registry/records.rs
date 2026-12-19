@@ -616,6 +616,9 @@ impl ReclaimInfo {
         o.set("dir_identity", opt(&self.dir_identity));
         o.set("ignore_digest", opt(&self.ignore_digest));
         o.set("delete_started", JsonValue::Bool(self.delete_started));
+        if self.freeing_started {
+            o.set("freeing_started", JsonValue::Bool(true));
+        }
         o.set("history_snapshot", opt(&self.history_snapshot));
         o.set("gate_passed", JsonValue::Bool(self.gate_passed));
         o.set("rescue_checkpoint", opt(&self.rescue_checkpoint));
@@ -682,6 +685,7 @@ impl ReclaimInfo {
             dir_identity: maybe("dir_identity"),
             ignore_digest: maybe("ignore_digest"),
             delete_started: o.get("delete_started") == Some(&JsonValue::Bool(true)),
+            freeing_started: o.get("freeing_started") == Some(&JsonValue::Bool(true)),
             history_snapshot: maybe("history_snapshot"),
             gate_passed: o.get("gate_passed") == Some(&JsonValue::Bool(true)),
             rescue_checkpoint: maybe("rescue_checkpoint"),

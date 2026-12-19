@@ -3,9 +3,14 @@
 use super::{Group, Verb};
 
 pub(super) const STATUS_ABOUT: &str = "\
-Classifies a working tree: project data, git-tracked, ignored (.ckptignore)
-and cannot-tell. Reports git facts and whether the workspace's save head
-already holds the tree. An unmanaged tree compares the current project head.
+Classifies a working tree: project data, git-tracked, ignored and
+cannot-tell. Ignored is what the tree's .ckptignore names, else the
+project's, else build output ckpt detects: a directory git ignores that
+holds its toolchain's fingerprint (target/CACHEDIR.TAG, node_modules/ beside
+package.json, obj/project.assets.json and bin/ beside a .csproj,
+CMakeCache.txt, pyvenv.cfg). Each detected directory is listed. Reports
+git facts and whether the workspace's save head already holds the tree. An
+unmanaged tree compares the current project head.
 <path> defaults to here. The store defaults to the root's valid workspace
 marker, then <path>/.checkpoints. Marker and registry identity must agree
 for a registered tree. Checkpoints skips stat cache updates and disables Git's
@@ -77,7 +82,7 @@ resumed after a restart builds it again.
 On macOS, fresh unsynced checkout needs APFS for the destination, store and
 Git administration. Use `ckpt ws verify <name>` to clear the warning.
 --recycle takes over a RELEASED, unused workspace's tree in place (the one
-whose commit differs least), keeping what .ckptignore names (target/) warm:
+whose commit differs least), keeping what its policy names (target/) warm:
 everything else in it is saved and proven, then removed, and tracked files
 are rewritten only where they differ. `ckpt ws restore <old> --to <dir>`
 brings the old files back. With nothing to recycle a fresh one is made.";

@@ -73,6 +73,7 @@ mod facts;
 mod last_checks;
 mod phase;
 mod stale;
+mod trash_policy;
 use facts::{cleanup_for, git_record_for, iso_after};
 pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
@@ -354,45 +355,6 @@ impl<'a> Run<'a> {
         })
     }
 
-    /// The policy for checking the tree in the trash area: the one this run
-    /// began with, or, for a resumed run, the one resolved now, which must be
-    /// the one recorded when the reclaim began.
-    fn trash_policy(&self, tree: &Path) -> Result<ResolvedPolicy, CheckpointError> {
-        if let Some(policy) = &self.policy {
-            return Ok(policy.clone());
-        }
-        let policy = policy::resolve(tree, &self.store)?;
-        if policy.hash != self.record.policy_hash {
-            let trash = self
-                .record
-                .reclaim
-                .as_ref()
-                .map_or("", |info| info.trash_path.as_str());
-            let began = self
-                .record
-                .policy_hash
-                .as_deref()
-                .map_or("no ignore file".to_string(), |h| format!("sha256 {h}"));
-            return Err(refusal(
-                "ws/policy-changed",
-                format!(
-                    "the ignore policy changed since this reclaim of {} began ({}), so the rescue cannot be verified against what was shown; nothing more was deleted",
-                    self.record.name,
-                    policy.describe()
-                ),
-                JsonObject::from([(
-                    "recover",
-                    JsonValue::from(format!(
-                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with {} and run {} to plan afresh under the policy now in force",
-                        self.way_back(trash),
-                        advice::named_command(&self.store, advice::selector(&self.record), "--dry-run")
-                    )),
-                )]),
-            ));
-        }
-        Ok(policy)
-    }
-
     /// The policy a delete that is already under way must keep judging by:
     /// the one the rescue was made under, read back from the rescue (the
     /// tree's own `.ckptignore` may already be deleted).
@@ -448,14 +410,10 @@ impl<'a> Run<'a> {
                 ));
             }
         }
-        Ok(ResolvedPolicy {
+        Ok(ResolvedPolicy::read_back(
             ignore,
-            source: policy::PolicySource::None,
-            file: None,
-            hash: self.record.policy_hash.clone(),
-            note: Some("read back from the rescue checkpoint".to_string()),
-            warning: None,
-        })
+            self.record.policy_hash.clone(),
+        ))
     }
 
     // ---- step 1 to 3 ------------------------------------------------
@@ -525,6 +483,7 @@ impl<'a> Run<'a> {
                 .as_ref()
                 .map(|p| crate::saved::ignore_digest(&p.ignore)),
             delete_started: false,
+            freeing_started: false,
             history_snapshot: None,
             gate_passed: false,
             rescue_checkpoint: Some(tip.clone()),
@@ -855,6 +814,7 @@ impl<'a> Run<'a> {
                 return Err(quarantine_pending(&self.store, &self.record));
             }
             self.check_trash_restore(&trash)?;
+            self.policy = Some(self.trash_policy(&trash.path, None)?);
             return self.quarantine(trash, recorded_tip);
         }
         // The history checks the plan made were made BEFORE the tree moved
@@ -862,6 +822,7 @@ impl<'a> Run<'a> {
         // landed since. Ask again, on the tree where it now stands. Not once
         // a delete is under way: files already gone would read as edits.
         if !resumed_deleting {
+            self.policy = Some(self.trash_policy(&trash.path, None)?);
             self.recheck_history(&trash)?;
         }
         // Prove the tree against the rescue, saving what a still-running
@@ -1037,11 +998,7 @@ impl<'a> Run<'a> {
         // The RESOLVED policy (possibly inherited from the project), not
         // whatever `.ckptignore` the tree itself holds: it decides what is
         // ignored, so it decides what the delete may remove unaccounted.
-        let policy = if deleting {
-            self.rescue_policy(recorded)?
-        } else {
-            self.trash_policy(&trash.path)?
-        };
+        let policy = self.trash_policy(&trash.path, deleting.then_some(recorded))?;
         let _step = progress::step("comparing the moved tree with the save");
         for _ in 0..MAX_ROUNDS {
             let check = check_tree(&self.store, &trash.path, &self.head, self.identity, &policy)?;
@@ -1184,7 +1141,7 @@ impl<'a> Run<'a> {
         // A changed policy is the policy-changed refusal as it stands (the
         // tree stays in the trash, with its way out); not a reason to move it.
         let _step = progress::step("looking at the moved tree and its repository");
-        let policy = self.trash_policy(&trash.path)?;
+        let policy = self.trash_policy(&trash.path, None)?;
         let status =
             match workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
             {
@@ -1322,7 +1279,7 @@ impl<'a> Run<'a> {
     /// reclaiming record (the rescue is already final) and says so.
     fn last_look(&self, trash: &Trash) -> Result<Option<String>, CheckpointError> {
         let _step = progress::step("looking at the tree and its repository again");
-        let policy = self.trash_policy(&trash.path)?;
+        let policy = self.trash_policy(&trash.path, None)?;
         let status =
             workspace_status_under(&trash.path, &self.store, Some(&self.head), Some(&policy))
                 .map_err(|err| {

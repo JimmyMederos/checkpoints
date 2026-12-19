@@ -145,8 +145,9 @@ impl Run<'_> {
         // An earlier run may have begun to free the ignored output, which is a
         // change to the tree; what it proved before that still holds.
         let freeing_began = || {
-            let streams = self.current().reclaim.and_then(|info| info.streams);
-            streams.is_some_and(|streams| streams.deleting)
+            self.current().reclaim.is_some_and(|info| {
+                info.freeing_started || info.streams.is_some_and(|streams| streams.deleting)
+            })
         };
         if cfg!(windows) && !freeing_began() {
             if let Some(b) = self.still_idle(&trash.path, true) {
@@ -158,7 +159,8 @@ impl Run<'_> {
         self.look_before_delete(&trash, false, &settled.known)?;
         self.streams_deleting()?;
         crash_point("ws-reclaim:quarantine-freeing-nothing-freed");
-        // Step 4: free only what `.ckptignore` designates disposable.
+        // Step 4: free only what the policy designates disposable.
+        self.freeing_begins()?;
         let tree = trash.take_tree()?;
         let mut freed = Removed::default();
         let freeing = remove_known_gated(
@@ -474,7 +476,8 @@ pub fn purge(
         return Err(b.attach(run.hold(&b.why)));
     }
     let tip = info.rescue_checkpoint.clone().unwrap_or_default();
-    let policy = run.trash_policy(&trash.path)?;
+    let policy = run.trash_policy(&trash.path, None)?;
+    run.policy = Some(policy.clone());
     let check = check_tree(&run.store, &trash.path, &run.head, run.identity, &policy)?;
     match &check.saved {
         Saved::Saved { checkpoint, .. } if *checkpoint == tip => {}

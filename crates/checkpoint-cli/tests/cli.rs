@@ -30,6 +30,9 @@ mod travel_verbs;
 #[path = "cli/ws_policy.rs"]
 mod ws_policy;
 #[cfg(any(target_os = "linux", windows))]
+#[path = "cli/ws_policy_auto.rs"]
+mod ws_policy_auto;
+#[cfg(any(target_os = "linux", windows))]
 #[path = "cli/ws_reclaim.rs"]
 mod ws_reclaim;
 #[path = "cli/ws_registry.rs"]

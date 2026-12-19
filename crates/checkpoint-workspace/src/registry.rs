@@ -609,6 +609,9 @@ pub struct ReclaimInfo {
     /// history: once true, files are gone from the tree and a resume must not
     /// read their absence as edits.
     pub delete_started: bool,
+    /// Set immediately before a quarantine frees the ignored output: from
+    /// then on, output detected by its fingerprints is gone or going.
+    pub freeing_started: bool,
     /// The history snapshot (refs, stash, HEAD) taken at the last look, and
     /// renewed whenever the gate in front of `.git` stops on a change: what a
     /// resume compares the repository against before `.git` may go.

@@ -586,7 +586,9 @@ fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
             }
         ),
     ));
-    lines.push(row("policy", plan.policy.describe()));
+    let mut policy = plan.policy.lines().into_iter();
+    lines.extend(policy.next().map(|first| row("policy", first)));
+    lines.extend(policy.map(|root| row("", root)));
     for c in &plan.considered {
         if let Some((code, why)) = &c.refusal {
             lines.push(row("skipped", format!("{}: {why} [{code}]", c.name)));

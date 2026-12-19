@@ -329,7 +329,7 @@ fn status_lines(status: &WorkspaceStatus, store: &std::path::Path) -> Vec<String
     if let Some(risk) = status.torn_risk {
         lines.push(risk.line(store, &status.root.display().to_string()));
     }
-    lines.push(status.policy.describe());
+    lines.extend(status.policy.lines());
     lines.extend(status.policy.warning_line());
     lines.push(row(
         "project data",

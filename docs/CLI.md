@@ -1402,11 +1402,24 @@ run and write when Git rechecks tracked files.
 
 Everything in the project directory is saved except what the `.ckptignore` at
 its root names. `ckpt init` writes a starter one when it sees a toolchain at the
-root (`Cargo.toml` means `target/`, `package.json` means `node_modules/`, ...)
-and none exists yet; it never touches an existing file. There is one file per
-project (a workspace tree may have its own, see below): `.ckptignore` files in
-subdirectories, `.gitignore` and global ignore files are not read. `.git`,
-`.jj`, `.sl` and the store itself are never saved, whatever the file says.
+root and none exists yet; it never touches an existing file:
+
+| At the root | Starter lines |
+|---|---|
+| `Cargo.toml` | `target/` |
+| `package.json` | `node_modules/` |
+| `pyproject.toml`, `requirements.txt`, `setup.py` | `.venv/`, `__pycache__/` |
+| `build.gradle`, `build.gradle.kts` | `build/`, `.gradle/` |
+| `pom.xml` | `target/` |
+| `*.sln`, `*.csproj`, `*.fsproj`, `*.vbproj` | `bin/`, `obj/` |
+| `CMakeLists.txt` | `/build/`, `/out/` (anchored: a source directory called `build` deeper down is kept) |
+
+`.vs/` is never offered: it holds your Visual Studio settings, not only
+output. There is one file per project (a workspace tree may have its own, see
+below): `.ckptignore` files in subdirectories, `.gitignore` and global ignore
+files are not read. `.git`, `.jj`, `.sl` and the store itself are never saved,
+whatever the file says. Project-level `ckpt save` reads only this file; the
+build output detection below is for workspaces.
 
 One pattern per line. Leading and trailing whitespace is trimmed, and blank
 lines and lines starting with `#` are skipped. **It is not gitignore:**
@@ -1442,30 +1455,108 @@ directories that look like build output.
 
 ## Which `.ckptignore` a workspace uses
 
-`ws status`, `ws save`, `ws reclaim` and `ws list --status` all resolve the
-policy the same way, once per operation, and print it:
+`ws status`, `ws save`, `ws reclaim`, `ws new --recycle` and `ws list
+--status` all resolve the policy the same way, once per operation, and print
+it:
 
 ```
 policy: /work/app/.ckptignore (inherited from project)
 ```
 
 1. the tree's own `.ckptignore`, if the file exists (an empty file means
-   "ignore nothing");
+   "ignore nothing", and also turns detection off);
 2. else the project's `.ckptignore`, at the project root. The store does not
    record a path, so the root is the parent of a store named `.checkpoints`
    (what `ckpt init` creates), confirmed against the store: the project's
    current head must have been saved from that very directory. A store with
    no saved project, or one copied beside some other file, does not lend it;
-   `policy: none (...)` says why;
-3. else none, and a warning when the tree holds toolchain output (a
+   `policy: none (...)` says why. Such a root might hold a `.ckptignore`
+   (an empty one opts out of detection), so build output is not detected
+   either, and everything is saved;
+3. else, when it is known that no `.ckptignore` applies (the project root
+   is confirmed and has none, or the tree is the project root), the build
+   output ckpt detects in the tree (below);
+4. else none, and a warning when the tree holds toolchain output (a
    `Cargo.toml` and a `target/`, a `package.json` and `node_modules/`, ...)
    that would be saved as project data.
 
+### Detected build output
+
+`.gitignore` is not the policy: it lists `.env`, secrets, IDE state,
+`.claude/` and notes, which a reclaim would then delete unsaved. Instead, with
+no `.ckptignore` in the tree or at the project root, ckpt recognises build
+output itself. A directory is build output only when all of these hold:
+
+- git ignores the directory itself: `git ls-files --others --ignored
+  --exclude-standard --directory` lists it (or a directory above it) and
+  `git check-ignore` confirms it. Both run in the tree, so they read its
+  `.gitignore` files, the repository's `info/exclude` (shared by linked
+  worktrees) and your `core.excludesFile`. A directory holding a tracked file
+  is not ignored;
+- it, and every directory above it in the tree, is a real directory: not a
+  link, junction or other reparse point. The fingerprint is a regular file;
+- neither it nor anything below it is version-control metadata (`.git`,
+  `.jj`, `.sl`, `.hg`, `.svn`, ..., a bare repository, a Checkpoints store)
+  or a workspace marker: a repository's working files are never build
+  output, whatever marks its directory;
+- it carries a toolchain fingerprint:
+
+| Toolchain | Directory | Fingerprint |
+|---|---|---|
+| Cargo, and any cache | any name | `CACHEDIR.TAG` beginning with the [Cache Directory Tagging](https://bford.info/cachedir/) signature |
+| Node | `node_modules/` | `package.json` beside it |
+| .NET | `obj/` | `project.assets.json` in it and a `*.csproj`, `*.fsproj` or `*.vbproj` beside it |
+| .NET | `bin/` | the same project file beside it and its `obj/project.assets.json` |
+| CMake | any name | `CMakeCache.txt` beginning with `# This is the CMakeCache file.` |
+| Python | any name | `pyvenv.cfg` with a `home` key |
+
+Gradle's `build/` and Maven's `target/` are not detected: neither tool writes
+a file that marks the directory as its own. Old-style .NET projects (no
+`project.assets.json`) are not detected either. Write a `.ckptignore` for
+those.
+
+Nested roots count (`packages/*/node_modules`, `src/Foo/obj`). Nothing below
+a repository or below a detected root is looked for. Below an ignored
+directory with no fingerprint, ckpt looks up to 3 levels down (Visual
+Studio's CMake builds sit at `out/build/<preset>`), and no link or junction is
+followed. Each root becomes an anchored pattern (`/src/Foo/obj`), matched
+exactly as a `.ckptignore` line is. Detection looks at no more than 2,000,000
+directories and entries in all (a root's whole subtree is looked through for a
+repository). When git is missing or fails, the tree is not in a repository,
+a directory cannot be read or the budget runs out, that output is not
+detected: it is project data, saved.
+
+```
+policy: auto-detected build output (3 roots)
+  /node_modules  (package.json beside it)
+  /src/App/obj  (project.assets.json, App.csproj beside it)
+  /target  (CACHEDIR.TAG)
+```
+
+Every check that applies to a `.ckptignore` root applies unchanged: a
+tracked file modified, or an untracked file git does not ignore, under a root
+refuses; so does a repository nested in one; and the same policy drives the
+rescue, the measurement and the delete
+([HAZARDS.md](HAZARDS.md#workspace-reclaim) H202). A stale reclaim frees the
+detected output when it quarantines the tree, fingerprints included; from
+then on it judges by the policy the rescue was made under, ignoring nothing,
+so anything that appeared where the output was holds the tree at the purge,
+and is saved before it is deleted when a purge's delete stopped and is run
+again. A directory that a
+toolchain marked is build output by this rule even if you keep real work in
+it; the plan lists every root before `--yes`, and a `.ckptignore` (even an
+empty one) turns detection off.
+
 An ignore file that exists but cannot be read is never an empty policy:
 `ws status` reports cannot tell (exit 3) and `ws save`/`ws reclaim` refuse.
-In `--json` documents the same facts are the `policy` object (`source`,
-`file`, `inherited`, `hash`, `note`, `warning`); the registry's `policy_hash`
-is the hash of the effective file. A reclaim refuses (`ws/policy-changed`) if
+In `--json` documents the same facts are the `policy` object (`source`:
+`tree`, `project`, `auto` or `none`; `file`, `inherited`, `hash`, `patterns`,
+`roots`, `note`, `warning`). Each of `roots` is `{path, kind, fingerprint}`,
+`kind` one of `cachedir-tag`, `node`, `dotnet-obj`, `dotnet-bin`, `cmake`,
+`python-venv`; it is empty unless `source` is `auto`. The registry's
+`policy_hash` is the hash of the effective file or, for a detected policy, the
+sha256 of `# ckpt auto-detected build output, v1` and then each pattern, one
+per line. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 

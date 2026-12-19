@@ -36,8 +36,10 @@
 //!            "modified": n, "untracked": n, "unpushed": n | null,
 //!            "in_progress": "merge" | "rebase" | "cherry-pick" | "revert"
 //!                           | "bisect" | null },
-//!   "policy": { "source": "tree" | "project" | "none", "file": "<path>" | null,
-//!               "inherited": bool, "hash": "<sha256>" | null, "patterns": n,
+//!   "policy": { "source": "tree" | "project" | "auto" | "none",
+//!               "file": "<path>" | null, "inherited": bool,
+//!               "hash": "<sha256>" | null, "patterns": n,
+//!               "roots": [ { "path", "kind", "fingerprint" } ],
 //!               "note": "<why>" | null, "warning": "<one line>" | null },
 //!   "saved": { "state": "saved", "head": "<name>" | null, "checkpoint": "<id>" }
 //!          | { "state": "unsaved", "head", "checkpoint", "paths": n,
@@ -58,9 +60,10 @@
 //! project root's. With `vcs.kind` of `unknown` or `none`, `vcs_tracked` is
 //! 0: a path is only ever called tracked on git's word.
 //!
-//! `policy` says which `.ckptignore` the classes above were counted under:
-//! the tree's own, else the project's at the store's project root (see
-//! [`crate::policy`]). An ignore file that exists but cannot be read is a
+//! `policy` says what the classes above were counted under: the tree's own
+//! `.ckptignore`, else the project's at the store's project root, else the
+//! build output detected in the tree (each root listed in `roots`), else
+//! nothing (see [`crate::policy`]). An ignore file that exists but cannot be read is a
 //! `cannot_tell` path named by that file, never an empty policy.
 //!
 //! `torn_risk` is set for a registered workspace `ws new` made without a
@@ -74,14 +77,14 @@
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::{Boundary, IgnoreSet};
+use checkpoint_capture::Boundary;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 
 use crate::classify::{classify, CannotTell, Classification, PathVerdict, Policy, Totals};
 use crate::git::{self, Vcs};
 use crate::observe::{observe, Walked};
-use crate::policy::{self, PolicySource, ResolvedPolicy};
+use crate::policy::{self, ResolvedPolicy};
 use crate::saved::{self, Saved};
 
 /// `--json` schema version.
@@ -386,14 +389,7 @@ fn workspace_status_impl(
     let (resolved, ignore_unreadable) = match resolution {
         Ok(resolved) => (resolved, None),
         Err(err) => (
-            ResolvedPolicy {
-                ignore: IgnoreSet::none(),
-                source: PolicySource::None,
-                file: None,
-                hash: None,
-                note: Some(format!("{} could not be read", err.path)),
-                warning: None,
-            },
+            ResolvedPolicy::none_because(format!("{} could not be read", err.path)),
             Some(CannotTell {
                 path: err.path,
                 code: err.code,

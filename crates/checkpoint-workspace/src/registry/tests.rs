@@ -207,6 +207,7 @@ fn record_round_trips_through_json() {
     reclaiming.reclaim = Some(ReclaimInfo {
         ignore_digest: None,
         delete_started: false,
+        freeing_started: false,
         history_snapshot: None,
         gate_passed: false,
         op: "0123456789abcdef".into(),

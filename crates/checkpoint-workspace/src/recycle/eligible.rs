@@ -652,7 +652,7 @@ pub(super) fn carried_roots_check(
                 return Err(fail(
                     "ws/recycle-root-not-directory",
                     format!(
-                        "{root}, which `.ckptignore` carries forward, is a {} and not a \
+                        "{root}, which the ignore policy carries forward, is a {} and not a \
                          directory: git's directory patterns may not ignore it under the new \
                          commit, so this tree is not recycled",
                         if meta.kind == EntryKind::Symlink {
@@ -686,8 +686,8 @@ pub(super) fn carried_roots_check(
         return Err(fail(
             "ws/recycle-root-not-ignored",
             format!(
-                "the new commit's .gitignore rules do not ignore {root}, which `.ckptignore` \
-                 carries forward: `git status` would show it in the recycled tree"
+                "the new commit's .gitignore rules do not ignore {root}, which the ignore \
+                 policy carries forward: `git status` would show it in the recycled tree"
             ),
         ));
     }
@@ -805,7 +805,7 @@ pub(super) fn ignored_in_commit(
         .find(|path| checkpoint_capture::ignore::is_ignored(path, ignore))
         .map(|path| {
             format!(
-                "the new commit tracks {path}, which `.ckptignore` names as rebuildable output: \
+                "the new commit tracks {path}, which the ignore policy names as rebuildable output: \
                  a recycle carries such paths forward unseen, so it cannot write or verify it"
             )
         })
@@ -839,7 +839,7 @@ pub(super) fn layout_conflict(roots: &[String], tree: &GitTree) -> Option<String
         for (path, is) in &tracked {
             if under(is, &folded) {
                 return Some(format!(
-                    "the new commit tracks {path}, inside {root}, which `.ckptignore` names as \
+                    "the new commit tracks {path}, inside {root}, which the ignore policy names as \
                      rebuildable output that a recycle carries forward untouched"
                 ));
             }
