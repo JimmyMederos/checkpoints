@@ -748,10 +748,8 @@ fn conversions(
     // and for values spelled that way alike: a filter driver of such a name
     // cannot be told from no filter, so nothing about it is guessed.
     let settings_text = String::from_utf8_lossy(&settings);
-    if let Some(name) = ["set", "unset", "unspecified"].into_iter().find(|name| {
-        settings_text
-            .lines()
-            .any(|line| line.starts_with(&format!("filter.{name}.")))
+    if let Some(name) = settings_text.lines().find_map(|line| {
+        crate::git_attrs::ambiguous_filter_driver(line.split(' ').next().unwrap_or(""))
     }) {
         return Err(fail(
             "ws/verify-ambiguous-filter",
@@ -859,16 +857,7 @@ fn eol_actions(
         let out = git
             .run(&args)
             .map_err(|e| git_failed(record, "`git ls-files --eol`", &e))?;
-        for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let text = String::from_utf8_lossy(entry);
-            let Some((columns, path)) = text.split_once('\t') else {
-                continue;
-            };
-            let Some((_, action)) = columns.split_once("attr/") else {
-                continue;
-            };
-            actions.insert(path.to_string(), action.trim_end().to_string());
-        }
+        actions.extend(crate::git_attrs::eol_actions(&out));
     }
     Ok(actions)
 }

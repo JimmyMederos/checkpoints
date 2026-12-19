@@ -9,6 +9,9 @@
   default Git for Windows install, whose system configuration has
   `core.autocrlf=true`. One path its attributes leave out, or no attributes at all,
   is Git's to write, as before (`ws/recycle-git-path`, or the slow path of `ws new`).
+  Which paths those are is Git's own answer (`git ls-files --eol`), so `text=unset`
+  is not taken for `-text`. A `core.autocrlf` value this check does not spell (`2`)
+  and a filter driver named `set`, `unset` or `unspecified` are Git's to write too.
 - **Windows: `ckpt ws run` runs** (HAZARDS W63-W66). The command, and everything it
   starts, is in a job object that `ckpt ws run` holds: the workspace is in session
   while it runs, and when it ends, however it ends, Windows ends what is left. What

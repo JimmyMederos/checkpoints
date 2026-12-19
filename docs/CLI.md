@@ -1877,8 +1877,9 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   commit's tree, so every attributes source git reads counts, on any git
   version. Any filter, ident or encoding, any `eol` but `lf`, and `text`
   rules under `core.eol=crlf` take the slow path; so does `core.autocrlf=true`
-  when any path's attributes leave its line endings undecided (unset `text`,
-  `crlf=input` and `eol=lf` decide them, as in Git), and so do
+  when any path's attributes leave its line endings undecided (`-text`, `binary`,
+  `crlf=input` and `eol=lf` decide them, as Git itself says for each path; `text=unset`
+  decides nothing), and so do
   `core.symlinks=false`, sparse checkout, `submodule.recurse`, `attr.tree`,
   a conditional include that could apply to the new worktree and not to the
   project (`includeIf "onbranch:..."`; a `gitdir:` one is refused, above),
