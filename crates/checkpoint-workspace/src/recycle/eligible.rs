@@ -148,7 +148,7 @@ fn plan_inner(
             Ok(found) => {
                 let drift = considered[index].drift;
                 let estimate = build.as_ref().map(|build| {
-                    let carried = Some((found.carried.0, found.carried.1));
+                    let carried = Some((found.carried.0, Some(found.carried.1)));
                     cost::estimate(tracked, drift, carried, build)
                 });
                 if let Some(e) = &estimate {
