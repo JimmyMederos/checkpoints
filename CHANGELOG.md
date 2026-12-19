@@ -33,8 +33,8 @@
   [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
 - **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
   a new folder.
-- **`ws new --recycle` is faster**: about 10% on a small Linux tree and up to half on
-  Windows with a large `target/`. Its durability barriers run in parallel, the
+- **`ws new --recycle` is faster**: about 10% on Linux (15–19% on large trees) and
+  6–15% on Windows. Its durability barriers run in parallel, the
   rescue and the last records take fewer store-lock rounds, no pass over the tree
   is made twice, and it runs fewer git commands. Every check stays where it was.
   - The `time` line's `total` now counts the plan (it used to start after it), and
