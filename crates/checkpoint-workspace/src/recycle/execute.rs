@@ -315,7 +315,7 @@ pub(super) fn report(
     git: GitOutcome,
     resumed: bool,
     considered: Vec<Considered>,
-    carried: (u64, u64, Vec<String>),
+    carried: (u64, Option<u64>, Vec<String>),
     tool_state: Vec<String>,
 ) -> RecycleReport {
     let info = run.old.recycle.clone();

@@ -149,6 +149,10 @@ pub struct ReclaimOptions {
     /// pick up a stale reclaim that stopped before its move. An ordinary
     /// reclaim refuses one (H113).
     pub stale: bool,
+    /// The plan is a recycle's (`ws new --recycle`): the tree and the
+    /// ignored output in it stay where they are, so that output is looked at
+    /// by name, not measured (its bytes are reported as zero).
+    pub recycle: bool,
 }
 
 /// What the rescue will have to do.
@@ -485,7 +489,11 @@ pub fn plan(
     }
     let store = registry.store();
     let looking = progress::step("looking at the tree and its repository");
-    let status = workspace_status_against(&tree, store, Some(&head))?;
+    let status = if options.recycle {
+        crate::status::workspace_status_names(&tree, store, Some(&head))?
+    } else {
+        workspace_status_against(&tree, store, Some(&head))?
+    };
 
     // Cannot tell: any unreadable path (or a head that cannot be compared).
     if status.classification.is_cannot_tell() {

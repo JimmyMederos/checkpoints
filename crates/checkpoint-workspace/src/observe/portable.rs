@@ -40,6 +40,8 @@ struct Shared {
     mounts_met: Mutex<Vec<String>>,
     /// Private aside names met beneath an ignored root.
     aside: Mutex<Vec<String>>,
+    /// Read each file's size (one `stat` per file), or count names only.
+    sizes: bool,
 }
 
 impl Shared {
@@ -69,8 +71,11 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 }
 
 /// Count files and bytes beneath each pruned path, and note any protected
-/// metadata beneath them.
-pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
+/// metadata beneath them. Without `sizes` the files are counted from the
+/// directory listings alone (no `stat` of each file, whose inode a cold
+/// cache must read from the disk) and every byte count is zero; every name,
+/// and so every metadata, aside and mount finding, is the same.
+pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow], sizes: bool) -> Measured {
     // A table that cannot be read leaves nothing to skip; the walk has
     // already reported the unreadable table, so this stays a plain count.
     let mount_points: HashSet<String> = checkpoint_fs::mounts::nested_mounts(root)
@@ -112,7 +117,11 @@ pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
             }),
             Ok(meta) => {
                 roots[index].files = 1;
-                roots[index].bytes = if meta.is_file() { meta.len() } else { 0 };
+                roots[index].bytes = if sizes && meta.is_file() {
+                    meta.len()
+                } else {
+                    0
+                };
             }
             Err(err) => cannot_tell.push(CannotTell {
                 path: row.path.clone(),
@@ -140,6 +149,7 @@ pub(super) fn measure_ignored(root: &Path, pruned: &[PrunedRow]) -> Measured {
         mount_points,
         mounts_met: Mutex::new(mounts_met),
         aside: Mutex::new(Vec::new()),
+        sizes,
     };
     for job in dirs {
         shared.push(job);
@@ -257,7 +267,7 @@ fn scan_dir(shared: &Shared, job: &Job) {
             continue;
         }
         files += 1;
-        if kind.is_file() {
+        if shared.sizes && kind.is_file() {
             match entry.metadata() {
                 Ok(meta) => bytes = bytes.saturating_add(meta.len()),
                 Err(err) => shared.fail(rel, &err),

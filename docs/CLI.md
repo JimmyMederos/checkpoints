@@ -2417,7 +2417,9 @@ path, or a slot folder of `<project>.ws`).
   branch the recycle made that has moved since holds work and is left
   (`ws/recycle-branch-moved` from `--continue`).
 - **Output.** Text: what was taken, git, how many files were removed,
-  written and kept, the carried build output's size, the rescue and the
+  written and kept, the carried build output (its size on Windows and macOS;
+  on Linux it is counted by name only, which spares reading every file's
+  inode), the rescue and the
   command that restores it, the time of each step, notes and tool state.
   `--json`: `schema` (1), `dry_run`, `action` (`recycled` | `abandoned`),
   `workspace` (the new record), `recycled_from` (the old one), `method`
@@ -2428,7 +2430,8 @@ path, or a slot folder of `<project>.ws`).
   directories, filesystems, total}` (the durability barriers the run asked
   for, `fsync` and its kin, from the start of its planning; git's own are not
   counted: a slow run with few of them waited on the disk, not on ckpt),
-  `rescue_checkpoints`, `carried {files, bytes, roots}`,
+  `rescue_checkpoints`, `carried {files, bytes, roots}` (`bytes` is `null`
+  where it was not measured: Linux),
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
   `git`, `elapsed_ms` (milliseconds per step: `plan` is the new commit's

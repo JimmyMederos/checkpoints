@@ -271,9 +271,11 @@ pub struct RecyclePlan {
     pub drift: Option<u64>,
     pub considered: Vec<Considered>,
     /// What the rescue will hold (files, bytes) and what is carried forward
-    /// untouched (files, bytes, roots), as the plan's look measured them.
+    /// untouched (files, bytes, roots), as the plan's look measured them. The
+    /// carried bytes are `None` where the look counted names only (Linux:
+    /// [`crate::observe::observe_names`]).
     pub saved: (u64, u64),
-    pub carried: (u64, u64, Vec<String>),
+    pub carried: (u64, Option<u64>, Vec<String>),
     /// The `.ckptignore` the plan showed.
     pub policy: ResolvedPolicy,
     pub old_git: GitRecord,
@@ -337,10 +339,15 @@ impl RecyclePlan {
     }
 }
 
-fn carried_json(carried: &(u64, u64, Vec<String>)) -> JsonValue {
+fn carried_json(carried: &(u64, Option<u64>, Vec<String>)) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         ("files", JsonValue::Int(carried.0 as i64)),
-        ("bytes", JsonValue::Int(carried.1 as i64)),
+        (
+            "bytes",
+            carried
+                .1
+                .map_or(JsonValue::Null, |b| JsonValue::Int(b as i64)),
+        ),
         ("roots", strings(&carried.2)),
     ]))
 }
@@ -368,7 +375,7 @@ pub struct RecycleReport {
     /// planning (or of the resume) to its report; git's own are not counted.
     pub barriers: SyncCounts,
     pub rescue: Vec<String>,
-    pub carried: (u64, u64, Vec<String>),
+    pub carried: (u64, Option<u64>, Vec<String>),
     pub considered: Vec<Considered>,
     pub git: GitOutcome,
     pub timings: Vec<(&'static str, u64)>,

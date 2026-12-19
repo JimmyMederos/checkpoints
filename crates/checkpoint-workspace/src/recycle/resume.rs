@@ -257,7 +257,7 @@ fn resume_run(
     };
     run.timings
         .push(("total", started.elapsed().as_millis() as u64));
-    let carried = (0, 0, Vec::new());
+    let carried = (0, Some(0), Vec::new());
     let tool_state = tool_state_notes(&run.tree_path);
     Ok(report(run, git, true, Vec::new(), carried, tool_state))
 }
@@ -285,7 +285,7 @@ pub(super) fn not_begun(store: &Path, new: Record, from: RecycledFrom) -> Recycl
         synced: 0,
         barriers: SyncCounts::default(),
         rescue: Vec::new(),
-        carried: (0, 0, Vec::new()),
+        carried: (0, Some(0), Vec::new()),
         considered: Vec::new(),
         git: GitOutcome {
             kind: "none",
@@ -438,7 +438,7 @@ pub(super) fn abandon_run(
         synced: 0,
         barriers: SyncCounts::default(),
         rescue,
-        carried: (0, 0, Vec::new()),
+        carried: (0, Some(0), Vec::new()),
         considered: Vec::new(),
         git: GitOutcome {
             kind: "none",

@@ -576,9 +576,9 @@ fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
     lines.push(row(
         "carried",
         format!(
-            "{} file(s), {} of rebuildable output kept as it is ({})",
+            "{} file(s){} of rebuildable output kept as it is ({})",
             plan.carried.0,
-            bytes(plan.carried.1 as f64),
+            carried_size(plan.carried.1),
             if plan.carried.2.is_empty() {
                 "nothing is ignored".to_string()
             } else {
@@ -641,13 +641,13 @@ fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
                 }
             ),
         ));
-        if !report.carried.2.is_empty() || report.carried.1 > 0 {
+        if !report.carried.2.is_empty() || report.carried.1.unwrap_or(0) > 0 {
             lines.push(row(
                 "carried",
                 format!(
-                    "{} file(s), {} of rebuildable output ({})",
+                    "{} file(s){} of rebuildable output ({})",
                     report.carried.0,
-                    bytes(report.carried.1 as f64),
+                    carried_size(report.carried.1),
                     report.carried.2.join(", ")
                 ),
             ));
@@ -685,6 +685,12 @@ fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
         lines.push(row("state", format!("{note} (reported, not cleared)")));
     }
     lines
+}
+
+/// `, <size>` of the carried output, or nothing where its size was not
+/// measured (a recycle on Linux counts it by name only).
+fn carried_size(measured: Option<u64>) -> String {
+    measured.map_or_else(String::new, |b| format!(", {}", bytes(b as f64)))
 }
 
 fn row(label: &str, text: String) -> String {

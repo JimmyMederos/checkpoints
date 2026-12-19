@@ -341,7 +341,7 @@ pub fn workspace_status(
 ) -> Result<WorkspaceStatus, CheckpointError> {
     let record = crate::status_identity::registered(root, store_root)?;
     let head = record.as_ref().map(|record| record.workspace_id.as_str());
-    let mut status = workspace_status_impl(root, store_root, head, None, false)?;
+    let mut status = workspace_status_impl(root, store_root, head, None, false, true)?;
     status.torn_risk = record.as_ref().and_then(crate::registry::Record::torn_risk);
     Ok(status)
 }
@@ -367,7 +367,19 @@ pub fn workspace_status_under(
     head: Option<&str>,
     fixed: Option<&ResolvedPolicy>,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    workspace_status_impl(root, store_root, head, fixed, true)
+    workspace_status_impl(root, store_root, head, fixed, true, true)
+}
+
+/// [`workspace_status_against`] counting the files beneath the ignored roots
+/// by name only ([`crate::observe::observe_names`]): their bytes are not
+/// measured. A recycle keeps that output where it is, so only its names
+/// matter to it.
+pub fn workspace_status_names(
+    root: &Path,
+    store_root: &Path,
+    head: Option<&str>,
+) -> Result<WorkspaceStatus, CheckpointError> {
+    workspace_status_impl(root, store_root, head, None, true, false)
 }
 
 fn workspace_status_impl(
@@ -376,6 +388,7 @@ fn workspace_status_impl(
     head: Option<&str>,
     fixed: Option<&ResolvedPolicy>,
     use_stat_cache: bool,
+    sizes: bool,
 ) -> Result<WorkspaceStatus, CheckpointError> {
     let root = lexical_resolve(root);
     let store_root = lexical_resolve(store_root);
@@ -410,8 +423,10 @@ fn workspace_status_impl(
         let loaded = scope.spawn(|| saved::load_head_named(&store_root, head));
         let walked = if ignore_unreadable.is_some() {
             Ok(Walked::default())
-        } else {
+        } else if sizes {
             observe(&rooted, &root, &policy)
+        } else {
+            crate::observe::observe_names(&rooted, &root, &policy)
         };
         (
             walked,
