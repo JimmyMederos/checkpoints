@@ -154,7 +154,9 @@ const MACOS_WS_MODES: &[(&str, &[&str])] = &[
     ("forget", &["all-foreign", "dry-run", "yes"]),
     (
         "new",
-        &["rev", "branch", "detach", "path", "threads", "dry-run"],
+        &[
+            "rev", "branch", "detach", "path", "threads", "dry-run", "fresh",
+        ],
     ),
     ("verify", &[]),
 ];
@@ -184,6 +186,7 @@ const WINDOWS_FLAGS: &[(&str, &[&str])] = &[
             "abandon",
             "recycle",
             "recycle-from",
+            "fresh",
             "no-fallback",
             "sudo-scan",
         ],

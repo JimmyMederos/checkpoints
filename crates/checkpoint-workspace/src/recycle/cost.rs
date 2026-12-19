@@ -1,0 +1,396 @@
+//! Whether a recycle is expected to pay off: the rule `ws new` follows when
+//! no route flag (`--fresh`, `--recycle`, `--recycle-from`) is given.
+//!
+//! A recycle pays when the build it saves is more than the extra time the
+//! switch itself costs: `B_cold − B_inc(D) > T_rec − T_fresh`. The plan
+//! knows the switch's inputs (tracked entries N of the new commit, paths D
+//! that differ from the tree's commit, carried build-output entries C) and
+//! not the build, so:
+//!
+//! 1. a tree carrying under [`MIN_CARRIED_BYTES`] of build output is never
+//!    recycled (a cost and no benefit);
+//! 2. the gap `G = T_rec − T_fresh` is estimated with the coefficients below;
+//! 3. the saving is `S = build_seconds × (1 − D/N)`, `build_seconds` being
+//!    `ckpt.buildSeconds` from the project's git configuration, or
+//!    [`DEFAULT_BUILD_SECONDS`];
+//! 4. recycle when `G < S`; otherwise a fresh tree, and the output says why.
+//!
+//! The coefficients come from the recycle-speed benchmark, phase 1
+//! (2026-12-18, at aedabf87): a 48-thread Linux machine on a shared NVMe
+//! (ext4, fsync p50 ~15 ms) and a 16-thread Windows PC on NVMe with
+//! Defender on, over this repository (1,422 files) and the Linux kernel
+//! (97k files). Its fit, today's code:
+//! - Linux: `G ≈ 2.5 s + 0.07 ms × N + 6 ms × D + c × C`, c ≈ 2.5 µs per
+//!   carried entry warm (up to ~110 µs on cold inodes); ~3 s on a small
+//!   tree, ~10 s on the kernel.
+//! - Windows: `T_rec ≈ 6 s + 2 ms × D + 0.1 ms × C`, `T_fresh ≈ 2 s`.
+//! - The cold build of this repository took 39–47 s (Linux) and 20–50 s
+//!   (Windows), an incremental one 1.5–31 s: the 20 s default is the low
+//!   end of what a warm tree saved there.
+//!
+//! The recycle is being made faster; refresh these numbers when that lands.
+
+use checkpoint_format::{JsonObject, JsonValue};
+
+/// Below this much carried build output, recycling saves nothing worth
+/// its cost.
+pub const MIN_CARRIED_BYTES: u64 = 1 << 20;
+
+/// The build a warm tree saves when nothing changed, in seconds, unless
+/// `ckpt.buildSeconds` says otherwise.
+pub const DEFAULT_BUILD_SECONDS: u64 = 20;
+
+/// The largest `ckpt.buildSeconds` taken (a day): a typo guard.
+pub const MAX_BUILD_SECONDS: u64 = 86_400;
+
+/// The git configuration key that overrides [`DEFAULT_BUILD_SECONDS`].
+pub const BUILD_SECONDS_KEY: &str = "ckpt.buildSeconds";
+
+/// The extra time a recycle costs over a fresh tree, per platform, in
+/// microseconds so every term is a whole number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gap {
+    base_us: u64,
+    per_tracked_us: u64,
+    per_changed_us: u64,
+    /// Per carried entry, in nanoseconds (2.5 µs does not fit microseconds).
+    per_carried_ns: u64,
+}
+
+const LINUX: Gap = Gap {
+    base_us: 2_500_000,
+    per_tracked_us: 70,
+    per_changed_us: 6_000,
+    per_carried_ns: 2_500,
+};
+
+/// `T_rec − T_fresh` = (6 s − 2 s) + 2 ms × D + 0.1 ms × C; the benchmark
+/// found no term in N there.
+const WINDOWS: Gap = Gap {
+    base_us: 4_000_000,
+    per_tracked_us: 0,
+    per_changed_us: 2_000,
+    per_carried_ns: 100_000,
+};
+
+const GAP: Gap = if cfg!(windows) { WINDOWS } else { LINUX };
+
+/// How long builds take in this project, as far as the route knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildSeconds {
+    pub seconds: u64,
+    /// Read from `ckpt.buildSeconds` (else the default).
+    pub configured: bool,
+    /// A `ckpt.buildSeconds` that is not a whole number of seconds from 0
+    /// to [`MAX_BUILD_SECONDS`]: the default is used, and the reason says so.
+    pub invalid: Option<String>,
+}
+
+impl BuildSeconds {
+    /// From the raw value of `ckpt.buildSeconds`, if any.
+    pub fn from_config(raw: Option<&str>) -> BuildSeconds {
+        let default = BuildSeconds {
+            seconds: DEFAULT_BUILD_SECONDS,
+            configured: false,
+            invalid: None,
+        };
+        let Some(raw) = raw.map(str::trim) else {
+            return default;
+        };
+        match raw.parse::<u64>() {
+            Ok(n) if n <= MAX_BUILD_SECONDS => BuildSeconds {
+                seconds: n,
+                configured: true,
+                invalid: None,
+            },
+            _ => BuildSeconds {
+                invalid: Some(raw.to_string()),
+                ..default
+            },
+        }
+    }
+
+    /// `ckpt.buildSeconds` of the project's repository (git's own lookup:
+    /// the repository, then the user's and the system's configuration).
+    pub fn of_project(project: &std::path::Path) -> BuildSeconds {
+        let raw = crate::git::run(project, &["config", "--get", BUILD_SECONDS_KEY])
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out).into_owned());
+        BuildSeconds::from_config(raw.as_deref())
+    }
+}
+
+/// What the estimate concluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// `G < S`: recycle.
+    Pays,
+    /// Under [`MIN_CARRIED_BYTES`] of build output.
+    NoOutput,
+    /// `G ≥ S`: a fresh tree is expected to be ready sooner.
+    Slower,
+}
+
+/// One candidate's estimate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Estimate {
+    /// Entries of the new commit (N).
+    pub tracked: u64,
+    /// Paths that differ from the tree's commit (D); `None` when unknown,
+    /// which counts as all of them.
+    pub drift: Option<u64>,
+    /// Carried build output (entries, bytes); `None` before the tree was
+    /// looked at, when the gap is a lower bound.
+    pub carried: Option<(u64, u64)>,
+    /// `G`, in milliseconds.
+    pub gap_ms: u64,
+    /// `S`, in milliseconds.
+    pub saving_ms: u64,
+    pub build: BuildSeconds,
+    pub verdict: Verdict,
+}
+
+/// The estimate for a tree. With `carried` unknown the gap leaves out the
+/// carried term, so `Slower` is already certain and `Pays` is provisional.
+pub fn estimate(
+    tracked: u64,
+    drift: Option<u64>,
+    carried: Option<(u64, u64)>,
+    build: &BuildSeconds,
+) -> Estimate {
+    estimate_with(GAP, tracked, drift, carried, build)
+}
+
+fn estimate_with(
+    gap: Gap,
+    tracked: u64,
+    drift: Option<u64>,
+    carried: Option<(u64, u64)>,
+    build: &BuildSeconds,
+) -> Estimate {
+    let changed = drift.unwrap_or(tracked);
+    let (entries, bytes) = carried.unwrap_or((0, u64::MAX));
+    let gap_us = gap
+        .base_us
+        .saturating_add(gap.per_tracked_us.saturating_mul(tracked))
+        .saturating_add(gap.per_changed_us.saturating_mul(changed))
+        .saturating_add(gap.per_carried_ns.saturating_mul(entries) / 1_000);
+    // The unchanged fraction; an empty commit has nothing to build.
+    let unchanged = if tracked == 0 {
+        0.0
+    } else {
+        1.0 - (changed.min(tracked) as f64 / tracked as f64)
+    };
+    let saving_ms = (build.seconds as f64 * 1000.0 * unchanged) as u64;
+    let gap_ms = gap_us / 1_000;
+    let verdict = if bytes < MIN_CARRIED_BYTES {
+        Verdict::NoOutput
+    } else if gap_ms >= saving_ms {
+        Verdict::Slower
+    } else {
+        Verdict::Pays
+    };
+    Estimate {
+        tracked,
+        drift,
+        carried,
+        gap_ms,
+        saving_ms,
+        build: build.clone(),
+        verdict,
+    }
+}
+
+/// Seconds with one decimal.
+pub fn seconds(ms: u64) -> String {
+    format!("{}.{}", ms / 1000, (ms % 1000) / 100)
+}
+
+impl Estimate {
+    /// The estimate in words, for a `considered` row and the route's reason.
+    pub fn describe(&self) -> String {
+        let build = match (&self.build.invalid, self.build.configured) {
+            (Some(raw), _) => format!(
+                "{BUILD_SECONDS_KEY} is {raw:?}, not a whole number of seconds up to \
+                 {MAX_BUILD_SECONDS}, so {} s is assumed",
+                self.build.seconds
+            ),
+            (None, true) => format!("{BUILD_SECONDS_KEY} = {}", self.build.seconds),
+            (None, false) => format!(
+                "{} s by default; {BUILD_SECONDS_KEY} sets it",
+                self.build.seconds
+            ),
+        };
+        let changed = match self.drift {
+            Some(d) => format!("{d} of {} path(s) differ", self.tracked),
+            None => "how many paths differ is unknown, so all count".to_string(),
+        };
+        let switch = format!(
+            "recycling costs {} {} s more than a fresh tree",
+            if self.carried.is_none() {
+                "at least"
+            } else {
+                "about"
+            },
+            seconds(self.gap_ms)
+        );
+        let saving = format!(
+            "a warm build saves about {} s ({build}; {changed})",
+            seconds(self.saving_ms)
+        );
+        match self.verdict {
+            Verdict::NoOutput => format!(
+                "it carries {} of build output, under the 1 MiB worth recycling",
+                self.carried
+                    .map_or("no".to_string(), |(_, b)| format!("{b} byte(s)")),
+            ),
+            Verdict::Slower => format!("{switch}, and {saving}: a fresh tree is sooner"),
+            Verdict::Pays => format!("{saving}, and {switch}"),
+        }
+    }
+
+    pub fn to_json(&self) -> JsonValue {
+        let int = |n: u64| JsonValue::Int(n.min(i64::MAX as u64) as i64);
+        let (files, bytes) = match self.carried {
+            Some((f, b)) => (int(f), int(b)),
+            None => (JsonValue::Null, JsonValue::Null),
+        };
+        JsonValue::Object(JsonObject::from([
+            ("tracked", int(self.tracked)),
+            ("drift", self.drift.map_or(JsonValue::Null, int)),
+            ("carried_files", files),
+            ("carried_bytes", bytes),
+            ("gap_ms", int(self.gap_ms)),
+            ("saving_ms", int(self.saving_ms)),
+            ("build_seconds", int(self.build.seconds)),
+            (
+                "build_seconds_configured",
+                JsonValue::Bool(self.build.configured),
+            ),
+            (
+                "verdict",
+                JsonValue::from(match self.verdict {
+                    Verdict::Pays => "pays",
+                    Verdict::NoOutput => "no-output",
+                    Verdict::Slower => "slower",
+                }),
+            ),
+        ]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn default() -> BuildSeconds {
+        BuildSeconds::from_config(None)
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn this_repository_recycles_on_both_platforms() {
+        // 1,422 tracked files, nothing changed, a 30k-entry target/.
+        let linux = estimate_with(LINUX, 1422, Some(0), Some((30_000, 900 * MIB)), &default());
+        assert_eq!(linux.verdict, Verdict::Pays, "{linux:?}");
+        assert!((2_500..3_000).contains(&linux.gap_ms), "{linux:?}");
+        assert_eq!(linux.saving_ms, 20_000);
+        let windows = estimate_with(
+            WINDOWS,
+            1422,
+            Some(0),
+            Some((30_000, 900 * MIB)),
+            &default(),
+        );
+        assert_eq!(windows.verdict, Verdict::Pays, "{windows:?}");
+        assert_eq!(windows.gap_ms, 7_000);
+    }
+
+    #[test]
+    fn a_huge_carried_tree_on_windows_does_not() {
+        let e = estimate_with(
+            WINDOWS,
+            1422,
+            Some(0),
+            Some((583_000, 9_000 * MIB)),
+            &default(),
+        );
+        assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
+        assert!(e.gap_ms > 60_000, "{e:?}");
+        assert!(
+            e.describe().contains("a fresh tree is sooner"),
+            "{}",
+            e.describe()
+        );
+    }
+
+    #[test]
+    fn the_kernel_recycles_by_default_and_not_when_builds_are_quick() {
+        let e = estimate_with(
+            LINUX,
+            97_000,
+            Some(10),
+            Some((50_000, 500 * MIB)),
+            &default(),
+        );
+        assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
+        assert!((9_000..10_000).contains(&e.gap_ms), "{e:?}");
+        let quick = BuildSeconds::from_config(Some("5"));
+        let e = estimate_with(LINUX, 97_000, Some(10), Some((50_000, 500 * MIB)), &quick);
+        assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
+    }
+
+    #[test]
+    fn little_or_no_output_is_never_recycled() {
+        for carried in [(0, 0), (10, MIB - 1)] {
+            let e = estimate_with(LINUX, 100, Some(0), Some(carried), &default());
+            assert_eq!(e.verdict, Verdict::NoOutput, "{e:?}");
+        }
+        let e = estimate_with(LINUX, 100, Some(0), Some((1, MIB)), &default());
+        assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
+    }
+
+    #[test]
+    fn drift_shrinks_the_saving_and_grows_the_gap() {
+        let e = estimate_with(LINUX, 1000, Some(500), Some((10, 10 * MIB)), &default());
+        assert_eq!(e.saving_ms, 10_000);
+        assert_eq!(e.gap_ms, 2_500 + 70 + 3_000);
+        assert_eq!(e.verdict, Verdict::Pays);
+        // More paths differ than the commit has: nothing is saved.
+        let e = estimate_with(LINUX, 10, Some(40), Some((10, 10 * MIB)), &default());
+        assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
+        // Unknown drift counts as all of it.
+        let e = estimate_with(LINUX, 10, None, Some((10, 10 * MIB)), &default());
+        assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
+        // An empty commit saves nothing.
+        let e = estimate_with(LINUX, 0, Some(0), Some((10, 10 * MIB)), &default());
+        assert_eq!(e.verdict, Verdict::Slower);
+    }
+
+    #[test]
+    fn before_the_tree_is_looked_at_the_gap_is_a_lower_bound() {
+        let e = estimate_with(LINUX, 1422, Some(0), None, &default());
+        assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
+        assert!(
+            e.describe().contains("costs at least 2.5 s more"),
+            "{}",
+            e.describe()
+        );
+    }
+
+    #[test]
+    fn the_setting_is_read_strictly() {
+        assert_eq!(BuildSeconds::from_config(Some(" 90\n")).seconds, 90);
+        assert!(BuildSeconds::from_config(Some("0")).configured);
+        for bad in ["-1", "1.5", "abc", "86401", ""] {
+            let b = BuildSeconds::from_config(Some(bad));
+            assert_eq!(b.seconds, DEFAULT_BUILD_SECONDS, "{bad}");
+            assert_eq!(b.invalid.as_deref(), Some(bad.trim()), "{bad}");
+        }
+        // 0: never worth it.
+        let zero = BuildSeconds::from_config(Some("0"));
+        let e = estimate_with(LINUX, 1422, Some(0), Some((10, 10 * MIB)), &zero);
+        assert_eq!(e.verdict, Verdict::Slower);
+    }
+}

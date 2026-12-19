@@ -54,6 +54,11 @@ fn plan_inner(
     let started = Instant::now();
     validate_name(&request.name)?;
     let listing = registry.list()?;
+    // For the automatic route of `ws new`: read from the listing it already
+    // has, so a project with nothing released pays nothing more.
+    let released = listing.records.iter().any(|r| {
+        r.state == STATE_READY && r.released_at.is_some() && r.project_id == request.project_id
+    });
     let interrupted = listing
         .records
         .iter()
@@ -203,6 +208,7 @@ fn plan_inner(
             repo: None,
             resume: Some(record.clone()),
             reach,
+            released,
             notes: Vec::new(),
             plan_ms: 0,
             plan_steps: Vec::new(),
@@ -461,7 +467,7 @@ fn plan_inner(
         }
     }
     steps.push(("plan.tree", step.elapsed().as_millis() as u64));
-    let plan = finish_plan(
+    let mut plan = finish_plan(
         request,
         FinishInputs {
             started,
@@ -481,6 +487,7 @@ fn plan_inner(
             steps,
         },
     )?;
+    plan.released = released;
     #[cfg(target_os = "macos")]
     if with_target {
         darwin::Creation::preflight(registry, &plan)?;
@@ -687,6 +694,8 @@ pub(super) fn finish_plan(
         repo,
         resume: None,
         reach: Reach::Here,
+        // Set by the caller, which has the registry's listing.
+        released: false,
         notes,
         plan_ms,
         plan_steps: steps,

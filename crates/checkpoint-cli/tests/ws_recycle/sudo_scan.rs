@@ -11,11 +11,11 @@ use super::*;
 /// A process of the user that marks itself not dumpable, so the holder
 /// scan cannot read its `/proc` links without privilege (as `ssh-agent`
 /// and `systemd --user` do). Killed on drop.
-struct Undumpable(std::process::Child);
+pub(super) struct Undumpable(std::process::Child);
 
 impl Undumpable {
     /// `None`, after a SKIPPED line, without python3 to drop dumpability.
-    fn start(w: &World) -> Option<Self> {
+    pub(super) fn start(w: &World) -> Option<Self> {
         let python = std::process::Command::new("python3")
             .args(["-c", "pass"])
             .status();
@@ -46,7 +46,7 @@ impl Undumpable {
         Some(running)
     }
 
-    fn pid(&self) -> i64 {
+    pub(super) fn pid(&self) -> i64 {
         i64::from(self.0.id())
     }
 }
@@ -58,7 +58,7 @@ impl Drop for Undumpable {
     }
 }
 
-fn no_helper(w: &World) -> (&'static str, String) {
+pub(super) fn no_helper(w: &World) -> (&'static str, String) {
     (
         "CKPT_HOLDER_SCAN",
         w.base
@@ -68,7 +68,7 @@ fn no_helper(w: &World) -> (&'static str, String) {
     )
 }
 
-fn strings(doc: &checkpoint_format::JsonValue, path: &[&str]) -> Vec<String> {
+pub(super) fn strings(doc: &checkpoint_format::JsonValue, path: &[&str]) -> Vec<String> {
     get(doc, path)
         .as_array()
         .unwrap_or_else(|| panic!("{path:?} is not an array"))
