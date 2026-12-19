@@ -7,8 +7,8 @@
 //! that differ from the tree's commit, carried build-output entries C) and
 //! not the build, so:
 //!
-//! 1. a tree carrying under [`MIN_CARRIED_BYTES`] of build output is never
-//!    recycled (a cost and no benefit);
+//! 1. a tree carrying fewer than [`MIN_CARRIED_ENTRIES`] entries of build
+//!    output is never recycled (a cost and no benefit);
 //! 2. the gap `G = T_rec − T_fresh` is estimated with the coefficients below;
 //! 3. the saving is `S = build_seconds × (1 − D/N)`, `build_seconds` being
 //!    `ckpt.buildSeconds` from the project's git configuration, or
@@ -32,9 +32,16 @@
 
 use checkpoint_format::{JsonObject, JsonValue};
 
-/// Below this much carried build output, recycling saves nothing worth
-/// its cost.
-pub const MIN_CARRIED_BYTES: u64 = 1 << 20;
+/// Fewer carried entries than this is no real build output: recycling
+/// would save nothing worth its cost. The count, not the size, decides, on
+/// every platform: the plan always counts the carried entries, and does
+/// not always measure their bytes (on Linux the per-file stat was a real
+/// cost of the plan, so it lists the carried output by name only). For
+/// scale: `cargo new` and one `cargo build` leave 23 files in `target/`,
+/// and a real build output (this repository's `target/`, a `node_modules/`)
+/// holds thousands; a stray log, a lock file or a few objects of a C
+/// program that builds in a second stay under it.
+pub const MIN_CARRIED_ENTRIES: u64 = 16;
 
 /// The build a warm tree saves when nothing changed, in seconds, unless
 /// `ckpt.buildSeconds` says otherwise.
@@ -125,7 +132,7 @@ impl BuildSeconds {
 pub enum Verdict {
     /// `G < S`: recycle.
     Pays,
-    /// Under [`MIN_CARRIED_BYTES`] of build output.
+    /// Fewer than [`MIN_CARRIED_ENTRIES`] carried entries.
     NoOutput,
     /// `G ≥ S`: a fresh tree is expected to be ready sooner.
     Slower,
@@ -139,9 +146,10 @@ pub struct Estimate {
     /// Paths that differ from the tree's commit (D); `None` when unknown,
     /// which counts as all of them.
     pub drift: Option<u64>,
-    /// Carried build output (entries, bytes); `None` before the tree was
-    /// looked at, when the gap is a lower bound.
-    pub carried: Option<(u64, u64)>,
+    /// Carried build output (entries, and bytes when the plan measured
+    /// them: reported, never decided on); `None` before the tree was looked
+    /// at, when the gap is a lower bound.
+    pub carried: Option<(u64, Option<u64>)>,
     /// `G`, in milliseconds.
     pub gap_ms: u64,
     /// `S`, in milliseconds.
@@ -155,7 +163,7 @@ pub struct Estimate {
 pub fn estimate(
     tracked: u64,
     drift: Option<u64>,
-    carried: Option<(u64, u64)>,
+    carried: Option<(u64, Option<u64>)>,
     build: &BuildSeconds,
 ) -> Estimate {
     estimate_with(GAP, tracked, drift, carried, build)
@@ -165,11 +173,11 @@ fn estimate_with(
     gap: Gap,
     tracked: u64,
     drift: Option<u64>,
-    carried: Option<(u64, u64)>,
+    carried: Option<(u64, Option<u64>)>,
     build: &BuildSeconds,
 ) -> Estimate {
     let changed = drift.unwrap_or(tracked);
-    let (entries, bytes) = carried.unwrap_or((0, u64::MAX));
+    let entries = carried.map_or(0, |(entries, _)| entries);
     let gap_us = gap
         .base_us
         .saturating_add(gap.per_tracked_us.saturating_mul(tracked))
@@ -183,7 +191,7 @@ fn estimate_with(
     };
     let saving_ms = (build.seconds as f64 * 1000.0 * unchanged) as u64;
     let gap_ms = gap_us / 1_000;
-    let verdict = if bytes < MIN_CARRIED_BYTES {
+    let verdict = if carried.is_some_and(|(entries, _)| entries < MIN_CARRIED_ENTRIES) {
         Verdict::NoOutput
     } else if gap_ms >= saving_ms {
         Verdict::Slower
@@ -239,11 +247,14 @@ impl Estimate {
             seconds(self.saving_ms)
         );
         match self.verdict {
-            Verdict::NoOutput => format!(
-                "it carries {} of build output, under the 1 MiB worth recycling",
-                self.carried
-                    .map_or("no".to_string(), |(_, b)| format!("{b} byte(s)")),
-            ),
+            Verdict::NoOutput => {
+                let n = self.carried.map_or(0, |(n, _)| n);
+                format!(
+                    "it carries {n} entr{} of build output, fewer than the \
+                     {MIN_CARRIED_ENTRIES} worth recycling",
+                    if n == 1 { "y" } else { "ies" },
+                )
+            }
             Verdict::Slower => format!("{switch}, and {saving}: a fresh tree is sooner"),
             Verdict::Pays => format!("{saving}, and {switch}"),
         }
@@ -252,7 +263,7 @@ impl Estimate {
     pub fn to_json(&self) -> JsonValue {
         let int = |n: u64| JsonValue::Int(n.min(i64::MAX as u64) as i64);
         let (files, bytes) = match self.carried {
-            Some((f, b)) => (int(f), int(b)),
+            Some((f, b)) => (int(f), b.map_or(JsonValue::Null, int)),
             None => (JsonValue::Null, JsonValue::Null),
         };
         JsonValue::Object(JsonObject::from([
@@ -292,7 +303,13 @@ mod tests {
     #[test]
     fn this_repository_recycles_on_both_platforms() {
         // 1,422 tracked files, nothing changed, a 30k-entry target/.
-        let linux = estimate_with(LINUX, 1422, Some(0), Some((30_000, 900 * MIB)), &default());
+        let linux = estimate_with(
+            LINUX,
+            1422,
+            Some(0),
+            Some((30_000, Some(900 * MIB))),
+            &default(),
+        );
         assert_eq!(linux.verdict, Verdict::Pays, "{linux:?}");
         assert!((2_500..3_000).contains(&linux.gap_ms), "{linux:?}");
         assert_eq!(linux.saving_ms, 20_000);
@@ -300,7 +317,7 @@ mod tests {
             WINDOWS,
             1422,
             Some(0),
-            Some((30_000, 900 * MIB)),
+            Some((30_000, Some(900 * MIB))),
             &default(),
         );
         assert_eq!(windows.verdict, Verdict::Pays, "{windows:?}");
@@ -313,7 +330,7 @@ mod tests {
             WINDOWS,
             1422,
             Some(0),
-            Some((583_000, 9_000 * MIB)),
+            Some((583_000, Some(9_000 * MIB))),
             &default(),
         );
         assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
@@ -331,40 +348,67 @@ mod tests {
             LINUX,
             97_000,
             Some(10),
-            Some((50_000, 500 * MIB)),
+            Some((50_000, Some(500 * MIB))),
             &default(),
         );
         assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
         assert!((9_000..10_000).contains(&e.gap_ms), "{e:?}");
         let quick = BuildSeconds::from_config(Some("5"));
-        let e = estimate_with(LINUX, 97_000, Some(10), Some((50_000, 500 * MIB)), &quick);
+        let e = estimate_with(
+            LINUX,
+            97_000,
+            Some(10),
+            Some((50_000, Some(500 * MIB))),
+            &quick,
+        );
         assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
     }
 
     #[test]
     fn little_or_no_output_is_never_recycled() {
-        for carried in [(0, 0), (10, MIB - 1)] {
+        // The count decides, whatever the bytes are, or when they are not
+        // measured (Linux lists the carried output by name only).
+        for carried in [(0, Some(0)), (15, Some(900 * MIB)), (3, None)] {
             let e = estimate_with(LINUX, 100, Some(0), Some(carried), &default());
             assert_eq!(e.verdict, Verdict::NoOutput, "{e:?}");
+            assert!(
+                e.describe().contains("fewer than the 16"),
+                "{}",
+                e.describe()
+            );
         }
-        let e = estimate_with(LINUX, 100, Some(0), Some((1, MIB)), &default());
-        assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
+        for carried in [(16, Some(10)), (16, None)] {
+            let e = estimate_with(LINUX, 100, Some(0), Some(carried), &default());
+            assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
+        }
+        let unmeasured = estimate_with(LINUX, 100, Some(0), Some((40, None)), &default());
+        let JsonValue::Object(o) = unmeasured.to_json() else {
+            panic!("an object")
+        };
+        assert_eq!(o.get("carried_files"), Some(&JsonValue::Int(40)));
+        assert_eq!(o.get("carried_bytes"), Some(&JsonValue::Null));
     }
 
     #[test]
     fn drift_shrinks_the_saving_and_grows_the_gap() {
-        let e = estimate_with(LINUX, 1000, Some(500), Some((10, 10 * MIB)), &default());
+        let e = estimate_with(
+            LINUX,
+            1000,
+            Some(500),
+            Some((100, Some(10 * MIB))),
+            &default(),
+        );
         assert_eq!(e.saving_ms, 10_000);
         assert_eq!(e.gap_ms, 2_500 + 70 + 3_000);
         assert_eq!(e.verdict, Verdict::Pays);
         // More paths differ than the commit has: nothing is saved.
-        let e = estimate_with(LINUX, 10, Some(40), Some((10, 10 * MIB)), &default());
+        let e = estimate_with(LINUX, 10, Some(40), Some((100, Some(10 * MIB))), &default());
         assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
         // Unknown drift counts as all of it.
-        let e = estimate_with(LINUX, 10, None, Some((10, 10 * MIB)), &default());
+        let e = estimate_with(LINUX, 10, None, Some((100, Some(10 * MIB))), &default());
         assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
         // An empty commit saves nothing.
-        let e = estimate_with(LINUX, 0, Some(0), Some((10, 10 * MIB)), &default());
+        let e = estimate_with(LINUX, 0, Some(0), Some((100, Some(10 * MIB))), &default());
         assert_eq!(e.verdict, Verdict::Slower);
     }
 
@@ -390,7 +434,7 @@ mod tests {
         }
         // 0: never worth it.
         let zero = BuildSeconds::from_config(Some("0"));
-        let e = estimate_with(LINUX, 1422, Some(0), Some((10, 10 * MIB)), &zero);
+        let e = estimate_with(LINUX, 1422, Some(0), Some((100, Some(10 * MIB))), &zero);
         assert_eq!(e.verdict, Verdict::Slower);
     }
 }

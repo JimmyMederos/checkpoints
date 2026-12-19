@@ -319,3 +319,36 @@ fn a_bad_build_seconds_falls_back_to_the_default_and_says_so() {
         "{reason}"
     );
 }
+
+/// The number of carried entries decides, not their size (which the plan
+/// does not measure everywhere): many small outputs, far under a megabyte,
+/// are real build output.
+#[test]
+fn many_small_outputs_count_as_build_output() {
+    if !sudo_ok("many_small_outputs_count_as_build_output") {
+        return;
+    }
+    let (w, c1, _c2) = world("route-small-outputs");
+    let ws = agent_day(&w, "agent-1", &c1);
+    for i in 0..20 {
+        write(&ws, &format!("target/debug/deps/u{i:02}.d"), "dep\n");
+    }
+    let doc = ok(
+        &w,
+        &[
+            "ws",
+            "new",
+            "agent-2",
+            "--rev",
+            &c1,
+            "--sudo-scan",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(text(route(&doc), &["taken"]), "recycled", "{doc:?}");
+    let estimate = get(&doc, &["route", "estimate"]);
+    assert!(get(estimate, &["carried_files"]).as_int().unwrap() >= 16);
+    if let Some(bytes) = get(estimate, &["carried_bytes"]).as_int() {
+        assert!(bytes < 1 << 20, "{bytes}");
+    }
+}

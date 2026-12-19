@@ -6,11 +6,15 @@
 
 use super::*;
 
-/// Build output worth recycling (over 1 MiB) in the tree at `ws`.
+/// Build output worth recycling (more than the 16 entries a tree must
+/// carry) in the tree at `ws`.
 pub(super) fn warm(ws: &Path) {
     let dir = ws.join("target/debug/deps");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("libbig.rlib"), vec![7u8; 2 << 20]).unwrap();
+    for i in 0..24 {
+        fs::write(dir.join(format!("unit{i:02}.o")), format!("object {i}\n")).unwrap();
+    }
 }
 
 pub(super) fn route(doc: &checkpoint_format::JsonValue) -> &checkpoint_format::JsonValue {
@@ -89,7 +93,9 @@ fn ws_new_recycles_a_released_tree_when_the_estimate_says_it_pays() {
     assert_eq!(text(estimate, &["verdict"]), "pays");
     assert_eq!(get(estimate, &["drift"]).as_int(), Some(0));
     assert_eq!(get(estimate, &["saving_ms"]).as_int(), Some(20_000));
-    assert!(get(estimate, &["carried_bytes"]).as_int().unwrap() >= 2 << 20);
+    // The count decides; the bytes are reported only where the plan
+    // measured them.
+    assert!(get(estimate, &["carried_files"]).as_int().unwrap() >= 25);
     assert!(
         get(estimate, &["gap_ms"]).as_int().unwrap() < 20_000,
         "{estimate:?}"
@@ -149,7 +155,7 @@ fn a_tree_without_build_output_is_not_worth_a_recycle() {
         return;
     }
     let (w, c1, _c2) = world("route-no-output");
-    // A few bytes of build output only, and nothing differs.
+    // Three entries of build output only, and nothing differs.
     let ws = agent_day(&w, "agent-1", &c1);
     let doc = ok(&w, &["ws", "new", "agent-2", "--rev", &c1, "--sudo-scan"]);
     assert_eq!(text(route(&doc), &["taken"]), "fresh");
@@ -162,6 +168,10 @@ fn a_tree_without_build_output_is_not_worth_a_recycle() {
     let reason = text(route(&doc), &["reason"]);
     assert!(
         reason.starts_with("no released tree is worth recycling: for agent-1, it carries"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("entries of build output, fewer than the 16 worth recycling"),
         "{reason}"
     );
     assert_eq!(
