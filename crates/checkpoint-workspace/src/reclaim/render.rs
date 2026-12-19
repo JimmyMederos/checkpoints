@@ -27,11 +27,29 @@ impl ReclaimPlan {
         roots
     }
 
-    /// The ignore file the policy came from, as a path, or `None` when the
-    /// tree has no `.ckptignore` (nothing is ignored then).
+    /// The ignore file the policy came from, as a path, or `None` when no
+    /// `.ckptignore` applies (the policy is then detected build output, or
+    /// nothing is ignored: `policy.source` says which).
     pub fn policy_file(&self) -> Option<String> {
         let file = self.status.as_ref()?.policy.file.as_ref()?;
         Some(file.to_string_lossy().into_owned())
+    }
+
+    /// What the plan's `policy` row says: the ignore file, the detected build
+    /// output, or that nothing is ignored.
+    pub fn policy_basis(&self) -> String {
+        match self.status.as_ref().map(|s| s.policy.source) {
+            Some(crate::policy::PolicySource::Auto) => {
+                "auto-detected build output: the directories listed above, which git ignores \
+                 and their toolchain marked"
+                    .to_string()
+            }
+            _ => self.policy_file().unwrap_or_else(|| {
+                "no .ckptignore here and no build output detected: nothing is ignored, so \
+                 nothing is freed unsaved"
+                    .to_string()
+            }),
+        }
     }
 
     /// The valuable data the store will hold: every non-ignored file.

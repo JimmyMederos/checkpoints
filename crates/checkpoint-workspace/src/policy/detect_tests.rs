@@ -221,7 +221,7 @@ fn outside_a_repository_nothing_is_detected() {
 #[test]
 fn a_link_is_never_a_root_and_never_a_fingerprint() {
     let dir = temp("links");
-    repo(&dir, "target/\nreal/\nlinked/\nvia/\n");
+    repo(&dir, "target/\nreal/\nlinked/\n");
     // A linked directory with a real fingerprint inside.
     write(&dir, "real/CACHEDIR.TAG", CACHEDIR_TAG);
     std::os::unix::fs::symlink(dir.join("real"), dir.join("linked")).unwrap();
@@ -257,4 +257,64 @@ fn a_directory_listed_only_because_its_files_are_ignored_is_not_a_root() {
     let listed = ignored_directories(&dir).unwrap();
     assert_eq!(listed, ["cache"], "git lists it");
     assert!(detect(&dir).is_empty());
+}
+
+/// A link below an ignored directory is not followed: what it leads to is
+/// not output of this tree, whatever marks it.
+#[cfg(unix)]
+#[test]
+fn nothing_is_detected_through_a_linked_directory() {
+    let dir = temp("via");
+    repo(&dir, "via/\n");
+    write(&dir, "elsewhere/inner/CACHEDIR.TAG", CACHEDIR_TAG);
+    write(&dir, "elsewhere/inner/work.txt", "real work\n");
+    std::fs::create_dir_all(dir.join("via")).unwrap();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("via/hop")).unwrap();
+    assert_eq!(paths(&detect(&dir)), Vec::<String>::new());
+}
+
+/// A repository keeps its own rules: a fingerprint on it, or on a
+/// directory holding one at any depth, does not make its files output.
+#[test]
+fn a_fingerprint_on_a_repository_or_above_one_is_not_build_output() {
+    let dir = temp("repos");
+    repo(&dir, "vendor/\nnode_modules/\ncache/\n");
+    // A cloned fork marked as a cache at its own root.
+    let fork = dir.join("vendor/fork");
+    std::fs::create_dir_all(&fork).unwrap();
+    git(&fork, &["init", "-q"]);
+    write(&fork, "CACHEDIR.TAG", CACHEDIR_TAG);
+    write(&fork, "my-uncommitted-work.rs", "fn work() {}\n");
+    // Another version control's metadata counts as much as git's.
+    write(&dir, "vendor/other/.hg/store", "x");
+    write(&dir, "vendor/other/CACHEDIR.TAG", CACHEDIR_TAG);
+    // A repository deep inside output that is otherwise fingerprinted.
+    write(&dir, "package.json", "{}");
+    write(&dir, "node_modules/left-pad/index.js", "x");
+    let dep = dir.join("node_modules/forked-dep");
+    std::fs::create_dir_all(&dep).unwrap();
+    git(&dep, &["init", "-q"]);
+    // A workspace marker below is somebody's workspace, not output.
+    write(&dir, "cache/CACHEDIR.TAG", CACHEDIR_TAG);
+    write(&dir, "cache/deep/.checkpoint-workspace", "{}");
+    assert_eq!(paths(&detect(&dir)), Vec::<String>::new());
+}
+
+/// The budget counts every entry looked at, not only the directories
+/// listed, so a wide ignored directory cannot make detection unbounded.
+/// What is past the budget is not detected (saved, never freed).
+#[test]
+fn the_budget_bounds_every_entry_looked_at() {
+    let dir = temp("budget");
+    repo(&dir, "data/\n");
+    for i in 0..40 {
+        std::fs::create_dir_all(dir.join(format!("data/d{i:02}"))).unwrap();
+    }
+    write(&dir, "data/d39/venv/pyvenv.cfg", "home = /usr/bin\n");
+    write(&dir, "data/d39/venv/lib.py", "x");
+    assert_eq!(paths(&detect(&dir)), ["/data/d39/venv"]);
+    // One listed directory, but 40 entries in it and more below: a budget
+    // that one directory would fit, and its entries would not.
+    assert_eq!(paths(&detect_within(&dir, 20)), Vec::<String>::new());
+    assert_eq!(paths(&detect_within(&dir, 200)), ["/data/d39/venv"]);
 }

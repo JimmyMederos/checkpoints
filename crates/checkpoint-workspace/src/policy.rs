@@ -161,9 +161,12 @@ impl ResolvedPolicy {
                 format!("policy: {} (the tree's own)", file.display())
             }
             (PolicySource::Auto, _) => format!(
-                "policy: auto-detected build output ({} root{})",
+                "policy: auto-detected build output ({} root{}{})",
                 self.roots.len(),
-                if self.roots.len() == 1 { "" } else { "s" }
+                if self.roots.len() == 1 { "" } else { "s" },
+                self.note
+                    .as_deref()
+                    .map_or(String::new(), |note| format!("; {note}"))
             ),
             _ => match &self.note {
                 Some(note) => format!("policy: none ({note})"),
@@ -171,6 +174,16 @@ impl ResolvedPolicy {
                     "policy: none (no .ckptignore in the tree or at the project root)".to_string()
                 }
             },
+        }
+    }
+
+    /// What the ignored files are ignored by, in words: `.ckptignore`,
+    /// `auto-detected build output`, or `no policy`.
+    pub fn basis(&self) -> &'static str {
+        match self.source {
+            PolicySource::Tree | PolicySource::Project => IGNORE_FILE,
+            PolicySource::Auto => "auto-detected build output",
+            PolicySource::None => "no policy",
         }
     }
 
@@ -283,6 +296,10 @@ pub fn resolve_in(
 
     // 2. the project's file.
     let mut note = None;
+    // Detection runs only when it is KNOWN that no `.ckptignore` applies. A
+    // project root that cannot be confirmed may hold one (an empty one opts
+    // out of detection), so then nothing is detected: everything is saved.
+    let mut no_file_applies = true;
     match project_root(&tree, store) {
         Ok(Some(project)) => {
             let project_path = project.join(IGNORE_FILE);
@@ -310,11 +327,21 @@ pub fn resolve_in(
         }
         // The tree is the project root itself: nothing to inherit from.
         Ok(None) => {}
-        Err(why) => note = Some(format!("no .ckptignore in the tree; {why}")),
+        Err(why) => {
+            no_file_applies = false;
+            note = Some(format!(
+                "no .ckptignore in the tree; {why}, so its .ckptignore cannot be read and build \
+                 output is not detected either"
+            ));
+        }
     }
 
     // 3. the build output detected in the tree.
-    let roots = detect::detect(&tree);
+    let roots = if no_file_applies {
+        detect::detect(&tree)
+    } else {
+        Vec::new()
+    };
     if !roots.is_empty() {
         let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
         return Ok(ResolvedPolicy {

@@ -14,6 +14,7 @@ pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &s
         dir_identity: Some(info.dir_identity.clone()),
         ignore_digest: Some(info.ignore_digest.clone()),
         delete_started: true,
+        freeing_started: false,
         history_snapshot: None,
         gate_passed: false,
         rescue_checkpoint: info.rescue_tip().map(str::to_string),

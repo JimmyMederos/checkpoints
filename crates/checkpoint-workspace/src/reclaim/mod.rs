@@ -655,7 +655,7 @@ pub(crate) fn history_blockers(
             format!(
                 "version-control metadata inside an ignored directory would be deleted \
                  without rescue, and its history exists nowhere else unless you know it \
-                 does: {}. `.ckptignore` ignores the directory above it, so it is neither \
+                 does: {}. The ignore policy ignores the directory above it, so it is neither \
                  saved nor looked at; push or move the repository out, or stop ignoring \
                  its directory",
                 status
@@ -711,7 +711,7 @@ pub(crate) fn history_blockers(
                 format!(
                     "{} tracked file(s) under an ignored path are marked skip-worktree or \
                      assume-unchanged, so git cannot show whether they were edited, and \
-                     `.ckptignore` keeps them out of the rescue: {}. Clear the flag \
+                     the ignore policy keeps them out of the rescue: {}. Clear the flag \
                      (`git update-index --no-skip-worktree` / `--no-assume-unchanged`) and \
                      commit any edit, or stop ignoring their directory",
                     hidden.len(),
@@ -737,7 +737,7 @@ pub(crate) fn history_blockers(
                 "ws/modified-tracked-ignored",
                 format!(
                     "{} tracked file(s) under an ignored path have changes git does not hold, \
-                     and `.ckptignore` keeps them out of the rescue, so deleting the tree \
+                     and the ignore policy keeps them out of the rescue, so deleting the tree \
                      would lose them: {}. Commit them, or stop ignoring their directory",
                     edited.len(),
                     edited
@@ -766,8 +766,8 @@ pub(crate) fn history_blockers(
                 "ws/untracked-ignored",
                 format!(
                     "{} untracked file(s) under an ignored path are in no commit, and \
-                     `.ckptignore` keeps them out of the rescue, so deleting the tree would \
-                     lose them: {}. `.ckptignore` matches a name in any directory, not only \
+                     the ignore policy keeps them out of the rescue, so deleting the tree would \
+                     lose them: {}. A `.ckptignore` line matches a name in any directory, not only \
                      at the root. Commit them or move them out of the ignored path; if they \
                      are build output, add them to `.gitignore` as well",
                     untracked.len(),

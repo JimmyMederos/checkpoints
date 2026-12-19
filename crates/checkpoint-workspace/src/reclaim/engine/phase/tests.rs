@@ -77,6 +77,7 @@ fn info(op: &str, phase: &str, delete_started: bool) -> ReclaimInfo {
         dir_identity: Some("64768:1234".into()),
         ignore_digest: None,
         delete_started,
+        freeing_started: false,
         history_snapshot: None,
         gate_passed: false,
         rescue_checkpoint: Some("c".repeat(64)),

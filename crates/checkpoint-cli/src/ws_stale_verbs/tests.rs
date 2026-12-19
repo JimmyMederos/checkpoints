@@ -26,6 +26,7 @@ fn sample_record(state: &str, due_at: Option<&str>) -> Record {
             dir_identity: None,
             ignore_digest: None,
             delete_started: false,
+            freeing_started: false,
             history_snapshot: None,
             gate_passed: false,
             rescue_checkpoint: Some("a".repeat(64)),

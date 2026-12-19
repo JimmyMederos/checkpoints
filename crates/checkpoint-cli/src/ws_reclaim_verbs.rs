@@ -576,17 +576,13 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
                 "nothing unsaved: no file here is ignored".to_string()
             } else {
                 format!(
-                    "{} NOT saved (.ckptignore), freed without rescue",
-                    totals(class.ignored.files, class.ignored.bytes)
+                    "{} NOT saved ({}), freed without rescue",
+                    totals(class.ignored.files, class.ignored.bytes),
+                    status.policy.basis()
                 )
             },
         ));
-        lines.push(row(
-            "policy",
-            plan.policy_file().unwrap_or_else(|| {
-                "no .ckptignore here: nothing is ignored, so nothing is freed unsaved".to_string()
-            }),
-        ));
+        lines.push(row("policy", plan.policy_basis()));
         // EVERY ignored root, by path: what the plan frees without rescue is
         // never summarised away. The first screenful here, all of it in --json.
         let roots = plan.ignored_by_path();
@@ -802,7 +798,7 @@ fn reclaimed_lines(store: &std::path::Path, report: &ReclaimReport) -> Vec<Strin
             format!("{} (none of it ignored)", bytes(report.bytes_freed as f64))
         } else {
             format!(
-                "{} ({} of it not saved: .ckptignore)",
+                "{} ({} of it not saved: ignored by its policy)",
                 bytes(report.bytes_freed as f64),
                 totals(ignored_files, ignored_bytes)
             )

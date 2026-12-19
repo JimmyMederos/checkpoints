@@ -13,19 +13,28 @@
 //!   every linked worktree) and the user's `core.excludesFile`;
 //! - it, and every directory above it up to the tree's root, is a real
 //!   directory: not a link, not a junction, not any other reparse point;
-//! - it carries a toolchain fingerprint, itself a regular file ([`Kind`]).
+//! - it carries a toolchain fingerprint, itself a regular file ([`Kind`]),
+//!   read through the held tree without following links;
+//! - neither it nor anything below it is version-control metadata (`.git`,
+//!   `.jj`, `.sl`, `.hg`, ...) or a workspace marker: a repository's working
+//!   files are never build output, whatever marks the directory.
 //!
 //! Each root becomes an ANCHORED pattern (`/src/Foo/obj`), so the matching of
 //! a `.ckptignore` applies unchanged. Nested roots count (a monorepo's
-//! `packages/*/node_modules`); nothing below `.git`, and nothing below a
-//! root already found, is looked at. When git cannot answer, nothing is
-//! detected: the tree is then all project data, which saves more than needed
-//! but never frees anything unsaved.
+//! `packages/*/node_modules`); nothing below a repository, and nothing below
+//! a root already found, is looked for. When git cannot answer, the budget
+//! runs out or a directory cannot be read, that directory is not detected:
+//! it is then project data, which saves more than needed but never frees
+//! anything unsaved.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 
+use checkpoint_fs::PlatformRootedDir;
+
 use crate::git;
+use crate::observe::is_metadata_name;
 
 /// The toolchain fingerprints. Each one is a file the toolchain itself
 /// writes, never one a person would.
@@ -89,17 +98,32 @@ const LISTING_MOST: u64 = 32 * 1024 * 1024;
 /// How deep below a directory git lists as ignored a fingerprint is looked
 /// for (Visual Studio's CMake builds sit at `out/build/<preset>`).
 const DESCENT_DEPTH: usize = 3;
-/// How many directories, in all, are listed while looking below ignored
-/// directories that carry no fingerprint themselves.
-const DESCENT_BUDGET: usize = 4096;
+/// How many directory entries, in all, detection may look at: the entries
+/// of directories looked into below ignored ones, and every entry of each
+/// root, scanned for a repository inside it. What is past the budget is not
+/// detected, so it is saved, never freed.
+const ENTRY_BUDGET: usize = 2_000_000;
 
 /// The build output in `tree`, sorted by path. Empty when git does not
 /// answer, the tree is not in a repository, or nothing qualifies.
 pub fn detect(tree: &Path) -> Vec<DetectedRoot> {
+    detect_within(tree, ENTRY_BUDGET)
+}
+
+/// [`detect`], looking at no more than `budget` directory entries.
+fn detect_within(tree: &Path, budget: usize) -> Vec<DetectedRoot> {
     let Some(listed) = ignored_directories(tree) else {
         return Vec::new();
     };
-    let found = fingerprinted(tree, &listed);
+    let Ok(rooted) = PlatformRootedDir::open(tree) else {
+        return Vec::new();
+    };
+    let mut look = Look {
+        tree,
+        rooted,
+        budget,
+    };
+    let found = look.fingerprinted(&listed);
     confirmed_by_git(tree, found)
 }
 
@@ -157,49 +181,130 @@ fn safe_relative(path: &str) -> bool {
         })
 }
 
-/// The listed directories that carry a fingerprint, and fingerprinted
-/// directories found below listed ones that do not.
-fn fingerprinted(tree: &Path, listed: &[String]) -> Vec<DetectedRoot> {
-    let mut found: Vec<DetectedRoot> = Vec::new();
-    let mut budget = DESCENT_BUDGET;
-    for path in listed {
-        if covered(&found, path) || !real_chain(tree, path) {
-            continue;
-        }
-        if let Some(root) = fingerprint(tree, path) {
-            found.push(root);
-            continue;
-        }
-        // Everything below an ignored directory is ignored too: look a few
-        // levels down, breadth first and in name order, within a budget.
-        if holds_repository(&tree.join(path)) {
-            continue;
-        }
-        let mut level = vec![path.clone()];
-        for _ in 0..DESCENT_DEPTH {
-            let mut next = Vec::new();
-            for dir in &level {
-                if budget == 0 {
-                    break;
-                }
-                budget -= 1;
-                for child in real_subdirectories(tree, dir) {
-                    if covered(&found, &child) {
-                        continue;
-                    }
-                    match fingerprint(tree, &child) {
-                        Some(root) => found.push(root),
-                        // A nested repository keeps its own rules.
-                        None if holds_repository(&tree.join(&child)) => {}
-                        None => next.push(child),
-                    }
-                }
+/// What one directory is, to detection.
+enum Candidate {
+    /// Build output, with nothing of version control at or below it.
+    Root(DetectedRoot),
+    /// It is, or holds, version-control metadata (H2's protected names): a
+    /// repository keeps its own rules, and its working files are never
+    /// build output, at any depth.
+    Repository,
+    /// No fingerprint: what is below it may still be output.
+    Plain,
+    /// The budget ran out, or it could not be read: not output.
+    Unknown,
+}
+
+/// One detection: the tree, held, and what is left of the budget.
+struct Look<'a> {
+    tree: &'a Path,
+    rooted: PlatformRootedDir,
+    budget: usize,
+}
+
+impl Look<'_> {
+    /// The listed directories that are build output, and those found below
+    /// listed ones without a fingerprint of their own.
+    fn fingerprinted(&mut self, listed: &[String]) -> Vec<DetectedRoot> {
+        let mut found: Vec<DetectedRoot> = Vec::new();
+        for path in listed {
+            if covered(&found, path) || !real_chain(self.tree, path) {
+                continue;
             }
-            level = next;
+            match self.candidate(path) {
+                Candidate::Root(root) => {
+                    found.push(root);
+                    continue;
+                }
+                Candidate::Plain => {}
+                Candidate::Repository | Candidate::Unknown => continue,
+            }
+            // Everything below an ignored directory is ignored too: look a
+            // few levels down, breadth first and in name order.
+            let mut level = vec![path.clone()];
+            for _ in 0..DESCENT_DEPTH {
+                let mut next = Vec::new();
+                for dir in &level {
+                    for child in self.real_subdirectories(dir) {
+                        if covered(&found, &child) {
+                            continue;
+                        }
+                        match self.candidate(&child) {
+                            Candidate::Root(root) => found.push(root),
+                            Candidate::Plain => next.push(child),
+                            Candidate::Repository | Candidate::Unknown => {}
+                        }
+                    }
+                }
+                level = next;
+            }
+        }
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        found
+    }
+
+    /// What the real directory at `rel` is. Version control first: a
+    /// fingerprint on a repository, or on a directory holding one anywhere
+    /// below, does not make its files output.
+    fn candidate(&mut self, rel: &str) -> Candidate {
+        match self.metadata_in(rel, false) {
+            Some(true) => return Candidate::Repository,
+            Some(false) => {}
+            None => return Candidate::Unknown,
+        }
+        let Some(root) = self.fingerprint(rel) else {
+            return Candidate::Plain;
+        };
+        match self.metadata_in(rel, true) {
+            Some(false) => Candidate::Root(root),
+            Some(true) => Candidate::Repository,
+            None => Candidate::Unknown,
         }
     }
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    found
+
+    /// Does the directory at `rel` hold version-control metadata (or a
+    /// workspace marker), among its own entries or, with `deep`, anywhere
+    /// below? `None`: it could not be read, or the budget ran out. Links are
+    /// not followed.
+    fn metadata_in(&mut self, rel: &str, deep: bool) -> Option<bool> {
+        let mut pending = vec![self.tree.join(rel)];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).ok()? {
+                let entry = entry.ok()?;
+                self.budget = self.budget.checked_sub(1)?;
+                if is_metadata_name(&entry.file_name().to_string_lossy()) {
+                    return Some(true);
+                }
+                if deep && entry.file_type().ok()?.is_dir() {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Some(false)
+    }
+
+    /// The real subdirectories of `rel`, sorted, as relative paths.
+    fn real_subdirectories(&mut self, rel: &str) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(self.tree.join(rel)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.filter_map(Result::ok) {
+            let Some(left) = self.budget.checked_sub(1) else {
+                break;
+            };
+            self.budget = left;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let child = format!("{rel}/{name}");
+            if safe_relative(&child) && real_dir(&self.tree.join(&child)) {
+                out.push(child);
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 /// Is `path` a root already found, or below one?
@@ -214,9 +319,12 @@ fn covered(found: &[DetectedRoot], path: &str) -> bool {
     })
 }
 
-/// Only roots git itself says it ignores survive (`git check-ignore`). A
-/// directory listed only because everything in it is ignored is not ignored
-/// itself, and neither is one holding a tracked file.
+/// Only roots git itself says it ignores survive (`git check-ignore`, asked
+/// about `<root>/`). A directory listed only because every file in it is
+/// ignored is not ignored itself, and neither is one holding a tracked file.
+/// A rule that ignores the directory's contents (`target/*`, or a `*` in its
+/// own `.gitignore`, which `venv` writes) also confirms it: then git ignores
+/// every new file there as well.
 fn confirmed_by_git(tree: &Path, found: Vec<DetectedRoot>) -> Vec<DetectedRoot> {
     if found.is_empty() {
         return found;
@@ -241,62 +349,92 @@ fn confirmed_by_git(tree: &Path, found: Vec<DetectedRoot>) -> Vec<DetectedRoot> 
     if out.code != 0 {
         return Vec::new();
     }
-    let ignored: Vec<&[u8]> = out.stdout.split(|byte| *byte == 0).collect();
+    let ignored: HashSet<&[u8]> = out.stdout.split(|byte| *byte == 0).collect();
     found
         .into_iter()
         .filter(|root| {
             let mut want = root.path.as_bytes().to_vec();
             want.push(b'/');
-            ignored.contains(&want.as_slice())
+            ignored.contains(want.as_slice())
         })
         .collect()
 }
 
-/// The fingerprint of the directory at `rel`, if it has one.
-fn fingerprint(tree: &Path, rel: &str) -> Option<DetectedRoot> {
-    let dir = tree.join(rel);
-    let (parent, name) = match rel.rsplit_once('/') {
-        Some((parent, name)) => (tree.join(parent), name),
-        None => (tree.to_path_buf(), rel),
-    };
-    let found = |kind: Kind, fingerprint: String| {
-        Some(DetectedRoot {
-            path: rel.to_string(),
-            kind,
-            fingerprint,
-        })
-    };
-    if starts_with(&dir.join("CACHEDIR.TAG"), CACHEDIR_SIGNATURE) {
-        return found(Kind::CacheDir, "CACHEDIR.TAG".to_string());
-    }
-    if name == "node_modules" && regular_file(&parent.join("package.json")) {
-        return found(Kind::Node, "package.json beside it".to_string());
-    }
-    if name == "obj" || name == "bin" {
-        if let Some(project) = project_file(&parent) {
-            let assets = parent.join("obj").join("project.assets.json");
-            if real_dir(&parent.join("obj")) && regular_file(&assets) {
-                return if name == "obj" {
-                    found(
-                        Kind::DotnetObj,
-                        format!("project.assets.json, {project} beside it"),
-                    )
-                } else {
-                    found(
-                        Kind::DotnetBin,
-                        format!("{project} beside it, obj/project.assets.json"),
-                    )
-                };
+impl Look<'_> {
+    /// The fingerprint of the directory at `rel`, if it has one.
+    fn fingerprint(&self, rel: &str) -> Option<DetectedRoot> {
+        let tree = self.tree;
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((parent, name)) => (tree.join(parent), name),
+            None => (tree.to_path_buf(), rel),
+        };
+        let found = |kind: Kind, fingerprint: String| {
+            Some(DetectedRoot {
+                path: rel.to_string(),
+                kind,
+                fingerprint,
+            })
+        };
+        let inside = |file: &str| format!("{rel}/{file}");
+        if self.starts_with(&inside("CACHEDIR.TAG"), CACHEDIR_SIGNATURE) {
+            return found(Kind::CacheDir, "CACHEDIR.TAG".to_string());
+        }
+        if name == "node_modules" && regular_file(&parent.join("package.json")) {
+            return found(Kind::Node, "package.json beside it".to_string());
+        }
+        if name == "obj" || name == "bin" {
+            if let Some(project) = project_file(&parent) {
+                let assets = parent.join("obj").join("project.assets.json");
+                if real_dir(&parent.join("obj")) && regular_file(&assets) {
+                    return if name == "obj" {
+                        found(
+                            Kind::DotnetObj,
+                            format!("project.assets.json, {project} beside it"),
+                        )
+                    } else {
+                        found(
+                            Kind::DotnetBin,
+                            format!("{project} beside it, obj/project.assets.json"),
+                        )
+                    };
+                }
             }
         }
+        if self.starts_with(&inside("CMakeCache.txt"), CMAKE_CACHE_HEADER) {
+            return found(Kind::Cmake, "CMakeCache.txt".to_string());
+        }
+        if self.is_venv_config(&inside("pyvenv.cfg")) {
+            return found(Kind::PythonVenv, "pyvenv.cfg".to_string());
+        }
+        None
     }
-    if starts_with(&dir.join("CMakeCache.txt"), CMAKE_CACHE_HEADER) {
-        return found(Kind::Cmake, "CMakeCache.txt".to_string());
+
+    /// A `pyvenv.cfg`: a regular file with a `home` key, which `venv` and
+    /// `virtualenv` always write.
+    fn is_venv_config(&self, rel: &str) -> bool {
+        self.head(rel, 4096).is_some_and(|bytes| {
+            String::from_utf8_lossy(&bytes).lines().any(|line| {
+                line.split_once('=')
+                    .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("home"))
+            })
+        })
     }
-    if is_venv_config(&dir.join("pyvenv.cfg")) {
-        return found(Kind::PythonVenv, "pyvenv.cfg".to_string());
+
+    /// Does the regular file at `rel` begin with `prefix`?
+    fn starts_with(&self, rel: &str, prefix: &[u8]) -> bool {
+        self.head(rel, prefix.len() as u64)
+            .is_some_and(|bytes| bytes == prefix)
     }
-    None
+
+    /// Up to `most` leading bytes of the regular file at `rel`, opened
+    /// through the held tree: no component is followed if it is a link, and
+    /// anything but a regular file (a fifo put there) is refused, not read.
+    fn head(&self, rel: &str, most: u64) -> Option<Vec<u8>> {
+        let file = self.rooted.open_regular_file(rel).ok()??;
+        let mut bytes = Vec::new();
+        file.take(most).read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
 }
 
 /// The name of an MSBuild project file in `dir` (the first in name order).
@@ -317,56 +455,6 @@ fn project_file(dir: &Path) -> Option<String> {
         .collect();
     names.sort();
     names.into_iter().next()
-}
-
-/// A `pyvenv.cfg`: a regular file with a `home` key, which `venv` and
-/// `virtualenv` always write.
-fn is_venv_config(path: &Path) -> bool {
-    head(path, 4096).is_some_and(|bytes| {
-        String::from_utf8_lossy(&bytes).lines().any(|line| {
-            line.split_once('=')
-                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("home"))
-        })
-    })
-}
-
-/// Does the regular file at `path` begin with `prefix`?
-fn starts_with(path: &Path, prefix: &[u8]) -> bool {
-    head(path, prefix.len() as u64).is_some_and(|bytes| bytes == prefix)
-}
-
-/// Up to `most` leading bytes of the regular file at `path`.
-fn head(path: &Path, most: u64) -> Option<Vec<u8>> {
-    if !regular_file(path) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    checkpoint_fs::wait_limit::bounded(|| std::fs::File::open(path))
-        .ok()?
-        .take(most)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    Some(bytes)
-}
-
-/// The real subdirectories of `rel`, sorted, as relative paths.
-fn real_subdirectories(tree: &Path, rel: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(tree.join(rel)) else {
-        return Vec::new();
-    };
-    let mut out: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .map(|name| format!("{rel}/{name}"))
-        .filter(|child| safe_relative(child) && real_dir(&tree.join(child)))
-        .collect();
-    out.sort();
-    out
-}
-
-/// Does `dir` hold a `.git` (in any letter case)?
-fn holds_repository(dir: &Path) -> bool {
-    git::vcs_entry_at(dir, &[".git"]).is_some()
 }
 
 /// Every directory from the tree's root down to `rel` is a real one.
