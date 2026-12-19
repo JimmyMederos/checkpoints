@@ -576,14 +576,15 @@ fn recycle_plan_lines(plan: &recycle::RecyclePlan) -> Vec<String> {
     lines.push(row(
         "carried",
         format!(
-            "{} file(s){} of rebuildable output kept as it is ({})",
+            "{} file(s){} of rebuildable output kept as it is ({}{})",
             plan.carried.0,
             carried_size(plan.carried.1),
             if plan.carried.2.is_empty() {
                 "nothing is ignored".to_string()
             } else {
                 plan.carried.2.join(", ")
-            }
+            },
+            size_unmeasured(plan.carried.1)
         ),
     ));
     let mut policy = plan.policy.lines().into_iter();
@@ -645,10 +646,11 @@ fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
             lines.push(row(
                 "carried",
                 format!(
-                    "{} file(s){} of rebuildable output ({})",
+                    "{} file(s){} of rebuildable output ({}{})",
                     report.carried.0,
                     carried_size(report.carried.1),
-                    report.carried.2.join(", ")
+                    report.carried.2.join(", "),
+                    size_unmeasured(report.carried.1)
                 ),
             ));
         }
@@ -691,6 +693,16 @@ fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
 /// measured (a recycle on Linux counts it by name only).
 fn carried_size(measured: Option<u64>) -> String {
     measured.map_or_else(String::new, |b| format!(", {}", bytes(b as f64)))
+}
+
+/// `; size not measured` where the carried output was counted by name only,
+/// so the line does not read as if it had no size.
+fn size_unmeasured(measured: Option<u64>) -> &'static str {
+    if measured.is_none() {
+        "; size not measured"
+    } else {
+        ""
+    }
 }
 
 fn row(label: &str, text: String) -> String {

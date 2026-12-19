@@ -493,7 +493,9 @@ pub(super) fn deep_check(
         saved: plan.saved_totals(),
         carried: (
             c.ignored.files,
-            crate::observe::NAMES_CARRY_SIZES.then_some(c.ignored.bytes),
+            // Counted by name only (Linux), the size is not known, unless
+            // nothing is carried at all (review of d027d844, finding 6).
+            (crate::observe::NAMES_CARRY_SIZES || c.ignored.files == 0).then_some(c.ignored.bytes),
             roots_sorted,
         ),
         policy: status.policy.clone(),

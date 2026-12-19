@@ -2431,7 +2431,11 @@ path, or a slot folder of `<project>.ws`).
   for, `fsync` and its kin, from the start of its planning; git's own are not
   counted: a slow run with few of them waited on the disk, not on ckpt),
   `rescue_checkpoints`, `carried {files, bytes, roots}` (`bytes` is `null`
-  where it was not measured: Linux),
+  where it was not measured: on Linux the carried output is counted by name,
+  without reading each file's size, so `bytes` is `null` there whenever
+  `files` is not 0; elsewhere, and for a run that carries nothing, it is the
+  size; the text output then says "size not measured"; count the carried
+  output by `files`),
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
   `git`, `elapsed_ms` (milliseconds per step: `plan` is the new commit's
