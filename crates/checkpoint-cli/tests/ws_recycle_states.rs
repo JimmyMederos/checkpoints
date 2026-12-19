@@ -531,8 +531,12 @@ fn cell(seam: &str, action: Action, next: Next) -> Option<Vec<String>> {
     let go_on = ["ws", "new", "agent-2", "--continue", "--sudo-scan"];
     let give_up = ["ws", "new", "agent-2", "--abandon"];
     // From here on the tree is the new workspace's: what is done in it is work.
-    let is_new =
-        ["marked-records-unfinished", "old-recycled-new-unready"].contains(&short.as_str());
+    let is_new = [
+        "marked-records-unfinished",
+        "rescue-stamped-records-unfinished",
+        "old-recycled-new-unready",
+    ]
+    .contains(&short.as_str());
     if next == Next::Continue {
         let (code, said) = cell.run(&go_on);
         outcome.push(word(code, &said));
@@ -703,6 +707,7 @@ seams! {
     head_moved: "ws-recycle:head-moved-index-unwritten",
     switched: "ws-recycle:switched-unmarked",
     marked: "ws-recycle:marked-records-unfinished",
+    stamped: "ws-recycle:rescue-stamped-records-unfinished",
     old_recycled: "ws-recycle:old-recycled-new-unready",
 }
 

@@ -69,8 +69,9 @@
 //!    (`create::index`). The
 //!    previous agent's branch is never touched (`...:switched-unmarked`).
 //! 7. *Mark* the tree as the new workspace (`...:marked-records-unfinished`),
-//!    then the old record becomes `recycled` with its rescue stamped
-//!    (`...:old-recycled-new-unready`) and the new one `ready`.
+//!    then, under one store lock, the rescue head is stamped
+//!    (`...:rescue-stamped-records-unfinished`), the old record becomes
+//!    `recycled` (`...:old-recycled-new-unready`) and the new one `ready`.
 //!
 //! **Interrupted.** `ws new <name> --continue` finishes from the recorded
 //! phase: before the clearing the rescue is proven again and the staging

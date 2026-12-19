@@ -205,6 +205,7 @@ impl Run<'_> {
             if recycling {
                 let publisher = Publisher::open(&store)?;
                 HeadStore::new(&publisher).stamp_workspace_rescue(&head, &old_id)?;
+                crash_point("ws-recycle:rescue-stamped-records-unfinished");
                 let now = now_iso();
                 let (record, ()) = registry.update_locked("ws-recycle", &old_id, |r| {
                     if r.state != STATE_RECYCLING

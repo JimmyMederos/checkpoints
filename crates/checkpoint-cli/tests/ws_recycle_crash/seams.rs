@@ -19,6 +19,7 @@ const CASES: &[(&str, bool)] = &[
     ("ws-recycle:head-moved-index-unwritten", false),
     ("ws-recycle:switched-unmarked", false),
     ("ws-recycle:marked-records-unfinished", false),
+    ("ws-recycle:rescue-stamped-records-unfinished", false),
     ("ws-recycle:old-recycled-new-unready", false),
 ];
 
