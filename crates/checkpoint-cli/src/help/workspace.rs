@@ -138,12 +138,11 @@ resumed after a restart builds it again.
 On macOS, fresh unsynced checkout needs APFS for the destination, store and
 Git administration. Use `ckpt ws verify <name>` to clear the warning.
 Unless --fresh or --path, a RELEASED, unused workspace's tree is recycled
-in place when the build output it keeps warm (what its policy names, such
-as target/) should save more than the switch costs (git config
-ckpt.buildSeconds, default 20);
-its other files are saved and proven first (`ckpt ws restore <old> --to
-<dir>`). Otherwise, or when anything stops it, the tree is fresh: `route`
-says which and why. --recycle recycles whatever the estimate says.";
+in place when its build output (what its policy names: target/) should save
+more than the switch costs (git config ckpt.buildSeconds, default 20); its
+other files are saved and proven first (`ckpt ws restore <old> --to <dir>`).
+Otherwise, or when anything stops it, the tree is fresh: `route` says which
+and why. --recycle recycles whatever the estimate says.";
 
 pub(super) const VERIFY_ABOUT: &str = "\
 `ws new` does not sync a new tree by default, so a power loss soon after
