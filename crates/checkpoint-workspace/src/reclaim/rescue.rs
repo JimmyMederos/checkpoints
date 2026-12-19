@@ -135,6 +135,27 @@ pub(crate) fn save_and_tag(
     )
 }
 
+/// [`save_and_tag`], with the checkpoint and its head's tag published under
+/// one store lock (as `ws save` does), not one lock each: a recycle's rescue,
+/// one lock round fewer. A crash between the two (`ws-save:saved-head-untagged`)
+/// leaves what it left before: the checkpoint published, its head not tagged.
+pub(crate) fn save_and_tag_once(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    workspace_id: &str,
+    tree: &Path,
+    policy: &ResolvedPolicy,
+) -> Result<SaveReceipt, CheckpointError> {
+    save_and_tag_with_transaction(
+        registry,
+        ident,
+        workspace_id,
+        tree,
+        policy,
+        TagTransaction::Combined,
+    )
+}
+
 enum TagTransaction {
     Separate,
     Combined,
