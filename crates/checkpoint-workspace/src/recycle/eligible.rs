@@ -117,8 +117,9 @@ fn plan_inner(
         .collect();
     order.sort_by_key(|i| (considered[*i].drift.is_none(), considered[*i].drift, *i));
     let mut steps: Vec<(&'static str, u64)> = vec![("plan.candidates", ms(started))];
-    // The automatic route reads the project's build time once, and only
-    // when there is a tree to judge.
+    // The automatic route's build time, read once by the caller (`ws new`
+    // reads `ckpt.buildSeconds` only when something is released): used
+    // only when there is a tree to judge.
     let build = request.automatic.clone().filter(|_| !order.is_empty());
     let tracked = tree.rows.len() as u64;
     for index in order {
@@ -148,8 +149,14 @@ fn plan_inner(
             Ok(found) => {
                 let drift = considered[index].drift;
                 let estimate = build.as_ref().map(|build| {
-                    let carried = Some((found.carried.0, Some(found.carried.1)));
-                    cost::estimate(tracked, drift, carried, build)
+                    // Bytes where the plan measured them (not on Linux): reported,
+                    // never decided on.
+                    cost::estimate(
+                        tracked,
+                        drift,
+                        Some((found.carried.0, found.carried.1)),
+                        build,
+                    )
                 });
                 if let Some(e) = &estimate {
                     considered[index].estimate = Some(e.clone());
