@@ -15,8 +15,14 @@
 //!
 //! - `text`, `text=auto`, unset `text`, `crlf`, unset `crlf`, `crlf=input`,
 //!   `eol=lf`: on checkout these convert only towards CRLF, and only when the
-//!   output line ending is CRLF, which needs `eol=crlf`, `core.eol=crlf` or
-//!   `core.autocrlf=true` (each of which is a reason to fall back).
+//!   output line ending is CRLF, which needs `eol=crlf` or `core.eol=crlf`
+//!   (each of which is a reason to fall back), or `core.autocrlf=true`.
+//! - `core.autocrlf=true` is judged path by path, as Git's `convert.c` does:
+//!   it acts only on a path whose own attributes leave its line endings
+//!   undecided. A path whose `text` (or, without one, `crlf`) is unset, or
+//!   `crlf=input`, is written as it is, and so is one with `eol=lf`. Every
+//!   other path, those with no attribute at all included, is converted, so it
+//!   is a reason.
 //! - anything unset or unspecified.
 //!
 //! Every other value of `filter`, `ident`, `working-tree-encoding`, `eol`,
@@ -35,7 +41,7 @@
 //! - `core.symlinks=false` is what `git init` writes there, so it says nothing
 //!   by itself. A commit with a symbolic link is a reason, whatever it says.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use checkpoint_gitread::MODE_LINK;
@@ -303,7 +309,7 @@ pub(crate) fn checkout_transforms(
             ))
         }
     };
-    if let Some(why) = config.autocrlf.clone().or(config.other.clone()) {
+    if let Some(why) = config.other.clone() {
         return Some(why);
     }
     if cfg!(windows) {
@@ -323,9 +329,50 @@ pub(crate) fn checkout_transforms(
         return Some("git was not asked about the attributes".to_string());
     };
     match check.answer(tree) {
-        Ok(answers) => first_reason(&answers, config.eol_crlf),
+        Ok(answers) => {
+            let autocrlf = config.autocrlf.as_deref().and_then(|why| {
+                let paths = tree.rows.iter().filter(|row| row.mode != MODE_LINK);
+                autocrlf_reason(&answers, paths.map(|row| row.path.as_str()), why)
+            });
+            autocrlf.or_else(|| first_reason(&answers, config.eol_crlf))
+        }
         Err(why) => Some(format!("git could not report the attributes ({why})")),
     }
+}
+
+/// With `core.autocrlf=true` (`why` says where it comes from), the first of
+/// `paths` that Git converts to CRLF on checkout. As in Git's `convert.c`:
+/// the path's `text` attribute decides, or its `crlf` when `text` is
+/// unspecified; unset is binary and `crlf=input` writes LF. Otherwise `eol=lf`
+/// writes LF. Only a path that all of them leave undecided takes
+/// `core.autocrlf`, and then it is converted (`text` and `text=auto` without
+/// `eol=lf` are too: `core.autocrlf=true` makes their line ending CRLF).
+fn autocrlf_reason<'a>(
+    answers: &AttrAnswers,
+    paths: impl Iterator<Item = &'a str>,
+    why: &str,
+) -> Option<Reason> {
+    let mut said: HashMap<&str, [Option<&str>; 3]> = HashMap::new();
+    for (path, attr, value) in answers {
+        let slot = match attr.as_str() {
+            "text" => 0,
+            "crlf" => 1,
+            "eol" => 2,
+            _ => continue,
+        };
+        said.entry(path.as_str()).or_default()[slot] = Some(value.as_str());
+    }
+    let written_as_is = |path: &str| {
+        let [text, crlf, eol] = said.get(path).copied().unwrap_or_default();
+        match text.or(crlf) {
+            Some("unset" | "input") => true,
+            _ => eol == Some("lf"),
+        }
+    };
+    let converted = paths.into_iter().find(|path| !written_as_is(path))?;
+    Some(format!(
+        "{why} ({converted} has no `eol=lf` or `-text` attribute, so git writes it with CRLF)"
+    ))
 }
 
 /// The first of `answers` that is a reason. A path with `eol=lf` is written with
@@ -474,7 +521,9 @@ impl AttrCheck {
                 return Err("its output does not parse".to_string());
             };
             seen += 1;
-            if value != b"unspecified" && value != b"unset" {
+            // `unset` is kept: under `core.autocrlf=true` an unset `text`
+            // is what leaves a path as it is.
+            if value != b"unspecified" {
                 answers.push((
                     String::from_utf8_lossy(path).into_owned(),
                     String::from_utf8_lossy(attr).into_owned(),
@@ -596,6 +645,55 @@ mod tests {
         assert_eq!(first_reason(&other, false), None);
         let filter = answers(&[("a", "eol", "lf"), ("a", "filter", "lfs")]);
         assert!(first_reason(&filter, true).is_some());
+    }
+
+    /// `core.autocrlf=true` acts only on a path its attributes leave
+    /// undecided, as in Git's `convert.c`.
+    #[test]
+    fn autocrlf_true_is_judged_path_by_path() {
+        let answers = |rows: &[(&str, &str, &str)]| -> AttrAnswers {
+            let own =
+                |(a, b, c): &(&str, &str, &str)| (a.to_string(), b.to_string(), c.to_string());
+            rows.iter().map(own).collect()
+        };
+        let why = "core.autocrlf is true";
+        let judged = |rows: &[(&str, &str, &str)], paths: &[&str]| {
+            autocrlf_reason(&answers(rows), paths.iter().copied(), why)
+        };
+        // No attributes at all: every text file is converted.
+        let none = judged(&[], &["a.rs"]).expect("a path with no attribute is converted");
+        assert!(none.starts_with(why) && none.contains("a.rs"), "{none}");
+        // `* text=auto eol=lf`, with a binary and an unset text beside it.
+        let pinned = [
+            ("a.rs", "text", "auto"),
+            ("a.rs", "eol", "lf"),
+            ("b.png", "text", "unset"),
+            ("c.txt", "crlf", "unset"),
+            ("d.txt", "crlf", "input"),
+            ("e.txt", "eol", "lf"),
+        ];
+        let all = ["a.rs", "b.png", "c.txt", "d.txt", "e.txt"];
+        assert_eq!(judged(&pinned, &all), None);
+        // One path the attributes leave undecided is enough.
+        let one = judged(&pinned, &["a.rs", "f.txt"]).unwrap();
+        assert!(one.contains("f.txt"), "{one}");
+        // `text` set, or `text=auto`, without `eol=lf` takes CRLF from it.
+        assert!(judged(&[("t", "text", "set")], &["t"]).is_some());
+        assert!(judged(&[("t", "text", "auto")], &["t"]).is_some());
+        // `text` decides before `crlf`: set text with crlf=input converts.
+        let both = [("t", "text", "set"), ("t", "crlf", "input")];
+        assert!(judged(&both, &["t"]).is_some());
+        // An unset text is binary whatever `eol` says; `eol=crlf` is not LF.
+        assert_eq!(
+            judged(&[("t", "text", "unset"), ("t", "eol", "crlf")], &["t"]),
+            None
+        );
+        assert!(judged(&[("t", "eol", "crlf")], &["t"]).is_some());
+        // Unset answers are no reason by themselves elsewhere.
+        assert_eq!(
+            first_reason(&answers(&[("t", "text", "unset")]), true),
+            None
+        );
     }
 
     #[test]

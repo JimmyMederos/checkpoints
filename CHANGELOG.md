@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
+  converts only a path whose own attributes leave its line endings undecided. A
+  project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,
+  `crlf=input`) keeps the fast path of `ws new` and can be recycled into on a
+  default Git for Windows install, whose system configuration has
+  `core.autocrlf=true`. One path its attributes leave out, or no attributes at all,
+  is Git's to write, as before (`ws/recycle-git-path`, or the slow path of `ws new`).
 - **Windows: `ckpt ws run` runs** (HAZARDS W63-W66). The command, and everything it
   starts, is in a job object that `ckpt ws run` holds: the workspace is in session
   while it runs, and when it ends, however it ends, Windows ends what is left. What

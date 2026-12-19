@@ -454,11 +454,14 @@ of a stopped one included, with these differences.
   folder.
 - **Line endings decide whether a commit can be recycled into.** A recycle writes the
   files as the commit has them. Git for Windows comes with `core.autocrlf=true`, and
-  writes CRLF for `text=auto`: then the checkout is Git's to write, and a fresh
-  workspace is made (`ws/recycle-git-path` with `--recycle-from`). To recycle, say
-  `* text=auto eol=lf` in `.gitattributes` with `core.autocrlf` `false` or `input` in
-  the repository, or `core.eol=lf` beside it. The last value of a setting counts, as for
-  Git. A commit with a symbolic link anywhere (a `CLAUDE.md` that leads to
+  writes CRLF for every path whose attributes leave its line endings undecided (no
+  attribute, `text`, `text=auto`): then the checkout is Git's to write, and a fresh
+  workspace is made (`ws/recycle-git-path` with `--recycle-from`). To recycle, pin
+  every path in `.gitattributes` (`* text=auto eol=lf`, with `binary` or `-text` where
+  wanted): then `core.autocrlf=true` converts nothing, as Git judges it, and the
+  commit is recycled into. Without such attributes, set `core.autocrlf` to `false` or
+  `input` in the repository, with `core.eol=lf` or `eol=lf` where `text` rules apply.
+  The last value of a setting counts, as for Git. A commit with a symbolic link anywhere (a `CLAUDE.md` that leads to
   `AGENTS.md`, say) is always Git's, so it is never recycled into.
 - **What is placed is newer than all the build output that was carried**, so that
   Cargo, MSBuild and others build it, also after a build that somebody ran while the
@@ -1873,7 +1876,9 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   `eol`, `text` and `crlf` for every path, through a private index of the
   commit's tree, so every attributes source git reads counts, on any git
   version. Any filter, ident or encoding, any `eol` but `lf`, and `text`
-  rules under `core.eol=crlf` take the slow path; so do `core.autocrlf=true`,
+  rules under `core.eol=crlf` take the slow path; so does `core.autocrlf=true`
+  when any path's attributes leave its line endings undecided (unset `text`,
+  `crlf=input` and `eol=lf` decide them, as in Git), and so do
   `core.symlinks=false`, sparse checkout, `submodule.recurse`, `attr.tree`,
   a conditional include that could apply to the new worktree and not to the
   project (`includeIf "onbranch:..."`; a `gitdir:` one is refused, above),

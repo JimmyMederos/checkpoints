@@ -370,6 +370,41 @@ fn harmless_attributes_keep_the_fast_path() {
     assert_exact(&w, &w.ws("pinned"), &commit);
 }
 
+/// `core.autocrlf=true` (what Git for Windows ships) converts only the paths
+/// whose attributes leave their line endings undecided. A project that pins
+/// every path keeps the fast path; one path it does not pin, or no attributes
+/// at all, is git's to write.
+#[test]
+fn autocrlf_true_is_judged_by_the_paths_attributes() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("pinned", "* text=auto eol=lf\n*.png binary\n", "fast"),
+        ("unset", "* -text\n", "fast"),
+        ("crlf-input", "* crlf=input\n", "fast"),
+        ("partly", "*.rs text=auto eol=lf\n", "git"),
+        ("text-only", "* text=auto\n", "git"),
+        ("none", "", "git"),
+    ];
+    for (tag, attributes, want) in cases {
+        let w = World::new(&format!("autocrlf-{tag}"));
+        let proj = w.proj();
+        write(&proj, ".gitattributes", attributes);
+        write(&proj, "notes.txt", "one\ntwo\n");
+        w.git(&proj, &["add", "-A"]);
+        w.git(&proj, &["commit", "-q", "-m", tag]);
+        w.git(&proj, &["config", "core.autocrlf", "true"]);
+        let commit = w.git(&proj, &["rev-parse", "HEAD"]).trim().to_string();
+        let doc = w.new_ws(&["agent", "--no-sync"]);
+        assert_eq!(method(&doc), *want, "{tag}: {doc:?}");
+        let ws = w.ws("agent");
+        assert_eq!(snapshot(&ws), w.git_checkout_snapshot(&commit), "{tag}");
+        assert_eq!(w.git(&ws, &["status", "--porcelain"]), "", "{tag}");
+        if *want == "git" {
+            let why = text(&doc, &["fallback_reason"]);
+            assert!(why.contains("core.autocrlf"), "{tag}: {why}");
+        }
+    }
+}
+
 /// The lifecycle: save, reclaim, restore, and git still sees the work.
 #[test]
 fn save_reclaim_restore_round_trip() {
