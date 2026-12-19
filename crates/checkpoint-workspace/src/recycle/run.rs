@@ -272,7 +272,10 @@ impl Run<'_> {
                     self.prove_resumed()?;
                 }
             }
-            let diff = self.diff()?;
+            let diff = match self.judged.take() {
+                Some(diff) if !resumed => diff,
+                _ => self.diff()?,
+            };
             self.record_anew(&diff)?;
             self.stage(&diff)?;
             if phase == RECYCLE_INTENT {
@@ -370,7 +373,7 @@ impl Run<'_> {
     pub(super) fn prove_intent_again(&mut self) -> Result<(), CheckpointError> {
         self.prove_whole()?;
         let tip = self.proof.as_ref().expect("just proven").tip.clone();
-        let totals = crate::reclaim::manifest_totals(&self.store, &tip).unwrap_or((0, 0));
+        let totals = crate::reclaim::totals_of(&self.proof.as_ref().expect("just proven").manifest);
         self.update_old(|r| {
             if let Some(info) = r.recycle.as_mut() {
                 info.rescue_checkpoints = vec![tip.clone()];

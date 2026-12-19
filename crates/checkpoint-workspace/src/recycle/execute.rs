@@ -84,6 +84,7 @@ pub fn execute(
         checkout,
         policy,
         proof: None,
+        judged: None,
         placed: HashMap::new(),
         time: None,
         counts: Counts::default(),
@@ -98,11 +99,11 @@ pub fn execute(
     run.timings.push(("rescue", ms(t)));
     let tip = run.proof.as_ref().expect("proven").tip.clone();
     info.rescue_checkpoints = vec![tip.clone()];
-    let totals = crate::reclaim::manifest_totals(&store, &tip).unwrap_or((0, 0));
+    let totals = crate::reclaim::totals_of(&run.proof.as_ref().expect("proven").manifest);
     info.saved_files = totals.0;
     info.saved_bytes = totals.1;
     // The layout is judged on the proof before anything is recorded.
-    run.diff()?;
+    run.judged = Some(run.diff()?);
     // 3. Intent: both records, under one store lock.
     let t = Instant::now();
     let (old, new) = begin(registry, &plan.old, &new, &info)?;

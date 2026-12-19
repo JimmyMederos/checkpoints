@@ -75,7 +75,7 @@ mod phase;
 mod stale;
 mod trash_policy;
 use facts::{cleanup_for, git_record_for, iso_after};
-pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
+pub(crate) use facts::{manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
 pub use stale::{
     finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine, undisclosed_streams,

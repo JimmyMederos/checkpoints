@@ -65,14 +65,14 @@ pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
     undisclosed_streams, MovedBack, ReclaimReport, StaleOptions,
 };
-pub(crate) use engine::{identity_text, manifest_totals, SPLIT_RESCUE_NOTE};
+pub(crate) use engine::{identity_text, manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 #[cfg(windows)]
 pub(crate) use progress::step as progress_step;
 #[cfg(windows)]
 pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
-    check_tree, marker_agrees, require_live, require_project_head, save_and_tag_once,
-    verify_objects,
+    check_tree, check_tree_keeping, marker_agrees, require_live, require_project_head,
+    save_and_tag_once, verify_objects,
 };
 pub use rescue::{
     head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,

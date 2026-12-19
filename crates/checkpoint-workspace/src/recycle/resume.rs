@@ -215,6 +215,7 @@ fn resume_run(
         checkout,
         policy,
         proof: None,
+        judged: None,
         placed: HashMap::new(),
         time: None,
         counts: Counts {

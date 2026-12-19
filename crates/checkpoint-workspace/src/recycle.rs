@@ -497,6 +497,10 @@ struct Run<'r> {
     checkout: TreeManifest,
     policy: ResolvedPolicy,
     proof: Option<Proof>,
+    /// The diff a first run judged on the proof before it recorded its
+    /// intent, used by the run that follows (nothing changes the proof in
+    /// between), so it is not computed twice.
+    judged: Option<Diff>,
     /// Placed by this run: path -> (inode, size, mtime ns) it was written with.
     placed: HashMap<String, (u128, u64, i128, i128)>,
     /// Known from the last look at who uses the tree on.

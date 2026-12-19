@@ -4,9 +4,15 @@ use super::*;
 
 /// The rescue a recycled record keeps, in the shape `ws restore` reads.
 pub(super) fn reclaim_info(info: &RecycleInfo, store: &Path, now: &str, path: &str) -> ReclaimInfo {
+    // The totals were recorded from the proof of the first rescue checkpoint
+    // (an empty tree's are zero, and so are those of a record written before
+    // they were: those are read again).
     let first = info.rescue_checkpoints.first().cloned().unwrap_or_default();
-    let (saved_files, saved_bytes) = crate::reclaim::manifest_totals(store, &first)
-        .unwrap_or((info.saved_files, info.saved_bytes));
+    let (saved_files, saved_bytes) = if info.saved_files > 0 {
+        (info.saved_files, info.saved_bytes)
+    } else {
+        crate::reclaim::manifest_totals(store, &first).unwrap_or((0, 0))
+    };
     ReclaimInfo {
         op: info.op.clone(),
         phase: PHASE_DONE.to_string(),
