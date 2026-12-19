@@ -2427,7 +2427,10 @@ path, or a slot folder of `<project>.ws`).
   bytes were made durable before they were placed), `rescue_checkpoints`, `carried {files, bytes, roots}`,
   `considered [{workspace_id, name, path, drift, eligible, code, reason,
   uninspectable}]`,
-  `git`, `elapsed_ms`, `tool_state`, `notes`. `--dry-run` prints the plan
+  `git`, `elapsed_ms` (milliseconds per step: `plan` is the new commit's
+  plan, `plan.candidates` counts from the start of planning, so it includes
+  `plan`, and `total` is the whole run, planning included), `tool_state`,
+  `notes`. `--dry-run` prints the plan
   (`recycle_from`, `drift`, `rescue`, `carried`, `policy`, `considered`,
   `tool_state`) and writes nothing. Exit 0, 1 for a refusal, 3 when the holder
   scan or the tree cannot be read.

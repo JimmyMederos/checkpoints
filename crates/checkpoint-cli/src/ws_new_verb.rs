@@ -666,10 +666,15 @@ fn recycle_lines(store: &Path, report: &recycle::RecycleReport) -> Vec<String> {
                 report.old.name
             ),
         ));
+        // `plan.candidates` is measured from the start of the plan, so it
+        // includes `plan`; `total` is the whole run, the plan included.
         let timing: Vec<String> = report
             .timings
             .iter()
-            .map(|(k, v)| format!("{k} {v} ms"))
+            .map(|(k, v)| match *k {
+                "plan.candidates" => format!("{k} {v} ms (includes plan)"),
+                _ => format!("{k} {v} ms"),
+            })
             .collect();
         lines.push(row("time", timing.join(", ")));
     }

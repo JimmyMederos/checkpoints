@@ -280,8 +280,11 @@ pub struct RecyclePlan {
     pub notes: Vec<String>,
     /// Places other programs keep state by this folder's path (reported).
     pub tool_state: Vec<String>,
-    /// Where the planning time went beyond the source plan.
+    /// Where the planning time went beyond the source plan. The first,
+    /// `plan.candidates`, is measured from `started`, so it includes `plan`.
     pub steps: Vec<(&'static str, u64)>,
+    /// When the planning began: the report's `total` counts from here.
+    pub started: Instant,
 }
 
 impl RecyclePlan {

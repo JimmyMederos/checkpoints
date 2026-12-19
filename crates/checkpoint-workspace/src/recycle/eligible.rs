@@ -132,6 +132,7 @@ fn plan_inner(
                     notes,
                     tool_state,
                     steps,
+                    started,
                     source,
                 })));
             }

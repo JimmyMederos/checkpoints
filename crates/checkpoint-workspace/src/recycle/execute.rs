@@ -9,7 +9,8 @@ pub fn execute(
     ident: &StoreIdentity,
     plan: RecyclePlan,
 ) -> Result<RecycleReport, CheckpointError> {
-    let started = Instant::now();
+    // `total` is the whole run, planning included.
+    let started = plan.started;
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
@@ -119,10 +120,7 @@ pub fn execute(
             ));
         }
     };
-    run.timings.push((
-        "total",
-        started.elapsed().as_millis() as u64 + source.plan_ms,
-    ));
+    run.timings.push(("total", ms(started)));
     Ok(report(
         run,
         git,
