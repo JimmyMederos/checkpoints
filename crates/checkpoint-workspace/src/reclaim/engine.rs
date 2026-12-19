@@ -1157,7 +1157,7 @@ impl<'a> Run<'a> {
                     ))
                 }
             };
-        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch, false);
         // A "could not find out" outranks a verdict for the exit code (it is
         // the less certain answer); every code that fired is in the message.
         let Some(primary) = blockers
@@ -1289,7 +1289,7 @@ impl<'a> Run<'a> {
                         JsonObject::new(),
                     ))
                 })?;
-        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch, false);
         if let Some(primary) = blockers
             .iter()
             .find(|b| b.cannot_tell)

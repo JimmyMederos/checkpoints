@@ -380,19 +380,22 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
     // git syncs the ref files it writes (2.36+); the directories their
     // renames went into are synced here in every case (review round 4,
     // finding 2), and on an older git the files too.
-    let git_dir = PathBuf::from(crate::create::git_text(git_run(
-        root,
-        &["rev-parse", "--absolute-git-dir"],
-    )?));
+    // Both directories in one question when a branch ref was written.
+    let branch_ref = args.iter().find(|a| a.starts_with("refs/heads/"));
+    let mut asked = vec!["rev-parse", "--absolute-git-dir"];
+    if branch_ref.is_some() {
+        asked.extend(["--path-format=absolute", "--git-common-dir"]);
+    }
+    let said = crate::create::git_text(git_run(root, &asked)?);
+    let mut said = said.lines().map(|line| PathBuf::from(line.trim()));
+    let missing = || crate::git::GitError::Io("git did not say where the repository is".into());
+    let git_dir = said.next().ok_or_else(missing)?;
     if !modern {
         fsync(&git_dir.join("HEAD"))?;
     }
     fsync(&git_dir)?;
-    if let Some(full) = args.iter().find(|a| a.starts_with("refs/heads/")) {
-        let common = PathBuf::from(crate::create::git_text(git_run(
-            root,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?));
+    if let Some(full) = branch_ref {
+        let common = said.next().ok_or_else(missing)?;
         let file = common.join(full);
         // A packed ref has no loose file (`packed-refs` holds it).
         if file.exists() {

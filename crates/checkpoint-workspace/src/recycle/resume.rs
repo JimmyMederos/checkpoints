@@ -546,7 +546,7 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
     // Commits only the tree's detached HEAD holds: removing the worktree
     // would leave them on no ref (review round 3, finding 3).
     let mut first_steps: Vec<String> = Vec::new();
-    if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe(tree) {
+    if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe_last_look(tree) {
         if facts.detached && facts.unheld_head > 0 {
             let at = head_now.clone().unwrap_or_default();
             out.push(format!(

@@ -348,7 +348,9 @@ impl Run<'_> {
                     ),
                 ));
             }
-            if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe(&tree) {
+            if let crate::reclaim::VcsReclaim::Git(facts) =
+                crate::reclaim::vcs::probe_last_look(&tree)
+            {
                 if let Some(kind) = facts.in_progress {
                     return Err(fail(
                         "ws/vcs-in-progress",
@@ -572,7 +574,7 @@ impl Run<'_> {
             ));
         }
         staged_check(tree)?;
-        match crate::reclaim::vcs::probe(tree) {
+        match crate::reclaim::vcs::probe_last_look(tree) {
             crate::reclaim::VcsReclaim::Git(facts) => {
                 if facts.detached && facts.unheld_head > 0 {
                     return Err(fail(

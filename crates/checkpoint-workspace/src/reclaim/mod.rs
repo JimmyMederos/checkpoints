@@ -624,7 +624,8 @@ pub fn plan(
         ));
     }
     // Version control, and the history that sits where the walk does not look.
-    let (history, vcs_facts) = history_blockers(&tree, &status, options.keep_branch);
+    let (history, vcs_facts) =
+        history_blockers(&tree, &status, options.keep_branch, options.recycle);
     plan.vcs = vcs_facts;
     blockers.extend(history);
     drop(looking);
@@ -648,11 +649,15 @@ pub fn plan(
 /// state (unpushed commits and the rest). The plan asks them before anything is written; a reclaim asks them
 /// again after the tree has moved into the trash, because a commit or an edit
 /// can land in between.
-/// Returns the blockers and the version-control facts behind them.
+/// Returns the blockers and the version-control facts behind them. A
+/// recycle's plan (`recycle`, which keeps the branch) does not ask how many
+/// commits no remote has: no blocker of a kept branch reads it, and it is
+/// reported as 0.
 pub(crate) fn history_blockers(
     tree: &Path,
     status: &WorkspaceStatus,
     keep_branch: bool,
+    recycle: bool,
 ) -> (Vec<Blocker>, VcsReclaim) {
     let mut blockers: Vec<Blocker> = Vec::new();
     // Protected metadata beneath an IGNORED path: the walk prunes the
@@ -791,7 +796,11 @@ pub(crate) fn history_blockers(
         }
     }
     // Version control.
-    let vcs_facts = vcs::probe(tree);
+    let vcs_facts = if recycle && keep_branch {
+        vcs::probe_last_look(tree)
+    } else {
+        vcs::probe(tree)
+    };
     blockers.extend(vcs::blockers(&vcs_facts, keep_branch));
     // The status's own git facts gate the checks above (H3 reads them). When
     // they could not be obtained for a tree that is, or appears to be, a
