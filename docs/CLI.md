@@ -437,12 +437,12 @@ of a stopped one included, with these differences.
 - **When it pays off.** When the build output costs much to make again and the new
   commit changes little of it: many dependencies, few changed files. Every file that
   stays is read to prove that it is saved, and `.ckptignore`d output is looked
-  through, so a recycle costs more as the tree grows, by about 0.1 ms for each
+  through, so a recycle costs more as the tree grows, by about 0.08 ms for each
   carried entry. When most of the project must be built again anyway, a fresh
   workspace is about as fast. A plain `ws new` weighs that with Windows' own
   numbers ([when ckpt chooses](#when-ckpt-chooses-the-route)): a `target/` of
   several hundred thousand entries is passed over unless `ckpt.buildSeconds`
-  says builds take minutes. `--recycle` recycles whenever it can.
+  says builds take longer than its switch (some 40 s at 500,000 entries). `--recycle` recycles whenever it can.
 - **Which programs keep it away.** Anything that has a file or folder of the tree open
   in any way, works in it (a terminal, an editor), watches it, runs from it, has
   loaded a DLL of it or has a file mapped for writing: `--recycle` makes a fresh
@@ -2486,9 +2486,9 @@ says the recycle pays off:
 2. The extra time of the switch over a fresh tree is estimated from what
    the plan knows: the new commit's entries N, the paths D that differ
    from the tree's commit, the carried entries C, and the platform
-   (Linux: about 2.5 s + 0.07 ms × N + 6 ms × D + 2.5 µs × C; Windows:
-   about 4 s + 2 ms × D + 0.1 ms × C). These are measured, and change as
-   the recycle gets faster.
+   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C; Windows:
+   about 0.4 s + 0.5 ms × D + 0.081 ms × C). These are measured, and change
+   as the recycle gets faster.
 3. The build a warm tree saves is estimated as `ckpt.buildSeconds`
    (default 20) times the unchanged share, 1 − D/N.
 4. The tree is taken when the switch costs less than the build it saves;

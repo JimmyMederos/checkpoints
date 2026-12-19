@@ -15,20 +15,27 @@
 //!    [`DEFAULT_BUILD_SECONDS`];
 //! 4. recycle when `G < S`; otherwise a fresh tree, and the output says why.
 //!
-//! The coefficients come from the recycle-speed benchmark, phase 1
-//! (2026-12-18, at aedabf87): a 48-thread Linux machine on a shared NVMe
-//! (ext4, fsync p50 ~15 ms) and a 16-thread Windows PC on NVMe with
-//! Defender on, over this repository (1,422 files) and the Linux kernel
-//! (97k files). Its fit, today's code:
-//! - Linux: `G ≈ 2.5 s + 0.07 ms × N + 6 ms × D + c × C`, c ≈ 2.5 µs per
-//!   carried entry warm (up to ~110 µs on cold inodes); ~3 s on a small
-//!   tree, ~10 s on the kernel.
-//! - Windows: `T_rec ≈ 6 s + 2 ms × D + 0.1 ms × C`, `T_fresh ≈ 2 s`.
+//! The coefficients come from the recycle-speed benchmark, phase 2
+//! (REPORT-phase2, section 5, 2026-12-19: the recycle after the speed-up of PR #173,
+//! re-fitted on Windows without that PR's dropped survey change), on a
+//! 48-thread Linux machine on a shared NVMe (ext4, fsync p50 12–15 ms) and
+//! a 16-thread Windows PC on NVMe with Defender on, over this repository
+//! (1,422 files) and the Linux kernel (97k files):
+//! - Linux: `T_rec ≈ 1.7 s + 0.137 ms × N + 0.4 ms × D + c × C`, c ≈ 2.5 µs
+//!   per carried entry (names only), and `T_fresh ≈ 0.5 s + 0.1 ms × N`, so
+//!   `G ≈ 1.2 s + 0.037 ms × N + 0.4 ms × D + c × C`: ~1.3 s on this
+//!   repository, ~4.8 s on the kernel. The serial barriers add
+//!   `~100 × (fsync − 15 ms)`, nothing at the latency the fit was made at,
+//!   so that term is left out.
+//! - Windows: `T_rec ≈ 2.4 s + 0.5 ms × D + 81 µs × C` and `T_fresh ≈ 2 s`;
+//!   no slope in N was measured there (only this repository ran), so none
+//!   is assumed. The per-entry cost is a straight line through 4k and 567k
+//!   carried entries, the safe side for large trees.
+//! - macOS was not measured: it takes the Linux numbers (and the automatic
+//!   route does not recycle there yet).
 //! - The cold build of this repository took 39–47 s (Linux) and 20–50 s
-//!   (Windows), an incremental one 1.5–31 s: the 20 s default is the low
-//!   end of what a warm tree saved there.
-//!
-//! The recycle is being made faster; refresh these numbers when that lands.
+//!   (Windows), an incremental one 1.5–31 s (phase 1): the 20 s default is
+//!   the low end of what a warm tree saved there.
 
 use checkpoint_format::{JsonObject, JsonValue};
 
@@ -64,20 +71,21 @@ struct Gap {
     per_carried_ns: u64,
 }
 
+/// `T_rec − T_fresh` = (1.7 s − 0.5 s) + (0.137 − 0.1) ms × N + 0.4 ms × D
+/// + 2.5 µs × C.
 const LINUX: Gap = Gap {
-    base_us: 2_500_000,
-    per_tracked_us: 70,
-    per_changed_us: 6_000,
+    base_us: 1_200_000,
+    per_tracked_us: 37,
+    per_changed_us: 400,
     per_carried_ns: 2_500,
 };
 
-/// `T_rec − T_fresh` = (6 s − 2 s) + 2 ms × D + 0.1 ms × C; the benchmark
-/// found no term in N there.
+/// `T_rec − T_fresh` = (2.4 s − 2 s) + 0.5 ms × D + 81 µs × C.
 const WINDOWS: Gap = Gap {
-    base_us: 4_000_000,
+    base_us: 400_000,
     per_tracked_us: 0,
-    per_changed_us: 2_000,
-    per_carried_ns: 100_000,
+    per_changed_us: 500,
+    per_carried_ns: 81_000,
 };
 
 const GAP: Gap = if cfg!(windows) { WINDOWS } else { LINUX };
@@ -311,7 +319,7 @@ mod tests {
             &default(),
         );
         assert_eq!(linux.verdict, Verdict::Pays, "{linux:?}");
-        assert!((2_500..3_000).contains(&linux.gap_ms), "{linux:?}");
+        assert!((1_300..1_400).contains(&linux.gap_ms), "{linux:?}");
         assert_eq!(linux.saving_ms, 20_000);
         let windows = estimate_with(
             WINDOWS,
@@ -321,7 +329,7 @@ mod tests {
             &default(),
         );
         assert_eq!(windows.verdict, Verdict::Pays, "{windows:?}");
-        assert_eq!(windows.gap_ms, 7_000);
+        assert_eq!(windows.gap_ms, 400 + 2_430);
     }
 
     #[test]
@@ -330,11 +338,12 @@ mod tests {
             WINDOWS,
             1422,
             Some(0),
-            Some((583_000, Some(9_000 * MIB))),
+            Some((567_188, Some(9_000 * MIB))),
             &default(),
         );
+        // ~46 s: a recycle wins only when the build saves more.
         assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
-        assert!(e.gap_ms > 60_000, "{e:?}");
+        assert!((46_000..47_000).contains(&e.gap_ms), "{e:?}");
         assert!(
             e.describe().contains("a fresh tree is sooner"),
             "{}",
@@ -352,8 +361,8 @@ mod tests {
             &default(),
         );
         assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
-        assert!((9_000..10_000).contains(&e.gap_ms), "{e:?}");
-        let quick = BuildSeconds::from_config(Some("5"));
+        assert!((4_800..5_000).contains(&e.gap_ms), "{e:?}");
+        let quick = BuildSeconds::from_config(Some("4"));
         let e = estimate_with(
             LINUX,
             97_000,
@@ -399,7 +408,7 @@ mod tests {
             &default(),
         );
         assert_eq!(e.saving_ms, 10_000);
-        assert_eq!(e.gap_ms, 2_500 + 70 + 3_000);
+        assert_eq!(e.gap_ms, 1_200 + 37 + 200);
         assert_eq!(e.verdict, Verdict::Pays);
         // More paths differ than the commit has: nothing is saved.
         let e = estimate_with(LINUX, 10, Some(40), Some((100, Some(10 * MIB))), &default());
@@ -417,7 +426,7 @@ mod tests {
         let e = estimate_with(LINUX, 1422, Some(0), None, &default());
         assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
         assert!(
-            e.describe().contains("costs at least 2.5 s more"),
+            e.describe().contains("costs at least 1.2 s more"),
             "{}",
             e.describe()
         );
