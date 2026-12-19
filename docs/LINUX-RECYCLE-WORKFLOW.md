@@ -34,10 +34,11 @@ This step is not optional on a machine people log into. Your own
 `systemd --user`, `(sd-pam)`, `ssh-agent` and `sshd-session` processes do
 not allow inspection without privilege, so without the helper the holder
 scan cannot tell whether they use a released tree, and refuses it
-(`ws/cannot-tell`). `ckpt ws new --recycle` then makes a fresh workspace
-instead, and its output says so: `NOT recycled ... the warm build ... is
-lost`, the processes it could not inspect, and the commands to run
-(`recycle.next` in `--json`).
+(`ws/cannot-tell`). `ckpt ws new` (and `ckpt ws new --recycle`) then makes
+a fresh workspace instead, and its output says so: `NOT recycled ... the
+warm build ... is lost`, the processes it could not inspect, and the
+commands to run (`route.next` in `--json`, and `recycle.next` with
+`--recycle`).
 
 From the disposable clone, initialize a store if it does not have one:
 
@@ -97,7 +98,33 @@ test "$first_tree" = "$next_tree"
 ```
 
 `--recycle-from` refuses if that workspace cannot be recycled; it does not
-silently create a fresh replacement. Re-run trusted setup before the next build.
+silently create a fresh replacement. This workflow names the tree because
+its build output lives outside the tree (`CARGO_TARGET_DIR` keyed by the
+path): the tree itself carries none, so a plain `ckpt ws new` would judge
+it not worth recycling and make a fresh tree.
+
+## Let `ws new` choose
+
+With build output inside the tree (a `target/` that `.ckptignore` names), a
+plain `ckpt ws new next-agent --rev "$new_rev" --sudo-scan` recycles the
+released tree when that is expected to be sooner than a fresh tree and a
+cold build, and makes a fresh tree otherwise. The `route` line (`route` in
+`--json`) says which, with the estimate: the extra seconds the switch costs
+against the build seconds it saves. Set the project's typical cold build
+time, less an incremental one, so the estimate fits the project:
+
+```sh
+git config ckpt.buildSeconds 90
+ckpt ws new next-agent --rev "$new_rev" --sudo-scan --dry-run
+```
+
+`--fresh` always makes a fresh tree; `--recycle` takes a released tree
+whatever the estimate says. See [when ckpt chooses the
+route](CLI.md#when-ckpt-chooses-the-route).
+
+## Continue the recycled workspace
+
+Re-run trusted setup before the next build.
 An ignored `.cargo/config.toml` is rescued and cleared along with other local
 configuration. Regenerate it from the project's setup recipe if needed; refuse
 to overwrite tracked or customized configuration. The environment-based target

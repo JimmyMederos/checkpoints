@@ -66,6 +66,62 @@ it. --undo takes the release back. Only a ready workspace can be released.
 Changes the registry record only, never the tree."
 };
 
+pub(super) const NEW: Verb = Verb {
+    name: "ws new",
+    group: Group::Workspaces,
+    summary: "a new workspace: a git worktree from the store, faster than git",
+    usage: &[
+        "ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach] [--fresh]",
+        "    [--path <dir>] [--sync] [--threads <n>] [--dry-run] [--store <dir>] [--json]",
+        "ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]",
+        "ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]",
+        "ckpt ws new <name> --continue | --abandon",
+    ],
+    about: NEW_ABOUT,
+    flags: &[
+        ("--rev <git-rev>", "the commit to check out (default: HEAD)"),
+        (
+            "--branch <new-branch>",
+            "the new branch (default: the workspace's name)",
+        ),
+        ("--detach", "make no branch: HEAD detached at the commit"),
+        (
+            "--path <dir>",
+            "where the tree goes (default <project>.ws/<name>)",
+        ),
+        ("--sync", "sync a new tree to disk before it is placed"),
+        ("--no-sync", "on a recycle: do not sync the files it places"),
+        ("--threads <n>", "writer threads, 1 to 64"),
+        (
+            "--dry-run",
+            "preview creation or recycle; Git before 2.40 uses a private temp index",
+        ),
+        ("--fresh", "never recycle: always a fresh tree"),
+        ("--recycle", "recycle even when it does not pay off"),
+        (
+            "--recycle-from <workspace>",
+            "recycle this workspace (or slot folder), or refuse",
+        ),
+        ("--no-fallback", "with --recycle: refuse, no fresh tree"),
+        (
+            "--sudo-scan",
+            "read uninspectable processes through sudo -n (on by CKPT_SUDO_SCAN=1)",
+        ),
+        ("--continue", "finish a ws new that stopped part way"),
+        (
+            "--abandon",
+            "undo a ws new that stopped before placing the tree",
+        ),
+    ],
+    exit: "",
+    examples: &[
+        "ckpt ws new agent-3",
+        "ckpt ws new agent-5 --sudo-scan",
+        "ckpt ws new agent-4 --rev main --sync",
+        "ckpt ws new review --rev v1.2 --detach",
+    ],
+};
+
 pub(super) const NEW_ABOUT: &str = "\
 Makes a new linked git worktree of the project's repository. The commit
 (--rev, default HEAD) is written from the store (imported once per tree)
@@ -81,11 +137,13 @@ A new tree is not synced to disk unless --sync (git has all of it); a run
 resumed after a restart builds it again.
 On macOS, fresh unsynced checkout needs APFS for the destination, store and
 Git administration. Use `ckpt ws verify <name>` to clear the warning.
---recycle takes over a RELEASED, unused workspace's tree in place (the one
-whose commit differs least), keeping what its policy names (target/) warm:
-everything else in it is saved and proven, then removed, and tracked files
-are rewritten only where they differ. `ckpt ws restore <old> --to <dir>`
-brings the old files back. With nothing to recycle a fresh one is made.";
+Unless --fresh or --path, a RELEASED, unused workspace's tree is recycled
+in place when the build output it keeps warm (what its policy names, such
+as target/) should save more than the switch costs (git config
+ckpt.buildSeconds, default 20);
+its other files are saved and proven first (`ckpt ws restore <old> --to
+<dir>`). Otherwise, or when anything stops it, the tree is fresh: `route`
+says which and why. --recycle recycles whatever the estimate says.";
 
 pub(super) const VERIFY_ABOUT: &str = "\
 `ws new` does not sync a new tree by default, so a power loss soon after

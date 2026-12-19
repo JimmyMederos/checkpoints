@@ -217,6 +217,9 @@ pub struct NewPlan {
     pub resume: Option<Record>,
     /// Of a resume: where its repository is now.
     pub(crate) reach: reach::Reach,
+    /// A workspace of the project is ready and released (one a recycle
+    /// could take), as the plan's listing of the registry found.
+    pub released: bool,
     pub notes: Vec<String>,
     /// Milliseconds spent planning (revision, tree, attributes, cache).
     pub plan_ms: u64,

@@ -72,7 +72,8 @@ On macOS, `init`, `save`, `load`, `restore-files`, the history commands
 `reachability`) run. Workspace support includes `ws status`, `ws list` with
 optional `--status` and `--all`, `ws path
 <name|id>`, `ws forget` and `ws release <name|id>` with optional `--undo`, a fresh unsynced `ws new`
-(no `--sync`, `--recycle`, `--continue` or `--abandon`) and `ws verify
+(no `--sync`, `--recycle`, `--continue` or `--abandon`; it never recycles, and
+takes `--fresh`) and `ws verify
 <name|id>` (`ws path`, `ws release` and `ws verify` select a workspace only by
 its exact name or id on macOS).
 Creation needs APFS for the destination, store and Git common directory, and
@@ -436,9 +437,12 @@ of a stopped one included, with these differences.
 - **When it pays off.** When the build output costs much to make again and the new
   commit changes little of it: many dependencies, few changed files. Every file that
   stays is read to prove that it is saved, and `.ckptignore`d output is looked
-  through, so a recycle costs more as the tree grows. When most of the project must be
-  built again anyway, a fresh workspace is about as fast. ckpt does not guess: it
-  recycles when it is asked to and can.
+  through, so a recycle costs more as the tree grows, by about 0.1 ms for each
+  carried entry. When most of the project must be built again anyway, a fresh
+  workspace is about as fast. A plain `ws new` weighs that with Windows' own
+  numbers ([when ckpt chooses](#when-ckpt-chooses-the-route)): a `target/` of
+  several hundred thousand entries is passed over unless `ckpt.buildSeconds`
+  says builds take minutes. `--recycle` recycles whenever it can.
 - **Which programs keep it away.** Anything that has a file or folder of the tree open
   in any way, works in it (a terminal, an editor), watches it, runs from it, has
   loaded a DLL of it or has a file mapped for writing: `--recycle` makes a fresh
@@ -1840,7 +1844,8 @@ rescue: there is nothing to rescue.
 ```
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
-                   [--store <dir>] [--json]
+                   [--sudo-scan] [--store <dir>] [--json]
+ckpt ws new <name> --fresh [...]
 ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]
 ckpt ws new <name> --recycle-from <workspace|slot> [--dry-run] [--sudo-scan] [...]
 ckpt ws new <name> --continue | --abandon
@@ -1848,7 +1853,12 @@ ckpt ws path <name|id> [--json]
 ```
 
 `ws new` makes a new linked git worktree of the project's repository and
-registers it as a workspace, in one step. `scripts/bench-ws-new.sh`
+registers it as a workspace, in one step. Without a route flag it first
+looks for a released workspace of the project whose tree it could take over
+in place, build output and all, and recycles it when that is expected to be
+sooner than a fresh tree and a cold build ([when ckpt
+chooses](#when-ckpt-chooses-the-route)); otherwise it makes a fresh tree, as
+`--fresh` always does. The output says which (`route`). `scripts/bench-ws-new.sh`
 measures it against `git worktree add` on any repository. Run it in a
 project whose store is `<project>/.checkpoints` and whose directory is a git
 work tree (the main checkout or a linked worktree); elsewhere it refuses
@@ -1881,7 +1891,7 @@ replaces or deletes anything that exists, so it takes no `--yes`.
   workspace's name lives only in the registry; `ckpt ws path <name>` prints
   its folder (`--json`: `{schema, name, workspace_id, path, state}`). A
   later workspace can take a released folder over, build output and all
-  (`--recycle`, below), because build tools tie their output to the
+  (recycling, below), because build tools tie their output to the
   absolute path. A workspace adopted or made with `--path` keeps its path.
   Two `ws new` started together that pick the same slot do not both get it:
   the one that finds it claimed takes the next free one.
@@ -2238,7 +2248,8 @@ because its check compares stat data, not bytes (HAZARDS.md H168 (c)).
 
 `ckpt ws new <name> --recycle` turns a released workspace's tree into the new
 workspace IN PLACE, so its build output (`target/`, `node_modules/`, whatever
-`.ckptignore` names) is warm for the next agent. The protocol, its phases and
+`.ckptignore` names) is warm for the next agent. A plain `ckpt ws new <name>`
+does the same when the estimate below says it pays off. The protocol, its phases and
 crash seams are in `checkpoint_workspace::recycle`; the hazards are H150-H154
 in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
 Two flags rather than an optional value, because no flag takes an optional
@@ -2453,6 +2464,72 @@ path, or a slot folder of `<project>.ws`).
   scan or the tree cannot be read.
 - **Not done (v1).** Stale build output is never trimmed; only its size is
   reported.
+
+### When ckpt chooses the route
+
+`ws new` without `--fresh`, `--recycle`, `--recycle-from` or `--path`
+(and not on macOS, where recycling is not available yet) decides. Its
+fresh plan already reads the registry; when no workspace of the project
+is released, that is all it looks at, and a fresh tree costs what it
+always did. Otherwise it plans a recycle as `--recycle` does (the same
+checks, the warmest tree first) and takes a tree only when the estimate
+says the recycle pays off:
+
+1. A tree carrying under 1 MiB of build output (what `.ckptignore`
+   names) is never taken: `ws/recycle-no-output`.
+2. The extra time of the switch over a fresh tree is estimated from what
+   the plan knows: the new commit's entries N, the paths D that differ
+   from the tree's commit, the carried entries C, and the platform
+   (Linux: about 2.5 s + 0.07 ms × N + 6 ms × D + 2.5 µs × C; Windows:
+   about 4 s + 2 ms × D + 0.1 ms × C). These are measured, and change as
+   the recycle gets faster.
+3. The build a warm tree saves is estimated as `ckpt.buildSeconds`
+   (default 20) times the unchanged share, 1 − D/N.
+4. The tree is taken when the switch costs less than the build it saves;
+   otherwise it is passed over (`ws/recycle-slower`), and the next one is
+   judged. A tree whose switch alone, before its build output is counted,
+   costs more is passed over without the deep look (no holder scan).
+
+`ckpt.buildSeconds` is a git configuration value, so it is set per
+project (`git config ckpt.buildSeconds 90` in the project, shared by its
+worktrees) or for every project (`--global`): about how long a cold build
+takes there, less an incremental one. `0` turns the automatic recycle off.
+A value that is not a whole number from 0 to 86400 is ignored and the
+reason says so. Build output kept outside the tree but keyed by its path
+(`CARGO_TARGET_DIR` under a cache directory) is not counted: the tree
+carries none, so ckpt makes a fresh tree; use `--recycle` or
+`--recycle-from` for such a project.
+
+Nothing on this route refuses or fails the command: whatever stops the
+recycle makes a fresh tree, and the output says why. A tree refused by
+its checks (a process uses it, `ws/cannot-tell` for processes the holder
+scan cannot inspect without `--sudo-scan` or `CKPT_SUDO_SCAN=1`, ...)
+passes over as it does for `--recycle`, with the same `next`; a plan that
+fails, a `CKPT_SUDO_SCAN` that is not 0 or 1, and a recycle stopped before
+it changed anything (the last holder scan, say) all make a fresh tree. A
+recycle stopped after it changed the tree is interrupted as any recycle is
+(`--continue`, `--abandon`): that refuses. `--recycle` and
+`--recycle-from` take a tree whatever the estimate says.
+
+Every `ws new` document (and `--dry-run`'s) has `route: {taken, by,
+reason, estimate, warm_build_lost, considered, next}`: `taken` is
+`recycled` or `fresh` (for `--dry-run`, what would be taken), `by` is
+`ckpt` when it chose and `flag` when `--fresh`, `--path`, `--recycle` or
+`--recycle-from` did, `reason` says why in words (with the estimate),
+`estimate` is the taken tree's (`null` otherwise), `warm_build_lost` is
+`true` when released trees were there and one was refused by a check
+rather than passed over by the estimate, `considered` lists the trees
+looked at, and `next` what would let a refused recycle go ahead. A
+`considered` row has `estimate` (or `null`): `{tracked, drift,
+carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
+build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
+`slower`, and `carried_*` `null` when the tree was passed over before its
+deep look. A row passed over by the estimate is `eligible: true` with the
+code `ws/recycle-no-output` or `ws/recycle-slower`. A recycle plan's
+document has the taken tree's `estimate` too. The text output has one
+`route` line (`route    recycled, ckpt's choice: ...`, `route    fresh:
+--fresh asks for one`); an explicit `--recycle` that found nothing keeps
+its `recycle` line and document as below.
 
 ## Bringing a workspace back: `ws restore`
 

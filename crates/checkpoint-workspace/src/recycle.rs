@@ -120,6 +120,7 @@ use crate::restore::git::{q, registration_of, GitOutcome};
 use crate::staging;
 
 mod attach;
+pub mod cost;
 mod eligible;
 mod execute;
 mod place;
@@ -182,7 +183,20 @@ pub struct RecycleRequest {
     pub choice: Choice,
     /// Read the processes the holder scan could not inspect through `sudo -n`.
     pub sudo_scan: bool,
+    /// `ws new` chose the route itself: a tree is taken only when the
+    /// estimate says the recycle pays off ([`cost`]); one that does not is
+    /// passed over ([`PASSED_OVER`]).
+    pub automatic: bool,
 }
+
+/// A tree the automatic route passed over because it carries too little
+/// build output to be worth a recycle.
+pub const NO_OUTPUT: &str = "ws/recycle-no-output";
+/// A tree the automatic route passed over because a fresh tree is
+/// expected to be ready sooner.
+pub const SLOWER: &str = "ws/recycle-slower";
+/// The codes of trees passed over by the estimate, not refused.
+pub const PASSED_OVER: [&str; 2] = [NO_OUTPUT, SLOWER];
 
 /// One released workspace looked at, and why it was or was not taken.
 #[derive(Debug, Clone)]
@@ -198,6 +212,8 @@ pub struct Considered {
     /// Refused `ws/cannot-tell` because the holder scan could not inspect
     /// these processes of the user (pid, command): `--sudo-scan` reads them.
     pub uninspectable: Vec<(u32, String)>,
+    /// The automatic route's estimate for it, when it made one.
+    pub estimate: Option<cost::Estimate>,
 }
 
 impl Considered {
@@ -209,7 +225,15 @@ impl Considered {
             drift: None,
             refusal: None,
             uninspectable: Vec::new(),
+            estimate: None,
         }
+    }
+
+    /// Passed over by the automatic route's estimate (it could be recycled).
+    pub fn passed_over(&self) -> bool {
+        self.refusal
+            .as_ref()
+            .is_some_and(|(code, _)| PASSED_OVER.contains(code))
     }
 
     /// Refused only because processes of the user could not be inspected.
@@ -227,7 +251,11 @@ impl Considered {
                 self.drift
                     .map_or(JsonValue::Null, |n| JsonValue::Int(n as i64)),
             ),
-            ("eligible", JsonValue::Bool(self.refusal.is_none())),
+            // A tree the estimate passed over could be recycled.
+            (
+                "eligible",
+                JsonValue::Bool(self.refusal.is_none() || self.passed_over()),
+            ),
             (
                 "code",
                 self.refusal
@@ -241,6 +269,12 @@ impl Considered {
                     .map_or(JsonValue::Null, |(_, m)| JsonValue::from(m.as_str())),
             ),
             (UNINSPECTABLE, uninspectable_json(&self.uninspectable)),
+            (
+                "estimate",
+                self.estimate
+                    .as_ref()
+                    .map_or(JsonValue::Null, cost::Estimate::to_json),
+            ),
         ]))
     }
 }
@@ -281,6 +315,8 @@ pub struct RecyclePlan {
     pub policy: ResolvedPolicy,
     pub old_git: GitRecord,
     pub sudo_scan: bool,
+    /// The automatic route's estimate, when it chose this tree.
+    pub estimate: Option<cost::Estimate>,
     pub notes: Vec<String>,
     /// Places other programs keep state by this folder's path (reported).
     pub tool_state: Vec<String>,
@@ -334,6 +370,12 @@ impl RecyclePlan {
         o.set("carried", carried_json(&self.carried));
         o.set("policy", self.policy.to_json());
         o.set("considered", considered_json(&self.considered));
+        o.set(
+            "estimate",
+            self.estimate
+                .as_ref()
+                .map_or(JsonValue::Null, cost::Estimate::to_json),
+        );
         o.set("tool_state", strings(&self.tool_state));
         o.set("notes", strings(&self.notes));
         JsonValue::Object(o)
