@@ -74,14 +74,14 @@
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::{Boundary, IgnoreSet};
+use checkpoint_capture::Boundary;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 
 use crate::classify::{classify, CannotTell, Classification, PathVerdict, Policy, Totals};
 use crate::git::{self, Vcs};
 use crate::observe::{observe, Walked};
-use crate::policy::{self, PolicySource, ResolvedPolicy};
+use crate::policy::{self, ResolvedPolicy};
 use crate::saved::{self, Saved};
 
 /// `--json` schema version.
@@ -386,14 +386,7 @@ fn workspace_status_impl(
     let (resolved, ignore_unreadable) = match resolution {
         Ok(resolved) => (resolved, None),
         Err(err) => (
-            ResolvedPolicy {
-                ignore: IgnoreSet::none(),
-                source: PolicySource::None,
-                file: None,
-                hash: None,
-                note: Some(format!("{} could not be read", err.path)),
-                warning: None,
-            },
+            ResolvedPolicy::none_because(format!("{} could not be read", err.path)),
             Some(CannotTell {
                 path: err.path,
                 code: err.code,

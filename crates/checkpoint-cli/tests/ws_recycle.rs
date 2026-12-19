@@ -32,6 +32,8 @@ use support::{get, snapshot, text, write, Entry, Out, World};
 
 #[path = "ws_recycle/after_proof.rs"]
 mod after_proof;
+#[path = "ws_recycle/auto_policy.rs"]
+mod auto_policy;
 #[path = "ws_recycle/exact.rs"]
 mod exact;
 #[path = "ws_recycle/refusals.rs"]

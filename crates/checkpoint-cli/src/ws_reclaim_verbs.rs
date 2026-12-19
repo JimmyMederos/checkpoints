@@ -188,7 +188,7 @@ fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
             bytes(outcome.bytes as f64)
         )
     }];
-    lines.push(outcome.policy.describe());
+    lines.extend(outcome.policy.lines());
     lines.extend(
         outcome
             .policy
@@ -531,7 +531,7 @@ fn plan_lines(plan: &ReclaimPlan, dry_run: bool) -> Vec<String> {
     }
     if let Some(status) = &plan.status {
         let class = &status.classification;
-        lines.push(format!("  {}", status.policy.describe()));
+        lines.extend(status.policy.lines().iter().map(|l| format!("  {l}")));
         lines.extend(status.policy.warning_line().map(|w| format!("  {w}")));
         let rescue = match &plan.rescue {
             RescueState::Already { checkpoint } => format!(

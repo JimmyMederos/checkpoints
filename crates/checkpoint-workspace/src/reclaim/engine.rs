@@ -372,7 +372,7 @@ impl<'a> Run<'a> {
                 .record
                 .policy_hash
                 .as_deref()
-                .map_or("no ignore file".to_string(), |h| format!("sha256 {h}"));
+                .map_or("no policy".to_string(), |h| format!("sha256 {h}"));
             return Err(refusal(
                 "ws/policy-changed",
                 format!(
@@ -383,7 +383,7 @@ impl<'a> Run<'a> {
                 JsonObject::from([(
                     "recover",
                     JsonValue::from(format!(
-                        "put the .ckptignore it began under back ({began}) and run the same command again; or abandon this attempt with {} and run {} to plan afresh under the policy now in force",
+                        "put back the .ckptignore or build output it began under ({began}) and run the same command again; or abandon this attempt with {} and run {} to plan afresh under the policy now in force",
                         self.way_back(trash),
                         advice::named_command(&self.store, advice::selector(&self.record), "--dry-run")
                     )),
@@ -448,14 +448,10 @@ impl<'a> Run<'a> {
                 ));
             }
         }
-        Ok(ResolvedPolicy {
+        Ok(ResolvedPolicy::read_back(
             ignore,
-            source: policy::PolicySource::None,
-            file: None,
-            hash: self.record.policy_hash.clone(),
-            note: Some("read back from the rescue checkpoint".to_string()),
-            warning: None,
-        })
+            self.record.policy_hash.clone(),
+        ))
     }
 
     // ---- step 1 to 3 ------------------------------------------------

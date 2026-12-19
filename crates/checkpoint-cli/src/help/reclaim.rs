@@ -23,8 +23,9 @@ const USAGE: &[&str] = &[
 const ABOUT: &str = if cfg!(windows) {
     "\
 Deletes a workspace's whole tree, after its project data is saved on its
-rescue head and verified. What .ckptignore names (build output) is freed
-without a rescue. --dry-run prints the plan; without --yes it is printed and
+rescue head and verified. What .ckptignore names (build output), or with
+none the build output ckpt detects (see ws status), is freed without a
+rescue. --dry-run prints the plan; without --yes it is printed and
 refused. It refuses on unreadable paths (exit 3), unpushed commits (push, or
 --keep-branch for a linked worktree), stashes, a merge or rebase, nested
 repositories. Rerun to finish a reclaim that stopped.
@@ -46,7 +47,8 @@ with named data streams is never taken."
 Deletes a workspace's whole tree. First its project data is saved on the
 workspace's rescue head and verified (every object read back and hashed,
 the tree compared again) BEFORE anything is deleted. What .ckptignore names
-(build output) is freed without a rescue and its size is printed first.
+(build output), or with none the build output ckpt detects (see ws status),
+is freed without a rescue and its size is printed first.
 --dry-run prints the plan; without --yes it is printed and refused. It
 refuses on unreadable paths (exit 3), unpushed commits (push, or
 --keep-branch for a linked worktree), stashes, a merge or rebase, nested

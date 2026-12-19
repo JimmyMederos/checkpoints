@@ -195,14 +195,7 @@ fn resume_run(
             "the rescue's ignore policy is not the one the recycle recorded; nothing was changed",
         ));
     }
-    let policy = ResolvedPolicy {
-        ignore,
-        source: PolicySource::None,
-        file: None,
-        hash: old.policy_hash.clone(),
-        note: Some("read back from the rescue checkpoint".to_string()),
-        warning: None,
-    };
+    let policy = ResolvedPolicy::read_back(ignore, old.policy_hash.clone());
     let mut run = Run {
         registry,
         ident: ident.clone(),

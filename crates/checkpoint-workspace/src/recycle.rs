@@ -106,7 +106,7 @@ use crate::create::import::{self, GitTree, TreeVerdict};
 use crate::create::{index, Method, NewPlan, NewRequest};
 use crate::git::{run as git_run, run_writing};
 use crate::observe::{observe_files, Walked};
-use crate::policy::{PolicySource, ResolvedPolicy};
+use crate::policy::ResolvedPolicy;
 use crate::reclaim::{advice, Blocker, StoreIdentity};
 use crate::registry::{
     now_iso, read_marker_at, CreateInfo, GitRecord, ReclaimInfo, Record, RecycleInfo, RecycledFrom,

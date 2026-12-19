@@ -721,8 +721,8 @@ build output (`ws new --recycle`).",
         summary: "save a workspace's tree onto its own head",
         usage: &["ckpt ws save <name|id|path> [--store <dir>] [--json]"],
         about: "\
-Saves the workspace's project data (everything its .ckptignore does not
-name: the tree's own file, else the project's) onto the workspace's own
+Saves the workspace's project data (all its policy does not name: its
+.ckptignore, else the project's, else detected build output) onto its own
 head in the store. A tree identical to that head writes nothing. The store
 must already hold a saved project (run `ckpt save` first).",
         flags: &[],

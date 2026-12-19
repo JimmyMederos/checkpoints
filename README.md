@@ -131,9 +131,14 @@ ckpt ws list                         # every registered tree
   files and agent notes. It refuses a tree that a running process is using;
   `--sudo-scan` lets it inspect your processes that hide their open files, through a
   [narrow helper](docs/CLI.md#installing-the-holder-scan-helper).
-- **Build output** (whatever `.ckptignore` names, such as `target/` or
-  `node_modules/`) is never saved. Recycling keeps it in place; reclaiming
-  deletes it.
+- **Build output** is never saved. Recycling keeps it in place; reclaiming
+  deletes it. It is whatever `.ckptignore` names, such as `target/` or
+  `node_modules/`. With no `.ckptignore`, ckpt detects it: a directory git
+  ignores that holds its toolchain's own fingerprint (Cargo's
+  `CACHEDIR.TAG`, `node_modules/` beside `package.json`, .NET `obj/` and
+  `bin/`, a CMake build or a Python venv). Other git-ignored files, such as
+  `.env` or notes, are saved. See
+  [`docs/CLI.md`](docs/CLI.md#detected-build-output).
 - **Scope:** the design is for cooperating agents under one account on a local
   filesystem. It does not defend against a hostile process.
 

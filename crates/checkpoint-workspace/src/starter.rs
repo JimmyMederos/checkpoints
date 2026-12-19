@@ -15,44 +15,125 @@
 //! - the file is created with `create_new`, so a concurrent writer wins
 //!   cleanly instead of being overwritten.
 //!
-//! Detection looks at the root only, by name; it reads no file contents. A
-//! monorepo's nested toolchains are the user's to add.
+//! Detection looks at the root only, by name (an exact name, or an extension
+//! such as `*.csproj`); it reads no file contents. A monorepo's nested
+//! toolchains are the user's to add.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::IGNORE_FILE;
 
+/// How a marker is recognised among the names at the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    /// Exactly this name.
+    Name(&'static str),
+    /// Any name ending in this extension (`.csproj`), compared without ASCII
+    /// case: Visual Studio and the `dotnet` CLI do not agree on the case of
+    /// a project file's extension.
+    Extension(&'static str),
+}
+
 /// Marker file at the project root, and the regenerable outputs it implies.
 /// Deliberately short and uncontroversial: each entry is something its
 /// toolchain recreates from the sources. `go.mod` has no entry because Go's
-/// build cache lives outside the project.
-const MARKERS: &[(&str, &[&str])] = &[
-    ("Cargo.toml", &["target/"]),
-    ("package.json", &["node_modules/"]),
-    ("pyproject.toml", &[".venv/", "__pycache__/"]),
-    ("requirements.txt", &[".venv/", "__pycache__/"]),
-    ("setup.py", &[".venv/", "__pycache__/"]),
-    ("build.gradle", &["build/", ".gradle/"]),
-    ("build.gradle.kts", &["build/", ".gradle/"]),
-    ("pom.xml", &["target/"]),
+/// build cache lives outside the project. `.vs/` has no entry either: it
+/// holds the user's Visual Studio settings, not only output.
+///
+/// CMake's `build/` and `out/` are anchored: an unanchored `build/` matches
+/// every directory called `build` at any depth, a source package of that
+/// name included (docs/HAZARDS.md H123). Visual Studio's CMake support puts
+/// its builds in `out/`.
+const MARKERS: &[(Marker, &str, &[&str])] = &[
+    (Marker::Name("Cargo.toml"), "Cargo.toml", &["target/"]),
+    (
+        Marker::Name("package.json"),
+        "package.json",
+        &["node_modules/"],
+    ),
+    (
+        Marker::Name("pyproject.toml"),
+        "pyproject.toml",
+        &[".venv/", "__pycache__/"],
+    ),
+    (
+        Marker::Name("requirements.txt"),
+        "requirements.txt",
+        &[".venv/", "__pycache__/"],
+    ),
+    (
+        Marker::Name("setup.py"),
+        "setup.py",
+        &[".venv/", "__pycache__/"],
+    ),
+    (
+        Marker::Name("build.gradle"),
+        "build.gradle",
+        &["build/", ".gradle/"],
+    ),
+    (
+        Marker::Name("build.gradle.kts"),
+        "build.gradle.kts",
+        &["build/", ".gradle/"],
+    ),
+    (Marker::Name("pom.xml"), "pom.xml", &["target/"]),
+    (Marker::Extension(".sln"), "*.sln", &["bin/", "obj/"]),
+    (Marker::Extension(".csproj"), "*.csproj", &["bin/", "obj/"]),
+    (Marker::Extension(".fsproj"), "*.fsproj", &["bin/", "obj/"]),
+    (Marker::Extension(".vbproj"), "*.vbproj", &["bin/", "obj/"]),
+    (
+        Marker::Name("CMakeLists.txt"),
+        "CMakeLists.txt",
+        &["/build/", "/out/"],
+    ),
 ];
+
+impl Marker {
+    fn matches(self, name: &str) -> bool {
+        match self {
+            Marker::Name(want) => name == want,
+            Marker::Extension(ext) => {
+                name.len() > ext.len()
+                    && name
+                        .get(name.len() - ext.len()..)
+                        .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+            }
+        }
+    }
+}
 
 /// A marker found at the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Detected {
+    /// The marker as shown: a file name, or `*.csproj` for an extension.
     pub marker: &'static str,
     pub patterns: &'static [&'static str],
 }
 
-/// Which markers are present, given a way to ask whether a name exists at
-/// the root. Pure: the caller supplies the question.
-pub fn detect(has: &dyn Fn(&str) -> bool) -> Vec<Detected> {
+/// Which markers are present among `names`, the entries at the root. Pure:
+/// the caller lists the root.
+pub fn detect(names: &[String]) -> Vec<Detected> {
     MARKERS
         .iter()
-        .filter(|(marker, _)| has(marker))
-        .map(|(marker, patterns)| Detected { marker, patterns })
+        .filter(|(marker, _, _)| names.iter().any(|name| marker.matches(name)))
+        .map(|(_, shown, patterns)| Detected {
+            marker: shown,
+            patterns,
+        })
         .collect()
+}
+
+/// The names of the entries at `root` (an unreadable root lists nothing).
+pub fn root_names(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The distinct patterns, in first-seen order.
@@ -127,7 +208,7 @@ pub fn write_starter(root: &Path) -> Starter {
     if std::fs::symlink_metadata(&target).is_ok() {
         return Starter::Existing;
     }
-    let detected = detect(&|name| std::fs::symlink_metadata(root.join(name)).is_ok());
+    let detected = detect(&root_names(root));
     if detected.is_empty() {
         return Starter::NothingDetected;
     }
@@ -162,8 +243,8 @@ pub fn write_starter(root: &Path) -> Starter {
 mod tests {
     use super::*;
 
-    fn present(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
-        move |name| names.contains(&name)
+    fn present(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
     fn temp(tag: &str) -> checkpoint_testdir::TestDir {
@@ -186,6 +267,50 @@ mod tests {
             patterns_of(&detect(&present(&["pom.xml", "Cargo.toml"]))),
             ["target/"]
         );
+    }
+
+    #[test]
+    fn dotnet_projects_are_found_by_extension_in_any_case() {
+        for name in [
+            "App.sln",
+            "App.csproj",
+            "Lib.fsproj",
+            "Old.vbproj",
+            "Shout.CSPROJ",
+        ] {
+            let found = detect(&present(&[name]));
+            assert_eq!(patterns_of(&found), ["bin/", "obj/"], "{name}");
+        }
+        // A solution and its project are one entry each, one pattern each.
+        let found = detect(&present(&["App.sln", "App.csproj"]));
+        assert_eq!(
+            found.iter().map(|d| d.marker).collect::<Vec<_>>(),
+            ["*.sln", "*.csproj"]
+        );
+        assert_eq!(patterns_of(&found), ["bin/", "obj/"]);
+        let body = render(&found);
+        assert!(body.contains("\n# *.sln\nbin/\nobj/\n"), "{body}");
+        // The extension alone, or inside a name, is not a project file.
+        for name in [".csproj", "App.csproj.user", "notes-on.sln.md", "csproj"] {
+            assert!(detect(&present(&[name])).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn cmake_output_is_anchored_so_a_source_package_named_build_is_kept() {
+        let found = detect(&present(&["CMakeLists.txt"]));
+        assert_eq!(patterns_of(&found), ["/build/", "/out/"]);
+        let ignore = checkpoint_capture::IgnoreSet::explicit(
+            None,
+            patterns_of(&found).iter().map(|p| p.to_string()).collect(),
+        );
+        let ignored = |path: &str| checkpoint_capture::ignore::is_ignored(path, &ignore);
+        assert!(ignored("build/CMakeCache.txt"));
+        assert!(ignored("out/build/x64-Debug/app.exe"));
+        assert!(!ignored("src/build/NewWork.cpp"));
+        assert!(!ignored("tools/out/report.txt"));
+        // Visual Studio's own settings are not output.
+        assert!(!ignored(".vs/App/v17/.suo"));
     }
 
     #[test]
