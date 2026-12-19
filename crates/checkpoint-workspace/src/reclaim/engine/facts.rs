@@ -25,6 +25,11 @@ pub(super) fn already(record: Record) -> ReclaimReport {
 /// and `saved_bytes` count).
 pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u64)> {
     let manifest = load_manifest(&StoreReader::new(store), checkpoint).ok()?;
+    Some(totals_of(&manifest))
+}
+
+/// The entries of `manifest` and the bytes of its files.
+pub(crate) fn totals_of(manifest: &checkpoint_reconcile::manifest::TreeManifest) -> (u64, u64) {
     let mut files = 0_u64;
     let mut bytes = 0_u64;
     for entry in manifest.entries() {
@@ -33,7 +38,7 @@ pub(crate) fn manifest_totals(store: &Path, checkpoint: &str) -> Option<(u64, u6
             bytes = bytes.saturating_add(size.unwrap_or(0));
         }
     }
-    Some((files, bytes))
+    (files, bytes)
 }
 
 /// How the note on a reclaim whose rescue is split over two checkpoints

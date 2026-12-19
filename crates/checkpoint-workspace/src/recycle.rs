@@ -69,8 +69,9 @@
 //!    (`create::index`). The
 //!    previous agent's branch is never touched (`...:switched-unmarked`).
 //! 7. *Mark* the tree as the new workspace (`...:marked-records-unfinished`),
-//!    then the old record becomes `recycled` with its rescue stamped
-//!    (`...:old-recycled-new-unready`) and the new one `ready`.
+//!    then, under one store lock, the rescue head is stamped
+//!    (`...:rescue-stamped-records-unfinished`), the old record becomes
+//!    `recycled` (`...:old-recycled-new-unready`) and the new one `ready`.
 //!
 //! **Interrupted.** `ws new <name> --continue` finishes from the recorded
 //! phase: before the clearing the rescue is proven again and the staging
@@ -92,6 +93,7 @@ use std::time::Instant;
 use checkpoint_capture::{Boundary, StatStamp};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_fs::barriers::SyncCounts;
 use checkpoint_fs::{EntryKind, PlatformRootedDir, PublishOptions};
 use checkpoint_gitread::{GitRepo, Oid, MODE_GITLINK};
 use checkpoint_history::StoreReader;
@@ -270,9 +272,11 @@ pub struct RecyclePlan {
     pub drift: Option<u64>,
     pub considered: Vec<Considered>,
     /// What the rescue will hold (files, bytes) and what is carried forward
-    /// untouched (files, bytes, roots), as the plan's look measured them.
+    /// untouched (files, bytes, roots), as the plan's look measured them. The
+    /// carried bytes are `None` where the look counted names only (Linux:
+    /// [`crate::observe::observe_names`]).
     pub saved: (u64, u64),
-    pub carried: (u64, u64, Vec<String>),
+    pub carried: (u64, Option<u64>, Vec<String>),
     /// The `.ckptignore` the plan showed.
     pub policy: ResolvedPolicy,
     pub old_git: GitRecord,
@@ -280,8 +284,13 @@ pub struct RecyclePlan {
     pub notes: Vec<String>,
     /// Places other programs keep state by this folder's path (reported).
     pub tool_state: Vec<String>,
-    /// Where the planning time went beyond the source plan.
+    /// Where the planning time went beyond the source plan. The first,
+    /// `plan.candidates`, is measured from `started`, so it includes `plan`.
     pub steps: Vec<(&'static str, u64)>,
+    /// When the planning began: the report's `total` counts from here.
+    pub started: Instant,
+    /// The durability barriers asked for before the planning began.
+    pub barriers_from: SyncCounts,
 }
 
 impl RecyclePlan {
@@ -331,10 +340,15 @@ impl RecyclePlan {
     }
 }
 
-fn carried_json(carried: &(u64, u64, Vec<String>)) -> JsonValue {
+fn carried_json(carried: &(u64, Option<u64>, Vec<String>)) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         ("files", JsonValue::Int(carried.0 as i64)),
-        ("bytes", JsonValue::Int(carried.1 as i64)),
+        (
+            "bytes",
+            carried
+                .1
+                .map_or(JsonValue::Null, |b| JsonValue::Int(b as i64)),
+        ),
         ("roots", strings(&carried.2)),
     ]))
 }
@@ -358,8 +372,11 @@ pub struct RecycleReport {
     pub rehashed: u64,
     /// Files whose bytes were made durable before they were placed.
     pub synced: u64,
+    /// The durability barriers this run asked for, from the start of its
+    /// planning (or of the resume) to its report; git's own are not counted.
+    pub barriers: SyncCounts,
     pub rescue: Vec<String>,
-    pub carried: (u64, u64, Vec<String>),
+    pub carried: (u64, Option<u64>, Vec<String>),
     pub considered: Vec<Considered>,
     pub git: GitOutcome,
     pub timings: Vec<(&'static str, u64)>,
@@ -397,6 +414,7 @@ impl RecycleReport {
         o.set("kept", JsonValue::Int(self.kept as i64));
         o.set("rehashed", JsonValue::Int(self.rehashed as i64));
         o.set("synced_files", JsonValue::Int(self.synced as i64));
+        o.set("barriers", barriers_json(&self.barriers));
         o.set("rescue_checkpoints", strings(&self.rescue));
         o.set("carried", carried_json(&self.carried));
         o.set("considered", considered_json(&self.considered));
@@ -410,6 +428,15 @@ impl RecycleReport {
         o.set("notes", strings(&self.notes));
         JsonValue::Object(o)
     }
+}
+
+fn barriers_json(counts: &SyncCounts) -> JsonValue {
+    JsonValue::Object(JsonObject::from([
+        ("files", JsonValue::Int(counts.files as i64)),
+        ("directories", JsonValue::Int(counts.directories as i64)),
+        ("filesystems", JsonValue::Int(counts.filesystems as i64)),
+        ("total", JsonValue::Int(counts.total() as i64)),
+    ]))
 }
 
 fn opt(text: Option<&str>) -> JsonValue {
@@ -478,6 +505,10 @@ struct Run<'r> {
     checkout: TreeManifest,
     policy: ResolvedPolicy,
     proof: Option<Proof>,
+    /// The diff a first run judged on the proof before it recorded its
+    /// intent, used by the run that follows (nothing changes the proof in
+    /// between), so it is not computed twice.
+    judged: Option<Diff>,
     /// Placed by this run: path -> (inode, size, mtime ns) it was written with.
     placed: HashMap<String, (u128, u64, i128, i128)>,
     /// Known from the last look at who uses the tree on.

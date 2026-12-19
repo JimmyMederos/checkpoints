@@ -214,6 +214,7 @@ fn stage_file(
             .write_all(bytes)
             .map_err(|e| io_err(e, "write staging", tmp_rel))?;
         if options.fsync {
+            crate::barriers::file();
             staged
                 .sync_all()
                 .map_err(|e| io_err(e, "fsync file", tmp_rel))?;

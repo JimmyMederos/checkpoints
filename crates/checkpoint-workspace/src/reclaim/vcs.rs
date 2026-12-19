@@ -335,6 +335,20 @@ fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
 }
 
 pub fn probe(root: &Path) -> VcsReclaim {
+    probe_with(root, true)
+}
+
+/// [`probe`] for a caller that does not read the count of commits no remote
+/// has (`unpushed_head`, reported 0): a recycle's last looks, which read
+/// whether HEAD is detached, what only it holds and an operation in
+/// progress, and its plan, which keeps the branch. That is one `git
+/// rev-list` over the history fewer; everything else is asked as by
+/// [`probe`].
+pub fn probe_last_look(root: &Path) -> VcsReclaim {
+    probe_with(root, false)
+}
+
+fn probe_with(root: &Path, unpushed: bool) -> VcsReclaim {
     for name in [".jj", ".sl"] {
         if !crate::staging::gone(&root.join(name)) {
             return VcsReclaim::Unsupported {
@@ -441,10 +455,13 @@ pub fn probe(root: &Path) -> VcsReclaim {
 
     let (mut unpushed_head, mut unpushed_all, mut unheld_head) = (0, 0, 0);
     if head.is_some() {
-        unpushed_head = match count(root, &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
-            Ok(n) => n,
-            Err(why) => return unreadable("unpushed commits", why),
-        };
+        if unpushed {
+            unpushed_head =
+                match count(root, &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
+                    Ok(n) => n,
+                    Err(why) => return unreadable("unpushed commits", why),
+                };
+        }
         if storage == Storage::InsideTree {
             unpushed_all = match count(
                 root,

@@ -22,7 +22,8 @@ pub fn resume(
     abandon: bool,
     sudo_scan: bool,
 ) -> Result<RecycleReport, CheckpointError> {
-    resume_run(registry, ident, request, abandon, sudo_scan).map_err(|err| {
+    let barriers_from = SyncCounts::now();
+    let mut report = resume_run(registry, ident, request, abandon, sudo_scan).map_err(|err| {
         let listed = registry.list().ok();
         let stopped = listed.and_then(|all| {
             let mut all = all.records.into_iter();
@@ -32,7 +33,9 @@ pub fn resume(
             Some(r) => crate::create::with_the_way_on(registry, &r.workspace_id, err),
             None => err,
         }
-    })
+    })?;
+    report.barriers = SyncCounts::now().since(barriers_from);
+    Ok(report)
 }
 
 fn resume_run(
@@ -212,6 +215,7 @@ fn resume_run(
         checkout,
         policy,
         proof: None,
+        judged: None,
         placed: HashMap::new(),
         time: None,
         counts: Counts {
@@ -253,7 +257,7 @@ fn resume_run(
     };
     run.timings
         .push(("total", started.elapsed().as_millis() as u64));
-    let carried = (0, 0, Vec::new());
+    let carried = (0, Some(0), Vec::new());
     let tool_state = tool_state_notes(&run.tree_path);
     Ok(report(run, git, true, Vec::new(), carried, tool_state))
 }
@@ -279,8 +283,9 @@ pub(super) fn not_begun(store: &Path, new: Record, from: RecycledFrom) -> Recycl
         kept: 0,
         rehashed: 0,
         synced: 0,
+        barriers: SyncCounts::default(),
         rescue: Vec::new(),
-        carried: (0, 0, Vec::new()),
+        carried: (0, Some(0), Vec::new()),
         considered: Vec::new(),
         git: GitOutcome {
             kind: "none",
@@ -431,8 +436,9 @@ pub(super) fn abandon_run(
         kept: 0,
         rehashed: 0,
         synced: 0,
+        barriers: SyncCounts::default(),
         rescue,
-        carried: (0, 0, Vec::new()),
+        carried: (0, Some(0), Vec::new()),
         considered: Vec::new(),
         git: GitOutcome {
             kind: "none",
@@ -540,7 +546,7 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
     // Commits only the tree's detached HEAD holds: removing the worktree
     // would leave them on no ref (review round 3, finding 3).
     let mut first_steps: Vec<String> = Vec::new();
-    if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe(tree) {
+    if let crate::reclaim::VcsReclaim::Git(facts) = crate::reclaim::vcs::probe_last_look(tree) {
         if facts.detached && facts.unheld_head > 0 {
             let at = head_now.clone().unwrap_or_default();
             out.push(format!(

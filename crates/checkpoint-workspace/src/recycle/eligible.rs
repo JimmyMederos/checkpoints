@@ -30,6 +30,7 @@ fn plan_inner(
     preview: bool,
 ) -> Result<Planned, CheckpointError> {
     let started = Instant::now();
+    let barriers_from = SyncCounts::now();
     if request.new.path.is_some() {
         return Err(fail(
             "ws/recycle-path",
@@ -132,6 +133,8 @@ fn plan_inner(
                     notes,
                     tool_state,
                     steps,
+                    started,
+                    barriers_from,
                     source,
                 })));
             }
@@ -340,7 +343,7 @@ pub(super) fn drift_of(
 /// What the deep look at a candidate found.
 pub(super) struct Found {
     saved: (u64, u64),
-    carried: (u64, u64, Vec<String>),
+    carried: (u64, Option<u64>, Vec<String>),
     policy: ResolvedPolicy,
     git: GitRecord,
     notes: Vec<String>,
@@ -386,6 +389,7 @@ pub(super) fn deep_check(
             // are not lost by a recycle.
             keep_branch: true,
             stale: false,
+            recycle: true,
         },
     )?;
     let crate::reclaim::Plan::Fresh(plan) = plan else {
@@ -487,7 +491,13 @@ pub(super) fn deep_check(
     roots_sorted.sort();
     Ok(Found {
         saved: plan.saved_totals(),
-        carried: (c.ignored.files, c.ignored.bytes, roots_sorted),
+        carried: (
+            c.ignored.files,
+            // Counted by name only (Linux), the size is not known, unless
+            // nothing is carried at all (review of d027d844, finding 6).
+            (crate::observe::NAMES_CARRY_SIZES || c.ignored.files == 0).then_some(c.ignored.bytes),
+            roots_sorted,
+        ),
         policy: status.policy.clone(),
         git: GitRecord {
             layout: "linked_worktree".to_string(),

@@ -140,6 +140,7 @@ impl<'a> SweptLog<'a> {
         if self.unsynced_rows == 0 && self.dir_synced {
             return Ok(());
         }
+        checkpoint_fs::barriers::file();
         file.sync_all()
             .map_err(|e| checkpoint_fs::error::io(e, "sync swept receipt", &self.rel))?;
         if !self.dir_synced {

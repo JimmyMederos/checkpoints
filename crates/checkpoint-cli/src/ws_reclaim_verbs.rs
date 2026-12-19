@@ -317,6 +317,7 @@ fn reclaim_in_store(
     let options = ReclaimOptions {
         keep_branch: parsed.flag_bool("keep-branch"),
         stale: false,
+        recycle: false,
     };
     let name = reclaim::selector(&record).to_string();
     #[cfg(windows)]

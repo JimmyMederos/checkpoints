@@ -55,6 +55,18 @@ fn recycling_is_exact_keeps_build_output_and_rescues_the_rest() {
     assert_eq!(text(&doc, &["action"]), "recycled", "{doc:?}");
     assert_eq!(text(&doc, &["workspace", "path"]), ws.to_str().unwrap());
     assert_eq!(text(&doc, &["workspace", "state"]), "ready");
+    // A durable recycle reports its barriers: every file it synced before
+    // placing is one, and the touched directories and records add more.
+    let barrier = |key: &str| get(&doc, &["barriers", key]).as_int().unwrap();
+    assert!(
+        barrier("files") >= get(&doc, &["synced_files"]).as_int().unwrap(),
+        "{doc:?}"
+    );
+    assert!(barrier("directories") > 0, "{doc:?}");
+    assert_eq!(
+        barrier("total"),
+        barrier("files") + barrier("directories") + barrier("filesystems")
+    );
     assert_eq!(
         text(&doc, &["workspace", "recycled_from", "name"]),
         "agent-1"

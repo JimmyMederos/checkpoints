@@ -51,7 +51,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{lexical_resolve, PlatformRootedDir};
 
-use crate::saved::{self, Loaded};
+use crate::saved;
 use crate::starter;
 use detect::DetectedRoot;
 
@@ -435,16 +435,16 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     let store = lexical_resolve(store);
-    let head = match saved::load_head_named(&store, None) {
-        Loaded::Ready(head) => head,
-        Loaded::Answer(saved::Saved::NoHead) | Loaded::Answer(saved::Saved::NoStore) => {
+    let captured = match saved::head_root_id(&store) {
+        Ok(root_id) => root_id,
+        Err(saved::Saved::NoHead) | Err(saved::Saved::NoStore) => {
             return Err(format!(
                 "the store has no saved project yet, so {} is not confirmed as the project root \
                  (save the project first)",
                 candidate.display()
             ));
         }
-        Loaded::Answer(_) => {
+        Err(_) => {
             return Err(format!(
                 "the store's current head could not be read, so {} is not confirmed as the \
                  project root",
@@ -452,7 +452,7 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
             ));
         }
     };
-    let captured = head.root_id();
+    let captured = captured.as_deref();
     // A legacy (case-folded) identity cannot confirm a directory: it also
     // names every case-variant sibling. Fail safe: no inheritance until the
     // next save of the project records a current identity.

@@ -57,6 +57,7 @@ const DEFAULT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_PLAN: ReclaimOptions = ReclaimOptions {
     keep_branch: false,
     stale: true,
+    recycle: false,
 };
 
 /// `--grace` when not given.

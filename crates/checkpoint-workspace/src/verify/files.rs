@@ -215,7 +215,10 @@ pub(super) fn sync_files(
                         #[cfg(target_os = "macos")]
                         let flushed = checkpoint_fs::sync_regular_file(&file);
                         #[cfg(not(target_os = "macos"))]
-                        let flushed = file.sync_data();
+                        let flushed = {
+                            checkpoint_fs::barriers::file();
+                            file.sync_data()
+                        };
                         flushed
                             .map(|()| true)
                             .map_err(|e| not_durable(record, &checked.path, e.to_string()))
@@ -301,6 +304,7 @@ pub(super) fn sync_directories(
             if dir_identity(&meta).as_ref() != Some(expected) {
                 return Ok(false);
             }
+            checkpoint_fs::barriers::directory();
             handle
                 .sync_all()
                 .map_err(|e| not_durable(record, shown, e.to_string()))?;

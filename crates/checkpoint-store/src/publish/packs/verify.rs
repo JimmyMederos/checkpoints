@@ -261,6 +261,8 @@ fn flush_existing_pack(
     // reported once per open file description, so a fresh descriptor's flush
     // could succeed and hide it. Anything else fails closed here.
     #[cfg(unix)]
+    checkpoint_fs::barriers::file();
+    #[cfg(unix)]
     match pack.file.sync_all() {
         Ok(()) => return FlushOutcome::Flushed,
         Err(error) if checkpoint_fs::fsync_needs_write_handle(&error) => {}

@@ -43,6 +43,15 @@
   [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
 - **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
   a new folder.
+- **`ws new --recycle` is faster**: about 10% on Linux (15–19% on large trees) and
+  6–15% on Windows. Its durability barriers run in parallel, the
+  rescue and the last records take fewer store-lock rounds, no pass over the tree
+  is made twice, and it runs fewer git commands. Every check stays where it was.
+  - The `time` line's `total` now counts the plan (it used to start after it), and
+    `plan.candidates` says it includes `plan`.
+  - `--json` reports the barriers the recycle issued (`barriers`).
+  - On Linux the carried build output is looked at by name, so its size is not
+    measured (`carried.bytes` is `null`).
 - **A file that somebody put into the hidden folder of a stopped recycle, or changed
   there, is no longer deleted** (HAZARDS H201, every system). `ws new --continue`
   refuses (`ws/recycle-staging-changed`) while it would have to write that folder

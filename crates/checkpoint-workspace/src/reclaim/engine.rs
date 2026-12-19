@@ -75,7 +75,7 @@ mod phase;
 mod stale;
 mod trash_policy;
 use facts::{cleanup_for, git_record_for, iso_after};
-pub(crate) use facts::{manifest_totals, SPLIT_RESCUE_NOTE};
+pub(crate) use facts::{manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
 pub use stale::{
     finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine, undisclosed_streams,
@@ -1157,7 +1157,7 @@ impl<'a> Run<'a> {
                     ))
                 }
             };
-        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch, false);
         // A "could not find out" outranks a verdict for the exit code (it is
         // the less certain answer); every code that fired is in the message.
         let Some(primary) = blockers
@@ -1289,7 +1289,7 @@ impl<'a> Run<'a> {
                         JsonObject::new(),
                     ))
                 })?;
-        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch);
+        let (blockers, _) = super::history_blockers(&trash.path, &status, self.keep_branch, false);
         if let Some(primary) = blockers
             .iter()
             .find(|b| b.cannot_tell)

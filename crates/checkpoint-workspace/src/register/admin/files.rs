@@ -9,6 +9,7 @@ use super::fail;
 
 pub(super) fn write_file(path: &Path, text: &[u8]) -> Result<(), String> {
     let file = write_file_unsynced(path, text)?;
+    checkpoint_fs::barriers::file();
     file.sync_all().map_err(|e| fail("writing", path, e))
 }
 
@@ -32,6 +33,7 @@ pub(super) fn write_file_unsynced(path: &Path, text: &[u8]) -> Result<std::fs::F
 /// before it returns.
 pub(super) fn sync_all_of(files: Vec<(std::path::PathBuf, std::fs::File)>) -> Result<(), String> {
     let sync = |(path, file): &(std::path::PathBuf, std::fs::File)| {
+        checkpoint_fs::barriers::file();
         file.sync_all().map_err(|e| fail("writing", path, e))
     };
     let Some((last, others)) = files.split_last() else {

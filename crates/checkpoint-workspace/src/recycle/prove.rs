@@ -9,7 +9,7 @@ impl Run<'_> {
     pub(super) fn prove_whole(&mut self) -> Result<(), CheckpointError> {
         let tree_path = self.tree_path.clone();
         for _ in 0..MAX_ROUNDS {
-            let receipt = crate::reclaim::save_and_tag(
+            let receipt = crate::reclaim::save_and_tag_once(
                 self.registry,
                 &self.ident,
                 &self.old.workspace_id,
@@ -18,18 +18,18 @@ impl Run<'_> {
             )?;
             let mut done = HashSet::new();
             crate::reclaim::verify_objects(&self.store, &receipt.checkpoint_id, &mut done)?;
-            let check = crate::reclaim::check_tree(
+            let check = crate::reclaim::check_tree_keeping(
                 &self.store,
                 &tree_path,
                 &self.head(),
-                None,
                 &self.policy,
             )?;
             match check.saved {
                 crate::saved::Saved::Saved { checkpoint, .. }
                     if checkpoint == receipt.checkpoint_id =>
                 {
-                    self.proof = Some(self.proof_of(receipt.checkpoint_id, check.walked)?);
+                    let proof = self.proof_of(receipt.checkpoint_id, check.walked, check.held)?;
+                    self.proof = Some(proof);
                     return Ok(());
                 }
                 crate::saved::Saved::CannotTell { reason } => {
@@ -63,11 +63,10 @@ impl Run<'_> {
         // a rescued file of its own directory that is missing from the tree.
         self.clear_left_asides()?;
         for _ in 0..MAX_ROUNDS {
-            let check = crate::reclaim::check_tree(
+            let check = crate::reclaim::check_tree_keeping(
                 &self.store,
                 &tree_path,
                 &self.head(),
-                None,
                 &self.policy,
             )?;
             let tip = self
@@ -115,11 +114,11 @@ impl Run<'_> {
                 for part in &self.info().rescue_checkpoints.clone() {
                     crate::reclaim::verify_objects(&self.store, part, &mut done)?;
                 }
-                self.proof = Some(self.proof_of(found, check.walked)?);
+                self.proof = Some(self.proof_of(found, check.walked, check.held)?);
                 return Ok(());
             }
             // Written to since the proof: one more rescue checkpoint.
-            let receipt = crate::reclaim::save_and_tag(
+            let receipt = crate::reclaim::save_and_tag_once(
                 self.registry,
                 &self.ident,
                 &self.old.workspace_id,
@@ -320,14 +319,26 @@ impl Run<'_> {
         Ok(())
     }
 
-    pub(super) fn proof_of(&self, tip: String, walked: Walked) -> Result<Proof, CheckpointError> {
-        let manifest =
-            crate::saved::load_manifest(&StoreReader::new(&self.store), &tip).map_err(|why| {
-                fail(
-                    "ws/rescue-unverified",
-                    format!("the rescue's manifest could not be read: {why}"),
-                )
-            })?;
+    /// The proof of the tree `walked` against the rescue checkpoint `tip`,
+    /// whose manifest is `held` when the check that proved it read it (a
+    /// checkpoint never changes, so it is not read again).
+    pub(super) fn proof_of(
+        &self,
+        tip: String,
+        walked: Walked,
+        held: Option<(String, TreeManifest)>,
+    ) -> Result<Proof, CheckpointError> {
+        let manifest = match held {
+            Some((checkpoint, manifest)) if checkpoint == tip => manifest,
+            _ => crate::saved::load_manifest(&StoreReader::new(&self.store), &tip).map_err(
+                |why| {
+                    fail(
+                        "ws/rescue-unverified",
+                        format!("the rescue's manifest could not be read: {why}"),
+                    )
+                },
+            )?,
+        };
         let stamps = walked
             .entries
             .iter()
