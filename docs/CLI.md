@@ -1843,7 +1843,7 @@ rescue: there is nothing to rescue.
 
 ```
 ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
-                   [--path <dir>] [--sync] [--threads <n>] [--dry-run]
+                   [--path <dir>] [--sync | --no-sync] [--threads <n>] [--dry-run]
                    [--sudo-scan] [--store <dir>] [--json]
 ckpt ws new <name> --fresh [...]
 ckpt ws new <name> --recycle [--dry-run] [--sudo-scan] [--no-fallback] [--no-sync] [...]
@@ -2471,8 +2471,10 @@ path, or a slot folder of `<project>.ws`).
 (and not on macOS, where recycling is not available yet) decides. Its
 fresh plan already reads the registry; when no workspace of the project
 is released, that is all it looks at, and a fresh tree costs what it
-always did. Otherwise it plans a recycle as `--recycle` does (the same
-checks, the warmest tree first) and takes a tree only when the estimate
+always did. Otherwise it plans the commit once (no folder for a new tree yet: what
+only a new tree needs, such as its default folder, does not stop a
+recycle), then the recycle as `--recycle` does (the same checks, the
+warmest tree first) and takes a tree only when the estimate
 says the recycle pays off:
 
 1. A tree carrying under 1 MiB of build output (what `.ckptignore`
@@ -2493,7 +2495,8 @@ says the recycle pays off:
 `ckpt.buildSeconds` is a git configuration value, so it is set per
 project (`git config ckpt.buildSeconds 90` in the project, shared by its
 worktrees) or for every project (`--global`): about how long a cold build
-takes there, less an incremental one. `0` turns the automatic recycle off.
+takes there, less an incremental one. `0` turns the automatic recycle off:
+no released tree is looked at, and nothing is said to be lost.
 A value that is not a whole number from 0 to 86400 is ignored and the
 reason says so. Build output kept outside the tree but keyed by its path
 (`CARGO_TARGET_DIR` under a cache directory) is not counted: the tree
@@ -2506,7 +2509,10 @@ its checks (a process uses it, `ws/cannot-tell` for processes the holder
 scan cannot inspect without `--sudo-scan` or `CKPT_SUDO_SCAN=1`, ...)
 passes over as it does for `--recycle`, with the same `next`; a plan that
 fails, a `CKPT_SUDO_SCAN` that is not 0 or 1, and a recycle stopped before
-it changed anything (the last holder scan, say) all make a fresh tree. A
+it changed or recorded anything (the last holder scan, say; the recycle
+decides that itself while it holds both workspaces' locks) all make a fresh
+tree, whose `considered` row for that tree carries what stopped it, with
+`next` as above. A
 recycle stopped after it changed the tree is interrupted as any recycle is
 (`--continue`, `--abandon`): that refuses. `--recycle` and
 `--recycle-from` take a tree whatever the estimate says.
@@ -2524,12 +2530,16 @@ looked at, and `next` what would let a refused recycle go ahead. A
 carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
 build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
 `slower`, and `carried_*` `null` when the tree was passed over before its
-deep look. A row passed over by the estimate is `eligible: true` with the
-code `ws/recycle-no-output` or `ws/recycle-slower`. A recycle plan's
+deep look. A row passed over by the estimate has the code
+`ws/recycle-no-output` or `ws/recycle-slower`; its `eligible` is `true` when
+every check passed first and `null` when it was passed over before its
+checks ran (whether they would have refused it is not known). A row a check
+refused is `eligible: false`. A recycle plan's
 document has the taken tree's `estimate` too. The text output has one
 `route` line (`route    recycled, ckpt's choice: ...`, `route    fresh:
 --fresh asks for one`); an explicit `--recycle` that found nothing keeps
-its `recycle` line and document as below.
+its `recycle` line and document, as described above. `--continue` and
+`--abandon` print no `route`: they finish or undo the run as it was recorded.
 
 ## Bringing a workspace back: `ws restore`
 

@@ -112,6 +112,36 @@ impl Route {
         }
     }
 
+    /// The automatic route's recycle of `old` (a workspace id) stopped
+    /// before it changed or recorded anything: a fresh tree. The tree's row
+    /// carries what stopped it, and `next` what would let it go ahead.
+    pub(crate) fn stopped(
+        self,
+        old: &str,
+        err: &checkpoint_format::CheckpointError,
+        next: impl FnOnce(&[recycle::Considered]) -> Vec<String>,
+    ) -> Route {
+        let mut considered = self.considered;
+        let mut name = old.to_string();
+        if let Some(row) = considered.iter_mut().find(|c| c.workspace_id == old) {
+            row.refusal = Some((err.code, err.message.clone()));
+            row.uninspectable = checkpoint_workspace::activity::uninspectable_of(&err.detail);
+            name = row.name.clone();
+        }
+        let next = next(&considered);
+        Route {
+            considered,
+            next,
+            ..Route::fresh(
+                format!(
+                    "the recycle of {name} stopped before it changed anything: {} [{}]",
+                    err.message, err.code
+                ),
+                true,
+            )
+        }
+    }
+
     /// Released trees were there and none was taken for a reason other
     /// than the estimate: their build output is not reused.
     fn warm_build_lost(&self) -> bool {
@@ -228,4 +258,74 @@ pub(crate) fn with_next(
             .set("next", crate::ws_sudo_scan::strings_json(&next));
     }
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_format::error::refusal;
+    use checkpoint_workspace::activity::{uninspectable_json, UNINSPECTABLE};
+
+    fn row(id: &str, name: &str) -> recycle::Considered {
+        recycle::Considered {
+            workspace_id: id.to_string(),
+            name: name.to_string(),
+            path: format!("/w/{name}"),
+            drift: Some(0),
+            refusal: None,
+            uninspectable: Vec::new(),
+            estimate: None,
+        }
+    }
+
+    /// A recycle the last look stopped: the taken tree's row says why (it
+    /// is no longer shown eligible), with the processes that could not be
+    /// inspected, and `next` is asked of the rows as they are now.
+    #[test]
+    fn a_stopped_recycle_marks_its_row_and_asks_for_next() {
+        let planned = Route {
+            considered: vec![row("ws-a", "a"), row("ws-b", "b")],
+            ..Route::fresh("unused", true)
+        };
+        let err = refusal(
+            "ws/cannot-tell",
+            "whether any process uses /w/b cannot be told".to_string(),
+            JsonObject::from([(
+                UNINSPECTABLE,
+                uninspectable_json(&[(42, "ssh-agent".to_string())]),
+            )]),
+        );
+        let mut asked = Vec::new();
+        let route = planned.stopped("ws-b", &err, |rows| {
+            asked = rows.iter().map(|r| r.needs_sudo_scan()).collect();
+            vec!["ckpt ws new <next-name> --recycle --sudo-scan".to_string()]
+        });
+        assert_eq!(asked, [false, true]);
+        assert!(!route.recycled && route.by_ckpt);
+        assert!(route
+            .reason
+            .starts_with("the recycle of b stopped before it changed anything"));
+        assert!(
+            route.reason.ends_with("[ws/cannot-tell]"),
+            "{}",
+            route.reason
+        );
+        let b = &route.considered[1];
+        assert_eq!(b.refusal.as_ref().map(|r| r.0), Some("ws/cannot-tell"));
+        assert_eq!(b.uninspectable, [(42, "ssh-agent".to_string())]);
+        assert!(route.considered[0].refusal.is_none());
+        assert_eq!(route.next.len(), 1);
+        assert!(route.warm_build_lost());
+        let JsonValue::Object(doc) = route.to_json() else {
+            panic!("an object")
+        };
+        let JsonValue::Array(rows) = doc.get("considered").unwrap() else {
+            panic!("an array")
+        };
+        let JsonValue::Object(b) = &rows[1] else {
+            panic!("an object")
+        };
+        assert_eq!(b.get("eligible"), Some(&JsonValue::Bool(false)));
+        assert_eq!(b.get("code"), Some(&JsonValue::from("ws/cannot-tell")));
+    }
 }

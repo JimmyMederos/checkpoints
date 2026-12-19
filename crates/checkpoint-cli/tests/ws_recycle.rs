@@ -36,6 +36,8 @@ mod after_proof;
 mod auto_policy;
 #[path = "ws_recycle/auto_route.rs"]
 mod auto_route;
+#[path = "ws_recycle/auto_route_more.rs"]
+mod auto_route_more;
 #[path = "ws_recycle/exact.rs"]
 mod exact;
 #[path = "ws_recycle/refusals.rs"]

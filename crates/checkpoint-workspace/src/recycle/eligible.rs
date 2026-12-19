@@ -5,12 +5,24 @@ use super::*;
 
 /// Plan a recycle, using temporary Git files in the store.
 pub fn plan(registry: &Registry, request: RecycleRequest) -> Result<Planned, CheckpointError> {
-    plan_inner(registry, request, false)
+    plan_inner(registry, request, false, None)
 }
 
 /// Plan a recycle without writing in the project, workspace or store.
 pub fn preview(registry: &Registry, request: RecycleRequest) -> Result<Planned, CheckpointError> {
-    plan_inner(registry, request, true)
+    plan_inner(registry, request, true, None)
+}
+
+/// [`plan`] (or, with `preview`, [`preview`]) from a source half the caller
+/// already planned for `request.new` (`create::plan_auto` with something
+/// released): it is not planned twice.
+pub fn plan_from(
+    registry: &Registry,
+    request: RecycleRequest,
+    source: NewPlan,
+    preview: bool,
+) -> Result<Planned, CheckpointError> {
+    plan_inner(registry, request, preview, Some(source))
 }
 
 /// The project's workspaces that their owners released.
@@ -28,6 +40,7 @@ fn plan_inner(
     registry: &Registry,
     request: RecycleRequest,
     preview: bool,
+    source: Option<NewPlan>,
 ) -> Result<Planned, CheckpointError> {
     let started = Instant::now();
     let barriers_from = SyncCounts::now();
@@ -38,7 +51,10 @@ fn plan_inner(
              --recycle takes no --path",
         ));
     }
-    let source = crate::create::plan_source(registry, request.new.clone(), preview)?;
+    let source = match source {
+        Some(source) => source,
+        None => crate::create::plan_source(registry, request.new.clone(), preview)?,
+    };
     let named = matches!(request.choice, Choice::Named(_));
     let nothing = |reason: String, considered: Vec<Considered>, notes: Vec<String>| {
         Ok(Planned::Nothing {
@@ -103,8 +119,7 @@ fn plan_inner(
     let mut steps: Vec<(&'static str, u64)> = vec![("plan.candidates", ms(started))];
     // The automatic route reads the project's build time once, and only
     // when there is a tree to judge.
-    let build = (request.automatic && !order.is_empty())
-        .then(|| cost::BuildSeconds::of_project(&source.request.project_root));
+    let build = request.automatic.clone().filter(|_| !order.is_empty());
     let tracked = tree.rows.len() as u64;
     for index in order {
         let record = candidates[index].clone();
@@ -189,8 +204,9 @@ fn plan_inner(
             }
         )
     } else if considered.iter().all(Considered::passed_over) {
-        // Every tree could be recycled, and none would pay off: the
-        // warmest one's estimate says why.
+        // No check refused a tree, and none would pay off (some were not
+        // checked: they lose even before their build output is counted):
+        // the warmest one's estimate says why.
         let first = considered
             .iter()
             .min_by_key(|c| (c.drift.is_none(), c.drift))

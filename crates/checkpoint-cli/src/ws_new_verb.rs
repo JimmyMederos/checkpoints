@@ -2,15 +2,16 @@
 //!
 //! ```text
 //! ckpt ws new <name> [--rev <git-rev>] [--branch <new-branch> | --detach]
-//!                    [--path <dir>] [--sync] [--threads <n>] [--dry-run]
-//!                    [--store <dir>] [--json]
+//!                    [--path <dir>] [--sync | --no-sync] [--threads <n>] [--dry-run]
+//!                    [--fresh] [--sudo-scan] [--store <dir>] [--json]
 //! ckpt ws new <name> --recycle [<the flags above but --path>] [--sudo-scan] [--no-fallback]
 //! ckpt ws new <name> --recycle-from <workspace|slot> [...]
 //! ckpt ws new <name> --continue | --abandon
 //! ```
 //!
-//! `--recycle` turns a released workspace's tree into the new workspace in
-//! place (`checkpoint_workspace::recycle`): the eligible one whose commit
+//! Without a route flag ckpt chooses between a fresh tree and a recycle
+//! (`crate::ws_new_route`). `--recycle` turns a released workspace's tree
+//! into the new workspace in place (`checkpoint_workspace::recycle`): the eligible one whose commit
 //! differs least, or a fresh `ws new` when none is (`--no-fallback`
 //! refuses instead). `--recycle-from` names the one to take, and refuses
 //! with the reason when it cannot be. Two flags rather than an optional
@@ -257,25 +258,31 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             create::plan(&registry, request)
         }
     };
-    // The automatic route plans the fresh tree first: its listing of the
-    // registry says whether anything is released, so a project with nothing
-    // to recycle pays for no other look (and a name that is taken, say,
-    // refuses as it always did).
+    // The automatic route plans once: a new tree when nothing of the project
+    // is released (its listing of the registry says so: nothing more is
+    // looked at), else the source half, which the recycle plan takes over.
+    // The fresh tree is planned only when it is the one to make.
     let mut fresh_plan = None;
     if resume == Resume::No && asked == Asked::Auto {
-        let plan = plan_fresh(fresh_request.clone())?;
-        if !plan.released {
+        let mut plan = create::plan_auto(&registry, request.clone(), dry_run)?;
+        if plan.released {
+            let source = Some(plan);
+            match try_recycle(
+                parsed, &registry, &ident, &request, sudo_scan, source, stdout,
+            )? {
+                Tried::Done => return Ok(0),
+                Tried::Fresh(why) => route = Some(why),
+            }
+        } else {
+            plan.request.durability = fresh_durability;
             route = Some(Route::fresh(
                 "no workspace of this project is released",
                 true,
             ));
+            fresh_plan = Some(plan);
         }
-        fresh_plan = Some(plan);
-    }
-    if resume == Resume::No && route.is_none() {
-        match try_recycle(
-            parsed, &registry, &ident, &request, asked, sudo_scan, stdout,
-        )? {
+    } else if resume == Resume::No && route.is_none() {
+        match try_recycle(parsed, &registry, &ident, &request, sudo_scan, None, stdout)? {
             Tried::Done => return Ok(0),
             Tried::Fresh(why) => route = Some(why),
         }
@@ -459,16 +466,35 @@ fn try_recycle(
     registry: &Registry,
     ident: &checkpoint_workspace::reclaim::StoreIdentity,
     request: &NewRequest,
-    asked: Asked,
     sudo_scan: bool,
+    source: Option<create::NewPlan>,
     stdout: &mut impl Write,
 ) -> Result<Tried, CliError> {
-    let automatic = asked == Asked::Auto;
+    // The automatic route always comes with its source half planned;
+    // `--recycle` and `--recycle-from` plan their own.
+    let automatic = source.is_some();
+    let asked = if automatic {
+        Asked::Auto
+    } else {
+        Asked::Recycle
+    };
     let dry_run = parsed.flag_bool("dry-run");
     let recycle_from = parsed.flag("recycle-from").map(str::to_string);
     let mut sudo_scan = sudo_scan;
+    let mut build = None;
     if automatic {
         // Read only now that a released workspace is there.
+        let seconds = recycle::cost::BuildSeconds::of_project(&request.project_root);
+        if seconds.seconds == 0 {
+            return Ok(Tried::Fresh(Route::fresh(
+                format!(
+                    "{} is 0, so ckpt does not recycle on its own (--recycle does)",
+                    recycle::cost::BUILD_SECONDS_KEY
+                ),
+                true,
+            )));
+        }
+        build = Some(seconds);
         sudo_scan = match crate::ws_sudo_scan::sudo_scan_requested(sudo_scan) {
             Ok(on) => on,
             Err(CliError::Checkpoint(err)) => {
@@ -488,12 +514,12 @@ fn try_recycle(
         new: request.clone(),
         choice,
         sudo_scan,
-        automatic,
+        automatic: build,
     };
-    let planned = if dry_run {
-        recycle::preview(registry, recycle_request)
-    } else {
-        recycle::plan(registry, recycle_request)
+    let planned = match source {
+        Some(source) => recycle::plan_from(registry, recycle_request, source, dry_run),
+        None if dry_run => recycle::preview(registry, recycle_request),
+        None => recycle::plan(registry, recycle_request),
     };
     let planned = match planned {
         Ok(planned) => planned,
@@ -518,26 +544,18 @@ fn try_recycle(
                 emit(parsed, &doc, &lines, stdout)?;
                 return Ok(Tried::Done);
             }
-            let old = plan.old.name.clone();
-            let report = match recycle::execute(registry, ident, *plan) {
+            let old = plan.old.workspace_id.clone();
+            let report = match recycle::execute_or_stop(registry, ident, *plan) {
                 Ok(report) => report,
-                // Stopped before anything changed (the records are as they
-                // were, nothing is left to --continue): a fresh tree.
-                Err(err)
-                    if automatic
-                        && !recycle::is_interrupted(registry, &request.name).unwrap_or(true) =>
-                {
-                    let mut fresh = Route::fresh(
-                        format!(
-                            "the recycle of {old} stopped before it changed anything: {} [{}]",
-                            err.message, err.code
-                        ),
-                        true,
-                    );
-                    fresh.considered = route.considered;
+                // Stopped while nothing was changed or recorded (execute
+                // says so, from what it held under its locks): a fresh tree.
+                Err(stopped) if automatic && stopped.untouched => {
+                    let fresh = route.stopped(&old, &stopped.error, |considered| {
+                        next_steps(parsed, considered, sudo_scan, false)
+                    });
                     return Ok(Tried::Fresh(fresh));
                 }
-                Err(err) => return Err(err.into()),
+                Err(stopped) => return Err(stopped.error.into()),
             };
             let mut doc = report.to_json();
             let mut lines = recycle_lines(registry.store(), &report);

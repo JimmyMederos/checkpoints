@@ -121,10 +121,11 @@ pub(crate) use execute::{checkpoint_for, real_store};
 pub(crate) use fast::GitChecked;
 pub(crate) use held::MOST;
 pub(crate) use plan::{manifest_for_checkout, plan_source, refuse_unregistrable};
-pub use plan::{plan, preview};
+pub use plan::{plan, plan_auto, preview};
 pub(crate) use reach::{some, with_the_way_on};
 #[cfg(windows)]
 pub(crate) use target::admit_parent;
+use target::refuse_tracked_reserved;
 pub(crate) use target::{check_new_branch, umask};
 pub use target::{default_target, workspaces_dir, SLOT_PREFIX};
 #[cfg(windows)]
