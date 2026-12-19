@@ -60,7 +60,7 @@ fn recycling_carries_forward_only_detected_build_output() {
     assert_eq!(plan.code, 0, "{}{}", plan.stdout, plan.stderr);
     assert!(
         plan.stdout
-            .contains("policy: auto-detected build output (2 roots)"),
+            .contains("policy: auto-detected build output (2 roots; "),
         "{}",
         plan.stdout
     );

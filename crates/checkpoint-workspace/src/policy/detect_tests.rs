@@ -318,3 +318,30 @@ fn the_budget_bounds_every_entry_looked_at() {
     assert_eq!(paths(&detect_within(&dir, 20)), Vec::<String>::new());
     assert_eq!(paths(&detect_within(&dir, 200)), ["/data/d39/venv"]);
 }
+
+/// A junction below an ignored directory is not followed either, nor is a
+/// junction ever a root.
+#[cfg(windows)]
+#[test]
+fn nothing_is_detected_through_a_junction() {
+    let dir = temp("junction");
+    repo(&dir, "via/\nlinked/\n");
+    write(&dir, "elsewhere/inner/CACHEDIR.TAG", CACHEDIR_TAG);
+    write(&dir, "elsewhere/CACHEDIR.TAG", CACHEDIR_TAG);
+    std::fs::create_dir_all(dir.join("via")).unwrap();
+    let junction = |link: &Path| {
+        let out = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(dir.join("elsewhere"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J: {out:?}");
+    };
+    let hop = dir.join("via").join("hop");
+    junction(&hop);
+    junction(&dir.join("linked"));
+    assert_eq!(paths(&detect(&dir)), Vec::<String>::new());
+    std::fs::remove_dir(&hop).unwrap();
+    std::fs::remove_dir(dir.join("linked")).unwrap();
+}

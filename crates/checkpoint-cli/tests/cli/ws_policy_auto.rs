@@ -318,7 +318,7 @@ fn status_in(sb: &Sandbox, tree: &Path, store: &Path) -> JsonValue {
         "--json",
     ]);
     assert!(
-        out.code == 0 || out.code == 1,
+        (out.code == 0 || out.code == 1) && out.stdout.contains("\"policy\""),
         "{}{}",
         out.stdout,
         out.stderr
@@ -478,8 +478,11 @@ fn the_reclaim_plan_says_what_frees_the_detected_output() {
     );
 }
 
-/// A link (a junction on Windows) below an ignored directory is not
-/// followed: what it leads to is no output of this tree.
+/// A link below an ignored directory is not followed: what it leads to is
+/// no output of this tree. (On Windows `ws status` refuses any link in the
+/// tree, `fs/link-unsupported`; detection through a junction is tested in
+/// `policy::detect::tests`.)
+#[cfg(unix)]
 #[test]
 fn nothing_is_detected_through_a_linked_directory() {
     let Some((sb, tree)) = world("auto-link", "lambda") else {
