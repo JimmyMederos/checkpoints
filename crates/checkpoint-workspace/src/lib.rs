@@ -41,6 +41,7 @@ pub mod create;
 #[cfg(target_os = "macos")]
 mod darwin;
 pub mod git;
+mod git_attrs;
 mod git_metadata;
 pub mod observe;
 pub mod policy;

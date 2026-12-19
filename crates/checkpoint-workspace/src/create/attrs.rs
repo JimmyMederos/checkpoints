@@ -15,8 +15,16 @@
 //!
 //! - `text`, `text=auto`, unset `text`, `crlf`, unset `crlf`, `crlf=input`,
 //!   `eol=lf`: on checkout these convert only towards CRLF, and only when the
-//!   output line ending is CRLF, which needs `eol=crlf`, `core.eol=crlf` or
-//!   `core.autocrlf=true` (each of which is a reason to fall back).
+//!   output line ending is CRLF, which needs `eol=crlf` or `core.eol=crlf`
+//!   (each of which is a reason to fall back), or `core.autocrlf=true`.
+//! - `core.autocrlf=true` is judged path by path: it acts only on a path
+//!   whose own attributes leave its line endings undecided. Which those are
+//!   is git's to say (`git ls-files --eol`, see [`crate::git_attrs`]), not
+//!   `check-attr`'s, which prints `unset` for `-text` (binary) and for
+//!   `text=unset` (undecided) alike. A path git calls binary (`-text`) or
+//!   LF (`text eol=lf`, `text=auto eol=lf`) is written as it is; every other
+//!   path, those with no attribute at all included, is converted, so it is
+//!   a reason.
 //! - anything unset or unspecified.
 //!
 //! Every other value of `filter`, `ident`, `working-tree-encoding`, `eol`,
@@ -35,7 +43,7 @@
 //! - `core.symlinks=false` is what `git init` writes there, so it says nothing
 //!   by itself. A commit with a symbolic link is a reason, whatever it says.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use checkpoint_gitread::MODE_LINK;
@@ -49,7 +57,8 @@ pub type Reason = String;
 /// The configuration facts that matter, read from `git config -l -z`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckoutConfig {
-    /// `core.autocrlf` is true somewhere (or holds a value not understood).
+    /// `core.autocrlf` is true somewhere (on Windows: its last value is).
+    /// A value git does not read as true, false or `input` is in `other`.
     pub autocrlf: Option<Reason>,
     /// `core.eol = crlf` somewhere (or a value not understood), or that is
     /// the native line ending and nothing says another one.
@@ -58,8 +67,12 @@ pub struct CheckoutConfig {
     pub other: Option<Reason>,
 }
 
+/// A boolean as git reads one, or `None` for any other spelling: git also
+/// reads integers (`2` is true) and dies on the rest, and either way this
+/// check does not guess. Git's config parser has already trimmed the value;
+/// a quoted value keeps its spaces and git refuses it, so this does too.
 fn truthy(value: Option<&str>) -> Option<bool> {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
+    match value.map(str::to_ascii_lowercase) {
         // `key` alone (no `=`) is true in git config.
         None => Some(true),
         Some(v) => match v.as_str() {
@@ -101,6 +114,13 @@ fn parse_git_config_for(text: &str, common_dir: &std::path::Path, windows: bool)
             None => (entry, None),
         };
         let lower = key.to_ascii_lowercase();
+        if let Some(name) = crate::git_attrs::ambiguous_filter_driver(key) {
+            config.other = Some(format!(
+                "a filter driver is named `{name}`, which `git check-attr` cannot tell from no \
+                 filter ({key})"
+            ));
+            continue;
+        }
         if let Some(rest) = lower.strip_prefix("includeif.") {
             let Some(condition) = rest.strip_suffix(".path") else {
                 config.other = Some(format!(
@@ -130,7 +150,7 @@ fn parse_git_config_for(text: &str, common_dir: &std::path::Path, windows: bool)
                 if windows {
                     config.autocrlf = None;
                 }
-                input = value.is_some_and(|v| v.trim().eq_ignore_ascii_case("input"));
+                input = value.is_some_and(|v| v.eq_ignore_ascii_case("input"));
                 if input {
                     continue;
                 }
@@ -143,8 +163,10 @@ fn parse_git_config_for(text: &str, common_dir: &std::path::Path, windows: bool)
                                 .to_string(),
                         )
                     }
+                    // Not on Windows either, whatever comes later: git reads
+                    // every value and stops at one it does not take.
                     None => {
-                        config.autocrlf = Some(format!(
+                        config.other = Some(format!(
                             "core.autocrlf has a value this check does not understand ({:?})",
                             value.unwrap_or("")
                         ))
@@ -303,7 +325,7 @@ pub(crate) fn checkout_transforms(
             ))
         }
     };
-    if let Some(why) = config.autocrlf.clone().or(config.other.clone()) {
+    if let Some(why) = config.other.clone() {
         return Some(why);
     }
     if cfg!(windows) {
@@ -323,9 +345,48 @@ pub(crate) fn checkout_transforms(
         return Some("git was not asked about the attributes".to_string());
     };
     match check.answer(tree) {
-        Ok(answers) => first_reason(&answers, config.eol_crlf),
+        Ok(asked) => {
+            let autocrlf = config.autocrlf.as_deref().and_then(|why| {
+                let paths = tree.rows.iter().filter(|row| row.mode != MODE_LINK);
+                autocrlf_reason(asked.eol.as_ref(), paths.map(|row| row.path.as_str()), why)
+            });
+            autocrlf.or_else(|| first_reason(&asked.answers, config.eol_crlf))
+        }
         Err(why) => Some(format!("git could not report the attributes ({why})")),
     }
+}
+
+/// With `core.autocrlf=true` (`why` says where it comes from), the first of
+/// `paths` that Git converts to CRLF on checkout, by git's own end-of-line
+/// action for each (`eol`, from `git ls-files --eol`; see
+/// [`crate::git_attrs::eol_actions`]). Binary (`-text`) and LF (`text eol=lf`,
+/// `text=auto eol=lf`) are written as they are. Every other action takes CRLF
+/// from `core.autocrlf`: none (no attribute, or `text=unset`), `text`,
+/// `text=auto`, and the `eol=crlf` ones. A path git did not list, or no
+/// listing at all, is a reason too.
+fn autocrlf_reason<'a>(
+    eol: Option<&BTreeMap<String, String>>,
+    paths: impl Iterator<Item = &'a str>,
+    why: &str,
+) -> Option<Reason> {
+    let Some(eol) = eol else {
+        return Some(format!(
+            "{why}, and git was not asked how it writes each path's line endings"
+        ));
+    };
+    let mut paths = paths;
+    let converted = paths.find(|path| {
+        !matches!(
+            eol.get(*path).map(String::as_str),
+            Some("-text" | "text eol=lf" | "text=auto eol=lf")
+        )
+    })?;
+    Some(match eol.get(converted) {
+        Some(_) => format!(
+            "{why} ({converted} has no `-text` or `eol=lf` attribute, so git writes it with CRLF)"
+        ),
+        None => format!("{why} (git did not say how it writes {converted})"),
+    })
 }
 
 /// The first of `answers` that is a reason. A path with `eol=lf` is written with
@@ -355,7 +416,75 @@ const CONVERSION_ATTRIBUTES: [&str; 6] = [
 /// Every non-trivial answer (`path`, `attribute`, `value`) of `git
 /// check-attr --cached` for the conversion attributes over a tree's paths.
 type AttrAnswers = Vec<(String, String, String)>;
-type AttrWorker = std::thread::JoinHandle<Result<(usize, AttrAnswers), String>>;
+
+/// What the attribute worker learnt: how many answers `check-attr` gave,
+/// the non-trivial ones, and git's end-of-line action per path when
+/// `core.autocrlf` may be true ([`autocrlf_may_be_true`]).
+struct Asked {
+    seen: usize,
+    answers: AttrAnswers,
+    eol: Option<BTreeMap<String, String>>,
+}
+
+type AttrWorker = std::thread::JoinHandle<Result<Asked, String>>;
+
+/// Whether `core.autocrlf` may be true in `project`: any value but one git
+/// reads as false, or `input`. Yes when git does not answer plainly, which
+/// costs one more git run and never a byte.
+fn autocrlf_may_be_true(project: &Path) -> bool {
+    let asked = git::run_raw(
+        project,
+        &[],
+        &[],
+        None,
+        None,
+        &["config", "--get-all", "core.autocrlf"],
+    );
+    match asked {
+        Ok(out) if out.code == 1 && out.stdout.is_empty() => false,
+        Ok(out) if out.code == 0 => !String::from_utf8_lossy(&out.stdout).lines().all(|value| {
+            // A bare `core.autocrlf` prints as an empty line, and is true.
+            !value.is_empty()
+                && (value.eq_ignore_ascii_case("input") || truthy(Some(value)) == Some(false))
+        }),
+        _ => true,
+    }
+}
+
+/// git's end-of-line action for every path of the tree in `index`, from
+/// `git ls-files -z --eol`. The attributes must be the tree's, not the
+/// project's: git looks in the work tree before the index, so it is run
+/// in, and pointed at, `empty`, a new empty folder (from inside the project
+/// it would read the project's `.gitattributes`). `GIT_DIR` keeps the
+/// project's repository, so its `info/attributes`, configuration and
+/// attribute files count, as for `check-attr`.
+fn eol_listing(
+    project: &Path,
+    index: &Path,
+    empty: &Path,
+) -> Result<BTreeMap<String, String>, String> {
+    let git_dir =
+        git::run(project, &["rev-parse", "--absolute-git-dir"]).map_err(|err| err.reason())?;
+    let git_dir = PathBuf::from(super::git_text(git_dir));
+    std::fs::create_dir(empty).map_err(|err| err.to_string())?;
+    let out = git::run_raw(
+        empty,
+        &["core.splitIndex=false"],
+        &[
+            ("GIT_DIR", git_dir.as_os_str()),
+            ("GIT_WORK_TREE", empty.as_os_str()),
+            ("GIT_NO_LAZY_FETCH", std::ffi::OsStr::new("1")),
+        ],
+        Some(index),
+        None,
+        &["ls-files", "-z", "--eol"],
+    )
+    .map_err(|err| err.reason())?;
+    if out.code != 0 {
+        return Err(out.stderr);
+    }
+    Ok(crate::git_attrs::eol_actions(&out.stdout))
+}
 
 /// A background `git check-attr` over the selected tree. For an index-based
 /// check the worker begins with `git read-tree`; [`Self::send_paths`] hands
@@ -366,49 +495,54 @@ pub(crate) struct AttrCheck {
 }
 
 impl AttrCheck {
-    fn start_from_tree(project: &Path, tree_hex: String) -> AttrCheck {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let project = project.to_path_buf();
-        let handle = std::thread::spawn(move || {
-            let source = format!("--source={tree_hex}");
-            let mut args = vec!["check-attr", &source, "--stdin", "-z"];
-            args.extend(CONVERSION_ATTRIBUTES);
-            let input = rx.recv().map_err(|_| "no paths were given".to_string())?;
-            let out = crate::git::run_raw(
-                &project,
-                &[],
-                &[("GIT_NO_LAZY_FETCH", std::ffi::OsStr::new("1"))],
-                None,
-                Some(input),
-                &args,
-            )
-            .map_err(|err| err.reason())?;
-            if out.code != 0 {
-                return Err(out.stderr);
-            }
-            Self::parse_answers(&out.stdout)
-        });
-        AttrCheck {
-            paths: Some(tx),
-            handle: Some(handle),
+    fn check_source(
+        project: &Path,
+        tree_hex: &str,
+        paths: std::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<Asked, String> {
+        let source = format!("--source={tree_hex}");
+        let mut args = vec!["check-attr", &source, "--stdin", "-z"];
+        args.extend(CONVERSION_ATTRIBUTES);
+        let input = paths
+            .recv()
+            .map_err(|_| "no paths were given".to_string())?;
+        let out = crate::git::run_raw(
+            project,
+            &[],
+            &[("GIT_NO_LAZY_FETCH", std::ffi::OsStr::new("1"))],
+            None,
+            Some(input),
+            &args,
+        )
+        .map_err(|err| err.reason())?;
+        if out.code != 0 {
+            return Err(out.stderr);
         }
+        Self::parse_answers(&out.stdout, None)
     }
 
+    /// A preview writes nothing in the project or the store: `--source` on
+    /// Git 2.40 and newer, else (or when `core.autocrlf` may be true, whose
+    /// question needs an index of the tree) a private index in the system
+    /// temp directory.
     pub(crate) fn start_preview(
         project: &Path,
         protected: &[&Path],
         tree_hex: String,
     ) -> AttrCheck {
-        if git::version(project).is_some_and(|version| version >= (2, 40)) {
-            return Self::start_from_tree(project, tree_hex);
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         let project = project.to_path_buf();
         let protected: Vec<PathBuf> = protected.iter().map(|path| path.to_path_buf()).collect();
         let handle = std::thread::spawn(move || {
+            let resolve = autocrlf_may_be_true(&project);
+            if !resolve && git::version(&project).is_some_and(|version| version >= (2, 40)) {
+                return Self::check_source(&project, &tree_hex, rx);
+            }
             let paths: Vec<&Path> = protected.iter().map(PathBuf::as_path).collect();
             let scratch = PreviewScratch::new(&project, &paths)?;
-            Self::check_index(&project, &scratch.path().join("index"), &tree_hex, rx, true)
+            let empty = resolve.then(|| scratch.path().join("empty"));
+            let index = scratch.path().join("index");
+            Self::check_index(&project, &index, empty.as_deref(), &tree_hex, rx, true)
         });
         AttrCheck {
             paths: Some(tx),
@@ -421,16 +555,23 @@ impl AttrCheck {
         let project = project.to_path_buf();
         let store = store.to_path_buf();
         let handle = std::thread::spawn(move || {
+            let resolve = autocrlf_may_be_true(&project);
             let tmp = store.join("tmp");
             std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-            let index = tmp.join(format!(
-                "wsnew-index-{:x}-{}.tmp",
+            let name = format!(
+                "wsnew-index-{:x}-{}",
                 std::process::id(),
                 new_hex(8).map_err(|e| e.message)?
-            ));
-            let result = Self::check_index(&project, &index, &tree_hex, rx, false);
+            );
+            let index = tmp.join(format!("{name}.tmp"));
+            let empty = resolve.then(|| tmp.join(format!("{name}.empty")));
+            let result =
+                Self::check_index(&project, &index, empty.as_deref(), &tree_hex, rx, false);
             for left in [&index, &index.with_extension("tmp.lock")] {
                 let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_file(left));
+            }
+            if let Some(empty) = &empty {
+                let _ = checkpoint_fs::wait_limit::bounded(|| std::fs::remove_dir(empty));
             }
             result
         });
@@ -440,13 +581,16 @@ impl AttrCheck {
         }
     }
 
+    /// `check-attr` over a private index of `tree`, and, given `empty` (a
+    /// folder to make, for [`eol_listing`]), git's end-of-line actions.
     fn check_index(
         project: &Path,
         index: &Path,
+        empty: Option<&Path>,
         tree: &str,
         paths: std::sync::mpsc::Receiver<Vec<u8>>,
         preview: bool,
-    ) -> Result<(usize, AttrAnswers), String> {
+    ) -> Result<Asked, String> {
         let run = if preview {
             git::run_preview_on_index
         } else {
@@ -459,10 +603,14 @@ impl AttrCheck {
         let mut args = vec!["check-attr", "--cached", "--stdin", "-z"];
         args.extend(CONVERSION_ATTRIBUTES);
         let out = run(project, index, Some(input), &args).map_err(|err| err.reason())?;
-        Self::parse_answers(&out)
+        let eol = match empty {
+            Some(empty) => Some(eol_listing(project, index, empty)?),
+            None => None,
+        };
+        Self::parse_answers(&out, eol)
     }
 
-    fn parse_answers(out: &[u8]) -> Result<(usize, AttrAnswers), String> {
+    fn parse_answers(out: &[u8], eol: Option<BTreeMap<String, String>>) -> Result<Asked, String> {
         let mut fields = out.split(|b| *b == 0);
         let mut seen = 0;
         let mut answers = Vec::new();
@@ -482,7 +630,7 @@ impl AttrCheck {
                 ));
             }
         }
-        Ok((seen, answers))
+        Ok(Asked { seen, answers, eol })
     }
 
     pub(crate) fn send_paths(&mut self, tree: &GitTree) {
@@ -496,19 +644,19 @@ impl AttrCheck {
         }
     }
 
-    fn answer(mut self, tree: &GitTree) -> Result<AttrAnswers, String> {
+    fn answer(mut self, tree: &GitTree) -> Result<Asked, String> {
         drop(self.paths.take());
-        let (seen, answers) = self
+        let asked = self
             .handle
             .take()
             .expect("the check owns its worker")
             .join()
             .map_err(|_| "the attribute check panicked".to_string())??;
         let want = (tree.rows.len() + tree.gitlinks.len()) * CONVERSION_ATTRIBUTES.len();
-        if seen != want {
-            return Err(format!("it answered {seen} of {want} questions"));
+        if asked.seen != want {
+            return Err(format!("it answered {} of {want} questions", asked.seen));
         }
-        Ok(answers)
+        Ok(asked)
     }
 }
 
@@ -570,7 +718,32 @@ mod tests {
         assert!(parse_lines("core.sparsecheckout=true", true)
             .other
             .is_some());
-        assert!(parse_lines("core.autocrlf=odd", true).autocrlf.is_some());
+        // A value git does not read as a boolean or `input` is never
+        // guessed at, and a later value does not undo it (git stops there).
+        for text in [
+            "core.autocrlf=odd",
+            "core.autocrlf=2",
+            "core.autocrlf= true",
+            "core.autocrlf=input ",
+            "core.autocrlf=odd\ncore.autocrlf=false",
+        ] {
+            assert!(parse_lines(text, true).other.is_some(), "{text}");
+            assert!(parse_lines(text, false).other.is_some(), "{text}");
+        }
+        // What git reads, in any case.
+        for (text, autocrlf) in [
+            ("core.autocrlf=TRUE", true),
+            ("core.autocrlf=Yes", true),
+            ("core.autocrlf=on", true),
+            ("core.autocrlf=1", true),
+            ("core.autocrlf=OFF", false),
+            ("core.autocrlf=0", false),
+            ("core.autocrlf=", false),
+            ("core.autocrlf=Input", false),
+        ] {
+            let c = parse_lines(text, true);
+            assert_eq!((c.autocrlf.is_some(), c.other), (autocrlf, None), "{text}");
+        }
         // Elsewhere any `true` is a reason, and LF is native.
         let c = parse_git_var_t("core.autocrlf=true\ncore.autocrlf=false");
         assert!(c.autocrlf.is_some() && !c.eol_crlf);
@@ -596,6 +769,45 @@ mod tests {
         assert_eq!(first_reason(&other, false), None);
         let filter = answers(&[("a", "eol", "lf"), ("a", "filter", "lfs")]);
         assert!(first_reason(&filter, true).is_some());
+    }
+
+    /// `core.autocrlf=true` acts only on a path git's own end-of-line action
+    /// leaves undecided (`git ls-files --eol`, the `attr/` column).
+    #[test]
+    fn autocrlf_true_is_judged_path_by_path() {
+        let why = "core.autocrlf is true";
+        let judged = |rows: &[(&str, &str)], paths: &[&str]| {
+            let eol: BTreeMap<String, String> = rows
+                .iter()
+                .map(|(path, action)| (path.to_string(), action.to_string()))
+                .collect();
+            autocrlf_reason(Some(&eol), paths.iter().copied(), why)
+        };
+        // Binary or LF: written as they are.
+        let kept = [
+            ("a.rs", "text=auto eol=lf"),
+            ("b.png", "-text"),
+            ("c.txt", "text eol=lf"),
+        ];
+        assert_eq!(judged(&kept, &["a.rs", "b.png", "c.txt"]), None);
+        // No attribute (or `text=unset`, which git lists the same way), `text`,
+        // `text=auto` and the CRLF ones take CRLF.
+        for action in [
+            "",
+            "text",
+            "text=auto",
+            "text eol=crlf",
+            "text=auto eol=crlf",
+        ] {
+            let one = judged(&[("t", action)], &["t"]).expect(action);
+            assert!(one.starts_with(why) && one.contains('t'), "{action}: {one}");
+        }
+        // One such path is enough, and a path git did not list is a reason.
+        assert!(judged(&kept, &["a.rs", "f.txt"])
+            .unwrap()
+            .contains("git did not say how it writes f.txt"));
+        // Without git's listing nothing is taken on trust.
+        assert!(autocrlf_reason(None, ["a.rs"].into_iter(), why).is_some());
     }
 
     #[test]
@@ -645,6 +857,12 @@ mod tests {
         assert!(checked_reason("working-tree-encoding", "UTF-16", false).is_some());
         assert!(checked_reason("text", "auto", true).is_some());
         assert!(checked_reason("text", "unset", true).is_none());
+        // `check-attr` says `unset` for `text=unset` too: the answers it gives
+        // are no reason by themselves, and `core.autocrlf` is judged by git's
+        // own listing instead (see `autocrlf_true_is_judged_path_by_path`).
+        let asked = AttrCheck::parse_answers(b"a\0text\0unset\0a\0eol\0lf\0", None).unwrap();
+        assert_eq!(asked.seen, 2);
+        assert_eq!(asked.answers, vec![("a".into(), "eol".into(), "lf".into())]);
     }
 
     #[test]
@@ -658,7 +876,19 @@ mod tests {
         assert_eq!(c.other, None);
         assert!(parse_git_var_t("core.autocrlf=true\n").autocrlf.is_some());
         assert!(parse_git_var_t("core.autocrlf\n").autocrlf.is_some());
-        assert!(parse_git_var_t("core.autocrlf=maybe\n").autocrlf.is_some());
+        assert!(parse_git_var_t("core.autocrlf=maybe\n").other.is_some());
+        // A filter driver named like a state: `filter=unset` runs it.
+        for key in [
+            "filter.unset.smudge",
+            "filter.set.clean",
+            "filter.unspecified.process",
+        ] {
+            assert!(
+                parse_git_var_t(&format!("{key}=x\n")).other.is_some(),
+                "{key}"
+            );
+        }
+        assert!(parse_git_var_t("filter.Unset.smudge=x\n").other.is_none());
         assert!(parse_git_var_t("core.autocrlf=false\n").autocrlf.is_none());
         assert!(parse_git_var_t("core.eol=crlf\n").eol_crlf);
         assert!(parse_git_var_t("core.symlinks=false\n").other.is_some());

@@ -50,13 +50,33 @@ const SAYS: &[Says] = &[
         "*.txt eol=crlf\n",
         false,
     ),
+    // `core.autocrlf=true` converts a path only where its attributes leave
+    // the line endings undecided: no attributes at all, or a path left out.
     ("autocrlf", &[("core.autocrlf", "true")], "", false),
-    // The last one counts, as for Git.
+    (
+        "autocrlf-partly",
+        &[("core.autocrlf", "true")],
+        "*.rs text=auto eol=lf\n",
+        false,
+    ),
+    (
+        "autocrlf-text",
+        &[("core.autocrlf", "true")],
+        "* text=auto\n",
+        false,
+    ),
+    // Every path pinned, by `eol=lf` or as binary: Git writes the blobs.
     (
         "autocrlf-pinned",
         &[("core.autocrlf", "true")],
-        "* text=auto eol=lf\n",
-        false,
+        "* text=auto eol=lf\n*.bin binary\n",
+        true,
+    ),
+    (
+        "autocrlf-binary",
+        &[("core.autocrlf", "true")],
+        "* -text\n",
+        true,
     ),
 ];
 

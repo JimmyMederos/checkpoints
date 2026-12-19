@@ -353,3 +353,51 @@ fn a_commit_that_is_gits_to_write_names_the_trees_it_did_not_take() {
     assert_eq!(text(&considered[0], &["name"]), "agent-1");
     assert_eq!(text(&considered[0], &["code"]), "ws/recycle-git-path");
 }
+
+/// `check-attr` prints `unset` for `-text` (binary) and for `text=unset`
+/// (undecided) alike. Under `core.autocrlf=true` git converts the second, so
+/// a recycle into it refuses; into the first it goes on and is exact (PR #171
+/// review, finding 1).
+#[test]
+fn autocrlf_true_tells_a_spelled_unset_text_from_binary() {
+    if !sudo_ok("autocrlf_true_tells_a_spelled_unset_text_from_binary") {
+        return;
+    }
+    let (w, c1, _) = world("autocrlf-spelled-unset");
+    let proj = w.proj();
+    let mut commits = Vec::new();
+    for (tag, attributes) in [("spelled", "* text=unset\n"), ("binary", "* -text\n")] {
+        write(&proj, ".gitattributes", attributes);
+        w.git(&proj, &["add", "-A"]);
+        w.git(&proj, &["commit", "-q", "-m", tag]);
+        commits.push(head(&w, "HEAD"));
+    }
+    let ws = agent_day(&w, "agent-1", &c1);
+    w.git(&proj, &["config", "core.autocrlf", "true"]);
+    let spelled = [
+        "ws",
+        "new",
+        "agent-2",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &commits[0],
+    ];
+    let out = ck(&w, &spelled);
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let said = format!("{}{}", out.stdout, out.stderr);
+    assert!(said.contains("ws/recycle-git-path"), "{said}");
+    let binary = [
+        "ws",
+        "new",
+        "agent-3",
+        "--recycle-from",
+        "agent-1",
+        "--sudo-scan",
+        "--rev",
+        &commits[1],
+    ];
+    ok(&w, &binary);
+    assert_exact(&w, &ws, &commits[1]);
+}
