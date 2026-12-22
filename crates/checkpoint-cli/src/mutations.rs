@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{shell_quote, CheckpointError, JsonObject, JsonValue};
 
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_store::save::{
@@ -529,7 +529,7 @@ fn save_root(
     }
 
     if !stated {
-        if let Some(recorded) = recorded_root_id(opened)? {
+        if let Some(recorded) = recorded_root_id(opened, &root)? {
             let wanted = checkpoint_capture::root_identity(&root);
             if checkpoint_capture::is_legacy_root_identity(&recorded) {
                 return Err(refusal(
@@ -662,7 +662,7 @@ fn workspace_above(
 /// The root identity the current head's latest checkpoint was captured
 /// from, or `None` when the store has no head yet (nothing to compare with).
 /// A head whose checkpoint cannot be read is an error, never "no identity".
-fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
+fn recorded_root_id(opened: &OpenedStore, root: &Path) -> Result<Option<String>, CliError> {
     let resolved = match opened.store.resolve(None) {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -693,13 +693,22 @@ fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
     .map(|lane| lane.payload)
     .map_err(|error| {
         // The record itself is fine, so a save onto it works once the
-        // directory does not have to be confirmed from the damaged list.
+        // directory does not have to be confirmed from the list.
         let mut error = flatten(error);
+        let damaged = ["cas/corrupt-object", "cas/missing-object"].contains(&error.code);
         error.message = format!(
-            "{}. The file list of the current head's checkpoint cannot be read, so the directory \
-             to save cannot be confirmed from it. Nothing was saved; to state it yourself, pass \
-             --root <dir> together with --store <dir>",
-            error.message
+            "{}. That object begins the file list of the current head's checkpoint and says which \
+             directory it was saved from, so nothing was saved now. If {} is the project of this \
+             store, `ckpt save --root {} --store {}` saves it{}",
+            error.message,
+            root.display(),
+            shell_quote(&root.to_string_lossy()),
+            shell_quote(&opened.root.to_string_lossy()),
+            if damaged {
+                ", and writes the object anew if the files are the same as in that checkpoint"
+            } else {
+                ""
+            },
         );
         error
     })?;

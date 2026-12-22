@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::files_list::List;
-use checkpoint_format::{JsonValue, RecordId};
+use checkpoint_format::{ContentHash, JsonValue, RecordId};
 use checkpoint_history::StoreReader;
 use checkpoint_testdir::damage_stored;
 use support::{
@@ -61,10 +61,21 @@ impl World {
     }
 
     fn ckpt(&self, args: &[&str]) -> Out {
-        let out = Command::new(env!("CARGO_BIN_EXE_ckpt"))
+        self.run(args, None)
+    }
+
+    /// When nothing is too young to be collected.
+    fn gc_in_2100(&self) -> Out {
+        self.run(&["gc", "--yes"], Some("4102444800000"))
+    }
+
+    fn run(&self, args: &[&str], now: Option<&str>) -> Out {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ckpt"));
+        command.env_remove("CHECKPOINT_RS_NOW_MS");
+        command.envs(now.map(|now| ("CHECKPOINT_RS_NOW_MS", now)));
+        let out = command
             .current_dir(self.project())
             .args(args)
-            .env_remove("CHECKPOINT_RS_NOW_MS")
             .output()
             .unwrap();
         Out {
@@ -344,30 +355,42 @@ fn a_missing_part_an_unknown_part_and_an_unknown_codec_read_as_three_things() {
     }
 }
 
-#[test]
-fn a_save_onto_a_list_with_a_damaged_part_goes_through_and_repairs_it() {
-    let world = World::empty("repair");
+/// A project of 90 files with one checkpoint of them.
+fn ninety(tag: &str) -> World {
+    let world = World::empty(tag);
     world.ok(&["init"]);
     for at in 0..90 {
         fs::write(world.project().join(format!("{at:02}")), format!("{at}\n")).unwrap();
     }
     world.ok(&["save"]);
+    world
+}
+
+/// Of the only checkpoint: the bytes of its manifest, and of the first part of
+/// its list that has files.
+fn manifest_and_part(world: &World) -> [Vec<u8>; 2] {
     let store = StoreReader::new(world.store());
     let id = world.codecs().into_keys().next().unwrap();
     let record = store.records.read(&RecordId::new(id).unwrap()).unwrap();
+    let files = record.lanes().unwrap().get("files").unwrap();
+    let manifest = files.as_object().unwrap().get("manifest_hash").unwrap();
+    let manifest = ContentHash::new(manifest.as_str().unwrap()).unwrap();
     let lane =
         checkpoint_history::lanes::open_lane(&store.blobs, &store.registry, &record, "files");
-    let Some(List::Parts(parts)) = lane.unwrap().list else {
-        panic!("90 files are stored in parts");
-    };
-    // Down to a part that has files.
-    let mut part = store.blobs.read_bytes(&parts[0].hash).unwrap();
-    while part.starts_with(b"{\"parts\"") {
+    let mut list = lane.unwrap().list.unwrap();
+    let mut part = Vec::new();
+    while let List::Parts(parts) = list {
+        part = store.blobs.read_bytes(&parts[0].hash).unwrap();
         let below = checkpoint_format::parse_json_bytes(&part).unwrap();
-        let below = List::take_from(&mut below.into_object().unwrap()).unwrap();
-        let List::Parts(below) = below else { break };
-        part = store.blobs.read_bytes(&below[0].hash).unwrap();
+        list = List::take_from(&mut below.into_object().unwrap()).unwrap();
     }
+    [store.blobs.read_bytes(&manifest).unwrap(), part]
+}
+
+#[test]
+fn a_save_onto_a_list_with_a_damaged_part_goes_through_and_repairs_it() {
+    let world = ninety("repair");
+    let [_, part] = manifest_and_part(&world);
     assert_eq!(damage_stored(&world.store(), &part), 1);
 
     let seen = world.ckpt(&["verify"]);
@@ -382,4 +405,88 @@ fn a_save_onto_a_list_with_a_damaged_part_goes_through_and_repairs_it() {
     world.ok(&["gc", "--yes"]);
     world.ok(&["verify"]);
     assert_eq!(world.files_of("main", "after"), tree(&world.project()));
+}
+
+/// The damaged copy stays in its pack after the repair. When that pack has
+/// something to collect, the collection has to write it anew.
+#[test]
+fn gc_collects_from_the_pack_that_a_repair_left_a_damaged_part_in() {
+    let world = ninety("repair-gc");
+    let [_, part] = manifest_and_part(&world);
+    // A second line, and nothing that keeps the first: what is left of one
+    // whose head was deleted long ago.
+    for name in ["heads/main.json", "current-head.json", "journal.jsonl"] {
+        fs::remove_file(world.store().join(name)).unwrap();
+    }
+    fs::write(world.project().join("89"), "edited\n").unwrap();
+    world.ok(&["save"]);
+    assert_eq!(damage_stored(&world.store(), &part), 1);
+    assert_eq!(world.ckpt(&["verify"]).code, 1);
+    world.ok(&["save"]);
+    world.ok(&["verify"]);
+    let before = world.codecs().len();
+
+    let gc = world.gc_in_2100();
+    assert_eq!(gc.code, 0, "{}", gc.text);
+    assert_eq!((before, world.codecs().len()), (2, 1), "{}", gc.text);
+    world.ok(&["verify"]);
+    assert_eq!(world.files_of("main", "after"), tree(&world.project()));
+}
+
+/// One checkpoint names a sound part in a wrong place. While something needs
+/// that checkpoint nothing is collected; without it, everything that the
+/// checkpoint which has the part right needs is kept.
+#[test]
+fn gc_never_takes_content_of_a_part_that_another_checkpoint_misplaces() {
+    let world = World::golden("diff-and-fork");
+    let (store, objects) = (world.store(), world.store().join("objects"));
+    let parts = tip_with_list_in_parts(&store, 60);
+    world.ok(&["verify"]);
+    let good = world.files_of("main", "good");
+    let head = fs::read_to_string(store.join("heads/main.json")).unwrap();
+    let other = head.replace("\"name\":\"main\"", "\"name\":\"good\"");
+    assert_ne!(head, other);
+    for part in &parts {
+        fs::write(store.join("heads/good.json"), &other).unwrap();
+        fs::write(store.join("heads/main.json"), &head).unwrap();
+        let payload =
+            format!(r#"{{"ignore":{{"patterns":[]}},"parts":[{{"first":"0","hash":"{part}"}}]}}"#);
+        set_lane_of_tip(&store, "files", 2, &payload);
+        let before = tree(&objects);
+        let gc = world.gc_in_2100();
+        assert!(gc.text.contains("gc/cannot-assess"), "{}", gc.text);
+        assert_eq!(tree(&objects), before, "nothing was deleted");
+
+        fs::write(store.join("heads/main.json"), &head).unwrap();
+        fs::remove_file(store.join("heads/good.json")).unwrap();
+        let gc = world.gc_in_2100();
+        assert_eq!(gc.code, 0, "{}", gc.text);
+        assert!(tree(&objects).len() < before.len(), "{}", gc.text);
+        world.ok(&["verify"]);
+        assert_eq!(world.files_of("main", &part[..8]), good);
+    }
+}
+
+/// The object that begins the list says which directory was saved. When it is
+/// damaged, `save` says what to run, and that mends it.
+#[test]
+fn a_save_onto_a_damaged_manifest_prints_the_command_that_repairs_it() {
+    let world = ninety("it's a top");
+    let [manifest, _] = manifest_and_part(&world);
+    assert_eq!(damage_stored(&world.store(), &manifest), 1);
+    let refused = world.ckpt(&["save"]);
+    assert_eq!(refused.code, 1, "{}", refused.text);
+    assert!(
+        refused.text.contains("cas/corrupt-object"),
+        "{}",
+        refused.text
+    );
+    let command = refused.text.split('`').nth(1).unwrap();
+    assert!(command.starts_with("ckpt save --root "), "{command}");
+    let command = command.replacen("ckpt", env!("CARGO_BIN_EXE_ckpt"), 1);
+    let done = Command::new("sh").args(["-c", &command]).output().unwrap();
+    assert!(done.status.success(), "{command}: {done:?}");
+    assert_eq!(world.codecs().len(), 1, "nothing changed");
+    world.ok(&["verify"]);
+    world.ok(&["save"]);
 }
