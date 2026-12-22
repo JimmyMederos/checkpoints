@@ -857,7 +857,12 @@ footer   (fixed 56 bytes, at EOF)
   hash and length so that a pack whose index is damaged can still be walked.
 - `written_at_ms` is when the object first entered the store. GC's grace window
   uses it instead of file mtime. Merging keeps the **oldest** `written_at_ms`
-  among duplicates; it never resets.
+  among duplicates. It resets in one case: when a pack is rewritten and a damaged
+  copy of the object goes with it, the object is taken from a good copy and gets the
+  time of the rewrite. With the old time the new pack could have the name of the
+  damaged one, which is there until the new one is durable. Tests:
+  `store/tests/packed_publish.rs :: merge_gives_a_mended_pack_a_name_of_its_own`,
+  `store/tests/gc_packs.rs :: a_mended_survivor_does_not_meet_its_damaged_twin`.
 - The pack name is the hex of `index_sha256`; two packs with the same name have
   identical indexes and therefore identical content sets. A pack whose file name
   differs from the SHA-256 of its index is unreadable (the name is part of the

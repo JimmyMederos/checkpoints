@@ -38,13 +38,14 @@
 //! The new pack is durable before any input is unlinked; a crash in between
 //! leaves duplicates across packs, harmless.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
 use checkpoint_cas::pack::{
-    encode_entry_header, encode_header, encode_tail, hex_from_raw, HashKeyed, IndexEntry, PackSet,
-    RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MAX_ENTRIES, PACK_MERGE_TRIGGER,
+    encode_entry_header, encode_header, encode_tail, hex_from_raw, HashKeyed, IndexEntry, PackFile,
+    PackSet, RawHash, ENTRY_HEADER_LEN, HEADER_LEN, PACK_DIR, PACK_MAX_ENTRIES, PACK_MERGE_TRIGGER,
     PACK_TARGET_BYTES,
 };
 use checkpoint_cas::BlobReader;
@@ -594,12 +595,22 @@ impl Publisher {
     fn merge_group(&self, set: &PackSet, group: &[usize]) -> Result<MergeStep, CheckpointError> {
         // One entry per distinct hash: the first copy, the OLDEST timestamp.
         let mut chosen: HashKeyed<(usize, IndexEntry, u64)> = HashKeyed::default();
+        let mut mended: HashSet<RawHash> = HashSet::new();
         for &pack_index in group {
-            for entry in &set.packs()[pack_index].index.entries {
-                chosen
-                    .entry(entry.hash)
-                    .and_modify(|c| c.2 = c.2.min(entry.written_at_ms))
-                    .or_insert((pack_index, *entry, entry.written_at_ms));
+            let pack = &set.packs()[pack_index];
+            for entry in &pack.index.entries {
+                match chosen.entry(entry.hash) {
+                    Entry::Vacant(first) => {
+                        first.insert((pack_index, *entry, entry.written_at_ms));
+                    }
+                    Entry::Occupied(mut first) => {
+                        let written_at_ms = &mut first.get_mut().2;
+                        *written_at_ms = entry.written_at_ms.min(*written_at_ms);
+                        if own_copy(pack, entry).is_none() {
+                            mended.insert(entry.hash);
+                        }
+                    }
+                }
             }
         }
         let mut order: Vec<(usize, IndexEntry, u64)> = chosen.into_values().collect();
@@ -623,13 +634,18 @@ impl Publisher {
         };
         for (pack_index, entry, written_at_ms) in order {
             let pack = &set.packs()[pack_index];
-            let Some(bytes) = self.sound_copy(pack, &entry)? else {
+            let Some((bytes, from_elsewhere)) = self.sound_copy(pack, &entry)? else {
                 // Never propagate a corrupt entry. The writer's staged file
                 // is swept by its Drop; every input stays untouched.
                 return Ok(MergeStep::Corrupt {
                     pack: pack.name.clone(),
                     hash: hex_from_raw(&entry.hash),
                 });
+            };
+            let written_at_ms = if from_elsewhere || mended.contains(&entry.hash) {
+                mended_at(written_at_ms)
+            } else {
+                written_at_ms
             };
             if let Some(finished) = writer.append(&entry.hash, &bytes, written_at_ms)? {
                 publish_pack(finished)?;
@@ -698,22 +714,23 @@ impl Publisher {
     /// The object of `entry` for a pack that takes the place of `pack`, always
     /// rehashed. A save writes an object it finds damaged anew, into another
     /// pack; that copy is taken where the one in `pack` is the damaged one,
-    /// which can go with its pack then. `None`: there is no good copy.
+    /// which can go with its pack then. With it, whether it is that other copy;
+    /// see [`mended_at`]. `None`: there is no good copy.
     fn sound_copy(
         &self,
-        pack: &checkpoint_cas::pack::PackFile,
+        pack: &PackFile,
         entry: &IndexEntry,
-    ) -> Result<Option<Vec<u8>>, CheckpointError> {
-        let own = match pack.read_entry(entry) {
-            Ok(bytes) if Sha256::digest(&bytes) == entry.hash => return Ok(Some(bytes)),
-            other => other.map(drop),
-        };
+    ) -> Result<Option<(Vec<u8>, bool)>, CheckpointError> {
+        if let Some(bytes) = own_copy(pack, entry) {
+            return Ok(Some((bytes, false)));
+        }
         let reader = self.blob_reader()?;
         reader.refresh_pack_set()?;
         match reader.read_bytes(&ContentHash::new(hex_from_raw(&entry.hash))?) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(_) => own
-                .map(|()| None)
+            Ok(bytes) => Ok(Some((bytes, true))),
+            Err(_) => pack
+                .read_entry(entry)
+                .map(|_| None)
                 .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name)),
         }
     }
@@ -724,7 +741,7 @@ impl Publisher {
     /// it is the caller's witnessed, staged, recoverable step.
     pub(crate) fn rewrite_pack_without(
         &self,
-        pack: &checkpoint_cas::pack::PackFile,
+        pack: &PackFile,
         drop: &HashSet<RawHash>,
     ) -> Result<Rewrite, CheckpointError> {
         let mut survivors: Vec<&IndexEntry> = pack
@@ -741,10 +758,15 @@ impl Publisher {
         let mut state = PackDirState::default();
         let mut replaced = false;
         for entry in survivors {
-            let Some(bytes) = self.sound_copy(pack, entry)? else {
+            let Some((bytes, from_elsewhere)) = self.sound_copy(pack, entry)? else {
                 return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
             };
-            if let Some(finished) = writer.append(&entry.hash, &bytes, entry.written_at_ms)? {
+            let written_at_ms = if from_elsewhere {
+                mended_at(entry.written_at_ms)
+            } else {
+                entry.written_at_ms
+            };
+            if let Some(finished) = writer.append(&entry.hash, &bytes, written_at_ms)? {
                 self.finalize_pack(finished, &mut state, false)?;
                 replaced = true;
             }
@@ -759,6 +781,20 @@ impl Publisher {
         self.sync_pack_dirs(&state)?;
         Ok(Rewrite::Replaced)
     }
+}
+
+/// The object of `entry` as `pack` has it, unless that is damaged.
+fn own_copy(pack: &PackFile, entry: &IndexEntry) -> Option<Vec<u8>> {
+    let bytes = pack.read_entry(entry).ok()?;
+    (Sha256::digest(&bytes) == entry.hash).then_some(bytes)
+}
+
+/// The time for an object of which a damaged copy is left out. A pack is named
+/// after its index, and that is the same for a damaged pack and a good one with
+/// the same objects and times: with the old time the new pack could not be put
+/// beside the damaged one. The collector then waits its grace once more.
+fn mended_at(written_at_ms: u64) -> u64 {
+    now_ms().max(written_at_ms.saturating_add(1))
 }
 
 fn is_promote_collision(error: &CheckpointError) -> bool {

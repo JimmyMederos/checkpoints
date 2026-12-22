@@ -247,6 +247,25 @@ fn a_damaged_survivor_is_taken_from_its_good_copy() {
     }
 }
 
+/// The new pack would have the name of a damaged one that is there already, as
+/// one of a collection that was stopped can be.
+#[test]
+fn a_mended_survivor_does_not_meet_its_damaged_twin() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let a = b"old orphan a\n".to_vec();
+    let pack = write_pack(&root, &[(&survivor, old()), (&a, old())]);
+    let twin = write_pack(&root, &[(&survivor, old())]);
+    damage(&pack, &survivor);
+    damage(&twin, &survivor);
+    write_pack(&root, &[(&survivor, young())]);
+    remove_loose(&root, &survivor);
+    gc(&root, true).unwrap();
+    assert!(!pack.exists() && !readable(&root, &a));
+    assert!(readable(&root, &survivor));
+    gc(&root, true).unwrap();
+}
+
 #[test]
 fn a_damaged_survivor_refuses_the_sweep_before_anything_is_removed() {
     let root = support::fixture();
