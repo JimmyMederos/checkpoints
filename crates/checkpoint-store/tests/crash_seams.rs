@@ -1,7 +1,7 @@
 //! Crash-seam post-mortem suite (harness = false: this binary is also the
 //! crash child). Protocol:
 //! arming needs BOTH `CHECKPOINT_ALLOW_CRASH_POINTS=1`
-//! and `CHECKPOINT_CRASH_AT=<name>`; the seam announces on stdout and aborts
+//! and `CHECKPOINT_CRASH_AT=<name>`; the seam announces on stdout and dies
 //! without destructors. Each case spawns THIS executable as the probe, lets
 //! it die at the named seam, then asserts post-mortem invariants over the
 //! store it left behind.
@@ -70,7 +70,7 @@ fn probe_args() -> SaveArgs<'static> {
 }
 
 /// The crash child: init a store at `$2` and run one save prefix. When the
-/// seam is armed this never returns normally — `crash_point` aborts.
+/// seam is armed this never returns normally — `crash_point` kills.
 fn probe(root: &Path) {
     let outcome = match init_store(root, "proj", "root", || FIXED_MS) {
         Ok(outcome) => outcome,
@@ -158,13 +158,13 @@ fn run_publish_probe(root: &Path, envs: &[(&str, &str)]) -> (std::process::ExitS
     )
 }
 
-/// Assert the probe died by SIGABRT (a real process death, no unwinding, no
+/// Assert the probe died by SIGKILL (a real process death, no unwinding, no
 /// destructors) with the synchronous announce marker as its last stdout.
 /// THE EXECUTED-COVERAGE REGISTRY: a seam name
-/// enters here ONLY through [`assert_abort_at`] — the point where this suite
+/// enters here ONLY through [`assert_killed_at`] — the point where this suite
 /// has asserted BOTH the child's death AND the synchronous announcement.
 /// Constants, comments, setup code, and unused branches cannot register.
-fn assert_abort_at(
+fn assert_killed_at(
     seam: &str,
     #[cfg_attr(windows, allow(unused_variables))] // signal evidence is unix-only (review F6)
     status: std::process::ExitStatus,
@@ -175,8 +175,8 @@ fn assert_abort_at(
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6), // SIGABRT
-            "probe must die by abort at {seam}, got {status}"
+            Some(9), // SIGKILL
+            "probe must die by SIGKILL at {seam}, got {status}"
         );
     }
     assert_eq!(
@@ -263,7 +263,7 @@ fn seam_manifests_written_record_unwritten() -> Result<(), String> {
             ),
         ],
     );
-    assert_abort_at("save:manifests-written-record-unwritten", status, &stdout);
+    assert_killed_at("save:manifests-written-record-unwritten", status, &stdout);
 
     // Complete manifests: exactly the two lane blobs sit in objects/.
     let mut object_files = all_files_under(&root.0.join("objects"));
@@ -304,7 +304,7 @@ fn seam_record_written_head_unmoved() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", "save:record-written-head-unmoved"),
         ],
     );
-    assert_abort_at("save:record-written-head-unmoved", status, &stdout);
+    assert_killed_at("save:record-written-head-unmoved", status, &stdout);
 
     // Exactly ONE record was durably written.
     let records_dir = root.0.join("records");
@@ -466,7 +466,7 @@ fn boundary_death_before_promotion(seam: &'static str) -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     let (_, address) = expected_address(&root.0);
     assert!(!address.exists(), "{seam}: destination must be ABSENT");
@@ -510,7 +510,7 @@ fn seam_promoted() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     // Whole bytes at their address, verified by the READ-SIDE reader.
     reopen_clean(&root.0, seam, Some(PAYLOAD))?;
@@ -544,7 +544,7 @@ fn seam_dest_synced() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     reopen_clean(&root.0, seam, Some(PAYLOAD))?;
 
@@ -577,7 +577,7 @@ fn dedup_publish_crosses_the_directory_barrier() -> Result<(), String> {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6),
+            Some(9),
             "a dedup publish must cross the directory barrier, got {status}"
         );
     }
@@ -611,7 +611,7 @@ fn unarmed_production_fires_no_seam() -> Result<(), String> {
 /// scanning, which counted comments/constants/unused branches as proof):
 ///
 /// 1. EXECUTED == DECLARED SLICE: every name this suite registered through
-///    `assert_abort_at` must equal LOCAL_PROVEN_SLICE exactly. Deleting a
+///    `assert_killed_at` must equal LOCAL_PROVEN_SLICE exactly. Deleting a
 ///    kill invocation while leaving its constant or comment FAILS HERE.
 /// 2. PARTITION: the three suites' slices are pairwise disjoint and their
 ///    union is exactly `seam::CRASH_POINTS` — this suite's slice, the verb
@@ -767,6 +767,9 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--crash-probe" {
         probe(Path::new(&args[2]));

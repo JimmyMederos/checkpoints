@@ -749,6 +749,9 @@ fn run_executor_as(
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 {
         let root = Path::new(&args[2]);

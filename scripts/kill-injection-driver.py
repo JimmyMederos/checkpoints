@@ -41,6 +41,7 @@ RESUME = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
 ANON_RESUMED = re.compile(r"^<\.\.\. \?\?\? resumed>\)\s+=\s+\?$")
 TERMINAL = re.compile(r"^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+$")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+STAGED_SYNC = re.compile(r"^fsync\((\d+<[^>]*/\.ckpt-wsnew-[^/>]+/tree/[^>]+>)\s*\)")
 WRITABLE = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|TMPFILE)\b")
 
 
@@ -57,7 +58,12 @@ def proc_info(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     status = Path(f"/proc/{pid}/status").read_text()
     return {
-        "state": fields[0],
+        # State and tracer must come from one read. A tracee that exits
+        # between the two files would otherwise pair a live state with the
+        # tracer link its death cleared, and look like a foreign process.
+        # The kernel reads the tracer before the state, so in this file a
+        # link cleared by death always comes with Z or X.
+        "state": re.search(r"^State:\s+(\w)", status, re.M)[1],
         "parent": int(fields[1]), "group": int(fields[2]), "session": int(fields[3]),
         "start": fields[19],
         "tgid": int(re.search(r"^Tgid:\s+(\d+)", status, re.M)[1]),
@@ -128,6 +134,23 @@ def mutating(name, body):
                                    or WRITABLE.search(body) is not None)
 
 
+def paced_sync(body, before):
+    """Whether `body` is a sync that `ws new` makes by the clock.
+
+    It syncs one staged project file whenever 100 ms of writing have passed,
+    so whether and where that call appears depends on the machine's speed. It
+    changes no name and no byte: a kill after it leaves what a kill after the
+    call before it leaves. It is neither a position nor counted in an ordinal.
+
+    Only the writer of project files sets a file's time, and it does so right
+    before this sync. `before` is the thread's last call among CANDIDATES. The
+    syncs of what ckpt itself puts in the tree (its marker, `.git`) follow a
+    write, and stay positions.
+    """
+    synced = STAGED_SYNC.match(body)
+    return synced is not None and before.startswith(f"utimensat({synced[1]}, NULL, ")
+
+
 class Controller:
     def __init__(self, process, root, target, artifacts, cpu):
         self.process = process
@@ -146,6 +169,8 @@ class Controller:
         self.pending_birth = {}
         self.birth_is_thread = {}
         self.unfinished = {}
+        self.last_candidate = {}
+        self.ended = set()
         self.exiting_groups = set()
         self.pending_exit_unknown = {}
         self.exit_unknown_tails = []
@@ -231,6 +256,20 @@ class Controller:
             leader = self.leaders[pid]
             if not self.group_death_acknowledged(leader):
                 raise Failure(f"trace ended with a pending syscall stop: {pid}")
+
+    def check_tracer(self, stderr):
+        """A tracer that gave up or died took every tracee with it.
+
+        Only a tree kill may do that. Otherwise strace reports the end of the
+        first process, whether that one ran on or was the caller killed.
+        """
+        if self.killed and self.target["mode"] == "tree":
+            return
+        for line in stderr.splitlines():
+            if line.startswith("strace: ptrace("):
+                raise Failure("tracer failed: " + line)
+        if not any(self.identities.get(pid) == "root" for pid in self.ended):
+            raise Failure("tracer ended before the first process did")
 
     def owned_pidfd(self, leader):
         before = proc_info(leader)
@@ -337,8 +376,25 @@ class Controller:
             self.descriptors[pid] = self.owned_pidfd(info["tgid"])
         if pid not in self.descriptors:
             raise Failure(f"refusing signal to unknown process {pid}")
+        if sig == signal.SIGKILL:
+            self.wait_tracer_idle()
         # pidfds cannot race PID reuse, even when a parent reaps a killed child.
         signal.pidfd_send_signal(self.descriptors[pid], sig)
+
+    def wait_tracer_idle(self, timeout=5):
+        """Wait until strace has finished with the stop it just printed.
+
+        strace prints a group stop first and calls PTRACE_LISTEN after. A
+        tracee killed in between makes that call fail, strace gives up, and
+        --kill-on-exit ends the processes a caller kill must leave running.
+        strace does not sleep between the two, so once it sleeps (in wait4,
+        or on a full trace pipe) the call is behind it.
+        """
+        deadline = time.monotonic() + timeout
+        while (state := proc_info(self.process.pid)["state"]) != "S":
+            if state in {"Z", "X"} or time.monotonic() >= deadline:
+                raise Failure(f"tracer not waiting before the kill: state {state}")
+            time.sleep(0.0002)
 
     def consume(self, line):
         self.last_event = line
@@ -373,6 +429,7 @@ class Controller:
             tail = self.pending_exit_unknown.pop(pid)
             self.exit_unknown_tails.append({**tail, "terminal": line})
         if body.startswith("+++"):
+            self.ended.add(pid)
             leader = self.leaders.get(pid)
             if leader in self.group_stops:
                 acknowledgements = self.group_stops[leader]
@@ -458,6 +515,10 @@ class Controller:
             if child:
                 self.replay_deferred(int(child[1]))
         if name not in CANDIDATES:
+            return
+        before = self.last_candidate.get(pid, "")
+        self.last_candidate[pid] = body
+        if paced_sync(body, before):
             return
         self.ordinals[pid, name] += 1
         position = self.record(pid, name, body)
@@ -649,7 +710,10 @@ def run(args):
         ordinal = target["ordinal"]
         if not 1 <= ordinal <= 65535:
             raise Failure(f"target ordinal outside strace when= range: {ordinal}")
-        command += ["-e", f"inject={target['syscall']}:signal=SIGSTOP:when={ordinal}"]
+        # Paced syncs before the target raise its native ordinal: stop at
+        # every fsync from there on, and resume those that are not the target.
+        onwards = "+" if target["syscall"] == "fsync" else ""
+        command += ["-e", f"inject={target['syscall']}:signal=SIGSTOP:when={ordinal}{onwards}"]
     command += ["--"]
     started = time.monotonic()
     controller = None
@@ -698,6 +762,7 @@ def run(args):
                 if any(word in detail for word in ("Operation not permitted", "Permission denied", "ptrace")):
                     return {"skip": "ptrace unavailable: " + detail}
                 raise Failure("no mutating calls traced: " + detail)
+            controller.check_tracer((directory / "stderr").read_text(errors="replace"))
             if target and controller.killed is None:
                 raise Failure("target counted position was never reached: " + json.dumps(target))
             return {"positions": controller.positions, "killed": controller.killed,

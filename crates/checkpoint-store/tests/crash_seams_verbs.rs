@@ -329,7 +329,7 @@ fn run_probe(
 
 /// Executed-coverage registry: names enter ONLY here, at the point where
 /// this suite has asserted the child's death AND the announcement.
-fn assert_abort_at(
+fn assert_killed_at(
     seam: &str,
     #[cfg_attr(windows, allow(unused_variables))] // signal evidence is unix-only (review F6)
     status: std::process::ExitStatus,
@@ -340,8 +340,8 @@ fn assert_abort_at(
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6), // SIGABRT — real process death, no unwinding
-            "probe must die by abort at {seam}, got {status}"
+            Some(9), // SIGKILL — real process death, no unwinding
+            "probe must die by SIGKILL at {seam}, got {status}"
         );
     }
     assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
@@ -364,7 +364,7 @@ fn seam_rewound_rescue() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     let rescue = head_json(&root.0, "pre-main-0817").expect("rescue head must be NAMED");
@@ -407,7 +407,7 @@ fn seam_first_save_current_unwritten() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     let publisher = Publisher::open(&root.0).unwrap();
     let heads = HeadStore::new(&publisher);
@@ -467,7 +467,7 @@ fn seam_save_head_moved() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     let rescue = head_json(&root.0, "pre-main-0817").expect("rescue named");
@@ -508,7 +508,7 @@ fn seam_fork_current_unmoved() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     let side = head_json(&root.0, "side").expect("fork head complete");
@@ -535,7 +535,7 @@ fn seam_fork_journal_unwritten() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     assert!(head_json(&root.0, "side").is_some(), "fork head survived");
@@ -556,7 +556,7 @@ fn seam_delete_removed() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     assert!(head_json(&root.0, "extra").is_none(), "the head is removed");
@@ -578,7 +578,7 @@ fn seam_overwrite_rescue() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     let rescue = head_json(&root.0, "pre-main-0817").expect("rescue named");
@@ -606,7 +606,7 @@ fn seam_overwrite_moved() -> Result<(), String> {
             ("CHECKPOINT_CRASH_AT", seam),
         ],
     );
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
 
     assert_all_heads_complete(&root.0, seam);
     let rescue = head_json(&root.0, "pre-main-0817").expect("rescue named");
@@ -650,7 +650,7 @@ fn unarmed_production_fires_no_verb_seam() -> Result<(), String> {
 
 /// COVERAGE LAW: every verb-owned seam name has exactly one proof above.
 fn declared_verb_seams_exactly_covered() -> Result<(), String> {
-    // EXECUTED registrations (assert_abort_at only) must equal the declared
+    // EXECUTED registrations (assert_killed_at only) must equal the declared
     // verb seam list exactly (constants and comments cannot
     // register coverage).
     let mut executed = PROVEN.lock().unwrap().clone();
@@ -668,6 +668,9 @@ fn declared_verb_seams_exactly_covered() -> Result<(), String> {
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 && args[1] == "--verbs-probe" {
         verbs_probe(&args[2], Path::new(&args[3]));
