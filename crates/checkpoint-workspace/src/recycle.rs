@@ -123,6 +123,7 @@ mod attach;
 pub mod cost;
 mod eligible;
 mod execute;
+mod holders;
 mod place;
 mod prove;
 mod resume;
@@ -138,7 +139,7 @@ pub use eligible::{plan, plan_from, preview, tool_state_notes};
 pub use execute::{execute, execute_or_stop, Stopped};
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
-use {eligible::*, execute::*, staged::*, times::PlacingTime, util::*};
+use {eligible::*, execute::*, holders::*, staged::*, times::PlacingTime, util::*};
 
 /// Every staging container a recycle makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-recycle-";

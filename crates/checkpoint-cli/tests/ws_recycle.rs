@@ -40,6 +40,9 @@ mod auto_route;
 mod auto_route_more;
 #[path = "ws_recycle/exact.rs"]
 mod exact;
+#[cfg(target_os = "linux")]
+#[path = "ws_recycle/passing.rs"]
+mod passing;
 #[path = "ws_recycle/refusals.rs"]
 mod refusals;
 #[path = "ws_recycle/review_r1.rs"]

@@ -224,3 +224,32 @@ fn a_continue_under_another_umask_finishes() {
     assert_eq!(state_of(&w, "agent-2"), "ready");
     assert_eq!(w.git(&ws, &["status", "--porcelain"]), "");
 }
+
+/// `--continue` looks who uses the tree before it saves what was written since,
+/// not only before it removes anything.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_continue_in_a_tree_in_use_saves_nothing_first() {
+    if !sudo_ok("a_continue_in_a_tree_in_use_saves_nothing_first") {
+        return;
+    }
+    let (w, _c1, c2) = setup("continue-in-use");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:mid-clear", &c2);
+    write(&ws, "notes/LATE.md", "written since\n");
+    let records = w.records();
+    let mut holder = std::process::Command::new("sleep")
+        .arg("120")
+        .current_dir(&ws)
+        .spawn()
+        .unwrap();
+    let args = ["ws", "new", "agent-2", "--continue", "--sudo-scan"];
+    let out = ck(&w, &args);
+    let _ = holder.kill();
+    let _ = holder.wait();
+    assert_eq!(out.code_word(), "ws/recycle-in-use", "{}", out.stderr);
+    assert_eq!(w.records(), records, "a rescue was recorded");
+    let out = ck(&w, &args);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2, "in use, then not");
+}

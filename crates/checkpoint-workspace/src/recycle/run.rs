@@ -266,6 +266,8 @@ impl Run<'_> {
         if phase == RECYCLE_INTENT || phase == RECYCLE_CLEARING {
             if resumed {
                 staged_check(&self.tree_path)?;
+                // As a first run's plan does, before a rescue is written.
+                last_holders_check(&self.tree_path, self.sudo_scan)?;
                 if phase == RECYCLE_INTENT {
                     self.clear_staging()?;
                     self.prove_intent_again()?;

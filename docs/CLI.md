@@ -1616,7 +1616,9 @@ only when none of these apply:
   `stale/process-scan-unavailable`, `stale/sudo-scan-failed` (cannot tell):
   an entry, or one of the user's processes, could not be looked at. A process
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
-  be inspected without privilege and is listed in `uninspectable`;
+  be inspected without privilege and is listed in `uninspectable` (ckpt looks
+  again for up to two seconds while each of them began less than ten seconds
+  before it, as a `sudo` that is over soon did);
   `--sudo-scan` runs the read-only `ckpt-holder-scan` helper through
   `/usr/bin/sudo -n`. It requires a trusted helper at
   `/usr/local/libexec/ckpt-holder-scan` or at the absolute path in
@@ -2265,7 +2267,8 @@ path, or a slot folder of `<project>.ws`).
   own tree, `ws/recycle-project-tree`), that no process of yours uses (the
   holder scan of `ws reclaim --stale`: `ws/recycle-in-use`; a process it
   cannot inspect makes it `ws/cannot-tell`, exit 3, unless `--sudo-scan`
-  reads those through `sudo -n`), with nothing `ws reclaim` would refuse
+  reads those through `sudo -n`; one that began less than ten seconds before
+  ckpt may be over soon, so ckpt looks again for up to two seconds), with nothing `ws reclaim` would refuse
   (unreadable paths, nested repositories, mounts, an operation in progress,
   commits only a detached HEAD holds, `ws/...`), no staged changes (the
   index is replaced: `ws/recycle-staged`), and no path of the new commit

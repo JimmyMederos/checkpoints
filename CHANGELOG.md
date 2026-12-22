@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
+  `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
+  `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.
+  `--continue` of a recycle looks before it saves anything, too.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,
