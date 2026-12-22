@@ -188,7 +188,6 @@ fn crash(project: &Project, verb: &str, head: &str, seam: &str) {
     let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args([verb, head, "--yes", "--confirm-unusual"])
         .current_dir(&project.tree)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
         .env("CHECKPOINT_CRASH_AT", seam)
         .output()
@@ -237,7 +236,6 @@ fn run_printed_recovery(project: &Project, verb: &str, flag: &str) {
         let output = Command::new("sh")
             .args(["-c", &command])
             .current_dir(&project.scratch.0)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .output()
             .unwrap();
         assert!(
@@ -428,7 +426,6 @@ fn a_late_mount_refuses_without_touching_the_mounted_tree() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(["restore-files", "main", "--yes", "--confirm-unusual"])
         .current_dir(&project.tree)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)

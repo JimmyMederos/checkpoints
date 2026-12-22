@@ -44,7 +44,6 @@ pub(super) fn run(cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(BIN)
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()
@@ -62,7 +61,6 @@ pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
         .current_dir(cwd)
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
         .env("CHECKPOINT_CRASH_AT", seam)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("run crash seam");
     Outcome {

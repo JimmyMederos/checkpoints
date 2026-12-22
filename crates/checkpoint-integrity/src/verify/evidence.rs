@@ -5,7 +5,6 @@ use checkpoint_format::CheckpointError;
 use checkpoint_history::error::Error;
 use checkpoint_history::store::StoreReader;
 
-use crate::envelope::{open_all, KeyProvider, SealedEntry};
 use crate::jsval::field;
 use crate::receipts::{
     explain_missing_object, quarantine_copy, why_it_is_gone, StoreFs, GONE_OVERFLOWED,
@@ -345,108 +344,42 @@ pub(super) fn paths_by_hash(payload: &JsonValue) -> std::collections::HashMap<St
     map
 }
 
-/// A MANIFEST THAT PARSES IS NOT A CHECKPOINT THAT RESTORES: sealed values
-/// are OPENED, exactly as a restore opens them. A key we were not given is
-/// NOT damage — cannot-tell, because nothing was learned about whether the
-/// values survived.
-pub(super) fn verify_sealed(
+/// Sealed ENV values: older versions of ckpt could write them, this one does
+/// not read them. The objects are checked like any other; the values inside
+/// are neither damaged nor intact, so this is one cannot-tell per checkpoint.
+pub(super) fn note_sealed(
     record_id: &str,
     lane: &str,
     payload: &JsonValue,
-    key_provider: Option<&dyn KeyProvider>,
     recorder: &mut Recorder,
 ) {
-    let providers = field(payload, "providers")
+    let sealed: usize = field(payload, "providers")
         .and_then(JsonValue::as_array)
-        .map(|providers| providers.to_vec())
-        .unwrap_or_default();
-    let mut sealed: Vec<SealedEntry> = Vec::new();
-    for provider in &providers {
-        let scope = field(provider, "scope").cloned().unwrap_or(JsonValue::Null);
-        let entries = field(provider, "entries")
-            .and_then(JsonValue::as_array)
-            .map(|entries| entries.to_vec())
-            .unwrap_or_default();
-        for row in entries {
-            sealed.push(SealedEntry {
-                name: field(&row, "name").cloned().unwrap_or(JsonValue::Null),
-                scope: scope.clone(),
-                envelope: field(&row, "envelope").cloned().unwrap_or(JsonValue::Null),
-            });
-        }
-    }
-    if sealed.is_empty() {
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|provider| field(provider, "entries")?.as_array())
+        .map(<[JsonValue]>::len)
+        .sum();
+    if sealed == 0 {
         return;
     }
-    let base = || -> JsonObject {
+    recorder.record(
+        VERIFY_CANNOT_TELL,
         JsonObject::from([
             ("q", JsonValue::from("sealed-entries-open")),
             ("kind", JsonValue::from(OBJECT_RECORD)),
             ("id", JsonValue::from(record_id)),
             ("lane", JsonValue::from(lane)),
-        ])
-    };
-    let Some(provider) = key_provider else {
-        let mut row = base();
-        row.set("sealed", JsonValue::Int(sealed.len() as i64));
-        row.set(
-            "detail",
-            JsonValue::from(format!(
-                "{} sealed value(s) were NOT checked: no key was supplied, so this run cannot say whether they survived — pass --key-file or CHECKPOINT_ENV_KEY for a full verdict",
-                sealed.len()
-            )),
-        );
-        recorder.record(VERIFY_CANNOT_TELL, row, true);
-        return;
-    };
-    let capture_id = field(payload, "capture_id");
-    match open_all(provider, &sealed, capture_id) {
-        Ok(opened) => {
-            let mut row = base();
-            row.set("sealed", JsonValue::Int(opened.len() as i64));
-            recorder.record(VERIFY_INTACT, row, true);
-        }
-        Err(error) => {
-            let failures = error
-                .detail
-                .get("failures")
-                .and_then(JsonValue::as_array)
-                .map(|rows| rows.to_vec())
-                .unwrap_or_default();
-            // A key this run was not given is cannot-tell, never damage
-            // (three-state honesty): the envelope throws env/key-missing
-            // (or env/unknown-key[-version]) when it cannot open an entry.
-            let not_my_key = !failures.is_empty()
-                && failures.iter().all(|row| {
-                    matches!(
-                        field(row, "code").and_then(JsonValue::as_str),
-                        Some("env/key-missing" | "env/unknown-key" | "env/unknown-key-version")
-                    )
-                });
-            let mut row = base();
-            row.set("sealed", JsonValue::Int(sealed.len() as i64));
-            row.set(
+            ("sealed", JsonValue::Int(sealed as i64)),
+            (
                 "detail",
-                JsonValue::from(if not_my_key {
-                    format!(
-                        "sealed with a key this run was not given ({}), so nothing is being claimed about those values",
-                        error.code
-                    )
-                } else {
-                    reason_checkpoint(&error)
-                }),
-            );
-            recorder.record(
-                if not_my_key {
-                    VERIFY_CANNOT_TELL
-                } else {
-                    VERIFY_DAMAGED
-                },
-                row,
-                true,
-            );
-        }
-    }
+                JsonValue::from(format!(
+                    "this checkpoint holds {sealed} sealed environment value(s), which this version of ckpt does not read; they are kept, and nothing is being claimed about them"
+                )),
+            ),
+        ]),
+        true,
+    );
 }
 
 /// `countOrphans(objectsDir, referenced)` — objects on disk that nothing

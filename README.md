@@ -198,7 +198,7 @@ limitations, such as the instant before an unlink (H76, H101).
 | `checkpoint-capture` | tree capture, ignore rules, stat cache |
 | `checkpoint-reconcile` | tree planner and restore executor |
 | `checkpoint-store` | the single write authority: save, heads, lock, gc, upgrade |
-| `checkpoint-integrity` | verify, prove, sealed ENV values |
+| `checkpoint-integrity` | verify and prove |
 | `checkpoint-diff` | checkpoint and tree diffs |
 | `checkpoint-verbs` | load, take and restore composition |
 | `checkpoint-workspace` | agent workspaces: create, recycle, release, reclaim, restore |

@@ -3,59 +3,38 @@ use super::support::{
 };
 use checkpoint_format::JsonValue;
 use checkpoint_history::store::StoreReader;
-use checkpoint_integrity::envelope::StaticKeyProvider;
 use checkpoint_integrity::verify::{
     verify_store, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT,
 };
 
-#[test]
-fn keyless_sealed_values_are_cannot_tell_not_damaged() {
-    // regression: a key this run was NOT
-    // GIVEN (provider answers null → env/key-missing) is cannot-tell, never
-    // damage.
-    let store_copy = fixture_copy("full-lanes", "keyless");
-    let store = StoreReader::new(&store_copy);
-    let wrong_id = StaticKeyProvider::new().insert("some-other-key", "1", &[0x03; 32]);
-    let verdict = verify_store(&store, Some(&wrong_id), true, || 0.0).expect("verify");
-    assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
-    let rows = findings(&verdict);
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
+/// The one finding a store with sealed values and no damage has.
+fn sealed_finding(verdict: &JsonValue) -> JsonValue {
+    assert_eq!(state_of(verdict), VERIFY_CANNOT_TELL);
+    let rows = findings(verdict);
+    assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(
-        field(row, "q").and_then(JsonValue::as_str),
+        field(&rows[0], "q").and_then(JsonValue::as_str),
         Some("sealed-entries-open")
     );
     assert_eq!(
-        field(row, "state").and_then(JsonValue::as_str),
+        field(&rows[0], "state").and_then(JsonValue::as_str),
         Some(VERIFY_CANNOT_TELL)
     );
-    assert_eq!(
-        field(row, "detail").and_then(JsonValue::as_str),
-        Some(
-            "sealed with a key this run was not given (env/unopenable-entries), so nothing is being claimed about those values"
-        )
-    );
-    let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+    rows[0].clone()
 }
 
 #[test]
-fn wrong_key_is_damage_not_cannot_tell() {
-    // A key that IS given but cannot authenticate is a statement about the
-    // bytes: env/authentication-failed → damaged (three-state honesty cuts
-    // both ways).
-    let store_copy = fixture_copy("full-lanes", "wrongkey");
-    let store = StoreReader::new(&store_copy);
-    let wrong_key = StaticKeyProvider::new().insert("conformance-key", "1", &[0x04; 32]);
-    let verdict = verify_store(&store, Some(&wrong_key), true, || 0.0).expect("verify");
-    assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
-    let rows = findings(&verdict);
-    assert_eq!(rows.len(), 1);
-    let detail = field(&rows[0], "detail")
-        .and_then(JsonValue::as_str)
-        .expect("detail");
-    assert!(
-        detail.starts_with("env/unopenable-entries: "),
-        "damaged sealed rows carry reason(error): {detail}"
+fn sealed_values_are_said_once_and_called_neither_damaged_nor_intact() {
+    let store_copy = fixture_copy("full-lanes", "sealed");
+    let verdict = verify_store(&StoreReader::new(&store_copy), true, || 0.0).expect("verify");
+    let row = sealed_finding(&verdict);
+    let sealed = field(&row, "sealed").and_then(JsonValue::as_int).unwrap();
+    assert!(sealed > 1, "one finding for several values: {sealed}");
+    assert_eq!(
+        field(&row, "detail").and_then(JsonValue::as_str),
+        Some(format!(
+            "this checkpoint holds {sealed} sealed environment value(s), which this version of ckpt does not read; they are kept, and nothing is being claimed about them"
+        ).as_str())
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
@@ -97,7 +76,7 @@ fn unreadable_object_is_cannot_tell_never_damage() {
     }
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     assert!(
@@ -127,7 +106,7 @@ fn unreadable_object_is_cannot_tell_never_damage() {
 fn quick_can_never_say_intact_and_lists_no_rows() {
     let store_copy = fixture_copy("single-files", "quick");
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, false, || 0.0).expect("verify");
+    let verdict = verify_store(&store, false, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     // Every referenced object is a cannot-tell COUNT but NOT a listed row.
     let objects = field(&verdict, "checked")
@@ -158,7 +137,7 @@ fn quick_still_catches_gone_bytes() {
     let (_hash, blob) = first_blob(&store_copy);
     std::fs::remove_file(&blob).expect("remove blob");
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, false, || 0.0).expect("verify");
+    let verdict = verify_store(&store, false, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     let rows = findings(&verdict);
     assert!(
@@ -181,7 +160,7 @@ fn a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not() {
     std::fs::write(&journal, format!("{original}{{\"seq\": 99, \"ts\": \"2026"))
         .expect("tear tail");
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_INTACT);
     assert_eq!(
         field(&verdict, "journal")
@@ -196,7 +175,7 @@ fn a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not() {
     assert!(!lines.is_empty());
     lines.insert(0, "{torn interior");
     std::fs::write(&journal, lines.join("\n") + "\n").expect("tear interior");
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     assert_eq!(
         field(&verdict, "journal")
@@ -227,7 +206,7 @@ fn a_directory_at_an_object_address_is_cannot_tell_eisdir() {
     std::fs::remove_file(&blob).expect("remove blob");
     std::fs::create_dir_all(&blob).expect("directory in its place");
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     assert!(
@@ -279,7 +258,7 @@ fn an_unreadable_lane_manifest_is_cannot_tell_on_both_legs() {
     }
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     assert!(
@@ -326,7 +305,7 @@ fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
     std::fs::create_dir_all(&manifest).expect("directory in its place");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     assert!(
@@ -378,7 +357,7 @@ fn an_oversized_head_is_cannot_tell_never_damaged() {
     std::fs::write(&head_path, text).expect("rewrite head");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     assert!(
@@ -418,7 +397,7 @@ fn a_record_filed_under_another_records_id_is_damaged_not_intact() {
     std::fs::copy(path_of(&tip), path_of(&parent)).expect("copy tip over parent");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     let rows = findings(&verdict);
     assert!(
@@ -443,7 +422,7 @@ fn garbage_current_head_is_damaged_naming_the_file() {
 
     // Absent current-head.json is fine (healthy store, zero findings).
     std::fs::remove_file(&current_path).expect("remove current-head.json");
-    let absent = verify_store(&store, None, true, || 0.0).expect("verify");
+    let absent = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&absent), VERIFY_INTACT, "{absent:?}");
     assert!(findings(&absent).is_empty(), "{absent:?}");
 
@@ -454,7 +433,7 @@ fn garbage_current_head_is_damaged_naming_the_file() {
         ("invalid-utf8", &[0xff][..], "json/invalid-utf8: "),
     ] {
         std::fs::write(&current_path, bytes).expect("write current-head.json");
-        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        let verdict = verify_store(&store, true, || 0.0).expect("verify");
         assert_eq!(state_of(&verdict), VERIFY_DAMAGED, "{label}: {verdict:?}");
         let rows = findings(&verdict);
         assert!(
@@ -488,7 +467,7 @@ fn unreadable_current_head_is_cannot_tell_not_damaged() {
     );
     let original = std::fs::read(&current_path).expect("read original");
     std::fs::write(&current_path, huge).expect("write oversized current-head.json");
-    let over = verify_store(&store, None, true, || 0.0).expect("verify");
+    let over = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&over), VERIFY_CANNOT_TELL, "{over:?}");
     let over_rows = findings(&over);
     assert!(
@@ -540,7 +519,7 @@ fn unreadable_current_head_is_cannot_tell_not_damaged() {
         return;
     }
 
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
     let rows = findings(&verdict);
     assert!(
@@ -590,7 +569,7 @@ fn an_unlistable_pack_folder_makes_a_missing_loose_blob_cannot_tell() {
     std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o000)).expect("chmod");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     std::fs::set_permissions(&pack_dir, std::fs::Permissions::from_mode(0o755))
         .expect("chmod back");
 
@@ -631,7 +610,7 @@ fn a_future_head_schema_is_reported_separately_from_damage() {
         checkpoint_format::canonicalize(&JsonValue::Object(head)).unwrap(),
     )
     .unwrap();
-    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), true, || 0.0).unwrap();
     assert_eq!(state_of(&verdict), "unknown-schema");
     let row = &findings(&verdict)[0];
     assert_eq!(
@@ -641,7 +620,7 @@ fn a_future_head_schema_is_reported_separately_from_damage() {
     assert_eq!(field(row, "id").and_then(JsonValue::as_str), Some("main"));
 
     std::fs::write(path, b"{").unwrap();
-    let verdict = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+    let verdict = verify_store(&StoreReader::new(&root), true, || 0.0).unwrap();
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
@@ -663,7 +642,7 @@ fn malformed_head_versions_are_damaged_and_the_tip_is_still_checked() {
         r#""99999999999999999999.0""#,
     ] {
         std::fs::write(&path, format!(r#"{{"schema_version":{version}}}"#)).unwrap();
-        let report = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap();
+        let report = verify_store(&StoreReader::new(&root), true, || 0.0).unwrap();
         assert_eq!(state_of(&report), VERIFY_DAMAGED, "{version}: {report:?}");
         let rows = findings(&report);
         for question in ["head-schema-supported", "head-names-a-checkpoint"] {
@@ -691,7 +670,7 @@ fn damaged_records_outrank_well_formed_future_records() {
     std::fs::create_dir_all(future.parent().unwrap()).unwrap();
     std::fs::write(future, r#"{"schema_version":"2.1"}"#).unwrap();
     let store = StoreReader::new(&root);
-    let report = verify_store(&store, None, true, || 0.0).unwrap();
+    let report = verify_store(&store, true, || 0.0).unwrap();
     assert_eq!(state_of(&report), "unknown-schema", "{report:?}");
 
     let damaged = record_path(&"e".repeat(64));
@@ -714,7 +693,7 @@ fn damaged_records_outrank_well_formed_future_records() {
         r#"{"schema_version":"2.99999999999999999999"}"#,
     ] {
         std::fs::write(&damaged, content).unwrap();
-        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        let report = verify_store(&store, true, || 0.0).unwrap();
         assert_eq!(state_of(&report), VERIFY_DAMAGED, "{content}: {report:?}");
         for (id, state) in [
             ("e".repeat(64), VERIFY_DAMAGED),
@@ -746,11 +725,11 @@ fn direct_verify_differentiates_unsupported_and_damaged_store_configs() {
         checkpoint_format::canonicalize(&JsonValue::Object(config)).unwrap(),
     )
     .unwrap();
-    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    let error = verify_store(&StoreReader::new(&root), true, || 0.0).unwrap_err();
     assert_eq!(error.code_string(), "store/unknown-schema-major");
 
     std::fs::write(path, b"{").unwrap();
-    let error = verify_store(&StoreReader::new(&root), None, true, || 0.0).unwrap_err();
+    let error = verify_store(&StoreReader::new(&root), true, || 0.0).unwrap_err();
     assert_eq!(error.code_string(), "store/config-unreadable");
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
@@ -788,19 +767,10 @@ fn sealed_values_are_verified_with_their_manifest_in_one_of_several_packs() {
         std::fs::remove_file(blob).unwrap();
     }
     let store = StoreReader::new(&root);
-    let keyless = verify_store(&store, None, true, || 0.0).unwrap();
-    assert_eq!(state_of(&keyless), VERIFY_CANNOT_TELL);
-    assert_eq!(findings(&keyless).len(), 1);
+    let verdict = verify_store(&store, true, || 0.0).unwrap();
+    sealed_finding(&verdict);
     assert_eq!(
-        field(&findings(&keyless)[0], "q").and_then(JsonValue::as_str),
-        Some("sealed-entries-open")
-    );
-
-    let key = StaticKeyProvider::new().insert("conformance-key", "1", &[0x03; 32]);
-    let keyed = verify_store(&store, Some(&key), true, || 0.0).unwrap();
-    assert_eq!(state_of(&keyed), VERIFY_INTACT, "{keyed:?}");
-    assert_eq!(
-        field(field(&keyed, "packs").unwrap(), "count").and_then(JsonValue::as_int),
+        field(field(&verdict, "packs").unwrap(), "count").and_then(JsonValue::as_int),
         Some(blobs.len() as i64)
     );
     let _ = std::fs::remove_dir_all(root.parent().unwrap());

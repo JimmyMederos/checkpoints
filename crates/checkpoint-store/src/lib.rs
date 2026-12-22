@@ -28,7 +28,6 @@ mod gc;
 pub mod heads;
 pub mod init;
 pub mod journal;
-pub mod lane_env;
 pub mod lock;
 pub mod manifest;
 pub mod publish;

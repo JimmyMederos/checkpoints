@@ -179,8 +179,7 @@ it was created with mode 0700.
 
 Non-goals: an attacker who can write the store can deny service and can
 re-stamp the config hash (A1). The engine promises tamper-**evidence** and safe
-refusal, not tamper-proofing against store writers. Sealed ENV values are
-protected by a key that never lives in the store.
+refusal, not tamper-proofing against store writers.
 
 **Mount topology.** Identity comparisons are device plus inode. They detect a
 bind alias of a compared directory itself, and on Linux the destructive paths
@@ -266,7 +265,6 @@ never a crossing missed).
   boundary_precedes_ignore`; `capture/tests/observe_walk.rs ::
   other_vcs_metadata_is_protected_at_any_depth_like_git`,
   `the_workspace_marker_is_protected_at_the_root_only`;
-  `capture/tests/state_lane.rs :: floor_inside_store_refuses`;
   `reconcile/tests/plan_units/boundaries.rs :: protected_names_are_inert_in_the_manifest_and_protected_on_disk`,
   `other_vcs_metadata_and_the_root_workspace_marker_are_protected_too`;
   `verbs/tests/take_verb.rs :: other_vcs_metadata_and_the_root_marker_are_boundaries_too`.

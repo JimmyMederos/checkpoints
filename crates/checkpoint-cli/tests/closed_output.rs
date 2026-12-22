@@ -22,10 +22,7 @@ impl Project {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ckpt"));
-        command
-            .current_dir(&self.0)
-            .env_remove("CHECKPOINT_ENV_KEY")
-            .args(args);
+        command.current_dir(&self.0).args(args);
         command
     }
 
@@ -187,56 +184,5 @@ fn piped_diff_escapes_file_rows_selectors_and_notices() {
     assert!(
         !text.contains(['\x1b', '\t', '\u{202e}', '\u{200b}']),
         "{text}"
-    );
-}
-
-#[test]
-fn a_key_file_one_byte_over_the_limit_refuses() {
-    let project = Project::new();
-    let key = project.0.join("key");
-    fs::write(&key, [b'x'; 64 * 1024]).unwrap();
-    project.ok(&["verify", "--key-file", key.to_str().unwrap()]);
-    fs::write(&key, [b'x'; 64 * 1024 + 1]).unwrap();
-    let out = project
-        .command(&["verify", "--key-file", key.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let doc = checkpoint_format::parse_json_bytes(&out.stdout).unwrap();
-    assert_eq!(
-        doc.as_object().unwrap().get("code").unwrap().as_str(),
-        Some("cli/key-file-too-large")
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_fifo_key_file_refuses_without_a_writer() {
-    use std::time::{Duration, Instant};
-
-    let project = Project::new();
-    let key = project.0.join("key");
-    assert!(Command::new("mkfifo").arg(&key).status().unwrap().success());
-    let mut child = project
-        .command(&["verify", "--key-file", key.to_str().unwrap(), "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("--key-file waited for a FIFO writer");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let doc = checkpoint_format::parse_json_bytes(&out.stdout).unwrap();
-    assert_eq!(
-        doc.as_object().unwrap().get("code").unwrap().as_str(),
-        Some("cli/key-file-not-regular")
     );
 }

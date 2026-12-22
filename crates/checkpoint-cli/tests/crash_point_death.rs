@@ -29,7 +29,6 @@ fn ckpt(home: &PathBuf, proj: &PathBuf, args: &[&str], crash_at: Option<&str>) -
         .args(args)
         .env("HOME", home)
         .env("PWD", proj)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
         .env_remove("CHECKPOINT_CRASH_AT");

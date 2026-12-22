@@ -105,19 +105,11 @@ fn load_dry_run_and_unconfirmed_ceremony_change_no_bytes() {
 }
 
 #[test]
-fn load_missing_operand_opens_store_before_usage_and_bad_key_precedes_motion() {
+fn load_missing_operand_opens_store_before_usage() {
     let temp = TempDir::new("load-open-order");
     let absent = run(&temp.0, &["load"]);
     assert_eq!(absent.code, 1);
     assert!(absent.stderr.contains("cli/no-project"));
-    initialize(&temp.0);
-    let before = tree_bytes(&temp.0.join(".checkpoints"));
-    let bad_key = run(
-        &temp.0,
-        &["load", "main", "--yes", "--key-file", "/definitely/absent"],
-    );
-    assert_eq!(bad_key.code, 1);
-    assert_eq!(tree_bytes(&temp.0.join(".checkpoints")), before);
 }
 
 #[test]

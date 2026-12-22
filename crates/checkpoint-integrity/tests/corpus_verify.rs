@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use checkpoint_format::value::JsonObject;
 use checkpoint_format::JsonValue;
 use checkpoint_history::store::StoreReader;
-use checkpoint_integrity::envelope::StaticKeyProvider;
 use checkpoint_integrity::verify::verify_store;
 
 fn corpus_dir() -> PathBuf {
@@ -102,11 +101,6 @@ fn canonical(value: &JsonValue) -> String {
     checkpoint_format::canonicalize(value).expect("answers are canonical-safe")
 }
 
-/// The pinned conformance key (`conformance-key` v1 = 32 bytes of 0x03).
-fn conformance_provider() -> StaticKeyProvider {
-    StaticKeyProvider::new().insert("conformance-key", "1", &[0x03; 32])
-}
-
 fn expected_doc(corpus: &Path, fixture: &str) -> JsonValue {
     let text = std::fs::read_to_string(corpus.join("expected").join(format!("{fixture}.json")))
         .expect("expected doc");
@@ -130,7 +124,7 @@ fn expected_answer<'a>(doc: &'a JsonValue, key: &str) -> &'a JsonValue {
         .unwrap_or_else(|| panic!("expected doc carries answers.{key}"))
 }
 
-/// Strip `detail` from every finding row (the truncated-record exception).
+/// Strip `detail` from every finding row.
 fn strip_finding_details(value: &JsonValue) -> JsonValue {
     let object = value.as_object().expect("verdict object");
     let mut out = JsonObject::new();
@@ -152,6 +146,13 @@ fn strip_finding_details(value: &JsonValue) -> JsonValue {
         }
     }
     JsonValue::Object(out)
+}
+
+/// The recorded answer, as given to a run without a key.
+fn without_key(answer: &JsonValue) -> JsonValue {
+    let mut answer = answer.as_object().expect("verdict object").clone();
+    answer.set("key_supplied", JsonValue::Bool(false));
+    JsonValue::Object(answer)
 }
 
 #[test]
@@ -187,11 +188,19 @@ fn verify_matches_the_corpus() {
         copy_dir(&corpus.join("fixtures").join(fixture), &store_copy);
 
         let store = StoreReader::new(&store_copy);
-        let provider = conformance_provider();
-        let verdict = verify_store(&store, Some(&provider), true, || now).expect("verify");
+        let verdict = verify_store(&store, true, || now).expect("verify");
         let store_path = store_copy.display().to_string();
         let mine = normalize_paths(&verdict, &store_path, "$STORE");
-        let expected = expected_answer(&doc, "verify").clone();
+        // The original engine was given the key of the one fixture that has
+        // sealed values; ckpt takes none, so it answers as that engine did
+        // without the key.
+        let sealed = fixture == "full-lanes";
+        let answer = if sealed {
+            "verify_without_key"
+        } else {
+            "verify"
+        };
+        let expected = without_key(expected_answer(&doc, answer));
 
         if fixture == "truncated-record" {
             // The exception must stay honest: the expected finding details
@@ -214,25 +223,18 @@ fn verify_matches_the_corpus() {
                 canonical(&strip_finding_details(&expected)),
                 "truncated-record verify mismatch (details stripped)"
             );
+        } else if sealed {
+            // Same rows, states and counts; the sentence is ours.
+            assert_eq!(
+                canonical(&strip_finding_details(&mine)),
+                canonical(&strip_finding_details(&expected)),
+                "sealed verify mismatch (details stripped)"
+            );
         } else {
             assert_eq!(
                 canonical(&mine),
                 canonical(&expected),
                 "verify mismatch on fixture {fixture}"
-            );
-        }
-
-        if fixture == "full-lanes" {
-            // verify_without_key: same walk, no provider. The committed
-            // expected doc already answers cannot-tell (the no-key-supplied
-            // branch), so this compares exactly.
-            let verdict = verify_store(&store, None, true, || now).expect("verify");
-            let mine = normalize_paths(&verdict, &store_path, "$STORE");
-            let expected = expected_answer(&doc, "verify_without_key").clone();
-            assert_eq!(
-                canonical(&mine),
-                canonical(&expected),
-                "verify_without_key mismatch on full-lanes"
             );
         }
 

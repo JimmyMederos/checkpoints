@@ -80,7 +80,6 @@ pub fn ckpt(cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("spawn ckpt");
     Outcome {
@@ -138,7 +137,6 @@ pub fn ckpt_paused(cwd: &Path, seam: &str, args: &[&str], while_paused: impl FnO
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

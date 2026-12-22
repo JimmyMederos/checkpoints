@@ -9,12 +9,12 @@
 //! `save --files`, `restore-files`, `fork`, `delete`, `overwrite`, `undo`,
 //! `redo`, `load`, `take`) run through the real store, capture, and materializer
 //! crates. The read-only `size-report` uses capture's live-tree accounting and
-//! `diff` uses checkpoint-diff's bounded comparison engine; ENV-only `restore`
-//! is available, and `gc` completes the command set. `prove` writes
+//! `diff` uses checkpoint-diff's bounded comparison engine, and `gc` completes
+//! the command set. `prove` writes
 //! only the scratch directory it rehearses into (operator-named via `--into`,
 //! or a temporary one it removes).
 //!
-//! The argument parser, key loading, `emit`/`summarizeDetail`/`bytes` and the
+//! The argument parser, `emit`/`summarizeDetail`/`bytes` and the
 //! per-verb text renders follow the original JavaScript CLI's contract. The
 //! top-level refusal reporter is separate: see
 //! [`refusal`] and `docs/CLI.md` for the exit codes and the `--json` envelope.
@@ -56,7 +56,6 @@ pub mod refusal;
 pub mod render;
 mod report_verbs;
 mod restore_files_verb;
-mod restore_verb;
 pub mod store;
 mod travel_verbs;
 mod upgrade_verb;
@@ -83,11 +82,10 @@ use checkpoint_integrity::verify::{
     render_verify, verify_store, CANNOT_TELL_CODES as IO_CANNOT_TELL_CODES, VERIFY_CANNOT_TELL,
     VERIFY_DAMAGED, VERIFY_UNKNOWN_SCHEMA,
 };
-use checkpoint_integrity::KeyProvider;
 
 use crate::args::ParsedArgs;
 use crate::emit::{emit, pretty, Output};
-use crate::store::{load_key_provider, now_ms, resolve_store, CliError};
+use crate::store::{now_ms, resolve_store, CliError};
 
 /// How long this command waits for a busy store lock: `--lock-timeout`, else
 /// `CKPT_LOCK_TIMEOUT`, else [`checkpoint_store::DEFAULT_LOCK_WAIT`]. Whole
@@ -136,14 +134,20 @@ fn parse_limit(flags: &ParsedArgs) -> Result<Option<i64>, CliError> {
     }
 }
 
-/// The shared open: resolve the store (never minting) and load the key
-/// provider — every verb does both, and the key is loaded for every command.
-pub(crate) fn open(
-    flags: &ParsedArgs,
-) -> Result<(store::OpenedStore, Option<store::EnvKeyProvider>), CliError> {
-    let opened = resolve_store(flags)?;
-    let key = load_key_provider(flags, &opened.config)?;
-    Ok((opened, key))
+/// The refusal for a word that is not a command. A word that was one says
+/// what became of it.
+pub(crate) fn unknown_command(name: &str) -> CliError {
+    let mut detail = JsonObject::from([("command", JsonValue::from(name))]);
+    let message = if name == "restore" {
+        "`ckpt restore` was removed: it re-applied saved environment values, which this version does not read. For files use `ckpt load`, `ckpt take` or `ckpt restore-files`".to_string()
+    } else {
+        detail.set(
+            "hint",
+            JsonValue::from("run `ckpt --help` to list the commands"),
+        );
+        format!("unknown command: {name}")
+    };
+    refusal("cli/unknown-command", message, detail).into()
 }
 
 fn verify_error(error: CliError) -> CliError {
@@ -173,6 +177,10 @@ fn verify_error(error: CliError) -> CliError {
 
 fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
     let (parsed, boolean_error) = args::parse_for_dispatch(argv)?;
+    // Before the flags: those it took are gone too.
+    if parsed.command == "restore" {
+        return Err(unknown_command("restore"));
+    }
     let help_requested = parsed.command == "help" || parsed.flag_bool("help");
     if help_requested {
         if let Some(error) = boolean_error {
@@ -262,14 +270,13 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "take" => file_verbs::cmd_take(parsed, stdout),
         "size-report" => report_verbs::cmd_size_report(parsed, stdout),
         "diff" => diff_verb::cmd_diff(parsed, stdout),
-        "restore" => restore_verb::cmd_restore(parsed, stdout),
         "gc" => gc_verb::cmd_gc(parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
         "restore-files" => restore_files_verb::cmd_restore_files(parsed, stdout),
         "materialize" => materialize_verb::cmd_materialize(parsed, stdout),
         "heads" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let against = parsed.flag("against").unwrap_or("main");
             let listing = answers::list_heads_answer(&opened.store, against)?;
             let lines = heads_view::heads_lines(&opened, &listing, parsed.flag_bool("all"));
@@ -277,7 +284,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "log" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let limit = parse_limit(parsed)?;
             let result = opened.store.log(
                 parsed.positional.first().map(String::as_str),
@@ -290,7 +297,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "journal" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let limit = parse_limit(parsed)?;
             let view = opened
                 .store
@@ -307,14 +314,14 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "show" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let result =
                 answers::show_answer(&opened.store, parsed.positional.first().map(String::as_str))?;
             emit(parsed, &result, &render::show_lines(&result), stdout)?;
             Ok(0)
         }
         "graph" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let detail = parsed.flag("detail").unwrap_or("full");
             let budget = match parsed.flag("budget") {
                 None => DEFAULT_GRAPH_BUDGET_BYTES,
@@ -344,13 +351,11 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         }
         "verify" => {
             let opened = resolve_store(parsed).map_err(verify_error)?;
-            let key = load_key_provider(parsed, &opened.config)?;
             // Verification writes nothing. The exit code distinguishes
             // intact (0), damaged (1), and a scan that is inconclusive or
             // encounters an unsupported schema (3).
             let verdict = verify_store(
                 &opened.store,
-                key.as_ref().map(|provider| provider as &dyn KeyProvider),
                 !parsed.flag_bool("quick"), // MUTANT:cli-verify-ignores-quick
                 now_ms,
             )
@@ -370,7 +375,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "prove" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             // DOES THIS CHECKPOINT ACTUALLY COME BACK — the rehearsal. It
             // writes only the scratch it restores into (never the store,
             // never your tree), and its EXIT CODE is the answer: 0 proved,
@@ -408,7 +413,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "ids" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let result = answers::ids_answer(&opened.store)?;
             let mut lines = Vec::new();
             for row in result.as_array().unwrap_or(&[]) {
@@ -449,7 +454,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             Ok(0)
         }
         "reachability" => {
-            let (opened, _) = open(parsed)?;
+            let opened = resolve_store(parsed)?;
             let result = answers::reachability_answer(&opened.store, now_ms())?;
             let mut lines = Vec::new();
             let roots = result.as_object().and_then(|r| r.get("roots"));
@@ -514,18 +519,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             emit(parsed, &result, &lines, stdout)?;
             Ok(0)
         }
-        other => Err(refusal(
-            "cli/unknown-command",
-            format!("unknown command: {other}"),
-            JsonObject::from([
-                ("command", JsonValue::from(other)),
-                (
-                    "hint",
-                    JsonValue::from("run `ckpt --help` to list the commands"),
-                ),
-            ]),
-        )
-        .into()),
+        other => Err(unknown_command(other)),
     }
 }
 

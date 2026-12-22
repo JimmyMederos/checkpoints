@@ -8,7 +8,7 @@ use checkpoint_history::store::StoreReader;
 use checkpoint_history::{capture_provenance, plan_restore};
 
 /// `planRestore`'s wire shape; serialization belongs to the show answer.
-pub(crate) fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
+fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         (
             "apply",
@@ -62,7 +62,7 @@ pub(crate) fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
 pub fn show_answer(store: &StoreReader, reference: Option<&str>) -> Result<JsonValue, Error> {
     let from = store.resolve(reference)?;
     let record = store.records.read(&RecordId::new(from.id.clone())?)?;
-    let restore_plan = plan_restore(&record, &store.registry, None)?;
+    let restore_plan = plan_restore(&record, &store.registry)?;
     let capture = capture_provenance(store, &record)?;
     Ok(JsonValue::Object(JsonObject::from([
         ("from", from.to_json()),

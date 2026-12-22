@@ -14,10 +14,6 @@
 //!
 //! Implemented here (the read-side crates deliberately do not carry them):
 //!
-//! - `capture_provenance` — needed because
-//!   `full-lanes` `show_first` carries a NON-null capture. Implemented
-//!   over `RecordStoreReader`/`read_manifest`; the algorithm's evidence is
-//!   the records themselves, so a read-only implementation loses nothing.
 //! - `list_heads_answer` — the heads listing over per-head storage, composed
 //!   from `reachable_objects` (the same walk the collector uses) plus
 //!   `divergence`.
@@ -48,6 +44,25 @@ pub enum Produced {
         dependency: &'static str,
         note: String,
     },
+}
+
+/// Answers the original engine gave about sealed environment values and state
+/// cursors. ckpt no longer writes or opens those lanes, so these rows have
+/// nothing to be compared with; every other row of the same fixtures is.
+pub fn removed(fixture: &str, key: &str) -> Option<&'static str> {
+    match (fixture, key) {
+        ("full-lanes", "verify") => Some("opened the sealed values with their key"),
+        ("full-lanes", "show_first") => Some("planned to restore the sealed values"),
+        (
+            "writer-lanes",
+            "writer_lanes_env_shape"
+            | "writer_lanes_env_open_roundtrip"
+            | "writer_lanes_state_barrier"
+            | "writer_lanes_state_window"
+            | "writer_lanes_state_cursors",
+        ) => Some("captured the env and state lanes"),
+        _ => None,
+    }
 }
 
 /// The generator's `errorInfo`: `{code, message, detail?}`. The code a
@@ -144,13 +159,9 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
         | "writer_lanes_record_integrity"
         | "writer_lanes_serial"
         | "writer_lanes_lane_entries" => writer_lanes_identity_answer(key, fixture, expected, work),
-        "writer_lanes_files_entry"
-        | "writer_lanes_files_entry_count"
-        | "writer_lanes_env_shape"
-        | "writer_lanes_env_open_roundtrip"
-        | "writer_lanes_state_barrier"
-        | "writer_lanes_state_window"
-        | "writer_lanes_state_cursors" => writer_lanes_reconstruction_answer(key, expected, work),
+        "writer_lanes_files_entry" | "writer_lanes_files_entry_count" => {
+            writer_lanes_reconstruction_answer(key, expected, work)
+        }
         "diff_c1_to_c2_files" => attempt(&store, |s| diff_c1_to_c2(s, Detail::Files)),
         "diff_c1_to_c2_hunks" => attempt(&store, |s| diff_c1_to_c2(s, Detail::Hunks)),
         "diff_since_fork" => attempt(&store, |s| {
@@ -162,8 +173,7 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
             };
             diff_since_fork(s, Some("side"), Some("main"), &options)
         }),
-        "verify" => attempt(&store, |s| verify_answer(s, expected, true, now)),
-        "verify_without_key" => attempt(&store, |s| verify_answer(s, expected, false, now)),
+        "verify" | "verify_without_key" => attempt(&store, |s| verify_answer(s, now)),
         "prove" | "prove_no_files_lane" => prove_answer(&store, &fixture.name, work, now),
         "prove_on_copy" => prove_on_copy_answer(fixture, work, now),
         "prove_damaged_copy" => prove_damaged_copy_answer(fixture, work, now),

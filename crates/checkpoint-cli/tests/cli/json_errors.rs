@@ -53,7 +53,6 @@ impl Fixture {
         let output = Command::new(BIN)
             .current_dir(self.project())
             .args(args)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .output()
             .expect("spawn ckpt");

@@ -210,7 +210,7 @@ pub(crate) fn cmd_resolve(
     resolution: Resolution,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let (opened, _) = crate::open(parsed)?;
+    let opened = crate::store::resolve_store(parsed)?;
     checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
         resolve_in_store(parsed, verb, resolution, &opened.root, stdout)
     })

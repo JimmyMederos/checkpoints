@@ -207,7 +207,6 @@ impl World {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
             .env_remove("CHECKPOINT_CRASH_AT")

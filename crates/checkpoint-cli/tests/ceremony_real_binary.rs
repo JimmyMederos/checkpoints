@@ -74,7 +74,6 @@ fn run_cli_in(cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(BIN)
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()

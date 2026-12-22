@@ -1,4 +1,4 @@
-//! Store resolution and env-key loading for the read-only CLI.
+//! Store resolution for the CLI.
 //!
 //! Opening never mints a store (see the crate docs): this binary writes
 //! nothing here, so an absent `store.json` is the `cli/no-project`
@@ -239,13 +239,8 @@ impl CliError {
     }
 }
 
-mod keys;
 mod location;
 
-pub(crate) use keys::preflight_key_input;
-pub use keys::{
-    load_key_provider, EnvKeyProvider, ENV_KEY_VAR, KEY_ID, KEY_VERSION, NO_LEGACY_KEYS_VAR,
-};
 pub(crate) use location::{announced_store, default_tree_root, locate_store};
 pub use location::{explicit_store_root, resolve_store_root};
 

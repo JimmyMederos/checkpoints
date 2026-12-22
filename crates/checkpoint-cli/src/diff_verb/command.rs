@@ -8,14 +8,13 @@ use checkpoint_fs::lexical_resolve;
 
 use crate::args::{js_number, ParsedArgs};
 use crate::emit::emit_with_notice_text;
-use crate::open;
-use crate::store::CliError;
+use crate::store::{resolve_store, CliError};
 
 use super::render::{escape_text, render_diff};
 
 pub(crate) fn cmd_diff(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    // Ordering: the store/key open precedes diff-specific flag checks.
-    let (opened, _) = open(parsed)?;
+    // Ordering: the store open precedes diff-specific flag checks.
+    let opened = resolve_store(parsed)?;
     let budget = number_flag(parsed, "budget", 256.0 * 1024.0, false)?;
     let context = number_flag(parsed, "context", 3.0, true)?;
     // `path.resolve(flags.root ?? cwd)` is evaluated for every form.

@@ -291,7 +291,6 @@ fn a_volume_mounted_after_the_listing_is_never_read() {
     let child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(["save", "-m", "late mount"])
         .current_dir(&project)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", "save:walked-before-read")
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
@@ -590,7 +589,6 @@ fn discovery_refuses_the_account_home_store_with_an_unrelated_home() {
         .env_remove("USERPROFILE")
         .env_remove("HOMEDRIVE")
         .env_remove("HOMEPATH")
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("spawn ckpt");
     assert_eq!(output.status.code(), Some(1), "{output:?}");

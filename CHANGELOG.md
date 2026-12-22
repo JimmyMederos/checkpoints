@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Removed: `ckpt restore` and sealed environment values.** `ckpt restore`
+  re-applied environment values sealed into a checkpoint, but no command ever saved
+  any, so only a store from the old JavaScript version can hold them. They can no
+  longer be opened: `ckpt restore`, `--key-file`, `--scopes`, `--lanes`,
+  `CHECKPOINT_ENV_KEY` and `CHECKPOINT_NO_LEGACY_KEYS` are gone. For files, use
+  `ckpt load`, `ckpt take` or `ckpt restore-files`. Such a store still opens, the
+  files in it come back as before, `gc` deletes nothing of a checkpoint it keeps, and
+  `verify` says once per checkpoint that it holds sealed values it does not read
+  (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
+
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

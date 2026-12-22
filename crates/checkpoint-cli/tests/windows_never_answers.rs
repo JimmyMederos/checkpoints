@@ -35,7 +35,6 @@ fn impatient(limit: u32, cwd: &Path, args: &[&str]) -> (Outcome, Duration) {
         .current_dir(cwd)
         .env("CHECKPOINT_ALLOW_TEST_HOOKS", "1")
         .env("CHECKPOINT_TEST_WAIT_LIMIT_MS", limit.to_string())
-        .env_remove("CHECKPOINT_ENV_KEY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

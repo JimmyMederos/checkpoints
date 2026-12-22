@@ -26,7 +26,6 @@ fn run(cwd: &Path, args: &[&str]) -> Out {
         .current_dir(cwd)
         .args(args)
         .env("HOME", cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .output()
         .expect("spawn ckpt");
@@ -140,8 +139,6 @@ fn the_workspace_overview_and_the_options_page_exist() {
         "--lock-timeout",
         "CKPT_LOCK_TIMEOUT",
         "--project",
-        "--key-file",
-        "CHECKPOINT_ENV_KEY",
         "4 store busy",
     ] {
         assert!(

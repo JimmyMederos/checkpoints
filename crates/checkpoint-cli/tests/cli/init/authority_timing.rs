@@ -9,13 +9,11 @@ fn two_real_initializers_converge_on_one_config() {
     let mut first = Command::new(BIN)
         .args(&args)
         .current_dir(&world.root)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .spawn()
         .unwrap();
     let mut second = Command::new(BIN)
         .args(&args)
         .current_dir(&world.root)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .spawn()
         .unwrap();
     assert!(first.wait().unwrap().success());
@@ -109,7 +107,6 @@ fn filesystem_root_default_project_refuses_before_store_creation() {
     let output = Command::new(BIN)
         .args(["--store", selected.to_str().unwrap(), "init"])
         .current_dir("/")
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));

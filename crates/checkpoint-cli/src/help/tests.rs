@@ -14,7 +14,7 @@ fn topic(name: &str) -> Vec<String> {
 fn dispatched() -> BTreeSet<String> {
     let lib = include_str!("../lib.rs");
     let start = lib.find("match parsed.command.as_str() {").unwrap();
-    let end = lib[start..].find("other => Err(refusal(").unwrap() + start;
+    let end = lib[start..].find("other => Err(unknown_command(").unwrap() + start;
     let mut names = BTreeSet::new();
     for line in lib[start..end].lines() {
         let line = line.trim_start();
@@ -136,7 +136,6 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         (include_str!("../file_verbs/take.rs"), &["take"]),
         (include_str!("../diff_verb/command.rs"), &["diff"]),
         (include_str!("../upgrade_verb.rs"), &["upgrade"]),
-        (include_str!("../restore_verb.rs"), &["restore"]),
         (include_str!("../gc_verb.rs"), &["gc"]),
         (
             include_str!("../report_verbs/size_report.rs"),

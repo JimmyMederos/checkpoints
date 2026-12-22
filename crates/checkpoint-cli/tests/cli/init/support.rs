@@ -45,7 +45,7 @@ pub(super) struct Outcome {
 }
 
 pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
-    run(Path::new(BIN), &[], world, args, None)
+    run(Path::new(BIN), &[], world, args)
 }
 
 fn run(
@@ -53,7 +53,6 @@ fn run(
     prefix: &[&str],
     world: &World,
     args: &[&str],
-    key_env: Option<&str>,
 ) -> Outcome {
     let mut full = prefix.to_vec();
     full.extend(args);
@@ -61,13 +60,9 @@ fn run(
     command
         .args(full)
         .current_dir(&world.root)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_PAUSE_AT")
         .env_remove("CHECKPOINT_RS_PAUSE_AT");
-    if let Some(value) = key_env {
-        command.env("CHECKPOINT_ENV_KEY", value);
-    }
     let output = command.output().unwrap();
     Outcome {
         code: output.status.code().unwrap_or(-1),

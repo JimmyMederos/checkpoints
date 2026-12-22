@@ -10,7 +10,7 @@ use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_format::{sha256_hex, JsonValue};
 use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::verify_store;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 use checkpoint_store::{init_store, Publisher};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -42,30 +42,30 @@ impl Fixture {
         init_store(&store, "proj", "root", || 1_787_000_000_000).unwrap();
         let publisher = Publisher::open(&store).unwrap();
         let clock = || "2026-08-17T20:53:20.000Z".to_string();
-        let mut journey = SaveJourney {
-            publisher: &publisher,
-            project_id: "proj",
-            root_id: "root",
-            producer_app: "checkpoint",
-            producer_version: "0.0.0",
-            now: &clock,
-            files: Some(FilesJourneySpec {
-                root_path: project,
-                request: CaptureRequest {
-                    store_root: Some(store.clone()),
-                    ..Default::default()
-                },
-            }),
-            env: None,
-            state: None,
-            parent: None,
-        };
-        save_journey(&mut journey).unwrap();
+        let files = captured_files_lane(
+            &publisher,
+            &project,
+            &CaptureRequest {
+                store_root: Some(store.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_prefix(
+            &publisher,
+            "proj",
+            "root",
+            &SaveArgs {
+                source_tree: Some(&project),
+                ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+            },
+        )
+        .unwrap();
         Fixture { root, store }
     }
 
     fn verify(&self, read_data: bool) -> JsonValue {
-        verify_store(&StoreReader::new(&self.store), None, read_data, || 0.0).unwrap()
+        verify_store(&StoreReader::new(&self.store), read_data, || 0.0).unwrap()
     }
 
     fn pack(&self) -> PathBuf {
@@ -247,7 +247,7 @@ fn verify_with_authority_under_dt_unknown_loads_packs_and_treats_metadata_error_
     {
         let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
         let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
-        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        let report = verify_store(&store, true, || 0.0).unwrap();
         assert_eq!(state(&report), "intact", "{report:?}");
         let packs = report
             .as_object()
@@ -271,7 +271,7 @@ fn verify_with_authority_under_dt_unknown_loads_packs_and_treats_metadata_error_
             Ok(())
         });
         let store = StoreReader::from_authority(&fx.store, &authority).unwrap();
-        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        let report = verify_store(&store, true, || 0.0).unwrap();
         assert_eq!(state(&report), "cannot-tell", "{report:?}");
         let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
             panic!("findings is an array");
@@ -323,7 +323,7 @@ fn verify_mode_000_pack_on_typed_listing_is_cannot_tell_not_damaged() {
         StoreReader::new(&fx.store),
     ];
     for store in stores {
-        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        let report = verify_store(&store, true, || 0.0).unwrap();
         assert_eq!(state(&report), "cannot-tell", "{report:?}");
         let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
             panic!("findings is an array");
@@ -363,7 +363,7 @@ fn verify_unsupported_pack_version_is_cannot_tell_not_damaged() {
         StoreReader::from_authority(&fx.store, &authority).unwrap(),
         StoreReader::new(&fx.store),
     ] {
-        let report = verify_store(&store, None, true, || 0.0).unwrap();
+        let report = verify_store(&store, true, || 0.0).unwrap();
         assert_eq!(state(&report), "cannot-tell", "{report:?}");
         let JsonValue::Array(rows) = report.as_object().unwrap().get("findings").unwrap() else {
             panic!("findings is an array");

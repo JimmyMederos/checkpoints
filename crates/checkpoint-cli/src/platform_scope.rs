@@ -121,10 +121,6 @@ const MACOS_VERBS: &[&str] = &[
 /// not named here gets the general reason.
 const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
     ("take", MACOS_WRITES_TREES),
-    (
-        "restore",
-        "restoring environment state has not been reviewed for macOS",
-    ),
     ("materialize", MACOS_WRITES_TREES),
     (
         "prove",
@@ -559,7 +555,6 @@ mod tests {
             &["take", "main", "--", "a"][..],
             &["take", "--continue", "--yes"],
             &["take", "--abort", "--dry-run"],
-            &["restore", "main"],
             &["materialize", "main", "--into", "x"],
             &["prove"],
             &["upgrade"],

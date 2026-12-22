@@ -160,7 +160,7 @@ fn plan_restore_refuses_a_malformed_record_codec_version() {
         .records
         .read(&checkpoint_format::RecordId::new(minted.id).unwrap())
         .unwrap();
-    let err = plan_restore(&record, &LaneRegistryReader::engine_lanes(), None).unwrap_err();
+    let err = plan_restore(&record, &LaneRegistryReader::engine_lanes()).unwrap_err();
     assert_eq!(code_of(&err), "lane/bad-record-codec-version");
 }
 

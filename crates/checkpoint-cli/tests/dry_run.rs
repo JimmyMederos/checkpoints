@@ -113,10 +113,6 @@ fn mutating_commands_preview_or_refuse_without_writing() {
             &["restore-files", "main", "--dry-run"],
             Preview("dry_run", Bool(true)),
         ),
-        (
-            &["restore", "main", "--dry-run"],
-            Preview("would_apply", Present),
-        ),
         (&["gc", "--dry-run"], Preview("consented", Bool(false))),
         (&["upgrade", "--dry-run"], Preview("dry_run", Bool(true))),
         (

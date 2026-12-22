@@ -716,11 +716,26 @@ fn double_crash_case(seam: &str, scale: usize) {
     plain_resume(&root);
 }
 
+/// Nothing is damaged, and the one thing `verify` cannot tell is what the
+/// fixture's sealed environment values hold, which ckpt does not read.
+fn assert_only_sealed_values_are_open(verdict: &checkpoint_format::JsonValue, what: &str) {
+    let counts = verdict.as_object().unwrap().get("counts").unwrap();
+    let count = |state: &str| {
+        counts
+            .as_object()
+            .unwrap()
+            .get(state)
+            .and_then(checkpoint_format::JsonValue::as_int)
+    };
+    assert_eq!(count("damaged"), Some(0), "{what}: {verdict:?}");
+    assert_eq!(count("cannot-tell"), Some(1), "{what}: {verdict:?}");
+}
+
 /// Issue #66: a crash at `gc:pack-old-removed-rows-unwritten` finishes the old
 /// pack's staged removal (swapping a 0-byte marker over it) before any
 /// `swept.jsonl` rows are written. After cold recovery closes
 /// the interrupted run, a withheld record naming one of the dropped packed
-/// blobs must verify as `retired` (store `intact`), never `damaged` — both
+/// blobs must verify as `retired`, never `damaged` — both
 /// while the run directory stays and after receipt retention prunes it into
 /// `gc/receipt-overflow.jsonl`.
 fn pack_provenance_case() {
@@ -800,27 +815,13 @@ fn pack_provenance_case() {
         .as_millis() as u64;
     let now_str = now_ms.to_string();
 
-    let key = checkpoint_integrity::envelope::StaticKeyProvider::new().insert(
-        "conformance-key",
-        "1",
-        &[0x03; 32],
-    );
     let before = checkpoint_integrity::verify_store(
         &checkpoint_history::StoreReader::new(&root),
-        Some(&key),
         true,
         || now_ms as f64,
     )
     .unwrap();
-    assert_eq!(
-        before
-            .as_object()
-            .unwrap()
-            .get("state")
-            .and_then(checkpoint_format::JsonValue::as_str),
-        Some("intact"),
-        "store starts intact: {before:?}"
-    );
+    assert_only_sealed_values_are_open(&before, "store starts whole");
 
     // Crash after finishing the old pack's staged removal and before writing swept.jsonl rows.
     let output = Command::new(std::env::current_exe().unwrap())
@@ -854,22 +855,16 @@ fn pack_provenance_case() {
     assert!(!readable(&root, dropped_id), "dropped orphan is gone");
 
     // Verify must explain the missing blob referenced by the withheld record
-    // as retired (overall store INTACT), never DAMAGED.
+    // as retired, never DAMAGED.
     let after = checkpoint_integrity::verify_store(
         &checkpoint_history::StoreReader::new(&root),
-        Some(&key),
         true,
         || now_ms as f64,
     )
     .unwrap();
-    assert_eq!(
-        after
-            .as_object()
-            .unwrap()
-            .get("state")
-            .and_then(checkpoint_format::JsonValue::as_str),
-        Some("intact"),
-        "withheld record's dropped packed blob must be retired, not damaged: {after:?}"
+    assert_only_sealed_values_are_open(
+        &after,
+        "withheld record's dropped packed blob must be retired, not damaged",
     );
     let findings = after
         .as_object()
@@ -912,20 +907,11 @@ fn pack_provenance_case() {
     );
     let after_prune = checkpoint_integrity::verify_store(
         &checkpoint_history::StoreReader::new(&root),
-        Some(&key),
         true,
         || (now_ms + 9_000) as f64,
     )
     .unwrap();
-    assert_eq!(
-        after_prune
-            .as_object()
-            .unwrap()
-            .get("state")
-            .and_then(checkpoint_format::JsonValue::as_str),
-        Some("intact"),
-        "provenance must survive receipt pruning: {after_prune:?}"
-    );
+    assert_only_sealed_values_are_open(&after_prune, "provenance must survive receipt pruning");
     let findings = after_prune
         .as_object()
         .unwrap()

@@ -106,7 +106,7 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
     if let Some(resolution) = super::resolution_flag(parsed, "load")? {
         return super::cmd_resolve(parsed, "load", resolution, stdout);
     }
-    let (opened, _) = crate::open(parsed)?;
+    let opened = crate::store::resolve_store(parsed)?;
     let root = parsed
         .flag("root")
         .map(std::path::PathBuf::from)

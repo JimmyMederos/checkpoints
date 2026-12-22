@@ -62,7 +62,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
 
     // Every store verb loads the key before its own validation/work, even
     // when this FILES operation will not consume it.
-    let (opened, _) = crate::open(parsed)?;
+    let opened = crate::store::resolve_store(parsed)?;
     let root_raw = match parsed.flag("root") {
         Some(root) => std::path::PathBuf::from(root),
         None => std::env::current_dir()?,

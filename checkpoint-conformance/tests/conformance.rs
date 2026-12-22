@@ -29,7 +29,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use checkpoint_conformance::answers::{produce, Produced};
+use checkpoint_conformance::answers::{produce, removed, Produced};
 use checkpoint_conformance::compare::{compare_answer, Verdict};
 use checkpoint_conformance::expected::ExpectedDoc;
 use checkpoint_conformance::hashgate;
@@ -242,7 +242,9 @@ fn conformance_gate() {
         let work = TempDir::new(&format!("ckpt-conformance-{}", fixture.name))
             .unwrap_or_else(|err| panic!("cannot create scratch dir for {}: {err}", fixture.name));
         for (key, expected_answer) in answers.iter() {
-            if let Some(reason) = not_comparable_on_this_platform(&fixture.name, key) {
+            if let Some(reason) = removed(&fixture.name, key)
+                .or_else(|| not_comparable_on_this_platform(&fixture.name, key))
+            {
                 matrix.push(&fixture.name, key, Verdict::NotRun(reason.to_string()));
                 continue;
             }

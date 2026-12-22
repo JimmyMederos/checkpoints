@@ -289,7 +289,7 @@ fn damaged_fixture(tag: &str) -> (Store, PathBuf, Vec<u8>) {
     let store = Store::in_scratch(temp_dir(tag));
     copy_dir(&fixtures, &store);
     let reader = StoreReader::new(&store);
-    let verdict = verify_store(&reader, None, true, || 0.0).unwrap();
+    let verdict = verify_store(&reader, true, || 0.0).unwrap();
     assert_eq!(state_of(&verdict), VERIFY_INTACT, "fixture baseline");
 
     let objects = store.join("objects");
@@ -323,7 +323,7 @@ fn state_of(verdict: &JsonValue) -> &str {
 fn repaired_store_verifies_intact_and_keeps_the_evidence() {
     let (store, path, original) = damaged_fixture("verify-intact");
     let reader = StoreReader::new(&store);
-    let before = verify_store(&reader, None, true, || 0.0).unwrap();
+    let before = verify_store(&reader, true, || 0.0).unwrap();
     assert_eq!(state_of(&before), VERIFY_DAMAGED);
 
     let damaged = std::fs::read(&path).unwrap();
@@ -332,7 +332,7 @@ fn repaired_store_verifies_intact_and_keeps_the_evidence() {
     let quarantined = receipt.repaired.unwrap().quarantined.unwrap();
     assert_eq!(std::fs::read(store.join(&quarantined)).unwrap(), damaged);
 
-    let after = verify_store(&reader, None, true, || 0.0).unwrap();
+    let after = verify_store(&reader, true, || 0.0).unwrap();
     assert_eq!(state_of(&after), VERIFY_INTACT);
     assert_eq!(std::fs::read(&path).unwrap(), original);
 }
@@ -380,7 +380,7 @@ fn kill_between_quarantine_and_republish_is_recoverable() {
         damaged
     );
     let reader = StoreReader::new(&store);
-    let mid = verify_store(&reader, None, true, || 0.0).unwrap();
+    let mid = verify_store(&reader, true, || 0.0).unwrap();
     assert_ne!(state_of(&mid), VERIFY_INTACT, "never intact while missing");
     assert_eq!(state_of(&mid), VERIFY_DAMAGED);
 
@@ -389,7 +389,7 @@ fn kill_between_quarantine_and_republish_is_recoverable() {
     let receipt = publisher.publish_bytes("blob", &original).unwrap();
     assert!(!receipt.deduped);
     assert!(receipt.repaired.is_none(), "address was empty: plain write");
-    let after = verify_store(&reader, None, true, || 0.0).unwrap();
+    let after = verify_store(&reader, true, || 0.0).unwrap();
     assert_eq!(state_of(&after), VERIFY_INTACT);
     assert_eq!(quarantine_names(&store), names, "evidence retained");
 }

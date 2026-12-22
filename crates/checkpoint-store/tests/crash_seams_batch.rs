@@ -30,7 +30,7 @@ use std::process::Command;
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_format::{sha256_hex, JsonValue};
 use checkpoint_history::records::RecordStoreReader;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 use checkpoint_store::{init_store_legacy_loose, Publisher};
 
 const FIXED_MS: u64 = 1_787_000_000_000;
@@ -67,25 +67,26 @@ fn journey_probe(store: &Path, project: &Path) {
             std::process::exit(2);
         }
     };
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "proj",
-        root_id: "root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: project.to_path_buf(),
-            request: CaptureRequest {
-                store_root: Some(store.to_path_buf()),
-                ..Default::default()
+    let saved = captured_files_lane(
+        &publisher,
+        project,
+        &CaptureRequest {
+            store_root: Some(store.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .and_then(|files| {
+        save_prefix(
+            &publisher,
+            "proj",
+            "root",
+            &SaveArgs {
+                source_tree: Some(project),
+                ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
             },
-        }),
-        env: None,
-        state: None,
-        parent: None,
-    };
-    if let Err(err) = save_journey(&mut journey) {
+        )
+    });
+    if let Err(err) = saved {
         eprintln!("probe save failed: {err}");
         std::process::exit(3);
     }

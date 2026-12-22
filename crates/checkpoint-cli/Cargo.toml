@@ -49,10 +49,6 @@ checkpoint-verbs = { path = "../checkpoint-verbs" }
 # starter `.ckptignore` that `init` offers
 checkpoint-workspace = { path = "../checkpoint-workspace" }
 
-[target.'cfg(unix)'.dependencies]
-# Nonblocking open so a FIFO passed as --key-file cannot wait for a writer.
-rustix = { version = "1", features = ["fs"] }
-
 [dev-dependencies]
 checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
