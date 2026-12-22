@@ -195,6 +195,26 @@ pub fn walk_tree<D: DirHandle + Sync>(
     walk_with(root, boundary, ignore, budgets, WalkRules::default()).map(|observed| observed.walk)
 }
 
+/// [`walk_tree`] that enters and reports only the paths `includes` accepts,
+/// asked before an entry is judged by name or opened.
+pub fn walk_tree_matching<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    budgets: WalkBudgets,
+    includes: &dyn Fn(&str) -> bool,
+) -> Result<WalkOutput, CheckpointError> {
+    let ignore = IgnoreSet::none();
+    restore_walk(
+        root,
+        boundary,
+        &ignore,
+        budgets,
+        false,
+        None,
+        Some(includes),
+    )
+}
+
 /// [`walk_tree`] for a reader that ACTS on what it sees (a restore deletes
 /// what the checkpoint does not hold): where the mount table cannot be read
 /// the walk refuses (`files/mount-table-unreadable`) instead of carrying on

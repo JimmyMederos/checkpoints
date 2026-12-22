@@ -50,6 +50,7 @@ pub mod engine;
 pub mod execute;
 pub mod fresh;
 mod glob;
+pub mod ignored;
 pub mod manifest;
 pub mod materialize;
 #[cfg(test)]
@@ -779,6 +780,7 @@ impl LiveTreeAuthority {
 }
 
 fn observe_error(error: CheckpointError) -> CheckpointError {
+    let error = ignored::name_the_rules(error);
     checkpoint_format::error::refusal(
         "verbs/observe-failed",
         format!("{}: {}", error.code, error.message),

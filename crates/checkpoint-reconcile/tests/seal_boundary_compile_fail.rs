@@ -243,6 +243,7 @@ fn run_full_scratch_facade(scratch_parent: &std::path::Path) -> Result<usize, St
         root_id: None,
         entries: vec![],
         specials: vec![],
+        ignored: vec![],
     };
     let plan = plan_reconcile(&manifest, &observation, &ReconcilePolicy::default())
         .map_err(|e| e.message)?;

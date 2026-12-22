@@ -195,8 +195,9 @@ pub enum Conflict {
     /// outside its selection.
     ProtectedByBoundary { path: String, boundary: Boundary },
     /// On disk, not in the manifest, matched by the manifest's captured
-    /// ignore set (`protected_by_ignore`).
-    ProtectedByIgnore { path: String, kind: ObservedKind },
+    /// ignore set (`protected_by_ignore`). An observation that did not look
+    /// below an ignored directory has one row for all of it.
+    ProtectedByIgnore { path: String },
     /// Inside the active selection, on disk, not claimed, not ignored: kept
     /// (deletes are disarmed under a scope) (`left_alone`).
     LeftAlone { path: String },
@@ -780,7 +781,6 @@ pub fn plan_reconcile_with_scoped_undo(
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {
                 path: rel.to_string(),
-                kind,
             });
             continue;
         }
@@ -798,6 +798,21 @@ pub fn plan_reconcile_with_scoped_undo(
             path: rel.to_string(),
             kind,
         });
+    }
+    for rel in &dest.ignored {
+        let selected = observed_scope
+            .is_none_or(|selectors| in_selection_for(selectors, rel, policy.apfs_names));
+        if !selected || check_boundary(rel).is_some() {
+            continue;
+        }
+        let path = rel.clone();
+        if scoped {
+            summary.left_alone += 1;
+            conflicts.push(Conflict::LeftAlone { path });
+        } else {
+            summary.protected += 1;
+            conflicts.push(Conflict::ProtectedByIgnore { path });
+        }
     }
     if let Some(apfs) = policy.apfs_names {
         crate::apfs::validate_paths(

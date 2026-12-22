@@ -487,6 +487,7 @@ fn selectors_and_execution_use_the_same_equivalence() {
             },
         ],
         specials: Vec::new(),
+        ignored: vec![],
     };
     let mut policy = fixture.policy();
     let folds = policy.apfs_names.unwrap().folds_case();

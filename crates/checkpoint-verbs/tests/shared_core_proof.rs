@@ -183,6 +183,7 @@ fn empty_observation(root: &Path) -> TreeObservation {
         root_id: Some(root_identity(root)),
         entries: Vec::new(),
         specials: Vec::new(),
+        ignored: vec![],
     }
 }
 

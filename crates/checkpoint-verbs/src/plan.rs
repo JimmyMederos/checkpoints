@@ -20,19 +20,16 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::payload::root_identity;
-use checkpoint_capture::walk::{lexical_resolve, Boundary as WalkBoundary, WalkEntryKind};
-use checkpoint_capture::IgnoreSet;
+use checkpoint_capture::walk::lexical_resolve;
 use checkpoint_cas::BlobReader;
-use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::Error as HistoryError;
-use checkpoint_reconcile::manifest::{
-    ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
-};
+use checkpoint_reconcile::ignored::IgnoredPaths;
+use checkpoint_reconcile::manifest::TreeManifest;
 use checkpoint_reconcile::plan::{plan_reconcile_with_scoped_undo, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
@@ -338,6 +335,7 @@ pub fn build_restore_plan(
     )
 }
 
+mod observe;
 pub(crate) mod scope;
 
 pub(crate) enum RestoreSelection<'a> {
@@ -366,9 +364,9 @@ pub(crate) fn plan_restore(
     let manifest = TreeManifest::from_payload(files_payload)?;
 
     // The dest side: the live tree observed EXACTLY like diff/tree.rs
-    // observes it — boundaries before anything, empty ignore set (the
-    // planner classifies strays against the ignore patterns CAPTURED WITH
-    // THE MANIFEST), streaming hashes under the capture ceiling.
+    // observes it — boundaries before anything, then the ignore patterns
+    // CAPTURED WITH THE MANIFEST (`checkpoint_reconcile::ignored`),
+    // streaming hashes under the capture ceiling.
     let target_path = lexical_resolve(target_root);
 
     // BOUNDARY NAMESPACE (store alias): execution builds every path
@@ -468,13 +466,14 @@ pub(crate) fn plan_restore(
             Ok::<_, CheckpointError>(resolved)
         })
         .transpose()?;
-    let observation = observe_tree_through(
+    let observation = observe::observe_tree_through(
         authority,
         &target_path,
         &real_root,
         store_root_real,
         &floor_paths,
         policy.observed_scope.as_deref(),
+        IgnoredPaths::new(&manifest, apfs_names, policy.fold_destination_dirs),
     )?;
 
     if policy.apfs_names.is_none() && !policy.fold_boundaries {
@@ -778,99 +777,6 @@ pub(crate) fn plan_restore(
         scope_selectors: logical_scope,
         effective_scope,
         wire,
-    })
-}
-
-/// Observe the live tree through rooted authority, mirroring diff/tree.rs
-/// `observe_tree`: links recorded AS LINKS and never followed, files
-/// stream-hashed under the role budget with unreadable content named (never
-/// treated as unchanged), specials named separately. Any observation failure
-/// refuses typed `verbs/observe-failed` naming the path.
-/// Observe through a handle the CALLER already owns — never open the root
-/// by name again (a name can be swapped between open and walk; a witnessed
-/// handle cannot).
-fn observe_tree_through(
-    authority: &checkpoint_reconcile::LiveTreeAuthority,
-    target_path: &Path,
-    real_root: &Path,
-    store_root_real: Option<&Path>,
-    floor_paths: &[PathBuf],
-    scope: Option<&[String]>,
-) -> Result<TreeObservation, CheckpointError> {
-    use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
-
-    let apfs = authority.apfs_names();
-    let walk = || -> Result<TreeObservation, CheckpointError> {
-        // An empty ignore set is a real absence: the walk must SEE ignored
-        // paths so the planner can classify them against the patterns
-        // captured with the manifest. The walk and every hash go THROUGH
-        // the owned authority's read-only doors — the root is never
-        // re-opened by name.
-        let ignore = IgnoreSet::none();
-        let mut boundary = WalkBoundary::new(real_root).with_floor_paths(floor_paths.to_vec());
-        if let Some(store) = store_root_real {
-            boundary = boundary.with_store_root(store);
-        }
-        let walked = if let Some(selectors) = scope {
-            authority.walk_observed_matching(&boundary, &ignore, &|path| {
-                intersects_selection_for(selectors, path, apfs)
-            })?
-        } else {
-            authority.walk_observed(&boundary, &ignore)?
-        };
-
-        let mut dest = TreeObservation {
-            root_id: Some(root_identity(target_path)),
-            entries: Vec::with_capacity(walked.entries.len()),
-            specials: Vec::with_capacity(walked.skipped.len()),
-        };
-        for entry in walked.entries {
-            if scope.is_some_and(|selectors| !in_selection_for(selectors, &entry.path, apfs)) {
-                continue;
-            }
-            match entry.kind {
-                WalkEntryKind::Link { target } => dest.entries.push(ObservedEntry::Link {
-                    path: entry.path,
-                    target,
-                }),
-                WalkEntryKind::File { size, mode } => {
-                    // Stream-hash under the capture ceiling; bytes discarded.
-                    let hash = match authority.hash_file_observed(&entry.path) {
-                        // Existed at listing time, gone by read time: NOT
-                        // PROVEN — the planner fails closed to "write it".
-                        Ok(Some(hex)) => ContentHash::new(hex).ok(),
-                        Ok(None) => None,
-                        Err(_) => None,
-                    };
-                    dest.entries.push(ObservedEntry::File {
-                        path: entry.path,
-                        size,
-                        hash,
-                        mode,
-                    });
-                }
-            }
-        }
-        for skipped in walked.skipped {
-            dest.specials.push(SpecialEntry {
-                path: skipped.path,
-                kind: SpecialKind::from_capture_label(&skipped.kind),
-            });
-        }
-        Ok(dest)
-    };
-
-    walk().map_err(|err| {
-        error::refusal(
-            "verbs/observe-failed",
-            format!(
-                "could not observe the live tree at {} ({}: {})",
-                target_path.display(),
-                err.code,
-                err.message
-            ),
-            JsonObject::from([("path", JsonValue::from(target_path.display().to_string()))]),
-        )
     })
 }
 

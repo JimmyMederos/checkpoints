@@ -116,6 +116,7 @@ fn run_child_plan(
         root_id: None,
         entries: observed.unwrap_or_default(),
         specials: vec![],
+        ignored: vec![],
     };
     let plan = plan_reconcile(&manifest, &observation, &ReconcilePolicy::default()).unwrap();
     let parent = checkpoint_fs::PlatformRootedDir::open(scratch_root.parent().unwrap())

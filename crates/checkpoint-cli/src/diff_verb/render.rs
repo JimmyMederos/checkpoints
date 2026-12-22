@@ -75,7 +75,7 @@ pub(super) fn render_diff(result: &JsonValue) -> Vec<String> {
     let ignored = int_field(summary, "ignored_at_capture");
     if ignored != 0 {
         summary_line.push_str(&format!(
-            "; {ignored} present here but IGNORED when that checkpoint was taken, so it has no opinion about them"
+            "; {ignored} path(s) present here but IGNORED when that checkpoint was taken, so it has no opinion about them"
         ));
     }
     lines.push(summary_line);
