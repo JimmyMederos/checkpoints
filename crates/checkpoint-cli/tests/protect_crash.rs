@@ -38,6 +38,8 @@ fn killed(sb: &Sandbox, seam: &str) {
 
 /// The next run ends well, and each worktree is one workspace with its `.env`.
 fn finishes(sb: &Sandbox, trees: &[PathBuf], records: usize) {
+    // `status` relies on no look so soon after a change.
+    std::thread::sleep(std::time::Duration::from_millis(30));
     let out = sb.ckpt(&["protect", "--run", "--json"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let doc = json(&out);
@@ -59,7 +61,8 @@ fn finishes(sb: &Sandbox, trees: &[PathBuf], records: usize) {
         get(&listed, &["workspaces"]).as_array().unwrap().len(),
         records
     );
-    assert_eq!(sb.ckpt(&["protect", "status"]).code, 0);
+    let out = sb.ckpt(&["protect", "status"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 #[test]
