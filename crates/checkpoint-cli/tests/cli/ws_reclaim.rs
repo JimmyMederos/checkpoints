@@ -899,3 +899,55 @@ fn a_tree_that_git_cannot_place_in_a_repository_of_its_own_is_refused() {
     assert!(blocker_codes(&doc).contains(&"ws/vcs-unsupported".to_string()));
     assert!(files_under(&sub).iter().any(|(n, _)| n == "a.txt"));
 }
+
+/// A ref that only the worktree has goes with its registration, so what it
+/// alone names refuses the reclaim, whatever is kept of the branch.
+#[test]
+fn a_ref_of_the_worktrees_own_holding_commits_refuses() {
+    if !git_available() {
+        return;
+    }
+    let sb = Sandbox::new("git-own-ref");
+    let main = repo(&sb, "main");
+    with_origin(&sb, &main, "main");
+    let wt = sb.ws_dir().join("r1");
+    let add = ["worktree", "add", "-q", "-b", "r1", wt.to_str().unwrap()];
+    git(&main, &add);
+    let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only"];
+    let commit = git(&wt, &commit).trim().to_string();
+    git(&wt, &["update-ref", "refs/worktree/only", &commit]);
+    // One that a branch holds is not in the way.
+    git(&wt, &["update-ref", "refs/bisect/good-1", "HEAD"]);
+    sb.adopt(&wt);
+    let doc = json(&sb.ckpt(&["ws", "reclaim", "r1", "--dry-run", "--json"]));
+    assert_eq!(blocker_codes(&doc), ["ws/worktree-ref-commits"]);
+    let reclaim = ["ws", "reclaim", "r1", "--yes", "--keep-branch"];
+    let out = sb.ckpt(&reclaim);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("refs/worktree/only"), "{}", out.stderr);
+    assert_eq!(
+        git(&wt, &["rev-parse", "refs/worktree/only"]).trim(),
+        commit
+    );
+
+    // What it says to run works from the project's folder too.
+    let said = out.stderr.split('`').find(|c| c.starts_with("git "));
+    let said = said.unwrap_or_else(|| panic!("{}", out.stderr));
+    let said = said
+        .replace("<name>", "keep-only")
+        .replace("NAME", "keep-only");
+    let mut shell = if cfg!(windows) {
+        let mut shell = std::process::Command::new("powershell");
+        shell.args(["-NoProfile", "-Command"]);
+        shell
+    } else {
+        let mut shell = std::process::Command::new("sh");
+        shell.arg("-c");
+        shell
+    };
+    let ran = shell.arg(&said).current_dir(&main).status().unwrap();
+    assert!(ran.success(), "{said}");
+    let out = sb.ckpt(&reclaim);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(git(&main, &["rev-parse", "keep-only"]).trim(), commit);
+}

@@ -467,6 +467,22 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
+    // The tip is this save's parent. One that cannot be read refuses here,
+    // before anything is written, with the commands that save the files.
+    if let (Some(head), None) = (&head_before, args.parent) {
+        if let Some(tip) = head.get("checkpoint_id").and_then(JsonValue::as_str) {
+            let id = checkpoint_format::RecordId::new(tip)?;
+            if let Err(error) = records.read(&id) {
+                return Err(super::unreadable_tip(
+                    &heads_reader,
+                    &records,
+                    &chosen,
+                    error,
+                ));
+            }
+        }
+    }
+
     let request = save_request(project_id, root_id, args, skip_unchanged)?;
     let mut notices = Vec::new();
     if let Some(head) = &head_before {
@@ -574,8 +590,9 @@ fn checkpoint_locked<F: VerbClock>(
         notices.push(notice);
     }
     if let (Some(displaced_id), Some(rescue_name)) = (&displaced, &rescue) {
-        let losing = records
-            .traverse(displaced_id, Some(REWIND_CONFIRM_LIMIT))
+        // Counted as far as it can be read; the tip itself is always one.
+        let (losing, _) = records
+            .traverse_to_damage(displaced_id, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
         heads.create(
             rescue_name,
@@ -588,7 +605,7 @@ fn checkpoint_locked<F: VerbClock>(
         )?;
         crash_point("rewound-save:rescue-created-head-unmoved");
 
-        let preserved = losing.entries.len();
+        let preserved = losing.entries.len().max(1);
         let plural = if preserved == 1 { "" } else { "s" };
         let serial = record.short_serial().unwrap_or_default();
         let mut notice = JsonObject::new();
@@ -651,7 +668,7 @@ fn checkpoint_locked<F: VerbClock>(
         "forward",
         JsonValue::Object(head_state(&heads_reader, &snapshot_names)?),
     );
-    journal_intent::finish(
+    let damage = journal_intent::finish(
         publisher.rooted(),
         &intent,
         &journal,
@@ -659,6 +676,11 @@ fn checkpoint_locked<F: VerbClock>(
         &chosen,
         &record_id,
     )?;
+    if let Some(damage) = damage {
+        // A pending save finished above may have said it already.
+        notices.retain(|notice| notice.get("code") != damage.get("code"));
+        notices.push(damage);
+    }
 
     Ok(CheckpointReceipt {
         record,

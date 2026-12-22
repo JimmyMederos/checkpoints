@@ -615,7 +615,11 @@ fn a_load_awaiting_yes_names_what_it_would_delete_without_json() {
         "{}",
         out.stdout
     );
-    assert!(out.stdout.contains("never-captured"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("in no checkpoint yet: extra.txt"),
+        "{}",
+        out.stdout
+    );
     assert!(!out.stderr.contains('{'));
     assert!(fixture.project().join("extra.txt").exists());
 }

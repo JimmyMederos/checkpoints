@@ -13,6 +13,7 @@
 mod checkpoint;
 mod files_lane;
 mod prefix;
+mod unreadable_tip;
 
 #[doc(hidden)]
 pub use checkpoint::checkpoint_if_changed_and_tag_workspace;
@@ -22,6 +23,7 @@ pub use checkpoint::{
 };
 pub use files_lane::{captured_files_lane, captured_files_lane_with_notices, Notice};
 pub use prefix::{save_onto_internal_head, save_prefix, SaveArgs, SaveReceipt};
+pub use unreadable_tip::unreadable_tip;
 
 /// Read a captured file for lock-time object repair.
 pub type CaptureSourceReader<'a> = dyn Fn(

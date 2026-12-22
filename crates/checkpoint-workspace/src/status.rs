@@ -117,6 +117,9 @@ pub struct WorkspaceStatus {
     pub aside: Vec<String>,
     pub vcs: Vcs,
     pub saved: Saved,
+    /// Linked Git worktrees below the root: neither this look nor any save of
+    /// this tree has their files.
+    pub nested_worktrees: Vec<String>,
     /// The `.ckptignore` that governed this look, and where it came from.
     pub policy: ResolvedPolicy,
     /// For a registered workspace `ws new` made without a sync: whether a
@@ -341,6 +344,17 @@ pub fn workspace_status(
     let head = record.as_ref().map(|record| record.workspace_id.as_str());
     let mut status = workspace_status_impl(root, store_root, head, None, true)?;
     status.torn_risk = record.as_ref().and_then(crate::registry::Record::torn_risk);
+    // What was compared matches, but not everything here was compared.
+    if let (Saved::Saved { .. }, [first, ..]) = (&status.saved, &status.nested_worktrees[..]) {
+        status.saved = Saved::CannotTell {
+            reason: format!(
+                "everything else is saved, but {} Git worktree(s) in this tree are not part of \
+                 its saves, first {first}; save each on its own with `ckpt ws adopt <path>` once \
+                 and then `ckpt ws save <path>`",
+                status.nested_worktrees.len()
+            ),
+        };
+    }
     Ok(status)
 }
 
@@ -454,6 +468,7 @@ fn workspace_status_impl(
             saved: Saved::CannotTell {
                 reason: "the ignore file could not be read".to_string(),
             },
+            nested_worktrees: walked.nested_worktrees,
             policy: resolved,
             torn_risk: None,
         });
@@ -500,6 +515,7 @@ fn workspace_status_impl(
         aside,
         vcs,
         saved,
+        nested_worktrees: walked.nested_worktrees,
         policy: resolved,
         torn_risk: None,
     })

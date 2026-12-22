@@ -241,20 +241,15 @@ fn preview(
                 .map_err(rescue_cannot_assess)?;
         (plan, pins)
     };
-    // The preview marks AS IF the planned heads were closed, so what it
-    // reports freeable is what `--yes` (which closes first) will find.
-    let closing: Vec<String> = rescue_plan
-        .close
-        .iter()
-        .map(|row| row.name.clone())
-        .collect();
     let stale_tmp = tmp_sweep::find(&authority, now);
     let post_authority = authority.try_clone()?;
+    // The preview marks AS IF the planned heads were closed, so what it
+    // reports freeable is what `--yes` (which closes first) will find.
     let plan = mark_and_plan(
         &request.root,
         authority,
         request.project_id.as_deref(),
-        &closing,
+        &rescue_plan.closing(),
         &pins,
         now,
     )?
@@ -359,6 +354,20 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
             receipts::sync_receipt_parents(&authority)?;
         }
         let salvaged_packs = receipts::recover_pending_transitions(&authority, &pending, now)?;
+        // Whatever stops the mark must stop it before a head is closed and a
+        // run is opened. So it is made here as the preview makes it, and only
+        // for its refusals. An interrupted run is finished first: what it
+        // moved aside is not where the mark looks for it.
+        if !rescue_plan.close.is_empty() {
+            mark_and_plan(
+                &request.root,
+                authority.try_clone()?,
+                request.project_id.as_deref(),
+                &rescue_plan.closing(),
+                &pins,
+                now,
+            )?;
+        }
         let run = receipts::new_run_id(now)?;
         receipts::assert_run_free(&authority, &run)?;
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads

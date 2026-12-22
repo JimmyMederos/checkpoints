@@ -369,6 +369,23 @@ pub(crate) fn remove_empty_folder(path: &str) -> String {
     }
 }
 
+/// What makes a branch at `at` (nothing: at HEAD) in the worktree `tree`, as a
+/// command; the name is the owner's to choose.
+pub(crate) fn branch_command(tree: &Path, at: &str) -> String {
+    let tree = quoted(&tree.to_string_lossy());
+    let at = if at.is_empty() {
+        String::new()
+    } else {
+        format!(" {at}")
+    };
+    if cfg!(windows) {
+        // A `<placeholder>` is a redirection in PowerShell.
+        code(&format!("git -C {tree} branch NAME{at}"))
+    } else {
+        format!("`git -C {tree} branch <name>{at}`")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

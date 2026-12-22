@@ -292,6 +292,7 @@ fn printed_restore_commands_round_trip_the_same_table_of_targets() {
                         durability_unconfirmed: false,
                         durability_dirs: None,
                         resolved_planned_paths: false,
+                        current_ignore: Default::default(),
                     }),
                 };
                 let store = temp.0.join("stores").join(value).join(".checkpoints");
@@ -908,6 +909,7 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
         ("path", JsonValue::from(floor.display().to_string())),
     ]))]);
     let clock = || "2026-08-25T12:00:00.000Z".to_string();
+    let state = JsonValue::Object(JsonObject::from([("floors", floors)]));
     let work = temp.join("work");
     let files = captured_files_lane(
         &publisher,
@@ -925,13 +927,7 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
         &SaveArgs {
             source_tree: Some(&work),
             ..SaveArgs::new(
-                vec![
-                    ("files".to_string(), files),
-                    (
-                        "state".to_string(),
-                        JsonValue::Object(JsonObject::from([("floors", floors)])),
-                    ),
-                ],
+                vec![("files".to_string(), files), ("state".to_string(), state)],
                 &clock(),
             )
         },

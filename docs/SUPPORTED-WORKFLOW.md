@@ -88,8 +88,14 @@ the receipt and compare the recovered files before relying on them. Keep the
 original tree and Git repository: recovery reconstructs checkpoint files, not a
 Git repository.
 `ws adopt` writes the workspace marker and, for Git trees, attempts to append
-its name to the repository's local `info/exclude`. The recipe checks that exact
-bookkeeping change and requires Git files to remain unchanged afterwards.
+its name to the repository's local `info/exclude`, as a line of its own after a
+line break. The recipe checks that exact bookkeeping change and requires Git
+files to remain unchanged afterwards.
+
+`ckpt init` in a Git repository adds the store to `info/exclude` in the same
+way, so `git clean -fd` and `git add -A` leave it alone. `git clean -fdx`
+deletes ignored files too, and with them the store and every checkpoint in it
+(see [The store and Git](CLI.md#the-store-and-git)).
 
 For a registered tree, `ws status` compares its own workspace save head, so a
 completed `ws save` reports `yes` until selected files change. Before its first
@@ -222,7 +228,7 @@ for n in ('one', 'two'):
     assert recovered['tools/run.sh'][0] == 0o755
 git_before = files(lab / 'git-before')
 exclude_mode, exclude_bytes = git_before['info/exclude']
-git_before['info/exclude'] = (exclude_mode, exclude_bytes + b'.checkpoint-workspace\n')
+git_before['info/exclude'] = (exclude_mode, exclude_bytes + b'\n.checkpoint-workspace\n')
 assert git_before == files(lab / 'git-after-adopt'), 'Unexpected Git change during adoption'
 assert files(lab / 'git-after-adopt') == files(lab / 'agent-tree/.git'), 'Git changed after adoption'
 assert files(lab / 'expected-two') == files(lab / 'agent-tree'), 'Recovery changed source'

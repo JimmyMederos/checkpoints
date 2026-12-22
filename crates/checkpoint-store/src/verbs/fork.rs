@@ -144,7 +144,7 @@ pub fn fork<F: VerbClock>(
         crash_point("fork:head-created-journal-unwritten");
 
         // Summary: `from.head ?? record.short_serial`.
-        append_command(
+        let damage = append_command(
             &journal,
             "fork",
             format!("fork of {subject} into \"{name}\""),
@@ -152,7 +152,8 @@ pub fn fork<F: VerbClock>(
             head_state(heads_r, &[&name])?,
         )?;
 
-        let notices = lock_notice_rows(lock);
+        let mut notices = lock_notice_rows(lock);
+        notices.extend(damage);
         Ok(ForkReceipt {
             head,
             at_id: from.id.clone(),

@@ -1,12 +1,11 @@
 //! Per-head retained and exclusive object cost, owned beside reachability.
 
-use std::collections::HashMap;
-
 use checkpoint_format::js::js_field;
 use checkpoint_format::JsonValue;
 
 use crate::error::Error;
-use crate::reachability::{reachable_objects, Root, RootKind, WalkOutcome, WalkStores};
+use crate::reachability::walk::{walk, SharedReads};
+use crate::reachability::{Root, RootKind, WalkOutcome};
 use crate::store::StoreReader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,79 +16,70 @@ pub struct HeadStorage {
     pub checkpoints: Option<i64>,
 }
 
-/// Per-head storage: one collector walk per head; any incomplete walk
+/// Per-head storage: the collector's walk from each head, over ONE shared
+/// read of every record, manifest and object size, so a head costs next to
+/// nothing when its history is already read for another. Any incomplete walk
 /// yields unknown totals for that head and unknown exclusive cost for all heads.
 pub fn head_storage(store: &StoreReader) -> Result<Vec<HeadStorage>, Error> {
-    let heads = store.heads.list()?;
-    let stores = WalkStores {
-        records: &store.records,
-        heads: &store.heads,
-        journal: &store.journal,
-        blobs: &store.blobs,
-        registry: &store.registry,
-        records_dir: store.paths.records_dir.clone(),
-    };
-    let mut walks = Vec::with_capacity(heads.len());
-    for head in &heads {
-        let name = js_field(head, "name")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default();
-        let checkpoint_id = js_field(head, "checkpoint_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default();
-        walks.push(reachable_objects(
-            &stores,
-            &[Root {
-                kind: RootKind::Head,
-                name: name.to_string(),
-                checkpoint_id: checkpoint_id.to_string(),
-            }],
-        )?);
-    }
-    let all_complete = walks.iter().all(WalkOutcome::is_complete);
-    let mut head_counts = HashMap::new();
-    if all_complete {
-        for walk in &walks {
-            if let WalkOutcome::Complete(set) = walk {
-                for object in &set.objects {
-                    *head_counts
-                        .entry((object.kind, object.id.as_str()))
-                        .or_insert(0_usize) += 1;
+    let stores = store.walk_stores();
+    let mut reads = SharedReads::default();
+    // For each object read, how many heads reach it and the last that did.
+    let mut reached: Vec<(usize, usize)> = Vec::new();
+    let mut all_complete = true;
+    let mut rows = Vec::new();
+    for (index, head) in store.heads.list()?.iter().enumerate() {
+        let field = |key| {
+            js_field(head, key)
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let mut row = HeadStorage {
+            name: field("name"),
+            retained_bytes: None,
+            exclusive_bytes: None,
+            checkpoints: None,
+        };
+        let root = Root {
+            kind: RootKind::Head,
+            name: row.name.clone(),
+            checkpoint_id: field("checkpoint_id"),
+        };
+        match walk(&stores, &[root], None, &mut reads)? {
+            WalkOutcome::CannotTell { .. } => all_complete = false,
+            WalkOutcome::Complete(marked) => {
+                reached.resize(reads.objects.len(), (0, 0));
+                let mut bytes = 0;
+                let mut checkpoints = 0;
+                for marks in marked.labels.values() {
+                    checkpoints += marks.records.len() as i64;
+                    for &at in &marks.objects {
+                        bytes += reads.objects[at].bytes;
+                        reached[at] = (reached[at].0 + 1, index);
+                        // The labels are the collector's; here they would
+                        // only add up, one per head and object.
+                        reads.objects[at].roots.clear();
+                    }
                 }
+                row.retained_bytes = Some(bytes);
+                row.checkpoints = Some(checkpoints);
+            }
+        }
+        rows.push(row);
+    }
+    if all_complete {
+        for row in &mut rows {
+            row.exclusive_bytes = Some(0);
+        }
+        for (object, (heads, last)) in reads.objects.iter().zip(reached) {
+            if heads == 1 {
+                *rows[last].exclusive_bytes.get_or_insert(0) += object.bytes;
             }
         }
     }
-    Ok(heads
-        .iter()
-        .enumerate()
-        .map(|(index, head)| {
-            let name = js_field(head, "name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or_default()
-                .to_string();
-            match &walks[index] {
-                WalkOutcome::CannotTell { .. } => HeadStorage {
-                    name,
-                    retained_bytes: None,
-                    exclusive_bytes: None,
-                    checkpoints: None,
-                },
-                WalkOutcome::Complete(mine) => {
-                    let exclusive_bytes = all_complete.then(|| {
-                        mine.objects
-                            .iter()
-                            .filter(|object| head_counts[&(object.kind, object.id.as_str())] == 1)
-                            .map(|object| object.bytes)
-                            .sum()
-                    });
-                    HeadStorage {
-                        name,
-                        retained_bytes: Some(mine.objects.iter().map(|object| object.bytes).sum()),
-                        exclusive_bytes,
-                        checkpoints: Some(mine.records),
-                    }
-                }
-            }
-        })
-        .collect())
+    Ok(rows)
 }
+
+#[cfg(test)]
+#[path = "head_storage/tests.rs"]
+mod tests;

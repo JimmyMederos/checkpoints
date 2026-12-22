@@ -50,6 +50,7 @@ pub mod engine;
 pub mod execute;
 pub mod fresh;
 mod glob;
+pub mod ignored;
 pub mod manifest;
 pub mod materialize;
 #[cfg(test)]
@@ -766,6 +767,31 @@ impl LiveTreeAuthority {
             includes,
         )
         .map_err(observe_error)
+    }
+
+    /// The patterns of the `.ckptignore` in the directory now (none: no such
+    /// file). One that cannot be read, or is not text, may name anything, so
+    /// it is refused rather than taken for an empty one.
+    pub fn current_ignore(&self) -> Result<Vec<String>, CheckpointError> {
+        use checkpoint_capture::ignore::{parse_ignore, read_ignore_bytes};
+        let why = match read_ignore_bytes(&self.rooted) {
+            Ok(None) => return Ok(Vec::new()),
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+                Ok(text) => return Ok(parse_ignore(text)),
+                Err(_) => "it is not UTF-8 text".to_string(),
+            },
+            Err(error) => format!("{}: {}", error.code, error.message),
+        };
+        Err(checkpoint_format::error::refusal(
+            "restore/ignore-unreadable",
+            format!(
+                "the .ckptignore in {} cannot be read ({why}), so ckpt cannot tell which files \
+                 to leave alone. Nothing was changed. Make it a readable UTF-8 text file, or \
+                 move it out of the directory, and run this again",
+                self.root_real().display()
+            ),
+            checkpoint_format::JsonObject::new(),
+        ))
     }
 
     /// Stream-hash one file through the owned handle.

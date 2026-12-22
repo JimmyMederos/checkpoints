@@ -86,10 +86,10 @@ usage error (exit 2). `checkpoint-recover --out` refuses there too (`recover/uns
 
 On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
 or other reparse point encountered during capture or observation.
-`save` skips links covered by `.ckptignore`. Whole-tree `diff`, `load`
-and `restore-files` still refuse ignored links. `take` refuses when its
-selection includes the link or a path beneath it. A whole-tree selection
-uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
+`save` skips links covered by `.ckptignore`. `diff`, `load`, `restore-files`
+and `take` skip those that the checkpoint's own rules cover, and the last three
+also those that today's `.ckptignore` names, unless the checkpoint holds files
+there. See "Windows" in HAZARDS.md.
 
 On Windows a bind link (Windows 11 24H2, made by an administrator with
 `CreateBindLink`) shows another directory or file under a name in the tree;
@@ -574,6 +574,29 @@ unknown. Restore and GC previews and commands such as `heads`, `log`,
 on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
 
+## The store and Git
+
+In a Git repository the store is a directory that Git does not know.
+`ckpt init` adds its path to the repository's local `info/exclude` (the common one, for a
+linked worktree), so `git clean -fd` leaves it and `git add -A` does not stage it.
+Nothing is added when some ignore rule covers the store already, and no
+tracked file is changed. `ckpt save` and `ckpt ws new` add the line for a store that an
+older version made, and say so in the run that does.
+
+- **`git clean -fdx` deletes the store**, with every checkpoint in it. `-x` means
+  ignored files too, and ckpt cannot prevent it. Use `git clean -fdx -e .checkpoints`, or
+  keep the store outside the repository (`--store`).
+- **A store that Git tracks** stays in every commit, whatever is ignored. `init`, `save`
+  and `ws new` warn and name the `git rm --cached` command that takes it out of
+  the index and leaves it on disk. They do not change the index. Commits made
+  before still hold what was saved.
+- When a later `!` line of `info/exclude` takes the store back, the line is added
+  again below it. When the line cannot be written, or a `.gitignore` takes it back,
+  the command warns, naming the rule, and still does its own work.
+
+`--json` says it in `store_exclude`, present only when there is something to say:
+`added` (the line, or `null`), `tracked`, `untrack_command` and `error`.
+
 ## Which store, and which directory
 
 Like git finds `.git`, a command that is not given `--store` walks up from the
@@ -617,10 +640,16 @@ working directory to the nearest directory that holds a `.checkpoints`.
   store (a sibling git worktree has no `.checkpoints` above it at all), the
   `ws` commands use the store that marker names, as `ws status` always has.
   A marker that cannot be parsed is refused (`ws/status-identity`), not
-  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
-  is refused `save/workspace-tree` or finds no store.
+  skipped. Other commands are not redirected. Where they find no store above the
+  tree they are refused `cli/workspace-tree` (`save`: `save/workspace-tree`),
+  which names the workspace and the command to use: `ckpt ws save <name>` for
+  `save`, and for `log`, `show`, `diff`, `take`, `load` and `restore-files` one
+  that names the project's store and the workspace's own head. A marker
+  whose store does not list the tree (a copy of a workspace) names nothing.
 - **`init` never discovers.** It creates a store where it stands, or where
-  `--store` says, and never adopts one further up.
+  `--store` says, and never adopts one further up. In a registered workspace, or
+  in a folder of one, it refuses `cli/workspace-tree`: the workspace has its
+  project's store. For a separate project there, state the store with `--store`.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
   `restore-files` act on `--root` or the working directory only. Run from a
   subdirectory of a project, they are refused `files/root-mismatch` by the root
@@ -689,6 +718,16 @@ the path, rather than writing a checkpoint that is silently short:
 - a file that keeps changing while it is read: `files/changed-during-capture`
   after three attempts. Stop the writer, or leave the file out.
 
+**Git worktrees inside the project are left out.** A directory below the root
+whose `.git` is a file that names `<repository>/worktrees/<id>` (what
+`git worktree add .claude/worktrees/x` makes) is another checkout with work of its
+own. `save` says how many it left out, in one line and as the notice
+`files/nested-worktree-skipped` (`total_skipped`, and up to eight `rows`). Save each
+on its own: `ckpt ws adopt <path>` once, then `ckpt ws save <path>`. `ws status` of a
+tree with one in it says "cannot tell" (exit 3) where it would say "saved". Nested clones
+and submodules are saved as before, without their `.git`. The directory being saved
+may itself be a worktree.
+
 **`-m` / `--message <text>`** stores a note on the checkpoint, shown by `ckpt log`
 and `ckpt show`.
 
@@ -704,6 +743,23 @@ and `ckpt show`.
   [`STORE-FORMAT.md`](STORE-FORMAT.md) §3.1). The same tree saved with a different
   message is a different checkpoint.
 
+**When the history is damaged**, the files of today can still be saved:
+
+- A damaged checkpoint older than the current one stops no save. `verify` names it,
+  `log` ends at it (`DAMAGED`, `stop_reason: "damaged"` in `--json`), and `heads` says
+  `size unknown` for every head whose history has it.
+- If the current checkpoint itself is damaged or missing, a save has no parent to
+  name and refuses. The message has the commands that save the files and keep the
+  older history: for the current head, `ckpt fork <the one before> --yes --load`, then
+  `ckpt save`.
+- A damaged line in `journal.jsonl` stops no command that adds to the journal. The
+  line is left as it is and a notice says so (`journal/damaged-line`). `undo` and `redo`
+  do not go back past it (`journal/torn-interior`), `journal` says which line is missing
+  from its list (`damaged_lines` in `--json`), and `gc` refuses, before it closes or
+  deletes anything, until the file is put back from a copy, or the line is deleted from
+  it by hand. If a crash also left the last line unfinished, the next command ends it
+  and the notice names it as damaged too; `undo` and `redo` refuse until then.
+
 ## Other commands
 
 - **`diff`** reports changed paths and limits line hunks to text files whose
@@ -714,8 +770,10 @@ and `ckpt show`.
   its parent, the heads naming it, and the first line of the message
   (`3fa9c1d2  3h ago    1 file changed        (main)  before the refactor`). It
   shows the newest 20 entries within a 30-day window; `--all` lifts the window,
-  `--limit` shortens the list and says so. `--json` is unchanged apart from a
-  `message` key on entries that have one.
+  `--limit` shortens the list and says so. In `--json` an entry has a `message` key
+  if it was saved with one. A damaged checkpoint is the last entry, with
+  `state: "damaged"`, the `code` of what is wrong, and `null` for `short_serial`, `ts`,
+  `lanes` and `parents`; `stop_reason` is then `"damaged"` and `complete` is `false`.
 - **`heads`** leaves out safety heads: the ones ckpt makes before it overwrites
   something (`pre-load-*`, `pre-take-*`, `pre-restore-*`, `pre-abort-*`, a reclaimed workspace's
   rescue). A head counts as one only by the `rescue` stamp ckpt wrote, never by
@@ -723,9 +781,22 @@ and `ckpt show`.
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
   retention are unaffected. If `current-head.json` is malformed JSON, `heads`
   and `save` refuse `json/malformed` naming `current-head.json`.
-  If any head's reachable set is incomplete, `exclusive_bytes` is `null` for
-  every head. A head with a complete reachable set still reports its own
+  If any head's reachable set is incomplete, `exclusive_bytes` is `null`
+  (`unknown only here`) for every head. A head whose own checkpoint is damaged is
+  listed with `tip_state: "damaged"`, and `short_serial` and `ts` are `null`. `divergence`
+  is `null` for the head that the others are compared with, and for every head where
+  damage keeps the two histories from being compared. A head with a complete reachable set still reports its own
   retained bytes and count.
+- **`undo` and `redo` move heads and change no files**, and say so (`files_changed`
+  is always `false` in `--json`). After the undo of a `load` the directory still holds
+  what the load wrote. `undo` then prints the `ckpt restore-files` command for the
+  copy that this load made of the files before it began (for one finished with
+  `--continue`, the first copy). As printed it shows the plan; with `--yes` added it
+  acts. It does not move the current head, so the next save goes where it went before
+  the load. `--json` has it in `before_load`: `checkpoint`, `command` and `reason`,
+  which says why there is no command: the directory held no files, the load changed
+  none, the copy is no longer in the store, or an older ckpt made the load and did
+  not record its copy.
 - **`delete`** reports the bytes that may become collectible after retention
   in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
   the estimate is `null` in JSON and `unknown` in text; the delete itself still
@@ -944,6 +1015,60 @@ and `ckpt show`.
   which.
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
+
+## What `load`, `restore-files` and `take` change
+
+`--dry-run` prints the plan: every file to delete, overwrite, create, and every file
+whose content matches but whose **mode** changes (`mode_changes` in `--json`;
+`mode_repaired` in the summary of the run). Before anything is changed, the files
+that would be deleted or overwritten are saved in a rescue checkpoint, also those
+that no checkpoint held.
+
+`--yes` is enough for that. `--confirm-unusual` is asked for as well when the plan
+
+- deletes more than 100 files, or more than 50 MiB;
+- deletes more than 10 files, and more than half of what is there;
+- deletes files that no checkpoint holds, in another directory than the one the
+  checkpoint was made in (`--accept-different-root`);
+- replaces files that the `.ckptignore` in the directory names now
+  (`replaces_ignored` in `--json`, each with the pattern that names it);
+- cannot tell what a path is, or whether a checkpoint holds it.
+
+A file that the rescue turns out not to hold as it is now is no question of
+confirmation: the restore refuses before it changes anything
+(`restore/changed-after-rescue`).
+
+Two things in the tree are not looked at, and never written or deleted:
+
+- **What an ignore rule covers**: one saved with the checkpoint, or one in the
+  `.ckptignore` that is in the directory now. So a directory nobody may read, an odd
+  file name or gigabytes of output there do not matter, and an `.env` that was ignored
+  only after the checkpoint was made stays. It is not in the rescue either. The plan
+  says how many paths are left alone for today's file only (`left_by_current_ignore`
+  in `--json`; an ignored directory is one path).
+  - The exception is a path where the checkpoint itself has a file, or needs a
+    directory. That is written: what is there now is rescued first, and if today's
+    file names it, `--confirm-unusual` is asked for. With `*` in `.ckptignore` a
+    restore therefore deletes nothing and asks before it replaces anything.
+  - `--continue` and `--abort` go by the file that was there when the restore began as
+    well, also when the restore has replaced it. So a file that the stopped restore
+    created at a path it names is left there by `--abort`, except below a path where a
+    file was before: there `--abort` removes what still is exactly what the restore
+    wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything
+    else is there. ckpt 0.1.1 and older refuse such a stopped restore; finish it with
+    the version that started it, or a newer one.
+  - A `.ckptignore` that cannot be read or is not UTF-8 text might name anything:
+    `restore/ignore-unreadable`, and nothing is changed.
+  - The restore puts the checkpoint's own `.ckptignore` back (or removes it, if the
+    checkpoint has none). From then on that is today's file: what it does not name is
+    saved by the next `save`, and is a file like any other to the next restore.
+  - `diff` goes by the checkpoint's rules alone.
+- **A Git worktree inside the project** (see `ckpt save`). A checkpoint made before
+  saves left them out may hold files there; they are left alone, and the plan and the
+  receipt say how many and where (`inert_by_boundary` in `--json`, with the reason
+  `nested-git-worktree:<path>`). So is a directory whose `.git` is neither a directory
+  nor a file that Git writes. If the worktree is gone, those files are restored
+  as ordinary files. `diff` does not compare them and says so.
 
 ## Resolving an interrupted restore: `--continue` and `--abort`
 
@@ -1556,7 +1681,9 @@ only when none of these apply:
   `stale/process-scan-unavailable`, `stale/sudo-scan-failed` (cannot tell):
   an entry, or one of the user's processes, could not be looked at. A process
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
-  be inspected without privilege and is listed in `uninspectable`;
+  be inspected without privilege and is listed in `uninspectable` (ckpt looks
+  again for up to two seconds while each of them began less than ten seconds
+  before it, as a `sudo` that is over soon did);
   `--sudo-scan` runs the read-only `ckpt-holder-scan` helper through
   `/usr/bin/sudo -n`. It requires a trusted helper at
   `/usr/local/libexec/ckpt-holder-scan` or at the absolute path in
@@ -1573,7 +1700,10 @@ only when none of these apply:
   got no answer for them, `ckpt ws setup-holder-scan` alone. The text ends
   with the same lines, after the actions. `next` is empty otherwise.
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
-  sizes the row also carries. A stale reclaim never keeps a branch: a linked
+  sizes the row also carries: among them, for a linked worktree, commits that
+  only its detached HEAD (`ws/detached-commits`) or a ref of its own
+  (`refs/worktree/*` and the like: `ws/worktree-ref-commits`) holds, which
+  `--keep-branch` does not keep either. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
   pushed, and `--keep-branch` with `--stale` is refused (`cli/usage`).
 
@@ -2191,7 +2321,7 @@ workspace IN PLACE, so its build output (`target/`, `node_modules/`, whatever
 `.ckptignore` names) is warm for the next agent. A plain `ckpt ws new <name>`
 does the same when the estimate below says it pays off. The protocol, its phases and
 crash seams are in `checkpoint_workspace::recycle`; the hazards are H150-H154
-in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
+and H205 in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
 Two flags rather than an optional value, because no flag takes an optional
 value (a bare `--recycle <x>` would read `<x>` as a second name):
 `--recycle` picks, `--recycle-from <workspace|slot>` names one (by name, id,
@@ -2202,17 +2332,26 @@ path, or a slot folder of `<project>.ws`).
   with no running `ws run` session (`ws/session-active`), its tree and marker
   in place (`ws/marker-mismatch`, `ws/tree-missing`, ...), a linked worktree
   of the project's repository (`ws/recycle-not-linked`; never the project's
-  own tree, `ws/recycle-project-tree`), that no process of yours uses (the
+  own tree, `ws/recycle-project-tree`) that nobody has locked (`git worktree
+  lock`: `ws/worktree-locked`, also when the lock comes after the plan), that no process of yours uses (the
   holder scan of `ws reclaim --stale`: `ws/recycle-in-use`; a process it
   cannot inspect makes it `ws/cannot-tell`, exit 3, unless `--sudo-scan`
-  reads those through `sudo -n`), with nothing `ws reclaim` would refuse
+  reads those through `sudo -n`; one that began less than ten seconds before
+  ckpt may be over soon, so ckpt looks again for up to two seconds), with nothing `ws reclaim` would refuse
   (unreadable paths, nested repositories, mounts, an operation in progress,
   commits only a detached HEAD holds, `ws/...`), no staged changes (the
-  index is replaced: `ws/recycle-staged`), and no path of the new commit
+  index is replaced: `ws/recycle-staged`), nothing in the worktree's Git
+  directory that a new worktree does not have and that is not known to be safe
+  to drop (a submodule's `modules/`, a `sequencer/`, another tool's folder:
+  `ws/recycle-git-entry`, which names it; a lock file: `ws/recycle-git-locked`),
+  no ref of the worktree's own (`refs/worktree/*`, `refs/bisect/*`,
+  `refs/rewritten/*`) that alone names something (`ws/worktree-ref-commits`:
+  make a branch for it), and no path of the new commit
   inside or above a carried-forward root (`ws/recycle-path-conflict`). Any
   other state refuses `ws/recycle-not-ready`. A commit the fast path of `ws
-  new` would not write, judged with the tree's own configuration too
-  (`config.worktree`), is never recycled into (`ws/recycle-git-path`).
+  new` would not write, by the project's configuration, is never recycled into
+  (`ws/recycle-git-path`); the previous agent's own (`config.worktree`, a
+  sparse checkout) does not count, as the tree does not keep it.
   `--recycle` takes the eligible tree whose commit differs from the new one
   in the fewest paths (the warmest), and passes over the others with their
   reason (the document's `considered`). When none qualifies, a fresh `ws
@@ -2299,6 +2438,15 @@ path, or a slot folder of `<project>.ws`).
   programs keep by the folder's path (Claude Code's
   `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
   the workspace and the store: it is listed (`tool_state`), never cleared.
+- **What Git keeps for the one worktree starts anew.** `config.worktree` (what
+  `git config --worktree` wrote: an identity, `core.hooksPath`) becomes what a
+  fresh `ws new` gives. What the previous agent set there is in no rescue: a
+  note in the plan and the report (`notes` in `--json`) names the settings
+  that go, not their values. The worktree's own refs go, named in a note; a
+  branch, tag or remote holds what they named, or the tree was refused. So do
+  sparse-checkout patterns, `ORIG_HEAD`, `FETCH_HEAD` and texts that Git's
+  commands left for an editor. The reflogs of HEAD and of `ORIG_HEAD` and its
+  like stay: they can be the last name of a commit.
 - **Generated build configuration.** An ignored local `.cargo/config.toml`
   is rescued and cleared like other local settings. Keeping the slot path
   preserves path-keyed build output, but does not preserve the configuration
@@ -2425,9 +2573,10 @@ says the recycle pays off:
    files, and real build output thousands.
 2. The extra time of the switch over a fresh tree is estimated from what
    the plan knows: the new commit's entries N, the paths D that differ
-   from the tree's commit, the carried entries C, and the platform
-   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C; Windows:
-   about 0.4 s + 0.5 ms × D + 0.081 ms × C). These are measured, and change
+   from the tree's commit, the carried entries C, the MiB R to save first that
+   no commit holds, and the platform
+   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C + 13 ms × R;
+   Windows: about 0.4 s + 0.5 ms × D + 0.081 ms × C + 13 ms × R). These are measured, and change
    as the recycle gets faster.
 3. The build a warm tree saves is estimated as `ckpt.buildSeconds`
    (default 20) times the unchanged share, 1 − D/N.
@@ -2435,6 +2584,14 @@ says the recycle pays off:
    otherwise it is passed over (`ws/recycle-slower`), and the next one is
    judged. A tree whose switch alone, before its build output is counted,
    costs more is passed over without the deep look (no holder scan).
+5. A tree that pays off is still passed over (`ws/recycle-ask-first`) when it
+   carries [detected](#detected-build-output) output other than Cargo's:
+   `node_modules/`, a CMake build, a Python environment, .NET's `bin/` and
+   `obj/`, or a cache that another tool tagged. Cargo checks what is in
+   `target/` before it uses it; the others may use a package patched by hand or
+   an option of the previous agent's as it is. The `route` line names it, and
+   `--recycle` takes such a tree. What a `.ckptignore` names is carried on this
+   route too: there the owner chose.
 
 `ckpt.buildSeconds` is a git configuration value, so it is set per
 project (`git config ckpt.buildSeconds 90` in the project, shared by its
@@ -2468,15 +2625,15 @@ reason, estimate, warm_build_lost, considered, next}`: `taken` is
 `--recycle-from` did, `reason` says why in words (with the estimate),
 `estimate` is the taken tree's (`null` otherwise), `warm_build_lost` is
 `true` when released trees were there and one was refused by a check
-rather than passed over by the estimate, `considered` lists the trees
+rather than passed over, `considered` lists the trees
 looked at, and `next` what would let a refused recycle go ahead. A
 `considered` row has `estimate` (or `null`): `{tracked, drift,
-carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
+carried_files, carried_bytes, rescue_bytes, gap_ms, saving_ms, build_seconds,
 build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
-`slower`, `carried_*` `null` when the tree was passed over before its
+`slower`, `carried_*` and `rescue_bytes` `null` when the tree was passed over before its
 deep look, and `carried_bytes` `null` too when the plan did not measure the
-sizes (they are reported where known, never decided on). A row passed over by the estimate has the code
-`ws/recycle-no-output` or `ws/recycle-slower`; its `eligible` is `true` when
+sizes (they are reported where known, never decided on). A row passed over has the code
+`ws/recycle-no-output`, `ws/recycle-slower` or `ws/recycle-ask-first`; its `eligible` is `true` when
 every check passed first and `null` when it was passed over before its
 checks ran (whether they would have refused it is not known). A row a check
 refused is `eligible: false`. A recycle plan's

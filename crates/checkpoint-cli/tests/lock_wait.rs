@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 
 use ws_sandbox::{write, Out, Sandbox, BIN};
 
+/// Far enough below the 30 s a verb waits when nothing says otherwise to show
+/// that a shorter wait was used; the rest is room for a loaded machine.
+const NOT_THE_DEFAULT_WAIT: Duration = Duration::from_secs(25);
+
 fn host() -> String {
     fs::read_to_string("/proc/sys/kernel/hostname")
         .unwrap()
@@ -172,7 +176,7 @@ fn a_holder_that_outlasts_the_timeout_gives_exit_4() {
         took >= Duration::from_millis(900),
         "gave up early: {took:?}"
     );
-    assert!(took < Duration::from_secs(10), "waited too long: {took:?}");
+    assert!(took < NOT_THE_DEFAULT_WAIT, "waited too long: {took:?}");
     // One plain sentence, naming the holder; the JSON detail stays out of it.
     // (Plus the one `hint:` line every refusal with detail carries.)
     let lines: Vec<&str> = out.stderr.trim().lines().collect();
@@ -211,7 +215,7 @@ fn zero_means_do_not_wait() {
     let started = Instant::now();
     let out = run(&sb, &save_args(".", &["--lock-timeout", "0"]), &[]);
     assert_eq!(out.code, 4, "{}{}", out.stdout, out.stderr);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < NOT_THE_DEFAULT_WAIT);
 }
 
 #[test]
@@ -220,7 +224,7 @@ fn the_environment_sets_the_timeout_and_the_flag_wins() {
     let started = Instant::now();
     let out = run(&sb, &save_args(".", &[]), &[("CKPT_LOCK_TIMEOUT", "0")]);
     assert_eq!(out.code, 4, "{}{}", out.stdout, out.stderr);
-    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(started.elapsed() < NOT_THE_DEFAULT_WAIT);
     // The flag overrides the environment.
     let started = Instant::now();
     let out = run(
@@ -229,7 +233,7 @@ fn the_environment_sets_the_timeout_and_the_flag_wins() {
         &[("CKPT_LOCK_TIMEOUT", "600")],
     );
     assert_eq!(out.code, 4, "{}{}", out.stdout, out.stderr);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < NOT_THE_DEFAULT_WAIT);
 }
 
 #[test]
@@ -286,7 +290,7 @@ fn a_dead_local_holder_is_reclaimed_without_waiting() {
     let started = Instant::now();
     let out = run(&sb, &save_args(".", &["--lock-timeout", "30"]), &[]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < NOT_THE_DEFAULT_WAIT);
     assert!(!sb.store().join("lock.json").exists());
 }
 

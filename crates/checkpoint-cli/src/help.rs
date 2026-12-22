@@ -74,6 +74,8 @@ Creates the store (a .checkpoints directory) that holds this project's
 checkpoints. It does not save anything yet; run `ckpt save` for that.
 The project name is --project, else the name already in the store, else the
 name of the current directory. Running it again on an existing store is safe.
+In a Git repository the store goes into the local info/exclude, so Git leaves
+it alone; `git clean -fdx` (with -x) still deletes it.
 
 When the project directory has no .ckptignore and ckpt recognises a toolchain
 there (Cargo.toml: target/, package.json: node_modules/, ...), init writes a
@@ -320,9 +322,9 @@ nothing is lost, and your other heads do not move.
 
 Always look first: --dry-run prints exactly what would be deleted and
 overwritten and changes nothing. Without --yes the command prints the same
-plan and refuses. A delete of work no checkpoint ever captured needs
---confirm-unusual as well. A directory other than the one the checkpoint
-was saved from needs --accept-different-root.
+plan and refuses. What the plan calls UNUSUAL (over 100 files, 50 MiB or half
+of the tree to delete, say) needs --confirm-unusual as well. A directory other
+than the one the checkpoint was saved from needs --accept-different-root.
 
 If a load stops part way (a file was read-only or held open, the machine
 died), the tree is half one checkpoint and half the other and ckpt refuses
@@ -348,7 +350,7 @@ the record says which.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow a delete of work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL",
             ),
             (
                 "--accept-different-root",
@@ -404,7 +406,7 @@ rescue head first. They take no <ref>, no paths and no --root.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow overwriting work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL (--abort)",
             ),
             (
                 "--accept-different-root",
@@ -436,8 +438,8 @@ was is first saved on a pre-restore-* head, and your current head does not
 move. A directory that was empty has nothing to save, and no head is made.
 
 --dry-run FIRST: it prints the measured delete set and changes nothing.
-Without --yes the command prints the same plan and refuses. A delete of
-work no checkpoint ever captured needs --confirm-unusual as well. This is
+Without --yes the command prints the same plan and refuses. What the plan
+calls UNUSUAL needs --confirm-unusual as well (see `ckpt load --help`). This is
 also how a deleted workspace is brought back from its rescue head:
 `ckpt restore-files <rescue head> --root <empty dir> --yes`.
 
@@ -461,7 +463,7 @@ would replace on a new rescue head first. They take no <ref> and no --root.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow a delete of work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL",
             ),
             (
                 "--accept-different-root",
@@ -559,12 +561,9 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
     Verb {
         name: "undo",
         group: Group::Travel,
-        summary: "reverse the last command that moved a head",
+        summary: "reverse the last command that moved a head (not the files)",
         usage: &["ckpt undo [--escalate]"],
-        about: "Reverses the last command that created, moved or deleted a head (one step:
-a safety net, not history navigation). Undoing twice in a row refuses and
-shows `ckpt journal` so you choose deliberately; --escalate undoes anyway.
-A command the journal marks (not reversible) cannot be undone.",
+        about: travel::UNDO_ABOUT,
         flags: &[(
             "--escalate",
             "undo again even though the last entry was already an undo",
@@ -577,7 +576,7 @@ A command the journal marks (not reversible) cannot be undone.",
         group: Group::Travel,
         summary: "re-apply what `ckpt undo` reversed",
         usage: &["ckpt redo"],
-        about: "Re-applies the entry the last `ckpt undo` reversed.",
+        about: travel::REDO_ABOUT,
         flags: &[],
         exit: "",
         examples: &["ckpt redo"],
@@ -1004,6 +1003,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 mod options;
 mod reclaim;
 mod restore;
+mod travel;
 mod workspace;
 use options::OPTIONS_PAGE;
 

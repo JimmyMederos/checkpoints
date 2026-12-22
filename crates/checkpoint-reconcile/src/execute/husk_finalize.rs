@@ -490,6 +490,7 @@ mod tests {
                 durability_unconfirmed: false,
                 durability_dirs: None,
                 resolved_planned_paths: false,
+                current_ignore: Default::default(),
             }),
             ..writing_intent()
         }

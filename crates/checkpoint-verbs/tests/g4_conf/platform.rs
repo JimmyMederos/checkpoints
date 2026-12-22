@@ -42,6 +42,7 @@ fn hardlink_restore_replaces_only_the_named_link() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -101,6 +102,7 @@ fn locked_file_restore_succeeds_over_an_open_write_handle() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -193,6 +195,7 @@ fn unreadable_path_delete_refuses_and_preserves() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -257,6 +260,7 @@ fn protected_boundary_delete_refuses_inside_root() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");

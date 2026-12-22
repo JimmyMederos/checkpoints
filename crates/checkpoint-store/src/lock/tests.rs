@@ -186,14 +186,22 @@ fn dead_local_pid_reclaims_loudly_but_live_pid_never() {
     assert!(reclaimer.release().unwrap());
 }
 
+/// A grace no test outlasts, for a lock that is to be found fresh. With the
+/// default of 10 s a slow runner stalled past it between the write and the
+/// look, and the lock was rightly reclaimed.
+const LONG_GRACE_MS: u64 = 3_600_000;
+
 #[test]
 fn unreadable_lock_fresh_refused_then_reclaimed_after_grace() {
     let root = TempRoot::new("unreadable");
     std::fs::write(root.path().join(LOCK_FILE), b"").unwrap(); // mid-stamp kill shape
 
-    // Fresh (default grace): refused, retry_after carried.
-    let err = StoreLock::new(root.path())
-        .unwrap()
+    // Fresh: refused, retry_after carried. Unless a test says otherwise the
+    // grace is 10 s, written out here: nothing else holds that value.
+    let lock = StoreLock::new(root.path()).unwrap();
+    assert_eq!(lock.unreadable_grace, Duration::from_secs(10));
+    let err = lock
+        .with_unreadable_grace_ms(LONG_GRACE_MS)
         .acquire("too-soon")
         .unwrap_err();
     assert_eq!(err.code, "lock/held");
@@ -203,7 +211,7 @@ fn unreadable_lock_fresh_refused_then_reclaimed_after_grace() {
     );
     assert_eq!(
         err.detail.get("retry_after_ms"),
-        Some(&JsonValue::Int(UNREADABLE_LOCK_GRACE_MS as i64))
+        Some(&JsonValue::Int(LONG_GRACE_MS as i64))
     );
     assert!(root.path().join(LOCK_FILE).exists());
 
@@ -237,6 +245,7 @@ fn a_local_stamp_without_a_pid_is_unreadable_and_waits_out_the_grace() {
     let err = StoreLock::new(root.path())
         .unwrap()
         .with_host("this-host")
+        .with_unreadable_grace_ms(LONG_GRACE_MS)
         .acquire("too-soon")
         .unwrap_err();
     assert_eq!(err.code, "lock/held");
@@ -380,7 +389,9 @@ fn authority_lock_reclaims_empty_lock_after_grace_and_leaves_tmp_clean() {
     let authority = PlatformRootedDir::open(root.path()).unwrap();
 
     // Fresh empty lock: refused, nothing left in tmp/.
-    let mut fresh = StoreLock::new_on_authority(root.path(), &authority).unwrap();
+    let mut fresh = StoreLock::new_on_authority(root.path(), &authority)
+        .unwrap()
+        .with_unreadable_grace_ms(LONG_GRACE_MS);
     let err = fresh.acquire("gc").unwrap_err();
     assert_eq!(err.code, "lock/held");
     assert_eq!(

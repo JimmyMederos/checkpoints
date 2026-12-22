@@ -9,7 +9,7 @@ use crate::emit::emit;
 use crate::mutations::now_epoch_ms;
 use crate::store::CliError;
 
-use super::receipt_json;
+use super::{notices_json, receipt_json};
 
 pub(crate) fn cmd_redo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let opened = crate::store::resolve_store(parsed)?;
@@ -25,11 +25,13 @@ pub(crate) fn cmd_redo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         ("reapplied", JsonValue::from(outcome.reapplied.as_str())),
         ("target_seq", JsonValue::Int(outcome.target_seq)),
         ("receipt", receipt.clone()),
-        ("notices", JsonValue::Array(Vec::new())),
+        ("notices", notices_json(outcome.notices)),
+        ("files_changed", JsonValue::Bool(false)),
     ]));
     let lines = vec![
         format!("redone: {}", outcome.reapplied),
         format!("receipt: {}", stringify_json(&receipt)?),
+        "files were not changed: redo moves heads only".to_string(),
     ];
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)

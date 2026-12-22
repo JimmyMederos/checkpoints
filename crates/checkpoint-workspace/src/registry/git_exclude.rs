@@ -1,12 +1,13 @@
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use checkpoint_fs::PlatformRootedDir;
 
 use super::MARKER_FILE;
 
 const EXCLUDE: &str = "info/exclude";
-/// The most of `info/exclude` read to look for the marker line.
+/// The most of `info/exclude` read to look for the line.
 const EXCLUDE_LIMIT: u64 = 1 << 20;
 
 #[cfg(all(test, unix))]
@@ -26,11 +27,30 @@ pub(crate) fn exclude_marker_from_git(tree: &Path) -> Option<bool> {
 }
 
 fn append_marker(tree: &Path) -> Option<()> {
-    let path = crate::git::run(tree, &["rev-parse", "--git-path", EXCLUDE]).ok()?;
-    // Git terminates the path with a newline. Whitespace in the path is data.
-    let path = path.strip_suffix(b"\n")?;
+    append_line(tree, MARKER_FILE.as_bytes()).ok()
+}
+
+/// Git ends each path it answers with a newline. Whitespace in a path is data.
+fn answered(out: &[u8]) -> Option<&[u8]> {
+    let path = out.strip_suffix(b"\n")?;
     #[cfg(windows)]
     let path = path.strip_suffix(b"\r").unwrap_or(path);
+    Some(path)
+}
+
+/// Add `line` to the `info/exclude` that Git reads for the working tree whose
+/// top is `tree`: the common one, for a linked worktree.
+fn append_line(tree: &Path, line: &[u8]) -> Result<(), String> {
+    let path =
+        crate::git::run(tree, &["rev-parse", "--git-path", EXCLUDE]).map_err(|err| err.reason())?;
+    let admin = exclude_admin(tree, &path)
+        .ok_or_else(|| format!("the repository's {EXCLUDE} is not where it can be added to"))?;
+    let root = PlatformRootedDir::open(&admin).map_err(|err| err.to_string())?;
+    append_line_at(&root, line, false)
+}
+
+fn exclude_admin(tree: &Path, answer: &[u8]) -> Option<PathBuf> {
+    let path = answered(answer)?;
     #[cfg(unix)]
     let path = {
         use std::os::unix::ffi::OsStrExt;
@@ -46,8 +66,7 @@ fn append_marker(tree: &Path) -> Option<()> {
     if !named_without_a_link(tree, &admin) {
         return None;
     }
-    let root = PlatformRootedDir::open(&admin).ok()?;
-    append_marker_at(&root, false).ok()
+    Some(admin)
 }
 
 /// `.git` is the folder's own, or a file that names where Git keeps it, and no
@@ -105,13 +124,38 @@ const GIT_FILE: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget {
     bytes: 64 * 1024,
 };
 
-/// Add the marker line to `info/exclude` below the Git directory `root`
-/// holds, unless a line already names it. The check and the append run under
+/// [`append_line_at`] for the marker.
+#[cfg(target_os = "macos")]
+pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Result<(), String> {
+    append_line_at(root, MARKER_FILE.as_bytes(), durable)
+}
+
+/// What a write through a handle that was opened to read fails with on Unix.
+const EBADF: i32 = 9;
+
+/// How long a writer that does not have to be durable waits for another ckpt
+/// that is adding a line.
+const EXCLUDE_WAIT: Duration = Duration::from_secs(1);
+
+fn lock_briefly(file: &std::fs::File) -> std::io::Result<()> {
+    let began = Instant::now();
+    loop {
+        match file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) if began.elapsed() < EXCLUDE_WAIT => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other.map_err(std::io::Error::from),
+        }
+    }
+}
+
+/// Add `line` to `info/exclude` below the Git directory `root`
+/// holds, unless the file has it already and no later line can undo it. The check and the append run under
 /// the file's lock, through one append handle, and the file's bytes are
 /// compared as bytes: it may hold any encoding. A file with more than one
 /// link is left alone. `durable`: wait for the lock instead of giving up, and
-/// sync the line once it is written.
-pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Result<(), String> {
+/// sync the line once it is written; otherwise wait [`EXCLUDE_WAIT`] at most.
+fn append_line_at(root: &PlatformRootedDir, line: &[u8], durable: bool) -> Result<(), String> {
     let why = |err: checkpoint_format::CheckpointError| err.to_string();
     let mut created = false;
     let mut file = match root.open_append_lock_file(EXCLUDE).map_err(why)? {
@@ -134,7 +178,7 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     if durable {
         file.lock()
     } else {
-        file.try_lock().map_err(std::io::Error::from)
+        lock_briefly(&file)
     }
     .map_err(|err| format!("locking {EXCLUDE}: {err}"))?;
     let mut current = Vec::new();
@@ -145,11 +189,19 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     if current.len() as u64 > EXCLUDE_LIMIT {
         return Err(format!("{EXCLUDE} is larger than {EXCLUDE_LIMIT} bytes"));
     }
-    if current.split(|&b| b == b'\n').any(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        line.strip_prefix(MARKER_FILE.as_bytes())
-            .is_some_and(|trailing| trailing.iter().all(|&b| b == b' '))
-    }) {
+    // The last line that matches decides, so one that takes paths back (`!`)
+    // makes an earlier one not count. Ours is then added again, once.
+    let decides = current
+        .split(|&b| b == b'\n')
+        .rev()
+        .map(|there| there.strip_suffix(b"\r").unwrap_or(there))
+        .take_while(|there| !there.starts_with(b"!"))
+        .any(|there| {
+            there
+                .strip_prefix(line)
+                .is_some_and(|trailing| trailing.iter().all(|&b| b == b' '))
+        });
+    if decides {
         return Ok(());
     }
     #[cfg(any(unix, windows))]
@@ -169,7 +221,7 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
         Some(at) if at > 0 && current[at - 1] == b'\r' => b"\r\n",
         _ => b"\n",
     };
-    let suffix = [newline, MARKER_FILE.as_bytes(), newline].concat();
+    let suffix = [newline, line, newline].concat();
     #[cfg(all(test, unix))]
     if let Some(append) = BEFORE_APPEND.with(std::cell::Cell::take) {
         append();
@@ -180,6 +232,13 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     match file.write(&suffix) {
         Ok(n) if n == suffix.len() => {}
         Ok(n) => return Err(format!("appending to {EXCLUDE}: wrote {n} bytes")),
+        // A file that may not be written was opened to be read.
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                || (cfg!(unix) && err.raw_os_error() == Some(EBADF)) =>
+        {
+            return Err(format!("{EXCLUDE} is not writable"))
+        }
         Err(err) => return Err(format!("appending to {EXCLUDE}: {err}")),
     }
     if durable {
@@ -188,4 +247,136 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
             .map_err(|err| format!("syncing {EXCLUDE}: {err}"))?;
     }
     Ok(())
+}
+
+/// What [`exclude_store`] did, and what is left to say. All empty: no Git
+/// repository holds the store, or Git ignores it already.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreExclusion {
+    /// The line that was added to the repository's `info/exclude`.
+    pub added: Option<String>,
+    /// Git tracks files of the store, so no ignore rule keeps them out of a
+    /// commit.
+    pub tracked: bool,
+    /// Why the store is not known to be ignored.
+    pub failed: Option<String>,
+}
+
+/// Keep Git's hands off the store: `git clean -fd` deletes what is untracked
+/// and not ignored, and `git add -A` stages it. Unless Git ignores the store
+/// already, by whatever rule, its path goes into the repository's local
+/// `info/exclude`, never into a tracked file. The index is only read.
+pub fn exclude_store(store: &Path) -> StoreExclusion {
+    let mut done = StoreExclusion::default();
+    if let Err(why) = try_exclude(store, &mut done) {
+        done.failed = Some(why);
+    }
+    done
+}
+
+fn try_exclude(store: &Path, done: &mut StoreExclusion) -> Result<(), String> {
+    let (Some(dir), Some(name)) = (store.parent(), store.file_name()) else {
+        return Ok(());
+    };
+    let dir = checkpoint_fs::ntfs::real_path(dir)
+        .map_err(|err| format!("cannot resolve {}: {err}", dir.display()))?;
+    // No git is run for a project that no repository can hold.
+    if !dir
+        .ancestors()
+        .any(|at| std::fs::symlink_metadata(at.join(".git")).is_ok())
+    {
+        return Ok(());
+    }
+    let name = name
+        .to_str()
+        .ok_or("the name of the store is not valid UTF-8")?;
+    let here = format!("./{name}");
+    match ignores(&dir, &["check-ignore", "-q", "--", &here])? {
+        Some(false) => {}
+        // Ignored and not tracked, or not in a working tree of Git's.
+        Some(true) | None => return Ok(()),
+    }
+    // One name says enough of a store that is tracked.
+    done.tracked = match crate::git::run_raw_most(
+        &dir,
+        &[],
+        &[],
+        None,
+        None,
+        &["--literal-pathspecs", "ls-files", "-z", "--", &here],
+        Some(64 * 1024),
+    ) {
+        Ok(out) if out.code == 0 => !out.stdout.is_empty(),
+        Ok(out) => return Err(crate::git::failure_line(&out.stderr).to_string()),
+        Err(crate::git::GitError::TooMuch { .. }) => true,
+        Err(err) => return Err(err.reason()),
+    };
+    // `--no-index`: what the rules say of the path, tracked or not.
+    let by_rule = ["check-ignore", "-q", "--no-index", "--", &here];
+    if done.tracked && ignores(&dir, &by_rule)? == Some(true) {
+        return Ok(());
+    }
+    let out = crate::git::run(&dir, &["rev-parse", "--show-prefix"]).map_err(|err| err.reason())?;
+    let prefix = answered(&out).ok_or("git did not say where the project is in its repository")?;
+    let line = anchored(prefix, name)
+        .ok_or("the path of the store has a line break, which no ignore rule can name")?;
+    let depth = prefix.iter().filter(|&&b| b == b'/').count();
+    let top = dir
+        .ancestors()
+        .nth(depth)
+        .ok_or("git did not say where the project is in its repository")?;
+    append_line(top, &line)?;
+    let shown = String::from_utf8_lossy(&line).into_owned();
+    if ignores(&dir, &by_rule)? != Some(true) {
+        return Err(format!(
+            "{EXCLUDE} has the line {shown}, and a later rule takes it back{}",
+            deciding_rule(&dir, &here).map_or(String::new(), |rule| format!(" ({rule})"))
+        ));
+    }
+    done.added = Some(shown);
+    Ok(())
+}
+
+/// Git's answer to a `check-ignore -q`; `None` outside of a working tree.
+fn ignores(dir: &Path, args: &[&str]) -> Result<Option<bool>, String> {
+    let out = crate::git::run_raw(dir, &[], &[], None, None, args).map_err(|err| err.reason())?;
+    match out.code {
+        0 => Ok(Some(true)),
+        1 => Ok(Some(false)),
+        _ if ["not a git repository", "must be run in a work tree"]
+            .iter()
+            .any(|no| out.stderr.contains(no)) =>
+        {
+            Ok(None)
+        }
+        _ => Err(crate::git::failure_line(&out.stderr).to_string()),
+    }
+}
+
+/// The rule that decides for `path`, as Git names it: `<file>:<line>:<rule>`.
+fn deciding_rule(dir: &Path, path: &str) -> Option<String> {
+    let args = ["check-ignore", "-v", "--no-index", "--", path];
+    let out = crate::git::run_raw(dir, &[], &[], None, None, &args).ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let (rule, _) = said.trim_end().rsplit_once('\t')?;
+    Some(rule.replace(char::is_control, "?"))
+}
+
+/// The ignore rule for exactly `<prefix><name>`, from the top of the
+/// repository. (No trailing `/`: the store can be reached by a link.)
+fn anchored(prefix: &[u8], name: &str) -> Option<Vec<u8>> {
+    let mut line = b"/".to_vec();
+    for &byte in prefix.iter().chain(name.as_bytes()) {
+        match byte {
+            b'\n' => return None,
+            b'\\' | b'*' | b'?' | b'[' => line.push(b'\\'),
+            _ => {}
+        }
+        line.push(byte);
+    }
+    // Git drops a space at the end of a rule, unless it is escaped.
+    if line.ends_with(b" ") {
+        line.insert(line.len() - 1, b'\\');
+    }
+    Some(line)
 }

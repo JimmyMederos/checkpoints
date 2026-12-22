@@ -374,6 +374,51 @@ fn an_unreadable_head_refuses_as_cannot_assess_before_any_effect() {
     assert!(!root.join("gc").exists());
 }
 
+/// Every file below `root` with its bytes, except the writer lock's own.
+fn files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if !path.to_string_lossy().contains("lock") {
+                found.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn damage_that_stops_the_mark_refuses_before_any_head_is_closed() {
+    for damage in ["journal", "ancestor"] {
+        let root = fixture();
+        add_rescue_heads(&root, 10);
+        if damage == "journal" {
+            std::fs::write(root.join("journal.jsonl"), "not a row\n").unwrap();
+        } else {
+            let id = add_record(&root, 7);
+            write_head(&root, "side", &id, "2026-01-01T00:00:00.000Z", false, false);
+            let record = root.join("records").join(&id[..2]);
+            std::fs::write(record.join(format!("{id}.json")), "{}").unwrap();
+        }
+        let before = files(&root);
+        super::support::with_clock(CLOCK, || {
+            checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+                root: root.to_path_buf(),
+                consented: true,
+                project_id: None,
+            })
+        })
+        .unwrap_err();
+        assert!(files(&root) == before, "{damage}: the store was changed");
+        assert!(!root.join("gc").exists(), "{damage}: no run was opened");
+    }
+}
+
 #[test]
 fn a_foreign_project_assertion_refuses_before_any_head_is_closed() {
     let root = fixture();

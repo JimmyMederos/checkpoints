@@ -521,6 +521,7 @@ mod tests {
                 durability_unconfirmed: false,
                 durability_dirs: None,
                 resolved_planned_paths: false,
+                current_ignore: Default::default(),
             }),
         }
     }
@@ -603,6 +604,7 @@ mod tests {
             protected_by_boundary: vec![],
             inert_by_boundary: vec![],
             root_override: None,
+            current_ignore: Default::default(),
         };
         let skipped = HashSet::new();
         let site = Site {
@@ -670,6 +672,7 @@ mod tests {
             protected_by_boundary: vec![],
             inert_by_boundary: vec![],
             root_override: None,
+            current_ignore: Default::default(),
         };
         let rows = [crate::announce::DeleteRow {
             path: "a/k".into(),

@@ -2,20 +2,37 @@
 
 ## Unreleased
 
-- **Removed: `ckpt restore` and sealed environment values.** `ckpt restore`
-  re-applied environment values sealed into a checkpoint, but no command ever saved
-  any, so only a store from the old JavaScript version can hold them. They can no
-  longer be opened: `ckpt restore`, `--key-file`, `--scopes`, `--lanes`,
-  `CHECKPOINT_ENV_KEY` and `CHECKPOINT_NO_LEGACY_KEYS` are gone. For files, use
-  `ckpt load`, `ckpt take` or `ckpt restore-files`. Such a store still opens, the
-  files in it come back as before, `gc` deletes nothing of a checkpoint it keeps, and
-  `verify` says once per checkpoint that it holds sealed values it does not read
-  (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
-  The JSON keys that described such a capture are gone too: `capture` in `show`, and
-  `capture_notices` in an unconfirmed `load`, `fork` or `overwrite`.
-- `save` and `ws` commands no longer write `cache/stat-*.bin` into the store. Nothing read
-  the content of files from it, and saves are no slower without it. A file that is
-  still there is ignored; you may delete it.
+- **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
+  repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
+  every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.
+  `init` now adds the store to the repository's local `info/exclude`; `save` and
+  `ws new` do it for an older store, and say so once. A store that Git already tracks is
+  named with the command that takes it out of the index. `git clean -fdx` still deletes
+  the store. See [docs/CLI.md](docs/CLI.md#the-store-and-git).
+- **Commands in a workspace name it instead of `ckpt init`.** `save`, `log`, `diff`,
+  `show`, `take` and the rest, run in a workspace beside its project, said "no store
+  found, run `ckpt init`", and that made a second store inside the workspace. They
+  refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
+  the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
+  where the store goes.
+- **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
+  left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
+  too), and names the `ckpt restore-files` command that brings back the files from
+  before the load without moving the current head (`before_load`). `load` records its
+  copy of those files in its journal row for this (`files_before`).
+- **Damage in the history no longer stops saves** (HAZARDS H210, H211). One damaged old
+  record, or one damaged line in `journal.jsonl`, made every later `ckpt save` refuse.
+  Now the save is made and the damage is shown: by `verify`, `log`, `heads`, `journal`,
+  and a notice on each command that adds to a damaged journal. Nothing is taken out of
+  the journal, `undo` does not go back past the damaged line, and `gc` still refuses,
+  now before it closes old safety heads.
+  If the current checkpoint itself is damaged, `save` still refuses, and prints the
+  commands that save the files and keep the older history. See
+  [docs/CLI.md](docs/CLI.md#ckpt-save).
+- **`ckpt save` and `ckpt heads` do not slow down with the history and the heads**: a
+  save no longer reads all older records, and `heads` reads each file list once, not
+  once per head (20,000 files, 13 saves, 10 heads: 6.8 s to 1.0 s, same numbers).
+  `ckpt log` uses less time and memory on large trees.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,
@@ -57,6 +74,28 @@
   [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
 - **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
   a new folder.
+- **A recycled workspace starts with the Git state of a fresh one** (HAZARDS H205).
+  The previous agent's `git config --worktree` settings (an identity,
+  `core.hooksPath`), `refs/worktree/*`, sparse checkout and leftover commit
+  message no longer reach the next agent; a note names the settings that are
+  dropped. Anything else in the worktree's Git directory that a new worktree does
+  not have, such as a submodule's repository, refuses the recycle and is named
+  (`ws/recycle-git-entry`), and so does a ref of the worktree's own that alone
+  names a commit (`ws/worktree-ref-commits`). `ws new` on its own then makes a
+  fresh workspace.
+- **`ws reclaim` refuses a linked worktree whose own ref alone names a commit**
+  (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`:
+  `ws/worktree-ref-commits`). It went with the worktree, without a word.
+- **`ws new` on its own reuses only build output that is checked again**: what a
+  `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
+  output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone
+  (`ws/recycle-ask-first`); the `route` line says that `--recycle` would reuse it.
+- **The estimate of `ws new` counts what must be saved first**: 6 GiB of git-ignored
+  data was estimated at a second and took 83. `estimate.rescue_bytes` in `--json`.
+- **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
+  `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
+  `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.
+  `--continue` of a recycle looks before it saves anything, too.
 - **`ws new --recycle` is faster**: about 10% on Linux (15–19% on large trees) and
   6–15% on Windows. Its durability barriers run in parallel, the
   rescue and the last records take fewer store-lock rounds, no pass over the tree
@@ -66,6 +105,30 @@
   - `--json` reports the barriers the recycle issued (`barriers`).
   - On Linux the carried build output is looked at by name, so its size is not
     measured (`carried.bytes` is `null`).
+- **Git worktrees inside the project are left alone** (HAZARDS H208). `save` no longer
+  stores the files of a worktree such as `.claude/worktrees/x`, and says how many it
+  left out; save each on its own with `ckpt ws adopt` and `ckpt ws save`. `load`,
+  `restore-files`, `take` and `diff` do not read, write or delete there, also when an
+  older checkpoint holds files of one, and say what they left alone. `ws status` does
+  not call a workspace saved while there is one in it.
+- **`--yes` is enough to delete files that no checkpoint held**: the rescue saves them
+  first. `--confirm-unusual` is still asked for when a restore deletes more than 100
+  files or 50 MiB, more than 10 files that are over half of the tree, unsaved files in
+  another project's directory, or something it cannot judge.
+- **`load`, `restore-files`, `take` and `diff` do not look into what the checkpoint's
+  ignore rules cover.** An unreadable directory or an odd name there no longer stops
+  them, and gigabytes of build output are no longer read. `protected_by_ignore` and
+  `ignored_at_capture` now count an ignored directory as one path.
+- **`load`, `restore-files` and `take` also leave alone what today's `.ckptignore`
+  names** (HAZARDS H209), so loading a checkpoint from before `.env` was ignored no
+  longer deletes it. The plan says how many paths that are. Where the checkpoint has a
+  file at such a path, it is rescued and replaced only with `--confirm-unusual`. A
+  `.ckptignore` that cannot be read stops the restore before it changes anything. If
+  such a restore is stopped half way, ckpt 0.1.1 and older refuse to finish it or undo
+  it (its record has a new type); use this version or a newer one.
+- **Files whose mode alone changes are announced**, in the plan, on the receipt and in
+  `--json` (`mode_changes`, `mode_change_count`), for `restore-files` as well.
+- **`materialize` keeps setuid and setgid**: the mode is set after the content.
 - **A file that somebody put into the hidden folder of a stopped recycle, or changed
   there, is no longer deleted** (HAZARDS H201, every system). `ws new --continue`
   refuses (`ws/recycle-staging-changed`) while it would have to write that folder
@@ -77,6 +140,17 @@
   system): not after a build that ended while the recycle prepared its files, nor after
   one that somebody ran while it was stopped. A build tool that goes by times could
   take such a file for unchanged.
+- **Removed: `ckpt restore` and sealed environment values.** `ckpt restore`
+  re-applied environment values sealed into a checkpoint, but no command ever saved
+  any, so only a store from the old JavaScript version can hold them. They can no
+  longer be opened: `ckpt restore`, `--key-file`, `--scopes`, `--lanes`,
+  `CHECKPOINT_ENV_KEY` and `CHECKPOINT_NO_LEGACY_KEYS` are gone. For files, use
+  `ckpt load`, `ckpt take` or `ckpt restore-files`. Such a store still opens, the
+  files in it come back as before, `gc` deletes nothing of a checkpoint it keeps, and
+  `verify` says once per checkpoint that it holds sealed values it does not read
+  (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
+  The JSON keys that described such a capture are gone too: `capture` in `show`, and
+  `capture_notices` in an unconfirmed `load`, `fork` or `overwrite`.
 - **`ws new --abandon` of a recycle that was stopped itself** is finished by the next
   one, which locks the worktree and says what is left. It said that the recycle never
   began.
@@ -89,6 +163,9 @@
   touched, and what this store has saved of the workspace stays, with the command
   that gets the files. A project's own workspaces are refused, also after it was
   moved. The `ws/other-store` refusal and `ws list` name the command.
+- `save` and `ws` commands no longer write `cache/stat-*.bin` into the store. Nothing read
+  the content of files from it, and saves are no slower without it. A file that is
+  still there is ignored; you may delete it.
 - **More commands in messages can be pasted as they are** (Linux and macOS, as on
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a

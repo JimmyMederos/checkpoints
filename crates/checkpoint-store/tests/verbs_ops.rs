@@ -775,6 +775,40 @@ fn overwrite_of_a_head_without_a_real_id_refuses_and_writes_nothing() {
     }
 }
 
+/// The rescue head preserves the line of the head that is overwritten. A
+/// damaged old record is in that line all the same; a damaged tip is no line.
+#[test]
+fn overwrite_refuses_a_damaged_tip_and_goes_on_past_damage_below_it() {
+    for (label, damaged_is_tip) in [("overwrite-tip", true), ("overwrite-below", false)] {
+        let (store, a, b) = rewound_store(label);
+        store.with_heads(|heads| {
+            let forward = MoveOptions { reason: "forward" };
+            heads.move_head("main", &b, &forward).unwrap();
+        });
+        let target = save(&store, "c", "t3").record.id().as_str().to_string();
+        store.with_heads(|heads| {
+            let back = MoveOptions { reason: "back" };
+            heads.move_head("main", &b, &back).unwrap();
+        });
+        let damaged = if damaged_is_tip { &b } else { &a };
+        let record = store.root.join("records").join(&damaged[..2]);
+        std::fs::write(record.join(format!("{damaged}.json")), "{}").unwrap();
+
+        let outcome = overwrite_head(
+            &store.publisher(),
+            || FIXED_MS,
+            &OverwriteArgs::new("main", &target, true),
+        );
+        if damaged_is_tip {
+            assert!(outcome.unwrap_err().code.starts_with("record/"));
+            assert_eq!(store.head_names_on_disk(), ["main"]);
+        } else {
+            let receipt = outcome.unwrap();
+            assert_eq!(receipt.previous_checkpoint_id, b);
+        }
+    }
+}
+
 #[test]
 fn every_verb_wraps_in_the_real_store_lock() {
     // While a lock is held under another LIVE owner, every verb refuses

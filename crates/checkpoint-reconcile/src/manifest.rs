@@ -377,6 +377,12 @@ pub struct TreeObservation {
     /// Special files the walk could not claim.
     /// They are named by the planner and never touched.
     pub specials: Vec<SpecialEntry>,
+    /// The outermost paths the checkpoint's own ignore rules cover, which the
+    /// walk did not look at ([`crate::ignored`]). Named, never touched.
+    pub ignored: Vec<String>,
+    /// Directories that are, or cannot be told from, linked Git worktrees of
+    /// their own. Nothing at, above or below one is planned.
+    pub nested_worktrees: Vec<String>,
 }
 
 impl TreeObservation {

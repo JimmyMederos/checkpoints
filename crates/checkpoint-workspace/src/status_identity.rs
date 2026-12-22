@@ -9,7 +9,8 @@ use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
 use crate::registry::{
-    canonical_tree, Record, Registry, MARKER_FILE, REGISTRY_SCHEMA, STATE_READY,
+    canonical_tree, liveness, MarkerState, Record, Registry, MARKER_FILE, REGISTRY_SCHEMA,
+    STATE_READY,
 };
 
 struct StatusMarker {
@@ -69,6 +70,56 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
 /// its registry before comparing any saved data. Never follows a marker link.
 pub fn workspace_store(root: &Path) -> Result<Option<PathBuf>, CheckpointError> {
     Ok(marker(&PlatformRootedDir::open(root)?)?.map(|marker| marker.store))
+}
+
+/// What the marker at the root of a tree says of it.
+#[derive(Debug)]
+pub enum TreeMarker {
+    /// There is none.
+    None,
+    /// The tree is this workspace of the project of `store`.
+    Workspace { store: PathBuf, record: Box<Record> },
+    /// The store the marker names does not know this tree: it is a copy of a
+    /// workspace, or what is left of one.
+    Unlisted { store: PathBuf },
+}
+
+/// Is the tree at `root` a workspace, and which? An error when the marker or
+/// the store that it names cannot say.
+pub fn tree_marker(root: &Path) -> Result<TreeMarker, CheckpointError> {
+    let Some(marker) = marker(&PlatformRootedDir::open(root)?)? else {
+        return Ok(TreeMarker::None);
+    };
+    let store = marker.store;
+    let cannot_tell = |why: String| {
+        invalid(format!(
+            "{} has a workspace marker ({MARKER_FILE}) that names the store {}, and {why}",
+            root.display(),
+            store.display()
+        ))
+    };
+    std::fs::metadata(&store).map_err(|err| cannot_tell(format!("that cannot be read: {err}")))?;
+    let listing = Registry::open(&store).list()?;
+    let its_own = listing.records.into_iter().find(|record| {
+        record.workspace_id == marker.workspace_id && !crate::registry::is_history(&record.state)
+    });
+    let canonical = canonical_tree(root)?;
+    match its_own {
+        // Its own tree is somewhere else, with its marker: this is a copy. (A
+        // workspace that was moved leaves nothing where it was.)
+        Some(record)
+            if canonical_tree(Path::new(&record.path)).is_ok_and(|at| at != canonical)
+                && liveness(&record).marker == MarkerState::Ok =>
+        {
+            Ok(TreeMarker::Unlisted { store })
+        }
+        Some(record) => Ok(TreeMarker::Workspace {
+            store,
+            record: Box::new(record),
+        }),
+        None if listing.damaged.is_empty() => Ok(TreeMarker::Unlisted { store }),
+        None => Err(cannot_tell("its workspace registry is damaged".to_string())),
+    }
 }
 
 /// `None` means an unmanaged project, whose current project head applies.

@@ -208,6 +208,8 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         "create_count",
         "relink_count",
         "verified_count",
+        "mode_change_count",
+        "mode_changes",
     ] {
         assert!(
             announcement.get(key).is_some(),
@@ -577,6 +579,7 @@ fn re_running_load_is_idempotent() {
 #[test]
 fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     let announcement = Announcement {
+        mode_changes: vec![],
         root: String::new(),
         deletes: Vec::new(),
         overwrites: vec![OverwriteRow {
@@ -601,6 +604,8 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
         blocked_writes: Vec::new(),
         write_refused: Vec::new(),
         root_override: None,
+        left_by_current_ignore: 0,
+        replaces_ignored: vec![],
     };
     let sentence = load_sentence("main", Some("old"), Path::new("/tmp/tree"), &announcement);
     assert!(sentence.starts_with(
@@ -609,6 +614,27 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     assert!(sentence.contains("RESTORES YOUR FILES"));
     assert!(sentence.contains("0 file(s) will be DELETED (0 bytes)"));
     assert!(sentence.contains("1 written (1 of them OVERWRITING 7 bytes"));
+}
+
+/// A load that only moves the pointer adds to the journal like any other, so
+/// it passes on that the journal is damaged, before its own notice.
+#[test]
+fn a_pointer_only_load_says_that_the_journal_is_damaged() {
+    let base = TempDir::new("load-pointer-damage");
+    let project = base.0.join("project");
+    seed_tree(&project, &[FileRow::File("kept.txt", b"kept\n")]);
+    let store = open_store(&base.0);
+    let record = capture_without_files(&store);
+    name_head(&store, "empty", &record);
+    write_file(&store.store_root.join("journal.jsonl"), b"{torn\n");
+    let world = LoadWorld {
+        base,
+        store,
+        project,
+    };
+    let outcome = load(&world, "empty", true, false).unwrap();
+    let codes: Vec<_> = outcome.notices.iter().map(|n| n.code.as_str()).collect();
+    assert_eq!(codes, ["journal/damaged-line", "load/files-absent"]);
 }
 
 /// A world whose checkpoint carries a STATE lane declaring a floor inside

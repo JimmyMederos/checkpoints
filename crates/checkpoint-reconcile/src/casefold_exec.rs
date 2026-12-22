@@ -84,8 +84,6 @@ pub(crate) struct PlannedChanges<'a> {
     pub(crate) entries: &'a [ManifestEntry],
     pub(crate) delete_paths: &'a [String],
     pub(crate) announcement: &'a Announcement,
-    /// Byte-identical files whose mode the write pass repairs.
-    pub(crate) mode_repairs: &'a [String],
     /// Directories a whole-tree `--abort` removes before writing back the
     /// file or link they replaced.
     pub(crate) blocking_dirs: &'a [String],
@@ -105,23 +103,15 @@ impl<'a> PlannedChanges<'a> {
             entries: &plan.entries,
             delete_paths: &plan.delete_paths,
             announcement,
-            mode_repairs: &[],
             blocking_dirs: &[],
             rewrite_files: false,
             skipped_writes,
         }
     }
 
-    /// The mode repairs, an abort's blocking directories, and whether every
-    /// entry is rewritten.
-    pub(crate) fn with(
-        self,
-        mode_repairs: &'a [String],
-        blocking_dirs: &'a [String],
-        rewrite_files: bool,
-    ) -> Self {
+    /// An abort's blocking directories, and whether every entry is rewritten.
+    pub(crate) fn with(self, blocking_dirs: &'a [String], rewrite_files: bool) -> Self {
         PlannedChanges {
-            mode_repairs,
             blocking_dirs,
             rewrite_files,
             ..self
@@ -137,7 +127,12 @@ impl<'a> PlannedChanges<'a> {
             .map(String::as_str)
             .chain(announcement.overwrites.iter().map(|row| row.path.as_str()))
             .chain(announcement.relinks.iter().map(String::as_str))
-            .chain(self.mode_repairs.iter().map(String::as_str))
+            .chain(
+                announcement
+                    .mode_changes
+                    .iter()
+                    .map(|row| row.path.as_str()),
+            )
             .chain(announcement.deletes.iter().map(|row| row.path.as_str()))
             .chain(announcement.emptied_dirs.iter().map(String::as_str))
             .chain(

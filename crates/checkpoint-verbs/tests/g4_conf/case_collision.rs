@@ -218,6 +218,7 @@ fn case_collision_stays_distinct_on_case_sensitive_platforms() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&p.0);
     let control = p.0.join("control");

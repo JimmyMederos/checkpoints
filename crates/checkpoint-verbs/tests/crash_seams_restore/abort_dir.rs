@@ -66,6 +66,7 @@ pub(super) fn seam_abort_dir_removed_stops_between_blocking_rmdirs() -> Result<(
             durability_unconfirmed: false,
             durability_dirs: None,
             resolved_planned_paths: false,
+            current_ignore: Default::default(),
         }),
     };
     record_intent(&control, &prior).unwrap();
@@ -144,6 +145,7 @@ pub(super) fn run_abort_dir_executor(root: &Path, control: &Path, second_pass: b
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let prior = match inspect_intent(control).unwrap() {
         RestoreInspection::Incomplete(prior) => *prior,

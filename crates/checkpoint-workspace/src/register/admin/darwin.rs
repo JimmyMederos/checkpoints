@@ -29,9 +29,8 @@ pub(crate) fn build_private_on_apfs(
     create("HEAD", b.head.text().as_bytes())?;
     create("locked", format!("{}\n", b.lock).as_bytes())?;
     if let Some(source) = &b.worktree_config {
-        if let Some(text) = gitio::read_small(source)? {
-            let filtered = super::worktree_config::without_bare_and_worktree(&text)?;
-            create("config.worktree", filtered.as_bytes())?;
+        if let Some(text) = super::copied_worktree_config(source)? {
+            create("config.worktree", text.as_bytes())?;
         }
     }
     if let Some(bytes) = b.index {

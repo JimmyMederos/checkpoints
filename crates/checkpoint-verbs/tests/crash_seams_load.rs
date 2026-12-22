@@ -17,6 +17,9 @@ mod common;
 const SEAM: &str = "load:files-restored-current-unmoved";
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 && args[1] == "--load-crash-probe" {
         let store_root = PathBuf::from(&args[2]);

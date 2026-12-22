@@ -35,9 +35,10 @@
 //!   write through an existing entry or a link. No staging name, no rename:
 //!   the whole tree is what is staged, and the caller places it with one
 //!   no-replace rename ([`RootedDir::rename_noreplace_into`]). A mode given
-//!   is ALWAYS set again on the open handle (`fchmod`): the umask, and a
-//!   default ACL (whose mask replaces the umask for group bits), both change
-//!   what the create call produces.
+//!   is ALWAYS set again on the open handle (`fchmod`), after the bytes: the
+//!   umask, and a default ACL (whose mask replaces the umask for group bits),
+//!   both change what the create call produces, and a write strips setuid and
+//!   setgid.
 //! - **A link is created with `symlinkat`**: it fails on an existing name and
 //!   stores the target verbatim, never resolved (A5).
 //! - **Durability is one barrier** chosen by the caller: [`Self::sync_filesystem`]
@@ -648,7 +649,8 @@ impl<D: DirHandle> FreshDir<'_, D> {
 
     /// Create the regular file `rel` (an entry of this directory) with
     /// `bytes`, exclusively and at its final name, with `mode` (masked to
-    /// [`MODE_MASK`] and set again on the open handle) when given. `sync`
+    /// [`MODE_MASK`] and set again on the open handle after the bytes, since
+    /// a write strips setuid and setgid) when given. `sync`
     /// flushes the file before it is closed, for a platform where the tree
     /// cannot be made durable in one barrier. A partly written file stays
     /// where it is: [`FreshTree::discard`] removes it.
@@ -710,14 +712,14 @@ impl<D: DirHandle> FreshDir<'_, D> {
             None => dir.create_staging(os),
         }
         .map_err(|e| io_err(e, "create file", rel))?;
+        file.write_all(bytes)
+            .map_err(|e| io_err(e, "write file", rel))?;
         #[cfg(unix)]
         if let Some(mode) = mode {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(mode & MODE_MASK))
                 .map_err(|e| io_err(e, "chmod file", rel))?;
         }
-        file.write_all(bytes)
-            .map_err(|e| io_err(e, "write file", rel))?;
         if let Some(mtime) = mtime {
             file.set_times(std::fs::FileTimes::new().set_modified(mtime))
                 .map_err(|e| io_err(e, "set file time", rel))?;

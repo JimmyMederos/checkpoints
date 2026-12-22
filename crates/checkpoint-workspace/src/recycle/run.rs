@@ -266,6 +266,8 @@ impl Run<'_> {
         if phase == RECYCLE_INTENT || phase == RECYCLE_CLEARING {
             if resumed {
                 staged_check(&self.tree_path)?;
+                // As a first run's plan does, before a rescue is written.
+                last_holders_check(&self.tree_path, self.sudo_scan)?;
                 if phase == RECYCLE_INTENT {
                     self.clear_staging()?;
                     self.prove_intent_again()?;
@@ -345,6 +347,8 @@ impl Run<'_> {
                 commands: Vec::new(),
             }
         } else {
+            self.renew_worktree_config()?;
+            crash_point("ws-recycle:config-renewed");
             let entries = self.verify()?;
             let git = self.switch_git(&entries)?;
             crash_point("ws-recycle:switched-unmarked");

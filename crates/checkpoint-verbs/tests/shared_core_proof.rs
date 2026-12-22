@@ -183,6 +183,8 @@ fn empty_observation(root: &Path) -> TreeObservation {
         root_id: Some(root_identity(root)),
         entries: Vec::new(),
         specials: Vec::new(),
+        ignored: vec![],
+        nested_worktrees: vec![],
     }
 }
 
@@ -240,6 +242,7 @@ fn live_leg(fx: &Fixture, into: &Path) {
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
         root_override: None,
+        current_ignore: Default::default(),
     };
     let token = confirm_plan(
         &authority,
@@ -394,6 +397,7 @@ fn prove_and_live_restore_enter_the_same_effect_engine() {
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
         root_override: None,
+        current_ignore: Default::default(),
     };
     execute_restore(
         &authority,
@@ -597,6 +601,7 @@ fn corrupt_object_refuses_with_the_same_typed_code_from_both_paths() {
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
         root_override: None,
+        current_ignore: Default::default(),
     };
     let token = confirm_plan(
         &live_authority,

@@ -279,6 +279,27 @@ pub fn mount_notices(mounts: &[String]) -> Vec<Notice> {
     }]
 }
 
+/// The notice for linked Git worktrees inside the tree, which the walk did not
+/// enter: one row per worktree. Empty exactly when there were none.
+pub fn nested_worktree_notices(worktrees: &[String]) -> Vec<Notice> {
+    if worktrees.is_empty() {
+        return Vec::new();
+    }
+    vec![Notice {
+        code: "files/nested-worktree-skipped",
+        level: "loud",
+        total_skipped: worktrees.len(),
+        rows: worktrees
+            .iter()
+            .take(8)
+            .map(|path| NoticeRow {
+                path: path.clone(),
+                kind: "linked-git-worktree".to_string(),
+            })
+            .collect(),
+    }]
+}
+
 /// Everything a capture needs besides the rooted authority itself.
 pub struct CaptureRequest {
     /// Another tool's store location, if one exists near/inside the root
@@ -632,6 +653,7 @@ where
 
     let mut notices = capture_notices(&skipped_sorted);
     notices.extend(mount_notices(&walked_all.mounts));
+    notices.extend(nested_worktree_notices(&walked_all.nested_worktrees));
     if let Some(why) = &walked_all.mount_table_unreadable {
         notices.push(Notice {
             code: "files/mount-table-unreadable",
