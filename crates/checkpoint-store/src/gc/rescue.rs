@@ -203,14 +203,18 @@ fn read_intent_rescue_heads(authority: &PlatformRootedDir) -> Result<Vec<String>
         .and_then(|object| object.get("phase"))
         .and_then(JsonValue::as_str)
         .is_none_or(|phase| phase != "complete");
-    if open {
+    let lineage = intent
+        .as_object()
+        .and_then(|object| object.get("lineage"))
+        .and_then(JsonValue::as_object)
+        .filter(|_| open);
+    if let Some(lineage) = lineage {
+        // And the head it is loading, which can be a rescue head itself:
+        // `--continue` refuses once that head is gone.
+        let target = lineage.get("target_head").and_then(JsonValue::as_str);
+        heads.extend(target.filter(|name| !name.is_empty()).map(str::to_string));
         // MUTANT:gc-drop-later-rescue-heads
-        if let Some(JsonValue::Array(later)) = intent
-            .as_object()
-            .and_then(|object| object.get("lineage"))
-            .and_then(JsonValue::as_object)
-            .and_then(|lineage| lineage.get("later_rescues"))
-        {
+        if let Some(JsonValue::Array(later)) = lineage.get("later_rescues") {
             for note in later {
                 if let Some(head) = note
                     .as_object()

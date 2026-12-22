@@ -180,6 +180,9 @@
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a
   quote in it did not work, and they left out a `--store` that the command was given.
+- **`gc` keeps the head that an interrupted `load` is loading.** When that head was an old
+  safety head, `gc --yes` could close it, and `load --continue` then refused
+  (`restore/target-moved`). Its files were never collected.
 
 ## 0.1.1
 
