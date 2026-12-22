@@ -91,10 +91,8 @@ fn fate(path: &str, is_dir: bool) -> Option<Fate> {
     // With `core.logAllRefUpdates=always`, the reflogs of `ORIG_HEAD` and its
     // like. They stay as HEAD's does, and for its reason: Git keeps what they
     // name, also when the ref itself is gone.
-    if path
-        .strip_prefix("logs/")
-        .is_some_and(|name| !name.contains('/'))
-    {
+    let like_head = |name: &str| name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+    if path.strip_prefix("logs/").is_some_and(like_head) {
         return Some(Fate::Stays);
     }
     // Part of a split index: the old one needs it until it is replaced, and
