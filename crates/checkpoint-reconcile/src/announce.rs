@@ -27,6 +27,10 @@ pub const DEFAULT_DELETE_THRESHOLDS: DeleteThresholds = DeleteThresholds {
     max_bytes: 50 * 1024 * 1024,
 };
 
+/// Deleting more than half of the files in the directory is unusual, once it
+/// is more than this many: "take me back" in a small project is not.
+const LARGE_SHARE_MIN_DELETES: u64 = 10;
+
 /// One measured delete (path relative to root, size from RESOLVED lstat,
 /// whether the landing place was a link).
 #[derive(Debug, Clone)]
@@ -337,6 +341,14 @@ pub enum CapturedPaths {
 }
 
 /// Nothing unusual / unusual / could-not-look — never "fine" when blind.
+///
+/// `--yes` alone covers a delete set that is neither: every path in it is held
+/// by the rescue before anything changes (the executor refuses, with nothing
+/// changed, if one is not), so a file no checkpoint holds is not lost by
+/// deleting it and is not unusual by itself. It is `unusual`, and asks a
+/// second time, when it is large (by count, bytes, or share of the directory),
+/// or when it takes files no checkpoint holds out of a directory the
+/// checkpoint was not taken of (a mistyped `--root` looks like that).
 /// Orphan staging is NOT an assessment reason: naming our own litter must
 /// not alone make a restore unusual (oracle law); it renders from the
 /// announcement instead.
@@ -346,7 +358,8 @@ pub struct Assessment {
     pub cannot_tell: bool,
     pub reasons: Vec<(String, String)>,
     /// Measured targets absent from the enumerated set (empty unless
-    /// enumerated AND some deletes were never captured).
+    /// enumerated AND some deletes were never captured). A fact the plan
+    /// states, not by itself a reason.
     pub never_captured: Vec<String>,
 }
 
@@ -405,6 +418,21 @@ pub fn assess_delete_set(
         ));
     }
 
+    // Every regular file or link there now: deleted, replaced or kept.
+    let here = announcement.count()
+        + announcement.overwrite_count()
+        + announcement.relinks.len() as u64
+        + announcement.verified_count as u64;
+    if announcement.count() > LARGE_SHARE_MIN_DELETES && announcement.count() * 2 > here {
+        reasons.push((
+            "share-over-threshold".to_string(),
+            format!(
+                "{} of the {here} files here would be deleted",
+                announcement.count()
+            ),
+        ));
+    }
+
     // MUTANT analog: empty-delete-set-still-escalates.
     if announcement.count() == 0 {
         return Assessment {
@@ -417,11 +445,10 @@ pub fn assess_delete_set(
 
     match captured_paths {
         Some(CapturedPaths::Enumerated(set)) => {
-            // EVERY measured target is compared; absence escalates BY PATH.
-            // OUR OWN STAGING LITTER IS NOT "the only copy" OF ANYTHING — a
-            // crash mid-write must not make the NEXT restore louder, so the
-            // exact generated shape is excluded from escalation (still named
-            // via announcement.orphan_staging).
+            // EVERY measured target is compared; absence is named BY PATH.
+            // OUR OWN STAGING LITTER IS NOBODY'S WORK — a crash mid-write
+            // must not make the NEXT restore louder, so the exact generated
+            // shape is excluded (still named via announcement.orphan_staging).
             let mut never: Vec<String> = announcement
                 .deletes
                 .iter()
@@ -429,11 +456,11 @@ pub fn assess_delete_set(
                 .map(|d| d.path.clone())
                 .collect();
             never.sort();
-            if !never.is_empty() {
+            if !never.is_empty() && announcement.root_override.is_some() {
                 reasons.push((
-                    "never-captured".to_string(),
+                    "never-captured-elsewhere".to_string(),
                     format!(
-                        "{} path(s) were never captured by ANY checkpoint in this store; deleting them destroys the only copy",
+                        "{} file(s) no checkpoint holds would be deleted from a directory this checkpoint was not taken of",
                         never.len()
                     ),
                 ));
@@ -540,6 +567,12 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     }
     if announcement.count() > 10 {
         lines.push(format!("  ...and {} more", announcement.count() - 10));
+    }
+    if !assessment.never_captured.is_empty() {
+        lines.push(format!(
+            "  {} of these are in no checkpoint yet; the rescue saves them before anything is deleted.",
+            assessment.never_captured.len()
+        ));
     }
 
     let mut oranked: Vec<&OverwriteRow> = announcement.overwrites.iter().collect();

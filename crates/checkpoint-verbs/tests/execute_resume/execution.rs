@@ -116,7 +116,10 @@ fn consent_gate_refuses_unusual_without_confirmation() {
         &auth,
         &plan,
         Some(&enumerated),
-        checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
+        checkpoint_reconcile::announce::DeleteThresholds {
+            max_deletes: 2,
+            max_bytes: 50,
+        },
         false,
     )
     .unwrap_err();

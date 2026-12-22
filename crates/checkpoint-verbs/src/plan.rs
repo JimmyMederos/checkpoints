@@ -167,9 +167,8 @@ pub(crate) fn near_misses_for(
 ///
 /// A records directory that does not EXIST is neither: the history reader
 /// calls that "an empty store", and an empty enumerated set would make every
-/// planned delete read as "never captured by any checkpoint" — an escalation
-/// the caller can wave through with `--confirm-unusual` — when the truth is
-/// that the evidence is gone. It REFUSES (`restore/captured-paths-absent`).
+/// planned delete read as "in no checkpoint" when the truth is that the
+/// evidence is gone. It REFUSES (`restore/captured-paths-absent`).
 /// (A restore already holds a tip record, so reaching this means the store
 /// changed underneath it or is damaged.)
 pub fn captured_paths(publisher: &Publisher) -> Result<CapturedPaths, CheckpointError> {

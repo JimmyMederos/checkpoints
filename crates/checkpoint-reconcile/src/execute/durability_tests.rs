@@ -263,7 +263,6 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
             Some(&token),
             &announcement,
             &assessment,
-            &[],
         )
         .unwrap();
         let rescue_called = AtomicBool::new(false);
@@ -471,20 +470,14 @@ fn phase_rescue_clears_stale_name_resolver_after_pre_rescue_pause() {
         inert_by_boundary: vec![],
     };
     let skipped = plan.skipped_writes();
-    let (announcement, apfs, _, _) =
+    let (announcement, apfs, _) =
         super::build_announcement(&auth, &plan, &skipped, false, false).unwrap();
     let assessment =
         crate::announce::assess_delete_set(&announcement, None, DEFAULT_DELETE_THRESHOLDS);
     let token = confirm_plan(&auth, &plan, None, DEFAULT_DELETE_THRESHOLDS, true).unwrap();
-    let verified = super::admission::verify_consent(
-        &auth,
-        &plan,
-        Some(&token),
-        &announcement,
-        &assessment,
-        &[],
-    )
-    .unwrap();
+    let verified =
+        super::admission::verify_consent(&auth, &plan, Some(&token), &announcement, &assessment)
+            .unwrap();
 
     // Preflight mint_intent resolves parent `box/dir` inside `box/` and
     // caches `names.listings["box"] = ["Dir"]`.

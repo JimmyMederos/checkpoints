@@ -582,6 +582,7 @@ fn re_running_load_is_idempotent() {
 #[test]
 fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     let announcement = Announcement {
+        mode_changes: vec![],
         root: String::new(),
         deletes: Vec::new(),
         overwrites: vec![OverwriteRow {

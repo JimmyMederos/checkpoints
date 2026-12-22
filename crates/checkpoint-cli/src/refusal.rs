@@ -238,6 +238,7 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
                 ("targets", "delete"),
                 ("overwrite", "overwrite"),
                 ("create", "create"),
+                ("mode_changes", "change the mode of"),
             ] {
                 if let Some(rows) = announcement.get(key).and_then(JsonValue::as_array) {
                     let named: Vec<JsonValue> = rows
@@ -262,6 +263,10 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
             }
         }
         if let Some(assessment) = consequence.get("assessment").and_then(JsonValue::as_object) {
+            let unsaved = assessment.get("never_captured");
+            if let Some(rows) = unsaved.and_then(JsonValue::as_array) {
+                list_lines("in no checkpoint yet", rows, &mut out);
+            }
             let reasons = assessment.get("reasons").and_then(JsonValue::as_array);
             for reason in reasons.unwrap_or(&[]) {
                 if let Some(reason) = reason.as_object() {

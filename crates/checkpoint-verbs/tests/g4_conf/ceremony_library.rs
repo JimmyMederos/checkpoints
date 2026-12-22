@@ -80,15 +80,19 @@ fn ceremony_library_rungs_and_missing_cli() {
     assert_eq!(err.code, "restore/stale-confirmation");
     assert!(t2.0.join("doomed.txt").exists());
 
-    // (c) UNUSUAL delete set: deleting a path NO checkpoint ever captured
-    // escalates; the ceremony refuses without the explicit second
-    // confirmation and admits it with one.
+    // (c) UNUSUAL delete set: deleting most of the directory escalates; the
+    // ceremony refuses without the explicit second confirmation and admits it
+    // with one. A path no checkpoint holds is no reason by itself: the rescue
+    // holds it.
     let t3 = TempDir::new("ceremony-unusual");
-    std::fs::write(t3.0.join("never-captured.txt"), b"only-copy").unwrap();
+    let doomed: Vec<String> = (0..11).map(|n| format!("never-captured-{n}.txt")).collect();
+    for name in &doomed {
+        std::fs::write(t3.0.join(name), b"unsaved").unwrap();
+    }
     let plan3 = RestorePlan {
         source_tip: None,
         root_override: None,
-        delete_paths: vec!["never-captured.txt".into()],
+        delete_paths: doomed.clone(),
         entries: vec![],
         store_root_real: None,
         floor_paths: vec![],
@@ -96,10 +100,15 @@ fn ceremony_library_rungs_and_missing_cli() {
         inert_by_boundary: vec![],
     };
     let auth3 = authority(&t3.0);
+    let one = RestorePlan {
+        delete_paths: doomed[..1].to_vec(),
+        ..plan3.clone()
+    };
     let enumerated = CapturedPaths::Enumerated(std::collections::BTreeSet::new());
     let declined = confirm_plan(&auth3, &plan3, Some(&enumerated), THRESHOLDS, false).unwrap_err();
     assert_eq!(declined.code, "restore/unusual-delete-set");
-    assert!(t3.0.join("never-captured.txt").exists());
+    assert!(t3.0.join(&doomed[0]).exists());
+    assert!(confirm_plan(&auth3, &one, Some(&enumerated), THRESHOLDS, false).is_ok());
     let admitted = confirm_plan(&auth3, &plan3, Some(&enumerated), THRESHOLDS, true);
     assert!(admitted.is_ok(), "accept_unusual=true mints the receipt");
 }
