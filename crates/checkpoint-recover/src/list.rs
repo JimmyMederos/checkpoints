@@ -2,8 +2,6 @@
 //! (docs/STORE-FORMAT.md §7 and §13). In codec 2 it is stored in parts, and
 //! a part that is lost costs the files it names and no others.
 
-use std::cell::Cell;
-
 use checkpoint_format::files_list::{Covers, KnownParts, List, ListVisit, ListWalk, PartRef};
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
@@ -54,38 +52,40 @@ pub(crate) fn read(
     }
 
     let budget = policy.apply(ByteBudget::FILES_MANIFEST);
-    let spent = Cell::new(size as u64);
-    let fetch = |part: &ContentHash| {
-        let bytes = store.read_manifest(policy, part.as_str())?;
-        spent.set(spent.get().saturating_add(bytes.len() as u64));
-        if spent.get() > budget.bytes {
-            return Err(RecoverError::new(format!(
-                "the parts of the file list exceed the {role} budget of {} bytes; {}",
-                budget.bytes,
-                override_hint(budget.role),
-                role = budget.role,
-            )));
+    let mut left = ByteBudget {
+        bytes: budget.bytes.saturating_sub(size as u64),
+        ..budget
+    };
+    let fetch = |part: &ContentHash| match store.read_manifest_within(left, part.as_str()) {
+        Ok(bytes) => {
+            left.bytes = left.bytes.saturating_sub(bytes.len() as u64);
+            Ok(bytes)
         }
-        Ok(bytes)
+        // Not lost, and what the rest of the list has cannot be said.
+        Err(error) if error.over_budget => Err(RecoverError::over_budget(format!(
+            "the parts of the file list exceed the {role} budget of {} bytes; {}",
+            budget.bytes,
+            override_hint(budget.role),
+            role = budget.role,
+        ))),
+        Err(error) => Err(error),
     };
     let mut found = Found {
         list: FileList {
             rows: Vec::new(),
             lost: Vec::new(),
         },
-        over_budget: &|| spent.get() > budget.bytes,
     };
     let list = List::take_from(&mut payload.clone())?;
     ListWalk::new(fetch, &mut KnownParts::default()).walk(list, &mut found)?;
     Ok(found.list)
 }
 
-struct Found<'a> {
+struct Found {
     list: FileList,
-    over_budget: &'a dyn Fn() -> bool,
 }
 
-impl ListVisit<RecoverError> for Found<'_> {
+impl ListVisit<RecoverError> for Found {
     fn files(&mut self, rows: Vec<JsonValue>) -> Result<(), RecoverError> {
         self.list.rows.extend(rows);
         Ok(())
@@ -105,7 +105,7 @@ impl ListVisit<RecoverError> for Found<'_> {
         covers: &Covers,
         error: RecoverError,
     ) -> Result<(), RecoverError> {
-        if (self.over_budget)() {
+        if error.over_budget {
             return Err(error);
         }
         self.list.lost.push(lost(covers, &error.message));
