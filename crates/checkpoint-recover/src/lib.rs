@@ -4,9 +4,8 @@
 //! identity bytes, `checkpoint-fs` for the
 //! containment mechanism — these must not diverge).
 //!
-//! This is NOT `checkpoint-salvage`: salvage reconstructs an *authentic
-//! store* from damaged input; this tool answers the user promise "get your
-//! files back without this engine" — files, links, and modes into a project
+//! It answers the user promise "get your files back without this engine":
+//! files, links, and modes into a project
 //! directory, with a fixed refusal and reporting contract
 //! (exit 0/1/2, the 1-space-indent JSON receipt, ambiguous-reference refusal
 //! naming candidates, per-entry failure isolation).

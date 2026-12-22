@@ -306,6 +306,20 @@ fn journal_torn_tail_law() {
 }
 
 #[test]
+fn blank_journal_lines_drop_anywhere() {
+    let root = temp_store("blank-lines");
+    let journal = JournalReader::new(&root);
+    std::fs::write(
+        root.join("journal.jsonl"),
+        "\n{\"seq\":1,\"kind\":\"command\"}\n\n  \t\n{\"seq\":2,\"kind\":\"command\"}\n\n",
+    )
+    .unwrap();
+    let scan = journal.scan().unwrap();
+    assert_eq!(scan.rows.len(), 2);
+    assert_eq!(scan.torn, None);
+}
+
+#[test]
 fn journal_undo_redo_targets() {
     let root = temp_store("undo");
     let journal = JournalReader::new(&root);

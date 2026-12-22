@@ -349,3 +349,51 @@ fn a_file_entry_without_a_hash_invalidates_the_mark() {
         Some("files")
     );
 }
+
+/// A long chain, a diamond and a parent that is not there: the walk marks each
+/// record once and ends, and says what it could not read.
+#[test]
+fn deep_chains_diamonds_and_dangling_parents_terminate() {
+    let root = temp_store("walks");
+    let paths = paths_of(&root);
+    let mut tip: Option<String> = None;
+    for i in 0..1500 {
+        let parents: Vec<&str> = tip.as_deref().into_iter().collect();
+        let record = mint_record(
+            &paths,
+            T0,
+            &parents,
+            JsonObject::new(),
+            &format!("deep-{i}"),
+        );
+        tip = Some(record.id);
+    }
+    let tip = &tip.unwrap();
+    let left = mint_record(&paths, T0, &[tip], JsonObject::new(), "left");
+    let right = mint_record(&paths, T0, &[tip], JsonObject::new(), "right");
+    let join = mint_record(
+        &paths,
+        T0,
+        &[&left.id, &right.id],
+        JsonObject::new(),
+        "join",
+    );
+    write_head(&paths, "main", &join.id, false, None, T0);
+    let store = StoreReader::new(&root);
+    let walk = |store: &StoreReader| match store.roots(0.0).unwrap() {
+        WalkOutcome::Complete(roots) => store.reachable(&roots.roots).unwrap(),
+        WalkOutcome::CannotTell { reason, .. } => panic!("roots: {reason}"),
+    };
+    match walk(&store) {
+        WalkOutcome::Complete(set) => assert_eq!(set.records, 1503),
+        WalkOutcome::CannotTell { reason, .. } => panic!("{reason}"),
+    }
+
+    let absent = "f".repeat(64);
+    let dangling = mint_record(&paths, T0, &[&absent], JsonObject::new(), "dangling");
+    write_head(&paths, "side", &dangling.id, false, None, T0);
+    match walk(&store) {
+        WalkOutcome::Complete(_) => panic!("a missing parent cannot be a complete walk"),
+        WalkOutcome::CannotTell { reason, .. } => assert_eq!(reason, "record-pruned-or-absent"),
+    }
+}

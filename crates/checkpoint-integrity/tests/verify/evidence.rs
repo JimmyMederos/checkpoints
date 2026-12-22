@@ -395,6 +395,85 @@ fn a_directory_at_the_manifest_address_is_cannot_tell_on_both_legs() {
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
 
+/// Findings about `name`, as (question, state, detail).
+fn about(verdict: &JsonValue, name: &str) -> Vec<(String, String, String)> {
+    let text = |row: &JsonValue, key| {
+        field(row, key)
+            .and_then(JsonValue::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    findings(verdict)
+        .iter()
+        .filter(|row| {
+            checkpoint_format::stringify_json(row)
+                .expect("row")
+                .contains(name)
+        })
+        .map(|row| (text(row, "q"), text(row, "state"), text(row, "detail")))
+        .collect()
+}
+
+#[test]
+fn corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named() {
+    type Mutation = (&'static str, fn(&mut Vec<u8>));
+    let mutations: [Mutation; 2] = [
+        ("corrupt", |bytes| bytes[0] ^= 0xFF),
+        ("truncated", |bytes| bytes.truncate(bytes.len() / 2)),
+    ];
+    for (tag, mutate) in mutations {
+        let store_copy = fixture_copy("single-files", tag);
+        let (hash, blob) = first_blob(&store_copy);
+        let mut bytes = std::fs::read(&blob).expect("blob");
+        mutate(&mut bytes);
+        std::fs::write(&blob, &bytes).expect("rewrite blob");
+        let verdict = verify_store(&StoreReader::new(&store_copy), true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), VERIFY_DAMAGED, "{tag}");
+        let actual = checkpoint_format::sha256_hex(&bytes);
+        let rows = about(&verdict, &hash);
+        assert!(
+            rows.iter()
+                .any(|(_, state, detail)| state == VERIFY_DAMAGED && detail.contains(&actual[..12])),
+            "{tag}: {rows:?}"
+        );
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+    }
+}
+
+#[test]
+fn a_truncated_record_is_damaged_and_an_oversized_one_is_cannot_tell() {
+    for (tag, want) in [
+        ("truncated-record", VERIFY_DAMAGED),
+        ("big-record", VERIFY_CANNOT_TELL),
+    ] {
+        let store_copy = fixture_copy("single-files", tag);
+        let (tip, _) = tip_and_parent(&store_copy);
+        let path = store_copy
+            .join("records")
+            .join(&tip[..2])
+            .join(format!("{tip}.json"));
+        let mut bytes = std::fs::read(&path).expect("record");
+        if want == VERIFY_DAMAGED {
+            bytes.truncate(bytes.len() / 2);
+        } else {
+            // Past the 4 MiB record budget: a statement about our limit.
+            bytes.resize(4 * 1024 * 1024 + 1, b' ');
+        }
+        std::fs::write(&path, bytes).expect("rewrite record");
+        let verdict = verify_store(&StoreReader::new(&store_copy), true, || 0.0).expect("verify");
+        assert_eq!(state_of(&verdict), want, "{tag}: {:?}", findings(&verdict));
+        let rows = about(&verdict, &tip);
+        if want == VERIFY_CANNOT_TELL {
+            assert!(
+                rows.iter()
+                    .any(|(_, _, detail)| detail.contains("CHECKPOINT_RS_BUDGET_OVERRIDES")),
+                "{rows:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+    }
+}
+
 #[test]
 fn an_oversized_head_is_cannot_tell_never_damaged() {
     // regression: a head past the read budget refuses

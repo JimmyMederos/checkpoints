@@ -54,7 +54,7 @@ it was created with mode 0700.
   Containment goal: hostile bytes never cause escapes, unbounded resource use,
   raw stacks, or silent service of corrupt data. Tests:
   `cas/tests/blob_reader.rs :: corrupt_object_is_reported_and_left_in_place`,
-  `salvage/tests/hostile.rs` (the whole file), `recover/tests/hostile/` (all).
+  `recover/tests/hostile/` (all).
 - A2. **Hostile project trees.** Symlinks pointing out of the root, FIFOs,
   sockets, devices, unreadable files and directories, names containing `\` on
   POSIX, reserved Windows names, case- and Unicode-colliding names. Capture
@@ -163,7 +163,7 @@ it was created with mode 0700.
   `fs/tests/torture.rs :: sparse_oversized_file_refuses_without_reading`;
   `format/src/parse/tests.rs :: depth_bound_refuses_instead_of_overflowing`;
   `history/src/records.rs :: a_repeated_node_on_one_path_is_a_cycle`;
-  `salvage/tests/hostile.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
+  `history/tests/reachability_malformed.rs :: deep_chains_diamonds_and_dangling_parents_terminate`;
   `capture/tests/capture_lane/walk_rules.rs :: walk_budgets_refuse_depth_and_entries`;
   `capture/tests/ignore_alloc.rs`, `capture/src/ignore/tests.rs ::
   hostile_star_pattern_cannot_hang_the_matcher`.
@@ -573,8 +573,8 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 - MAY BE HELD BY: `prove`, which exercises the **real** materialiser, so proof
   rehearses real recovery. Tests: `integrity/tests/prove/link_mode.rs ::
   prove_creates_links_and_applies_modes_for_real`; `integrity/tests/prove/destination.rs ::
-  prove_refuses_a_symlinked_alias_of_the_store`; `salvage/tests/race.rs ::
-  symlink_swap_race_never_escapes_the_acquired_destination`.
+  prove_refuses_a_symlinked_alias_of_the_store`; `recover/tests/hostile/output_authority.rs ::
+  out_name_swap_before_acquisition_never_redirects_writes`.
 
 - A FRESH TREE (`checkpoint_fs::FreshTree`, used by `ckpt materialize` and
   `ws restore`) is the same acquisition by creation, held tighter: its root is
@@ -715,8 +715,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
   aliases, other filesystems and interrupted publication), and
   `cli/tests/macos_ws_verify.rs` (clean and torn files, index and directory
   races, and file and directory barrier failures).
-  `checkpoint-recover --out` and `checkpoint-salvage --dest` refuse
-  on macOS too (HAZARDS M5).
+  `checkpoint-recover --out` refuses on macOS too (HAZARDS M5).
 - P4. Platform error normalisation (C8) lives in `checkpoint-fs`: callers see
   the engine's typed conditions, never raw `errno` or NTSTATUS. Test:
   `format/src/os_code.rs` (all).
@@ -727,7 +726,7 @@ manufacture live-tree or sweep authority. `reconcile/tests/public_surface_audit.
 
 - U1. Ordinary crates are `#![forbid(unsafe_code)]`: `checkpoint-format`,
   `-cas`, `-history`, `-capture`, `-reconcile`, `-integrity`, `-store`, `-diff`,
-  `-verbs`, `-workspace`, `-salvage`, `-recover`, `-cli`, `-testdir` (test
+  `-verbs`, `-workspace`, `-recover`, `-cli`, `-testdir` (test
   support) and `checkpoint-conformance`, and so are the binary roots (`src/main.rs`,
   `src/bin/*.rs`) of every crate. A change that needs unsafe in one of them
   does not compile.
@@ -816,15 +815,13 @@ Rules:
   class: the store is not damaged for exceeding a budget the writer never had;
   the operation refuses and says why. Damage is a statement about bytes; a
   budget is a statement about us. Tests: `integrity/tests/verify/evidence.rs ::
-  an_oversized_head_is_cannot_tell_never_damaged`; `salvage/tests/budgets.rs`
-  (`budget_exhaustion_is_cannot_tell_and_reads_nothing_past_the_budget` in
-  `hostile.rs`).
+  an_oversized_head_is_cannot_tell_never_damaged`,
+  `a_truncated_record_is_damaged_and_an_oversized_one_is_cannot_tell`.
 - B3. A store above a default budget must not become unopenable: every role has
   the operator override, and calibration is tested. Tests: `fs/src/budget/tests.rs ::
   calibrated_roles_cover_the_corpus_with_the_stated_headroom`,
   `apply_raises_named_roles_only_and_never_lowers`;
   `history/tests/hostile.rs :: record_above_old_default_within_calibrated_bound_reads`;
-  `salvage/tests/budgets.rs :: operator_budget_flag_recovers_the_oversized_journal_line`;
   `cli/src/store/tests.rs :: config_over_calibrated_bound_opens_under_operator_raised_budget`.
 - B4. Parser depth: the parser bounds nesting at `MAX_DEPTH = 1024`
   (`format/src/parse.rs`); the parser and the canonicaliser are iterative, so

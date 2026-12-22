@@ -112,7 +112,6 @@ dependencies = [
  "checkpoint-history",
  "checkpoint-integrity",
  "checkpoint-reconcile",
- "checkpoint-salvage",
  "checkpoint-store",
  "checkpoint-testdir",
  "checkpoint-verbs",
@@ -231,16 +230,6 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-recover"
-version = "0.1.1"
-dependencies = [
- "checkpoint-format",
- "checkpoint-fs",
- "checkpoint-testdir",
- "sha2",
-]
-
-[[package]]
-name = "checkpoint-salvage"
 version = "0.1.1"
 dependencies = [
  "checkpoint-format",

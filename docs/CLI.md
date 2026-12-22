@@ -82,8 +82,7 @@ keeps its artifacts and its name reserved; use another name. Other
 commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
-usage error (exit 2). `checkpoint-recover --out` and
-`checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
+usage error (exit 2). `checkpoint-recover --out` refuses there too (`recover/unsupported-on-macos`).
 
 On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
 or other reparse point encountered during capture or observation.

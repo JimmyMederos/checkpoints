@@ -218,7 +218,7 @@ pub fn run(argv: &[String]) -> i32 {
     run_from(argv, &cwd)
 }
 
-/// The operator budget policy (mirroring checkpoint-salvage): the
+/// The operator budget policy: the
 /// `CHECKPOINT_RS_BUDGET_OVERRIDES` environment supplies the base, and
 /// `--budget role=bytes` raises named roles on top (a comma-list is one
 /// value; a REPEATED `--budget` keeps the last, the parser's Map.set
