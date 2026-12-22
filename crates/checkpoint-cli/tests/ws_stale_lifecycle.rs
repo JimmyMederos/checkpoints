@@ -759,7 +759,7 @@ fn a_purge_stopped_before_its_delete_began_is_purged_again_and_a_change_holds_it
         return;
     }
     for seam in [
-        "ws-reclaim:rescue-stamped-deleting-unrecorded",
+        "ws-reclaim:trash-verified-rescue-unstamped",
         "ws-reclaim:deleting-recorded-nothing-deleted",
     ] {
         let sb = Sandbox::new("stale-purge-predelete");
@@ -793,12 +793,16 @@ fn a_purge_stopped_before_its_delete_began_is_purged_again_and_a_change_holds_it
         // Work lands in the quarantined tree before the next run.
         let held = quarantined_tree(&sb);
         ws_sandbox::write(&held, "docs/notes.md", "written after the purge stopped\n");
+        assert!(!sb.stamped(&id), "{seam}");
+        sb.stamp_as_0_1_1(&id);
 
         let (_, doc) = stale_yes(&sb, &["--purge-only"]);
         assert_eq!(verdict(&doc, "w1"), "due", "{seam}: {doc:?}");
         let act = action(&doc, "w1").expect("w1 was acted on");
         assert_eq!(text(act, &["code"]), "ws/stale-held", "{seam}: {act:?}");
         assert_eq!(text(&sb.record(&id), &["state"]), "held", "{seam}");
+        // Nothing deletes a held tree, so `gc` does not close its saves.
+        assert!(!sb.stamped(&id), "{seam}");
         assert_eq!(
             fs::read_to_string(held.join("docs/notes.md")).unwrap(),
             "written after the purge stopped\n",
@@ -828,7 +832,7 @@ fn an_older_binarys_purge_stopped_before_its_delete_is_purged_again() {
     let id = sb.adopt(&tree);
     stale_yes(&sb, &["--grace", "0s"]);
     let crashed = sb.ckpt_crash(
-        "ws-reclaim:rescue-stamped-deleting-unrecorded",
+        "ws-reclaim:trash-verified-rescue-unstamped",
         &[
             "ws",
             "reclaim",

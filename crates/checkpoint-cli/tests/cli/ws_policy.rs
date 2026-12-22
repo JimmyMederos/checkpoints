@@ -522,7 +522,6 @@ fn every_crash_before_the_first_unlink_keeps_the_policy_change_way_out() {
     for seam in [
         "ws-reclaim:renamed-to-trash-unverified",
         "ws-reclaim:trash-verified-rescue-unstamped",
-        "ws-reclaim:rescue-stamped-deleting-unrecorded",
         "ws-reclaim:deleting-recorded-nothing-deleted",
     ] {
         let w = World::new("policy-moveback-seams");

@@ -37,11 +37,11 @@ const QUARANTINE: [&str; 7] = [
     "ws-reclaim:quarantine-mid-free",
     "ws-reclaim:quarantine-freed-record-unwritten",
 ];
-/// The first three stop before anything is deleted.
+/// The first two stop before the delete began: the tree can still come back.
 const PURGE: [&str; 7] = [
     "ws-reclaim:trash-verified-rescue-unstamped",
-    "ws-reclaim:rescue-stamped-deleting-unrecorded",
     "ws-reclaim:deleting-recorded-nothing-deleted",
+    "ws-reclaim:delete-started-rescue-unstamped",
     "ws-reclaim:mid-delete",
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
@@ -186,6 +186,7 @@ impl World {
             assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         }
         assert_eq!(self.state(), "reclaimed", "{seam}");
+        assert!(self.sb.stamped(&self.id), "{seam}");
         assert!(!self.tree.exists() && self.trashed().is_none(), "{seam}");
         assert!(!self.main.join(".git/worktrees/wt1").exists(), "{seam}");
         self.rescue_is_whole(seam);
@@ -193,15 +194,13 @@ impl World {
 
     /// `--move-back` returns it, as a workspace like any other.
     fn returned(&self, seam: &str) {
+        self.sb.stamp_as_0_1_1(&self.id);
         let out = self.move_back();
         assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         self.whole(true, seam);
         assert_eq!(self.state(), "ready", "{seam}");
         // Its saves are not a rescue that `gc` closes after 30 days.
-        let head = self.sb.head(&self.id).unwrap();
-        for stamp in ["rescue", "reclaimed_at"] {
-            assert!(head.as_object().unwrap().get(stamp).is_none(), "{seam}");
-        }
+        assert!(!self.sb.stamped(&self.id), "{seam}");
         let admin = self.main.join(".git/worktrees/wt1");
         assert!(admin.exists() && !admin.join("locked").exists(), "{seam}");
         let status = git(&self.tree, &["status", "--porcelain"]);
@@ -302,9 +301,10 @@ fn a_purge_killed_at(seam: &str) {
         w.quarantined();
         w.killed(seam, &sweep());
         assert_eq!(w.state(), "reclaiming", "{seam}");
-        let whole = PURGE[..3].contains(&seam);
+        let whole = PURGE[..2].contains(&seam);
         if whole {
             w.whole(false, seam);
+            assert!(!w.sb.stamped(&w.id), "{seam}");
         }
         w.rescue_is_whole(seam);
         if !back {

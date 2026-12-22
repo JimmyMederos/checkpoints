@@ -11,10 +11,17 @@
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
-- **`gc` no longer deletes the saves of a workspace that came back from the trash area.**
-  Where a reclaim was killed just before its first delete, and `ckpt ws reclaim --move-back`
-  or the next run then moved the tree back, the workspace was `ready` but its head still
-  counted as the rescue of a reclaimed one: `ckpt gc --yes` closed it after 30 days.
+- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
+  H218). A reclaim that stopped just before its first delete had already marked the head as
+  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
+  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
+  is now set when the delete begins, and one that an older ckpt left comes off when the
+  workspace is held or moved back.
+- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
+  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
+  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
+  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
+  tree then.
 - **Checkpoints whose file list is stored in parts can be read** by every command, by
   `verify`, `gc` and by `checkpoint-recover`. A part that is missing or damaged costs the
   files it lists and is reported with them, not the whole checkpoint. In `verify --json`

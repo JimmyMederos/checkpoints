@@ -4,12 +4,11 @@
 
 use super::*;
 
-/// Take the rescue stamp off the head of a workspace that is about to be
-/// `ready` again, as `ws restore` does. A run can be killed, or stop, after it
-/// stamped the head and before it deleted anything; with the stamp `gc` would
-/// close the live workspace's saves 30 days later. BEFORE the record, under
-/// the same store lock: killed between the two, the record is not `ready` yet,
-/// and a reclaim that goes on stamps the head again.
+/// Take the rescue stamp off the head of a workspace whose tree stays, as
+/// `ws restore` does. ckpt 0.1.1 stamped the head before its last look, so a
+/// run of it that stopped there left the stamp, and `gc` would close the
+/// workspace's saves 30 days later (H218). BEFORE the record, under the same
+/// store lock: killed between the two, the next run does both.
 pub(super) fn unstamp(store: &Path, workspace_id: &str) -> Result<(), CheckpointError> {
     let publisher = Publisher::open(store)?;
     let head = super::super::rescue::head_name(workspace_id);
