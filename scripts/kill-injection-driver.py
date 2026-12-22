@@ -57,7 +57,12 @@ def proc_info(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     status = Path(f"/proc/{pid}/status").read_text()
     return {
-        "state": fields[0],
+        # State and tracer must come from one read. A tracee that exits
+        # between the two files would otherwise pair a live state with the
+        # tracer link its death cleared, and look like a foreign process.
+        # The kernel reads the tracer before the state, so in this file a
+        # link cleared by death always comes with Z or X.
+        "state": re.search(r"^State:\s+(\w)", status, re.M)[1],
         "parent": int(fields[1]), "group": int(fields[2]), "session": int(fields[3]),
         "start": fields[19],
         "tgid": int(re.search(r"^Tgid:\s+(\d+)", status, re.M)[1]),
@@ -337,8 +342,25 @@ class Controller:
             self.descriptors[pid] = self.owned_pidfd(info["tgid"])
         if pid not in self.descriptors:
             raise Failure(f"refusing signal to unknown process {pid}")
+        if sig == signal.SIGKILL:
+            self.wait_tracer_idle()
         # pidfds cannot race PID reuse, even when a parent reaps a killed child.
         signal.pidfd_send_signal(self.descriptors[pid], sig)
+
+    def wait_tracer_idle(self, timeout=5):
+        """Wait until strace has finished with the stop it just printed.
+
+        strace prints a group stop first and calls PTRACE_LISTEN after. A
+        tracee killed in between makes that call fail, strace gives up, and
+        --kill-on-exit ends the processes a caller kill must leave running.
+        strace does not sleep between the two, so once it sleeps (in wait4,
+        or on a full trace pipe) the call is behind it.
+        """
+        deadline = time.monotonic() + timeout
+        while (state := proc_info(self.process.pid)["state"]) != "S":
+            if state in {"Z", "X"} or time.monotonic() >= deadline:
+                raise Failure(f"tracer not waiting before the kill: state {state}")
+            time.sleep(0.0002)
 
     def consume(self, line):
         self.last_event = line
@@ -693,6 +715,11 @@ def run(args):
             phase = "wait owned process death"
             controller.wait_deaths()
             controller.check_pending()
+            if not (controller.killed and target["mode"] == "tree"):
+                # A tracer that gave up took every tracee with it.
+                for line in (directory / "stderr").read_text(errors="replace").splitlines():
+                    if line.startswith("strace: ptrace(PTRACE_LISTEN"):
+                        raise Failure("tracer failed: " + line)
             if not controller.positions:
                 detail = (directory / "stderr").read_text(errors="replace")
                 if any(word in detail for word in ("Operation not permitted", "Permission denied", "ptrace")):

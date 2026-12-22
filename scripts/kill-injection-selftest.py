@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -192,6 +193,37 @@ def late_stop_regression():
         os.close(fd)
 
 
+def exiting_leader_snapshot():
+    """A leader that dies while it is being read is still the controller's."""
+    class FakeProcess:
+        pid = 700001
+    # Fields after comm: state, parent, group, session, ..., start time.
+    stat = "700002 (git) {} 700001 700002 {} " + "0 " * 15 + "1234 0"
+    status = "Name:\tgit\nState:\t{} (x)\nTgid:\t700002\nTracerPid:\t{}\n"
+
+    def acquire(first_state, state, tracer, session=700001):
+        def read_text(path, *_args, **_kwargs):
+            return (stat.format(first_state, session) if path.name == "stat"
+                    else status.format(state, tracer))
+        controller = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+        with mock.patch.object(driver.Path, "read_text", read_text), \
+                mock.patch.object(driver.os, "pidfd_open", return_value=-1), \
+                mock.patch.object(driver.os, "close"):
+            return controller.owned_pidfd(700002)
+
+    # Alive in stat, dead and released by its tracer in status.
+    assert acquire("t", "Z", 0) == -1
+    assert acquire("R", "Z", 700050) == -1
+    for unowned in (("t", "R", 0), ("Z", "R", 0), ("t", "t", 700099),
+                    ("t", "Z", 0, 700077), ("t", "t", 700001, 700077)):
+        try:
+            acquire(*unowned)
+        except driver.Failure as error:
+            assert "refusing unowned process identity" in str(error)
+        else:
+            raise AssertionError(f"unowned process accepted: {unowned}")
+
+
 def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
     exit_spec = importlib.util.spec_from_file_location(
@@ -201,6 +233,8 @@ def main(directory):
     exit_test.run()
     evidence = ["terminal anonymous trace tails require same-thread exit; incomplete traces and later activity refuse"]
     evidence.append(when_semantics(directory))
+    exiting_leader_snapshot()
+    evidence.append("a leader dying between the two /proc reads stays owned; a live untraced or foreign one is refused")
     late_stop_regression()
     evidence.append("late stop/exit acknowledgements require original pidfd death proof; missed/failed kills remain failures")
     orphan_spec = importlib.util.spec_from_file_location(
