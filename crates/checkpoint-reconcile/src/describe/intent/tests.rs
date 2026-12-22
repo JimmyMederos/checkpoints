@@ -60,6 +60,7 @@ fn sample_lineage(durability_unconfirmed: bool, durability_dirs: Option<Vec<Stri
         durability_unconfirmed,
         durability_dirs,
         resolved_planned_paths: false,
+        current_ignore: Default::default(),
     }
 }
 

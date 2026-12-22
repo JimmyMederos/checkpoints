@@ -925,10 +925,10 @@ fn prepare_files(
     )?;
     planned.plan.source_tip = Some(witness_source(store_root_real, head_name)?);
 
-    // The rescue uses the SOURCE capture's ignore set: paths the capture
-    // ignored were never in the manifest, so they are not at risk from
-    // restoring it.
-    let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
+    // The rescue leaves out what the plan leaves alone: what the checkpoint's
+    // rules or this directory's name. What is replaced is in it even so.
+    let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?
+        .with_patterns(&planned.plan.current_ignore.patterns);
     let captured = captured_store_paths(store)?;
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {

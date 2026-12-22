@@ -140,6 +140,7 @@ impl Fixture {
             protected_by_boundary: Vec::new(),
             inert_by_boundary: Vec::new(),
             root_override: None,
+            current_ignore: Default::default(),
         }
     }
 

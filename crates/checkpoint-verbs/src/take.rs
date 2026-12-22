@@ -393,7 +393,7 @@ pub fn take_from_store(
             &authority,
             Some(&store_root),
             floor_paths.clone(),
-            RestoreSelection::Explicit(Some(selectors.clone())),
+            RestoreSelection::Explicit(Some(selectors.clone()), run.recorded_ignore()),
             accept_different_root,
         )
         .map_err(|error| {
@@ -529,10 +529,9 @@ pub fn take_from_store(
         ));
     }
 
-    // THE RESCUE COVERS EVERYTHING AT RISK, and its ignore set is the
-    // SOURCE checkpoint's rather than this tree's. On macOS the executor
-    // also passes the listed spellings of the affected paths, which can
-    // match an ignore pattern the manifest spelling did not match.
+    // THE RESCUE COVERS EVERYTHING AT RISK: its ignore set is the source
+    // checkpoint's and this tree's, as in the plan, and what is replaced is
+    // in it even so.
     // ONE RESTORE AT A TIME: the guard is taken here, once the person has said
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
@@ -549,10 +548,10 @@ pub fn take_from_store(
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
-        ignore: Some(crate::payload::ignore_set(
-            &payload,
-            crate::payload::IgnoreContext::Take,
-        )?),
+        ignore: Some(
+            crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Take)?
+                .with_patterns(&plan.current_ignore.patterns),
+        ),
     }
     .with_scopes(
         planned.scope_selectors.clone(),

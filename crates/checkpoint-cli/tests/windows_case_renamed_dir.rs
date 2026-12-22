@@ -191,8 +191,19 @@ fn restoring_folded_write_over_ignored_dir_rescues_leaf_and_leaves_siblings() {
         "ignored-sibling"
     );
 
-    // `take` of `Build/x` over ignored `build/x` succeeds too.
-    must_succeed(ckpt(&proj, &["take", &id, "--yes", "--", "Build/x"]));
+    // `take` of `Build/x` over ignored `build/x` succeeds too, once the person
+    // confirms that the file `.ckptignore` names is replaced.
+    let mut take = vec!["take", &id, "--yes", "--", "Build/x"];
+    let refused = ckpt(&proj, &take);
+    assert_eq!(refused.code, 1, "{}", refused.text());
+    assert!(
+        refused.stderr.contains("restore/unusual-delete-set"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(read(proj.join("build").join("x")), "local-precious");
+    take.insert(3, "--confirm-unusual");
+    must_succeed(ckpt(&proj, &take));
     assert_eq!(read(proj.join("build").join("x")), "from-checkpoint");
     assert_eq!(
         read(proj.join("build").join("sibling.txt")),

@@ -41,6 +41,7 @@ fn plan() -> RestorePlan {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     }
 }
 
@@ -60,6 +61,7 @@ fn lineage() -> Lineage {
         durability_unconfirmed: false,
         durability_dirs: None,
         resolved_planned_paths: false,
+        current_ignore: Default::default(),
     }
 }
 

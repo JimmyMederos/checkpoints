@@ -272,6 +272,12 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
                 })
                 .collect();
             out.extend(checkpoint_reconcile::announce::render_inert(&left_alone));
+            let ignored = announcement.get("left_by_current_ignore");
+            out.extend(
+                checkpoint_reconcile::announce::render_left_by_current_ignore(
+                    ignored.and_then(JsonValue::as_int).unwrap_or(0) as usize,
+                ),
+            );
         }
         if let Some(assessment) = consequence.get("assessment").and_then(JsonValue::as_object) {
             let unsaved = assessment.get("never_captured");

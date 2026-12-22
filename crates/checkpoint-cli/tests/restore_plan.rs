@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{parse_json, JsonValue};
 
+#[path = "restore_plan/current_ignore.rs"]
+mod current_ignore;
 #[path = "restore_plan/nested_worktrees.rs"]
 mod nested_worktrees;
 
@@ -224,7 +226,8 @@ fn ignored_content_is_named_once_and_left_alone() {
 }
 
 /// The checkpoint saved `notes.log` before `*.log` was ignored. Loading it
-/// writes that file again, so what the ignored one holds now is rescued first.
+/// writes that file again, once confirmed, so what the ignored one holds now
+/// is rescued first.
 #[test]
 fn an_ignored_file_the_checkpoint_holds_is_rescued_before_it_is_replaced() {
     let w = World::saved("claimed", &[("a.txt", "a"), ("notes.log", "old notes")]);
@@ -235,7 +238,7 @@ fn an_ignored_file_the_checkpoint_holds_is_rescued_before_it_is_replaced() {
     let first = paths_of_ids(&at).pop().expect("the first save");
     for verb in ["restore-files", "take"] {
         w.write("notes.log", "new notes, in no checkpoint");
-        let mut args = vec![verb, &first, "--yes", "--json"];
+        let mut args = vec![verb, &first, "--yes", "--confirm-unusual", "--json"];
         if verb == "take" {
             args.extend(["--", "notes.log"]);
         }
@@ -269,33 +272,22 @@ fn paths_of_ids(log: &JsonValue) -> Vec<String> {
     ids
 }
 
-/// The rules that count are the checkpoint's own. What only the current
-/// `.ckptignore` covers was not ignored then: it is deleted, but only after
-/// the rescue holds it, and where it cannot be read nothing is changed.
+/// `diff` compares with the checkpoint, so only its own rules count there.
+/// What a restore does with this content is in `current_ignore`.
 #[test]
-fn content_only_the_current_ignore_file_covers_is_rescued_or_nothing_changes() {
+fn a_diff_says_which_ignore_rules_it_goes_by() {
     let w = World::saved("drift", &[("a.txt", "a")]);
     w.write(".ckptignore", "/cache\n");
     w.write("cache/one", "in no checkpoint");
     chmod(&w.at("cache"), 0o000);
-    for args in [
-        &["load", "main", "--yes"][..],
-        &["restore-files", "main", "--yes"],
-        &["diff", "main"],
-    ] {
-        let refused = w.run(args);
-        assert_ne!(refused.code, 0, "{args:?}\n{}", refused.text());
-        assert!(
-            refused.stderr.contains("saved with that checkpoint"),
-            "the way out is not the current .ckptignore, which has the path already\n{}",
-            refused.text()
-        );
-        assert_eq!(w.read(".ckptignore"), "/cache\n");
-    }
+    let refused = w.run(&["diff", "main"]);
     chmod(&w.at("cache"), 0o700);
-    let out = w.ok(&["load", "main", "--yes", "--json"]);
-    assert!(!w.at("cache/one").exists());
-    assert_eq!(w.rescued(&out, "cache/one"), "in no checkpoint");
+    assert_ne!(refused.code, 0, "{}", refused.text());
+    assert!(
+        refused.stderr.contains("saved with that checkpoint"),
+        "the way out is not the current .ckptignore, which has the path already\n{}",
+        refused.text()
+    );
 }
 
 /// The other way round: the checkpoint ignored it, the tree no longer does.

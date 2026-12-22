@@ -156,6 +156,10 @@ pub struct Lineage {
     /// destination spellings (exact written leaf inside resolved parent).
     /// Written only when true; absent on older intents.
     pub resolved_planned_paths: bool,
+    /// The patterns of the `.ckptignore` that was in the directory when the
+    /// restore began: the restore may replace the file, and `--continue` and
+    /// `--abort` leave alone what it named. Written only when there are any.
+    pub current_ignore: Vec<String>,
 }
 
 impl Lineage {
@@ -216,6 +220,12 @@ impl Lineage {
         }
         if self.resolved_planned_paths {
             o.set("resolved_planned_paths", JsonValue::Bool(true));
+        }
+        if !self.current_ignore.is_empty() {
+            o.set(
+                "current_ignore",
+                JsonValue::Array(self.current_ignore.iter().map(|p| jstr(p)).collect()),
+            );
         }
         Ok(JsonValue::Object(o))
     }
@@ -345,6 +355,7 @@ impl Lineage {
                     return Err("intent.lineage.resolved_planned_paths is not a boolean".into())
                 }
             },
+            current_ignore: scope::parse_current_ignore(obj)?,
         })
     }
 }

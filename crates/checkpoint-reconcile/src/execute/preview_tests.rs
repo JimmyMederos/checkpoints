@@ -46,6 +46,7 @@ fn preview(tree: &Path, control_dir: &Path) -> Result<(), checkpoint_format::Che
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     #[cfg(target_os = "macos")]
     let parent = checkpoint_fs::PlatformRootedDir::open(

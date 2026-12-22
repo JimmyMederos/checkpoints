@@ -154,6 +154,11 @@ pub(super) fn render_take(
     lines.extend(checkpoint_reconcile::announce::render_inert(
         &announcement.inert_by_boundary,
     ));
+    lines.extend(
+        checkpoint_reconcile::announce::render_left_by_current_ignore(
+            announcement.left_by_current_ignore,
+        ),
+    );
     if let Some(override_row) = &announcement.root_override {
         // THE LOUDEST LINE — the ordinary case for this verb, because two
         // worktrees have two absolute paths by definition.

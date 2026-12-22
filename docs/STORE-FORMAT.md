@@ -411,7 +411,10 @@ retired ones.
   is not `complete`, an optional `lineage` object (written since `--continue` and
   `--abort`: `verb`, `target_id`, `target_head`, `target_ref`, `scope`, `rescue_id`,
   `later_rescues[]`, `attempt`) roots the target, the original rescue and every
-  later rescue by id, and `later_rescues[].rescue_head` is never closed. A reader
+  later rescue by id, and `later_rescues[].rescue_head` is never closed. An
+  optional `lineage.current_ignore[]` lists the patterns of the `.ckptignore` that was
+  in the directory when the restore began: absent means none, and a resolution leaves
+  alone what they name. A reader
   MUST ignore a record's absence of `lineage` (the original engine wrote none; such a
   record blocks but cannot be resolved by `--continue` or `--abort`) and MUST treat a
   malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty

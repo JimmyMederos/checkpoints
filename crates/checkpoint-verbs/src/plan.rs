@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::walk::lexical_resolve;
+use checkpoint_capture::{is_ignored, IgnoreSet};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_fs::apfs::ApfsNamePolicy;
@@ -28,13 +29,13 @@ use checkpoint_fs::apfs::ApfsNamePolicy;
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::Error as HistoryError;
-use checkpoint_reconcile::ignored::IgnoredPaths;
+use checkpoint_reconcile::ignored::{rules, IgnoredPaths};
 use checkpoint_reconcile::manifest::TreeManifest;
 use checkpoint_reconcile::plan::{plan_reconcile_with_scoped_undo, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
-use checkpoint_reconcile::execute::{RestorePlan, RootOverrideEvidence};
+use checkpoint_reconcile::execute::{CurrentIgnore, RestorePlan, RootOverrideEvidence};
 use checkpoint_store::Publisher;
 
 use crate::interrupted::RestoreRun;
@@ -329,7 +330,7 @@ pub fn build_restore_plan(
         authority,
         store_root_real,
         floor_paths,
-        RestoreSelection::Explicit(scope),
+        RestoreSelection::Explicit(scope, &[]),
         accept_different_root,
     )
 }
@@ -338,7 +339,8 @@ mod observe;
 pub(crate) mod scope;
 
 pub(crate) enum RestoreSelection<'a> {
-    Explicit(Option<Vec<String>>),
+    /// The scope, and the recorded rules of [`RestoreRun::recorded_ignore`].
+    Explicit(Option<Vec<String>>, &'a [String]),
     Recorded(&'a RestoreRun),
     TakeAbort {
         selectors: Vec<String>,
@@ -364,8 +366,9 @@ pub(crate) fn plan_restore(
 
     // The dest side: the live tree observed EXACTLY like diff/tree.rs
     // observes it — boundaries before anything, then the ignore patterns
-    // CAPTURED WITH THE MANIFEST (`checkpoint_reconcile::ignored`),
-    // streaming hashes under the capture ceiling.
+    // CAPTURED WITH THE MANIFEST and the directory's own
+    // (`checkpoint_reconcile::ignored`), streaming hashes under the capture
+    // ceiling.
     let target_path = lexical_resolve(target_root);
 
     // BOUNDARY NAMESPACE (store alias): execution builds every path
@@ -383,16 +386,29 @@ pub(crate) fn plan_restore(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
     let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
     policy.accept_different_root = accept_different_root;
+    // What the `.ckptignore` in the directory names is left alone. It may be
+    // the checkpoint's already where a stopped restore wrote it: then the
+    // rules that restore began with count as well.
+    let recorded = match &selection {
+        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
+            run.recorded_ignore()
+        }
+        RestoreSelection::Explicit(_, recorded) => recorded,
+    };
+    policy.current_ignore = IgnoreSet::explicit(None, authority.current_ignore()?)
+        .with_patterns(recorded)
+        .patterns()
+        .to_vec();
     // The way out by hand of the interrupted restore this run continues or
     // aborts, for a case-rule refusal below.
     let by_hand = match &selection {
         RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
             run.by_hand.clone()
         }
-        RestoreSelection::Explicit(_) => None,
+        RestoreSelection::Explicit(..) => None,
     };
     let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
-        RestoreSelection::Explicit(scope) => {
+        RestoreSelection::Explicit(scope, _) => {
             let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
             (logical.clone(), logical, None, None)
         }
@@ -472,7 +488,12 @@ pub(crate) fn plan_restore(
         store_root_real,
         &floor_paths,
         policy.observed_scope.as_deref(),
-        IgnoredPaths::new(&manifest, apfs_names, policy.fold_destination_dirs),
+        IgnoredPaths::new(
+            &manifest,
+            &policy.current_ignore,
+            apfs_names,
+            policy.fold_destination_dirs,
+        ),
     )?;
 
     if policy.apfs_names.is_none() && !policy.fold_boundaries {
@@ -590,6 +611,20 @@ pub(crate) fn plan_restore(
         })
         .collect();
     left_alone.sort();
+
+    // What is left alone for today's rules only.
+    let saved_rules = rules(manifest.ignore_patterns(), apfs_names);
+    let current_rules = rules(&policy.current_ignore, apfs_names);
+    let left_by_current_ignore = rp
+        .conflicts
+        .iter()
+        .filter(|conflict| match conflict {
+            Conflict::ProtectedByIgnore { path } | Conflict::LeftAlone { path } => {
+                is_ignored(path, &current_rules) && !is_ignored(path, &saved_rules)
+            }
+            _ => false,
+        })
+        .count();
 
     // The different-root fact, TYPED: an override with an unobserved side
     // cannot be bound into consent evidence — refuse instead of guessing.
@@ -773,6 +808,10 @@ pub(crate) fn plan_restore(
             protected_by_boundary,
             inert_by_boundary,
             root_override,
+            current_ignore: CurrentIgnore {
+                patterns: policy.current_ignore,
+                left_alone: left_by_current_ignore,
+            },
         },
         left_alone,
         target_root: target_path,

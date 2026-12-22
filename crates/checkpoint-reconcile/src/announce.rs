@@ -300,6 +300,12 @@ pub struct Announcement {
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
     pub root_override: Option<RootOverride>,
+    /// How many paths are left alone only because the `.ckptignore` in the
+    /// directory names them now (a directory is one path).
+    pub left_by_current_ignore: usize,
+    /// The files it names that are replaced or removed nevertheless, because
+    /// the checkpoint has something there: the path and the pattern.
+    pub replaces_ignored: Vec<(String, String)>,
 }
 
 impl Announcement {
@@ -347,8 +353,9 @@ pub enum CapturedPaths {
 /// changed, if one is not), so a file no checkpoint holds is not lost by
 /// deleting it and is not unusual by itself. It is `unusual`, and asks a
 /// second time, when it is large (by count, bytes, or share of the directory),
-/// or when it takes files no checkpoint holds out of a directory the
-/// checkpoint was not taken of (a mistyped `--root` looks like that).
+/// when it takes files no checkpoint holds out of a directory the checkpoint
+/// was not taken of (a mistyped `--root` looks like that), or when the restore
+/// replaces a file that the directory's own `.ckptignore` names.
 /// Orphan staging is NOT an assessment reason: naming our own litter must
 /// not alone make a restore unusual (oracle law); it renders from the
 /// announcement instead.
@@ -361,6 +368,14 @@ pub struct Assessment {
     /// enumerated AND some deletes were never captured). A fact the plan
     /// states, not by itself a reason.
     pub never_captured: Vec<String>,
+}
+
+impl Assessment {
+    /// Every reason in words, for a refusal to say.
+    pub fn details(&self) -> String {
+        let details: Vec<&str> = self.reasons.iter().map(|(_, said)| said.as_str()).collect();
+        details.join("; ")
+    }
 }
 
 pub fn assess_delete_set(
@@ -429,6 +444,25 @@ pub fn assess_delete_set(
             format!(
                 "{} of the {here} files here would be deleted",
                 announcement.count()
+            ),
+        ));
+    }
+
+    // The person told ckpt to keep out of these.
+    let named = &announcement.replaces_ignored;
+    if !named.is_empty() {
+        let shown: Vec<String> = named
+            .iter()
+            .take(5)
+            .map(|(path, pattern)| format!("{path} (\"{pattern}\")"))
+            .collect();
+        reasons.push((
+            "replaces-ignored".to_string(),
+            format!(
+                "{} file(s) that the .ckptignore in this directory names would be replaced, after the rescue saves them: {}{}",
+                named.len(),
+                shown.join(", "),
+                if named.len() > shown.len() { ", ..." } else { "" },
             ),
         ));
     }
@@ -679,6 +713,9 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
         ));
     }
     lines.extend(render_inert(&announcement.inert_by_boundary));
+    lines.extend(render_left_by_current_ignore(
+        announcement.left_by_current_ignore,
+    ));
 
     // THE LOUDEST LINE AMONG THE WARNINGS: restoring outside the captured
     // root sets aside the engine's usual identity guarantee.
@@ -722,6 +759,16 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
         announcement.untouched_count(),
     ));
     lines
+}
+
+/// What is left alone because of the `.ckptignore` in the directory (none: no
+/// line).
+pub fn render_left_by_current_ignore(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "-- left alone: {count} path(s) that the .ckptignore in this directory names now and the checkpoint does not hold; they are not deleted, and not in the rescue"
+        )
+    })
 }
 
 /// How a plan names a boundary that is a linked Git worktree, before its path.

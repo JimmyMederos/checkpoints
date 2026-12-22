@@ -241,6 +241,7 @@ fn plan(deletes: &[&str], entries: Vec<Write>) -> RestorePlan {
         floor_paths: Vec::new(),
         protected_by_boundary: Vec::new(),
         inert_by_boundary: Vec::new(),
+        current_ignore: Default::default(),
     }
 }
 

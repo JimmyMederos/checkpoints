@@ -1,5 +1,5 @@
-//! What a plan does NOT look at: content the checkpoint's own ignore rules
-//! cover.
+//! What a plan does NOT look at: content that the checkpoint's own ignore
+//! rules cover, or the ones in the directory now.
 //!
 //! A restore never deletes an ignored path, so the plan needs nothing from it
 //! but the fact that it is there, and an outermost ignored path says that for
@@ -13,9 +13,10 @@
 //! above it are looked at like any other, and only their siblings are left
 //! out.
 //!
-//! The rules are the ones captured with the checkpoint, never the current
-//! `.ckptignore`: what only the current one covers was not ignored then, so
-//! the plan sees it and the rescue holds it before anything touches it.
+//! Both sets of rules count for a restore. What the checkpoint's own ones
+//! cover it never had an opinion on. What the current `.ckptignore` covers no
+//! save has kept since, so nothing would bring it back once it is deleted. A
+//! comparison (`diff`) goes by the checkpoint's rules alone.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;
@@ -38,16 +39,18 @@ pub struct IgnoredPaths<'a> {
 }
 
 impl<'a> IgnoredPaths<'a> {
+    /// `current`: the patterns of the destination's own `.ckptignore`.
     /// `fold`: the destination may open one name under another spelling, so a
     /// path the checkpoint holds is looked for under every such spelling.
-    pub fn new(source: &'a TreeManifest, apfs: Option<ApfsNamePolicy>, fold: bool) -> Self {
-        let ignore = IgnoreSet::explicit(None, source.ignore_patterns().to_vec());
+    pub fn new(
+        source: &'a TreeManifest,
+        current: &[String],
+        apfs: Option<ApfsNamePolicy>,
+        fold: bool,
+    ) -> Self {
         Self {
             source,
-            ignore: match apfs {
-                Some(apfs) => ignore.for_apfs(apfs),
-                None => ignore,
-            },
+            ignore: rules(source.ignore_patterns(), apfs).with_patterns(current),
             fold: fold || apfs.is_some(),
             held: OnceCell::new(),
             left_out: RefCell::new(Vec::new()),
@@ -95,9 +98,18 @@ impl<'a> IgnoredPaths<'a> {
     }
 }
 
-/// Add to a walk's refusal which ignore rules a comparison with a checkpoint
-/// goes by: the advice to add a path to `.ckptignore` does not help where only
-/// the current file, and not the checkpoint, has it.
+/// `patterns` as the destination compares names.
+pub fn rules(patterns: &[String], apfs: Option<ApfsNamePolicy>) -> IgnoreSet {
+    let set = IgnoreSet::explicit(None, patterns.to_vec());
+    match apfs {
+        Some(apfs) => set.for_apfs(apfs),
+        None => set,
+    }
+}
+
+/// Add to a walk's refusal which ignore rules `diff` goes by: the advice to
+/// add a path to `.ckptignore` does not help where only the current file, and
+/// not the checkpoint, has it.
 pub fn name_the_rules(mut error: CheckpointError) -> CheckpointError {
     if error.code == "files/unreadable-directory" {
         error.message.push_str(
@@ -133,7 +145,7 @@ mod tests {
     #[test]
     fn an_ignored_path_is_looked_at_only_where_the_checkpoint_holds_one() {
         let source = holding(&["a", "data/sub/held"], &["/data", "*.log"]);
-        let ignored = IgnoredPaths::new(&source, None, false);
+        let ignored = IgnoredPaths::new(&source, &[], None, false);
         for path in ["a", "new", "data", "data/sub", "data/sub/held"] {
             assert!(ignored.looks_at(path), "{path}");
         }
@@ -151,12 +163,12 @@ mod tests {
     #[test]
     fn a_held_path_is_found_under_another_spelling_only_where_names_fold() {
         let source = holding(&["Sub/f"], &["/SUB"]);
-        assert!(IgnoredPaths::new(&source, None, true).looks_at("SUB"));
-        assert!(IgnoredPaths::new(&source, None, true).looks_at("SUB/f"));
-        assert!(!IgnoredPaths::new(&source, None, false).looks_at("SUB"));
+        assert!(IgnoredPaths::new(&source, &[], None, true).looks_at("SUB"));
+        assert!(IgnoredPaths::new(&source, &[], None, true).looks_at("SUB/f"));
+        assert!(!IgnoredPaths::new(&source, &[], None, false).looks_at("SUB"));
         let decomposed = holding(&["Cafe\u{301}/f"], &["/Caf\u{e9}"]);
         let apfs = Some(ApfsNamePolicy::CONSERVATIVE);
-        assert!(IgnoredPaths::new(&decomposed, apfs, false).looks_at("caf\u{e9}/f"));
-        assert!(!IgnoredPaths::new(&decomposed, apfs, false).looks_at("caf\u{e9}/g"));
+        assert!(IgnoredPaths::new(&decomposed, &[], apfs, false).looks_at("caf\u{e9}/f"));
+        assert!(!IgnoredPaths::new(&decomposed, &[], apfs, false).looks_at("caf\u{e9}/g"));
     }
 }

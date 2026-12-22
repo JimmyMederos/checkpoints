@@ -117,7 +117,7 @@ pub(crate) fn diff_tree_with_budget(
     // ---- THE LIVE TREE, OBSERVED (never written) --------------------------
     let source_manifest = TreeManifest::from_payload(&from_payload)?;
     let names = checkpoint_fs::name_semantics_at(&root_path);
-    let ignored = IgnoredPaths::new(&source_manifest, None, names.case_insensitive);
+    let ignored = IgnoredPaths::new(&source_manifest, &[], None, names.case_insensitive);
     let view = observe_tree(store, &from_ref.id, &root_path, ignored)?;
     checkpoint_format::seam::pause_point("diff:tree-observed-before-compare");
 

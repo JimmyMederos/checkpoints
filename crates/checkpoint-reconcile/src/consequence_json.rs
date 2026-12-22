@@ -222,6 +222,24 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
         ("relinks", strs(&a.relinks)),
         ("protected_by_boundary", pairs(&a.protected_by_boundary)),
         ("inert_by_boundary", pairs(&a.inert_by_boundary)),
+        (
+            "left_by_current_ignore",
+            usize_int(a.left_by_current_ignore)?,
+        ),
+        (
+            "replaces_ignored",
+            JsonValue::Array(
+                a.replaces_ignored
+                    .iter()
+                    .map(|(path, pattern)| {
+                        JsonValue::Object(JsonObject::from([
+                            ("path", JsonValue::from(path.as_str())),
+                            ("pattern", JsonValue::from(pattern.as_str())),
+                        ]))
+                    })
+                    .collect(),
+            ),
+        ),
         ("gone", JsonValue::Array(gone)),
         ("escaped", JsonValue::Array(escaped)),
         ("boundary_escaped", JsonValue::Array(boundary_escaped)),
@@ -316,6 +334,8 @@ pub fn frozen_announcement_json(
                     .collect(),
             ),
         ),
+        ("left_by_current_ignore", get("left_by_current_ignore")),
+        ("replaces_ignored", get("replaces_ignored")),
         ("gone", get("gone")),
         ("escaped", get("escaped")),
         ("boundary_escaped", get("boundary_escaped")),

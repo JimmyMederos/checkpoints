@@ -29,6 +29,7 @@ fn ceremony_library_rungs_and_missing_cli() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -60,6 +61,7 @@ fn ceremony_library_rungs_and_missing_cli() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth2 = authority(&t2.0);
     let control2 = t2.0.join("control");
@@ -98,6 +100,7 @@ fn ceremony_library_rungs_and_missing_cli() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth3 = authority(&t3.0);
     let one = RestorePlan {

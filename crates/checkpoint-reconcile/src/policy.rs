@@ -86,6 +86,11 @@ pub struct ReconcilePolicy {
     pub store_prefix: Option<String>,
     /// Root-relative prefixes of state floors inside the planned tree.
     pub floor_prefixes: Vec<String>,
+    /// The patterns of the destination's own `.ckptignore`. What they name is
+    /// left alone like what the source's rules name; a file in the way of a
+    /// directory the source needs is the exception. Empty where there is no
+    /// tree the user works in (a fresh one, a comparison).
+    pub current_ignore: Vec<String>,
 }
 
 impl Default for ReconcilePolicy {
@@ -106,6 +111,7 @@ impl Default for ReconcilePolicy {
             mode_observable: !cfg!(windows),
             store_prefix: None,
             floor_prefixes: Vec::new(),
+            current_ignore: Vec::new(),
         }
     }
 }

@@ -34,6 +34,7 @@ fn link_escape_refuses_at_effect_time() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
 
     // THE SWAP, between planning and effect.
@@ -106,6 +107,7 @@ fn link_escape_delete_side_refuses_at_effect_time() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
 
     // THE SWAP, between planning and effect.
@@ -178,6 +180,7 @@ fn doomed_link_unlinked_as_link_target_survives() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&p.0);
     let control = p.0.join("control");
@@ -229,6 +232,7 @@ fn containment_battery_dotdot_absent_prefix() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&a.0);
     let control = a.0.join("control");
@@ -273,6 +277,7 @@ fn containment_battery_dotdot_absent_prefix() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth_b = authority(&b.0);
     let control_b = b.0.join("control");
@@ -306,6 +311,7 @@ fn containment_battery_dotdot_absent_prefix() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth_c = authority(&c.0);
     let control_c = c.0.join("control");

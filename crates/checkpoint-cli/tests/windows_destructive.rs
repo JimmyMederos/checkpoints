@@ -122,9 +122,10 @@ fn take_never_writes_through_a_junction_that_replaced_a_directory() {
     assert_eq!(names(&outside), ["a.txt"]);
 }
 
-/// An ignored junction is skipped by save, and by every verb that compares
-/// with or restores a checkpoint whose own rules ignore it. A checkpoint that
-/// holds a file beneath it reaches the junction, and refuses before writing.
+/// An ignored junction is skipped by save, by every verb that compares with or
+/// restores a checkpoint whose own rules ignore it, and by a restore of one
+/// from before the rule. A checkpoint that holds a file beneath it reaches the
+/// junction, and refuses before writing.
 #[test]
 fn an_ignored_junction_is_skipped_unless_the_checkpoint_holds_a_path_there() {
     for (tag, ignore, junction_at) in [
@@ -152,6 +153,8 @@ fn an_ignored_junction_is_skipped_unless_the_checkpoint_holds_a_path_there() {
             .fold(project.clone(), |path, part| path.join(part));
         std::fs::remove_file(project.join(&below_junction)).unwrap();
         std::fs::remove_dir(&link).unwrap();
+        must_succeed(ckpt(&project, &["save", "-m", "nothing there"]));
+        must_succeed(ckpt(&project, &["fork", "main", "before-rule", "--yes"]));
         std::fs::write(project.join(".ckptignore"), ignore).unwrap();
         scratch.junction(&link, &outside);
         let junction_target = std::fs::read_link(&link).unwrap();
@@ -205,7 +208,7 @@ fn an_ignored_junction_is_skipped_unless_the_checkpoint_holds_a_path_there() {
         }
         assert!(
             diff.stderr
-                .contains("when the checkpoint was saved with that line and holds nothing there"),
+                .contains("when the checkpoint was saved with that line as well"),
             "{}",
             diff.text()
         );
@@ -222,6 +225,11 @@ fn an_ignored_junction_is_skipped_unless_the_checkpoint_holds_a_path_there() {
             assert_eq!(read(project.join("a.txt")), "one", "{tag} {args:?}");
             assert_junction_unchanged();
         }
+        std::fs::write(project.join("a.txt"), "two").unwrap();
+        must_succeed(ckpt(&project, &["load", "before-rule", "--yes"]));
+        assert_eq!(read(project.join("a.txt")), "one", "{tag}");
+        assert!(!project.join(".ckptignore").exists(), "{tag}");
+        assert_junction_unchanged();
     }
 }
 

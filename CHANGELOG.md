@@ -15,6 +15,11 @@
   ignore rules cover.** An unreadable directory or an odd name there no longer stops
   them, and gigabytes of build output are no longer read. `protected_by_ignore` and
   `ignored_at_capture` now count an ignored directory as one path.
+- **`load`, `restore-files` and `take` also leave alone what today's `.ckptignore`
+  names** (HAZARDS H209), so loading a checkpoint from before `.env` was ignored no
+  longer deletes it. The plan says how many paths that are. Where the checkpoint has a
+  file at such a path, it is rescued and replaced only with `--confirm-unusual`. A
+  `.ckptignore` that cannot be read stops the restore before it changes anything.
 - **Files whose mode alone changes are announced**, in the plan, on the receipt and in
   `--json` (`mode_changes`, `mode_change_count`), for `restore-files` as well.
 - **`materialize` keeps setuid and setgid**: the mode is set after the content.

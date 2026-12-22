@@ -75,6 +75,7 @@ fn a_pass_after_a_failed_barrier_rewrites_every_file_and_then_completes() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     #[cfg(target_os = "macos")]
     let store_root = checkpoint_fs::PlatformRootedDir::open(&store).unwrap();
@@ -218,6 +219,7 @@ fn an_oversized_planned_intent_refuses_before_rescue_and_changes_nothing() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
 
     #[cfg(target_os = "macos")]
@@ -396,6 +398,7 @@ fn a_rescue_sink_exceeding_its_declared_identity_budget_refuses_before_writing_i
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     #[cfg(target_os = "macos")]
     let store_root = checkpoint_fs::PlatformRootedDir::open(&store).unwrap();
@@ -468,6 +471,7 @@ fn phase_rescue_clears_stale_name_resolver_after_pre_rescue_pause() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let skipped = plan.skipped_writes();
     let (announcement, apfs, _) =

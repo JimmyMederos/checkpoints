@@ -607,6 +607,8 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
         blocked_writes: Vec::new(),
         write_refused: Vec::new(),
         root_override: None,
+        left_by_current_ignore: 0,
+        replaces_ignored: vec![],
     };
     let sentence = load_sentence("main", Some("old"), Path::new("/tmp/tree"), &announcement);
     assert!(sentence.starts_with(

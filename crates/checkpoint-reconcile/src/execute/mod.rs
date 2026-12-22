@@ -19,6 +19,7 @@ mod admission;
 mod apfs;
 mod case_rule;
 mod control;
+mod current_ignore;
 mod delete_pass;
 mod dry_run;
 mod entry;
@@ -30,6 +31,7 @@ mod verify;
 mod write_pass;
 
 pub use control::{ExecuteArgs, RestoreControl};
+pub use current_ignore::CurrentIgnore;
 pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
@@ -78,6 +80,8 @@ pub struct RestorePlan {
     /// copied into every announcement — the loudest renderer line must be
     /// bound by the receipt like everything else.
     pub root_override: Option<RootOverrideEvidence>,
+    /// What the directory's own `.ckptignore` names now (empty: nothing).
+    pub current_ignore: CurrentIgnore,
 }
 
 /// Typed expected/actual root identities for an accepted override.
@@ -346,11 +350,14 @@ fn confirm_plan_impl(
             } else {
                 "restore/unusual-delete-set"
             },
-            "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
+            format!(
+                "refusing to go on without a second confirmation: {}",
+                assessment.details()
+            ),
             JsonObject::from([(
                 "recover",
                 JsonValue::from(
-                    "look at what it would delete with --dry-run; if that is what you want, run it \
+                    "look at what it would do with --dry-run; if that is what you want, run it \
                      again with --confirm-unusual (beside --yes)",
                 ),
             )]),
@@ -970,6 +977,11 @@ fn build_announcement(
     } else {
         abort_dirs::ClearableBlockingDirs::default()
     };
+    plan.current_ignore.apply_to(
+        &mut announcement,
+        authority.apfs_names(),
+        authority.apfs_names().is_none() && authority.proven_case_insensitive(),
+    );
     // THE DIFFERENT-ROOT FACT rides every announcement — dry run and real
     // run alike — so the operator sees the field they confirmed.
     announcement.root_override =

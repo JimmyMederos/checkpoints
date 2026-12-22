@@ -42,6 +42,7 @@ fn happy_path_deletes_writes_husks_and_completes() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -104,6 +105,7 @@ fn consent_gate_refuses_unusual_without_confirmation() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -176,6 +178,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -211,6 +214,7 @@ fn an_interrupted_record_is_superseded_with_a_fresh_rescue_never_resumed() {
             durability_unconfirmed: false,
             durability_dirs: None,
             resolved_planned_paths: false,
+            current_ignore: Default::default(),
         }),
     };
     record_intent(&control, &prior).unwrap();
@@ -437,6 +441,7 @@ fn an_unreadable_intent_refuses_fresh_runs_and_is_left_untouched() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -524,6 +529,7 @@ fn delete_plan(path: &str) -> RestorePlan {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     }
 }
 

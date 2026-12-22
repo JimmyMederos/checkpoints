@@ -64,6 +64,14 @@ impl RestoreRun {
         self.supersede.is_some()
     }
 
+    /// What the `.ckptignore` named when the interrupted restore began.
+    pub(crate) fn recorded_ignore(&self) -> &[String] {
+        self.supersede
+            .as_ref()
+            .and_then(|prior| prior.lineage.as_ref())
+            .map_or(&[], |lineage| &lineage.current_ignore)
+    }
+
     pub(crate) fn is_abort(&self) -> bool {
         self.basis == Some("abort")
     }
