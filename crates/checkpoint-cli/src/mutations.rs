@@ -393,7 +393,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
                 let code = notice.get("code").and_then(JsonValue::as_str);
                 matches!(
                     code,
-                    Some("save/journal-repaired" | "save/journal-repair-uncertain")
+                    Some(
+                        "save/journal-repaired"
+                            | "save/journal-repair-uncertain"
+                            | "journal/damaged-line"
+                    )
                 )
             })
             .cloned()

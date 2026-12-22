@@ -330,3 +330,39 @@ fn a_damaged_only_checkpoint_refuses_with_commands_that_save_the_files() {
     w.ok(&["save"]);
     assert!(w.ok(&["log"]).contains("first save"));
 }
+
+#[test]
+fn a_damaged_journal_line_stops_no_save_and_every_view_says_so() {
+    let w = World::new("journal-line");
+    w.save("one\n");
+    w.save("two\n");
+    let journal = w.proj().join(".checkpoints/journal.jsonl");
+    let text = fs::read_to_string(&journal).unwrap();
+    let damaged = text.replacen("\"seq\":2", "\"seq\"2", 1);
+    assert_ne!(text, damaged);
+    fs::write(&journal, &damaged).unwrap();
+
+    fs::write(w.proj().join("a.txt"), "three\n").unwrap();
+    let saved = w.ok(&["save"]);
+    assert!(
+        saved.contains("!! the journal has 1 damaged line (2)"),
+        "{saved}"
+    );
+    // Also a save with nothing to write.
+    let unchanged = w.ok(&["save"]);
+    assert!(unchanged.contains("nothing changed"), "{unchanged}");
+    assert!(
+        unchanged.contains("!! the journal has 1 damaged line"),
+        "{unchanged}"
+    );
+    let after = fs::read_to_string(&journal).unwrap();
+    assert!(after.starts_with(&damaged), "nothing is taken out: {after}");
+
+    let shown = w.ok(&["journal"]);
+    assert!(shown.contains("INCOMPLETE: line 2"), "{shown}");
+    assert!(w.ok(&["journal", "--json"]).contains("\"damaged_lines\""));
+    let (code, _, stderr) = w.run(&w.proj(), &["gc", "--yes"]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("journal/torn-interior"), "{stderr}");
+    assert!(stderr.contains("`ckpt gc` does not run"), "{stderr}");
+}

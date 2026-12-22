@@ -94,8 +94,8 @@ pub use horizon::{
     JOURNAL_HORIZON_MS,
 };
 pub use journal::{
-    assert_reversible, describe_entry, human_age, HistoryView, JournalReader, JournalRow,
-    JournalScan, JOURNAL_FILE, JOURNAL_LINE_BUDGET,
+    assert_reversible, describe_entry, human_age, HistoryView, JournalDamage, JournalReader,
+    JournalRow, JournalScan, JOURNAL_FILE, JOURNAL_LINE_BUDGET,
 };
 pub use lanes::{
     decode_lane_payload, lane_blob_refs, normalize_scope_selectors, plan_restore, read_manifest,

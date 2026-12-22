@@ -20,15 +20,17 @@
 //! - Appends are rooted. On macOS they sync the file and its parent before
 //!   returning. The heads are the authority on store state: an interruption
 //!   between a head effect and the append can still leave the row absent.
-//! - **TORN-TAIL LAW**: a crash can tear only the LAST line. A torn
-//!   final line is tolerated AND REPORTED as data; a torn INTERIOR line
-//!   refuses `journal/torn-interior` — something rewrote this file, and that
-//!   is a refusal, not a recovery. Absent file reads as empty; an UNREADABLE
-//!   file propagates rather than reading as "no entries".
+//! - **TORN-TAIL LAW**: a crash can tear only the LAST line, and leaves it
+//!   without its newline. It is tolerated AND REPORTED as data. Any other
+//!   line that does not parse is damage. A read of the whole journal refuses
+//!   it (`journal/torn-interior`); an append leaves every byte of it where it
+//!   is, goes on after it, and hands back a notice, because a damaged history
+//!   is no reason to leave today's files unsaved. Undo and redo do not reach
+//!   back past it. Absent file reads as empty; an UNREADABLE file propagates
+//!   rather than reading as "no entries".
 //! - **HEAL BEFORE APPENDING PAST THE TAIL**: merely tolerating a
 //!   torn tail on read is not enough — append once and it stops being the
-//!   last line, at which point the interior-tear refusal fires forever. The
-//!   first write after a crash rewrites the log without the torn line,
+//!   last line, and reads as damage from then on. The first write after a crash rewrites the log without the torn line,
 //!   then syncs the directory after appending and syncing the new row.
 //!
 //! # Composition with the lock
@@ -53,7 +55,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{rooted::AppendParentSync, PlatformRootedDir, PublishOptions};
-use checkpoint_history::JournalReader;
+use checkpoint_history::{JournalDamage, JournalReader};
 
 use crate::publish::Publisher;
 use crate::record::flatten;
@@ -81,6 +83,36 @@ fn sync_each_append() -> bool {
         return true;
     }
     cfg!(target_os = "macos")
+}
+
+/// What a receipt says when the journal it added to has damaged lines.
+pub(crate) fn damage_notice(damage: &JournalDamage) -> JsonObject {
+    let lines: Vec<String> = damage.lines.iter().map(usize::to_string).collect();
+    JsonObject::from([
+        ("level", JsonValue::from("loud")),
+        ("code", JsonValue::from("journal/damaged-line")),
+        (
+            "message",
+            JsonValue::from(format!(
+                "the journal has {} damaged line{} ({}). Saves are not affected, and nothing was \
+                 taken out of the journal. `ckpt undo` does not go back past the damage and \
+                 `ckpt gc` does not run until it is mended; `ckpt verify` says what is wrong",
+                lines.len(),
+                if lines.len() == 1 { "" } else { "s" },
+                lines.join(", "),
+            )),
+        ),
+        (
+            "lines",
+            JsonValue::Array(
+                damage
+                    .lines
+                    .iter()
+                    .map(|line| JsonValue::Int(*line as i64))
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 /// The write side of the command journal over the platform-selected rooted
@@ -160,6 +192,11 @@ impl CommandJournal {
         self.reader()?.scan().map_err(flatten)
     }
 
+    /// [`Self::scan`] that passes over damaged lines and reports them.
+    pub(crate) fn scan_past_damage(&self) -> Result<JournalScan, CheckpointError> {
+        self.reader()?.scan_past_damage().map_err(flatten)
+    }
+
     /// Every parsed row (`entries`).
     pub fn entries(&self) -> Result<Vec<JsonValue>, CheckpointError> {
         Ok(self.scan()?.rows)
@@ -178,6 +215,15 @@ impl CommandJournal {
     /// Callers run this under the real store lock ([`crate::lock`]) — the
     /// verb wraps, the library does not.
     pub fn append(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
+        Ok(self.append_noting_damage(entry)?.0)
+    }
+
+    /// [`Self::append`], plus the notice its receipt must carry when the
+    /// journal has damaged lines.
+    pub(crate) fn append_noting_damage(
+        &self,
+        entry: &JsonObject,
+    ) -> Result<(JsonValue, Option<JsonObject>), CheckpointError> {
         if let Some(authority) = &self.authority {
             // Replay may already see the desired names after a rename or
             // unlink whose sync failed. Sync both head directories even
@@ -188,7 +234,10 @@ impl CommandJournal {
         self.append_with_sync(entry, sync_each_append())
     }
 
-    pub(crate) fn append_synced(&self, entry: &JsonObject) -> Result<JsonValue, CheckpointError> {
+    pub(crate) fn append_synced(
+        &self,
+        entry: &JsonObject,
+    ) -> Result<(JsonValue, Option<JsonObject>), CheckpointError> {
         self.append_with_sync(entry, true)
     }
 
@@ -196,7 +245,7 @@ impl CommandJournal {
         &self,
         entry: &JsonObject,
         sync_each: bool,
-    ) -> Result<JsonValue, CheckpointError> {
+    ) -> Result<(JsonValue, Option<JsonObject>), CheckpointError> {
         let opened;
         let authority = match &self.authority {
             Some(authority) => authority,
@@ -220,7 +269,7 @@ impl CommandJournal {
             }
         };
         let scan = JournalReader::from_authority(authority, &self.root)?
-            .scan()
+            .scan_past_damage()
             .map_err(flatten)?;
 
         // HEAL THE TORN TAIL BEFORE WRITING PAST IT: an append
@@ -228,7 +277,10 @@ impl CommandJournal {
         // the first write after a crash rewrites the log WITHOUT the torn
         // line via staging, file sync and rename. Sync the directory only
         // after writing the new row, including when repair replaced the file.
-        if scan.torn.is_some() {
+        // The rewrite keeps only lines that parse, so a journal with damaged
+        // lines is never rewritten: its torn line gets a newline and stays.
+        let heal = scan.torn.is_some() && scan.damage.is_none();
+        if heal {
             let mut payload =
                 Vec::with_capacity(scan.intact.iter().map(|line| line.len() + 1).sum::<usize>());
             for line in &scan.intact {
@@ -237,8 +289,8 @@ impl CommandJournal {
             }
             authority.publish_synced_file_at_root(JOURNAL_FILE, &payload)?;
         } else if scan.unterminated_tail {
-            // The last line is intact (or blank). Keep the exact bytes and
-            // make the separator durable before appending the next row.
+            // Keep the exact bytes of the last line and make the separator
+            // durable before appending the next row.
             authority.append_regular_file_with_parent_sync(
                 JOURNAL_FILE,
                 b"\n",
@@ -253,28 +305,16 @@ impl CommandJournal {
         // a blank tail kept as blank lines, no half state.
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
-        // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: max existing
-        // INTEGER seq + 1, seeded explicitly at 1 (Math.max over nothing
-        // is -Infinity; the 0 seed spells it out). Row removal from the OLD
-        // end cannot walk this backwards.
-        let mut highest: i64 = 0;
-        for row in &scan.rows {
-            let Some(seq) = row
-                .as_object()
-                .and_then(|object| object.get("seq"))
-                .and_then(JsonValue::as_int)
-            else {
-                continue;
-            };
-            if seq > highest {
-                highest = seq;
-            }
-        }
+        // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: the highest one the
+        // file can have held + 1, seeded at 1. Row removal from the OLD end
+        // cannot walk this backwards. A torn line kept above counts too.
+        let kept_torn = scan.torn.is_some() && !heal;
+        let seq = scan.highest_seq.saturating_add(1 + i64::from(kept_torn));
 
         // {seq, ts, ...entry} — the spread comes LAST, so
         // caller fields override; canonical bytes order keys canonically.
         let mut row = JsonObject::from([
-            ("seq", JsonValue::Int(highest + 1)),
+            ("seq", JsonValue::Int(seq)),
             ("ts", JsonValue::from(self.now_iso())),
         ]);
         for (key, value) in entry.iter() {
@@ -304,7 +344,7 @@ impl CommandJournal {
                 AppendParentSync::AfterWrite,
             )?;
         }
-        Ok(row)
+        Ok((row, scan.damage.as_ref().map(damage_notice)))
     }
 
     // -- travel-target machinery (delegates; ONE implementation) ------------

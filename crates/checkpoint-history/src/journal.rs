@@ -1,9 +1,13 @@
 //! `JournalReader` — the read side of `journal.jsonl`.
 //!
-//! The torn-line law: a crash can tear only the LAST line. A torn final line
-//! is tolerated and RETURNED as `torn`; a torn INTERIOR line refuses
-//! `journal/torn-interior` (something rewrote the file). An absent file is an
-//! empty journal; an unreadable file propagates — never reads as empty.
+//! The torn-line law: a crash can tear only the LAST line, and leaves it
+//! without its newline. That line is tolerated and RETURNED as `torn`. Any
+//! other line that does not parse is DAMAGE (`journal/torn-interior`): every
+//! reader that needs the whole journal refuses, and undo and redo use only
+//! the rows after it. [`JournalReader::scan_past_damage`] is the scan that
+//! goes on, for the writers: a damaged history must not stop a save. An
+//! absent file is an empty journal; an unreadable file propagates, and never
+//! reads as empty.
 //!
 //! Also here: the undo/redo target algebra, the anti-crutch checks, the
 //! rendered history view (limit selection FIRST, then the 30-day hide
@@ -149,13 +153,31 @@ impl<'a> JournalRow<'a> {
 
 /// The parse of the log (`#scan`): parsed rows, the intact raw lines (in
 /// order), and the torn tail if one was tolerated.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct JournalScan {
     pub rows: Vec<JsonValue>,
     pub intact: Vec<String>,
     pub torn: Option<String>,
     /// The file has bytes after its last newline, even if they parse or are blank.
     pub unterminated_tail: bool,
+    /// The highest integer `seq` the file can have held: a damaged line is
+    /// counted as the row that followed the one before it, so its number is
+    /// not given out again.
+    pub highest_seq: i64,
+    /// Lines that end in a newline and do not parse. Only
+    /// [`JournalReader::scan_past_damage`] returns a scan that has any.
+    pub damage: Option<JournalDamage>,
+}
+
+/// The damaged lines of a journal.
+#[derive(Debug, Clone)]
+pub struct JournalDamage {
+    /// Their line numbers in the file, from 1.
+    pub lines: Vec<usize>,
+    /// How many of the scan's rows come before the last of them.
+    pub rows_before: usize,
+    /// The refusal of a reader that needs the whole journal.
+    pub refusal: checkpoint_format::CheckpointError,
 }
 
 /// The rendered-history result (`history`): the rows to show plus the
@@ -164,6 +186,8 @@ pub struct JournalScan {
 pub struct HistoryView {
     pub entries: Vec<JsonValue>,
     pub window: WindowReceipt,
+    /// Line numbers of the lines that do not parse; no entry stands for them.
+    pub damaged_lines: Vec<usize>,
 }
 
 /// The read side of `CommandJournal`. No append: the read-only nucleus.
@@ -200,127 +224,114 @@ impl JournalReader {
 
     /// Parse the log, tolerating the ONE torn line a crash can leave. The
     /// file streams line-by-line under [`JOURNAL_LINE_BUDGET`] (§8); a line
-    /// past the budget refuses `fs/budget-exceeded`.
+    /// past the budget refuses `fs/budget-exceeded`. A damaged line refuses.
     pub fn scan(&self) -> Result<JournalScan, Error> {
-        let streamed = match self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? {
-            Some(streamed) => streamed,
-            None => {
-                return Ok(JournalScan {
-                    rows: Vec::new(),
-                    intact: Vec::new(),
-                    torn: None,
-                    unterminated_tail: false,
-                });
-            }
-        };
-        let mut raw_lines = streamed.lines;
-        // The torn-tail law on RAW BYTES (H127): a crash mid-append can cut
-        // a row inside a multi-byte character, so the final UNTERMINATED
-        // line may not be UTF-8 at all. That line is the torn tail —
-        // tolerated and reported (lossily: it is evidence, never a row) —
-        // decided before decoding, or the scan would refuse and the heal
-        // that removes the tail could never run.
-        let mut torn_bytes = None;
-        if streamed.unterminated_tail
-            && raw_lines
-                .last()
-                .is_some_and(|line| std::str::from_utf8(line).is_err())
-        {
-            torn_bytes = raw_lines.pop();
+        let scan = self.scan_past_damage()?;
+        match scan.damage {
+            Some(damage) => Err(damage.refusal.into()),
+            None => Ok(scan),
         }
-        // Whole-file parity everywhere else: invalid UTF-8 in any
-        // terminated line is the refusal, checked before any line is judged
-        // torn or intact (all-whitespace lines are ASCII, so a blank line
-        // can never hide invalid bytes).
-        let mut decoded: Vec<String> = Vec::with_capacity(raw_lines.len());
-        for line in &raw_lines {
-            decoded.push(String::from_utf8(line.clone()).map_err(|_| {
-                refusal(
-                    "json/invalid-utf8",
-                    "input is not valid UTF-8",
-                    JsonObject::new(),
-                )
-            })?);
-        }
-        let lines: Vec<&str> = decoded
-            .iter()
-            .map(String::as_str)
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        let mut rows = Vec::new();
-        let mut intact = Vec::new();
-        let mut torn = None;
-        if let Some(bytes) = torn_bytes {
-            // Every decoded line now precedes the torn one, so an
-            // unparseable line among them is an interior tear.
-            let tail = String::from_utf8_lossy(&bytes).into_owned();
-            for (index, line) in lines.iter().enumerate() {
-                match checkpoint_format::parse_json(line) {
-                    Ok(row) => {
-                        rows.push(row);
-                        intact.push((*line).to_string());
-                    }
-                    Err(parse_error) => {
-                        return Err(self.torn_interior(index, lines.len() + 1, parse_error));
-                    }
-                }
-            }
-            return Ok(JournalScan {
-                rows,
-                intact,
-                torn: Some(tail),
-                unterminated_tail: true,
-            });
-        }
-        for (index, line) in lines.iter().enumerate() {
-            match checkpoint_format::parse_json(line) {
-                Ok(row) => {
-                    rows.push(row);
-                    intact.push((*line).to_string());
-                }
-                Err(parse_error) => {
-                    // The torn LAST line is not silenced, it is RETURNED; a
-                    // torn INTERIOR line refuses. Neither path reports a
-                    // damaged journal as a clean one.
-                    if index == lines.len() - 1 {
-                        // MUTANT:torn-interior-tolerated
-                        torn = Some((*line).to_string());
-                        break;
-                    }
-                    return Err(self.torn_interior(index, lines.len(), parse_error));
-                }
-            }
-        }
-        Ok(JournalScan {
-            rows,
-            intact,
-            torn,
-            unterminated_tail: streamed.unterminated_tail,
-        })
     }
 
-    /// `journal/torn-interior`: an unparseable line that is not the last.
-    fn torn_interior(
+    /// [`Self::scan`], except that damaged lines are passed over and reported
+    /// in the scan. The heads are the authority on store state, not this
+    /// file, so a writer goes on past them.
+    pub fn scan_past_damage(&self) -> Result<JournalScan, Error> {
+        let Some(streamed) = self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? else {
+            return Ok(JournalScan::default());
+        };
+        let mut scan = JournalScan {
+            unterminated_tail: streamed.unterminated_tail,
+            ..JournalScan::default()
+        };
+        let total = streamed.lines.len();
+        for (index, bytes) in streamed.lines.into_iter().enumerate() {
+            // The law reads RAW BYTES (H127): a crash mid-append can cut a
+            // row inside a multi-byte character, so the unterminated line
+            // may not be UTF-8 at all.
+            let parsed = match String::from_utf8(bytes) {
+                Ok(line) if line.trim().is_empty() => continue,
+                Ok(line) => match checkpoint_format::parse_json(&line) {
+                    Ok(row) => Ok((line, row)),
+                    Err(error) => Err((line, "journal/torn-interior", error.message)),
+                },
+                Err(error) => Err((
+                    String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                    "json/invalid-utf8",
+                    "input is not valid UTF-8".to_string(),
+                )),
+            };
+            match parsed {
+                Ok((line, row)) => {
+                    if let Some(seq) = JournalRow::of(&row).seq().and_then(JsonValue::as_int) {
+                        scan.highest_seq = scan.highest_seq.max(seq);
+                    }
+                    scan.rows.push(row);
+                    scan.intact.push(line);
+                }
+                // The torn LAST line is not silenced, it is RETURNED.
+                Err((line, ..)) if scan.unterminated_tail && index + 1 == total => {
+                    scan.torn = Some(line);
+                }
+                // MUTANT:torn-interior-tolerated
+                Err((_, code, cause)) => {
+                    scan.highest_seq = scan.highest_seq.saturating_add(1);
+                    let refusal = || self.damaged_line(code, index + 1, total, &cause);
+                    let damage = scan.damage.get_or_insert_with(|| JournalDamage {
+                        lines: Vec::new(),
+                        rows_before: 0,
+                        refusal: refusal(),
+                    });
+                    damage.lines.push(index + 1);
+                    damage.rows_before = scan.rows.len();
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    /// The refusal for a terminated line that does not parse.
+    fn damaged_line(
         &self,
-        index: usize,
+        code: &'static str,
+        line_number: usize,
         total: usize,
-        parse_error: checkpoint_format::CheckpointError,
-    ) -> Error {
-        refusal(
-            "journal/torn-interior",
+        cause: &str,
+    ) -> checkpoint_format::CheckpointError {
+        checkpoint_format::error::refusal(
+            code,
             format!(
-                "journal at {} has an unparseable line at position {} of {}; a crash can only tear the LAST line, so this file was rewritten",
+                "journal at {} has an unparseable line at position {line_number} of {total} \
+                 ({cause}); a crash can only tear the LAST line, so this file was changed. Saves \
+                 go on and add to it. `ckpt undo` and `ckpt redo` do not go back past that line, \
+                 and `ckpt gc` does not run: the line may name checkpoints that nothing else \
+                 keeps. Put the file back from a copy of the store, or, to give up what the line \
+                 said, keep a copy of the file and delete the line from it",
                 self.file.display(),
-                index + 1,
-                total
             ),
             JsonObject::from([
                 ("file", JsonValue::from(self.file.display().to_string())),
-                ("line_number", JsonValue::Int(index as i64 + 1)),
+                ("line_number", JsonValue::Int(line_number as i64)),
                 ("total_lines", JsonValue::Int(total as i64)),
-                ("cause", JsonValue::from(parse_error.message)),
+                ("cause", JsonValue::from(cause)),
             ]),
         )
+    }
+
+    /// The rows undo and redo may act on: those after the last damaged line.
+    /// What such a line said is unknown, so nothing is reversed across it.
+    /// When these rows do not answer, the damage (second) is the answer; with
+    /// no row after the damage it is the answer at once.
+    fn rows_since_damage(&self) -> Result<(Vec<JsonValue>, Option<Error>), Error> {
+        let mut scan = self.scan_past_damage()?;
+        let Some(damage) = scan.damage else {
+            return Ok((scan.rows, None));
+        };
+        let rows = scan.rows.split_off(damage.rows_before);
+        if rows.is_empty() {
+            return Err(damage.refusal.into());
+        }
+        Ok((rows, Some(damage.refusal.into())))
     }
 
     /// Every parsed row (`entries`).
@@ -336,7 +347,7 @@ impl JournalReader {
     /// The entry an `undo` would reverse: the newest reversible command that
     /// has not already been undone.
     pub fn undo_target(&self) -> Result<Option<JsonValue>, Error> {
-        let entries = self.entries()?;
+        let (entries, damage) = self.rows_since_damage()?;
         let mut undone: Vec<String> = Vec::new(); // js_map_key set
         for entry in &entries {
             let row = JournalRow::of(entry);
@@ -370,12 +381,12 @@ impl JournalReader {
                 return Ok(Some(entry.clone()));
             }
         }
-        Ok(None)
+        damage.map_or(Ok(None), Err)
     }
 
     /// The entry a `redo` would re-apply: the most recently undone command
     pub fn redo_target(&self) -> Result<Option<JsonValue>, Error> {
-        let entries = self.entries()?;
+        let (entries, damage) = self.rows_since_damage()?;
         let mut undone: Vec<JsonValue> = Vec::new();
         for entry in &entries {
             let row = JournalRow::of(entry);
@@ -396,20 +407,17 @@ impl JournalReader {
                 _ => {}
             }
         }
-        let Some(seq) = undone.last() else {
-            return Ok(None);
-        };
-        if !js_truthy(seq) {
-            return Ok(None);
-        }
-        Ok(entries
-            .iter()
-            .find(|entry| {
+        let target = undone.last().filter(|seq| js_truthy(seq)).and_then(|seq| {
+            entries.iter().find(|entry| {
                 JournalRow::of(entry)
                     .seq()
                     .is_some_and(|entry_seq| js_strict_eq(entry_seq, seq))
             })
-            .cloned())
+        });
+        match (target, damage) {
+            (None, Some(damage)) => Err(damage),
+            (target, _) => Ok(target.cloned()),
+        }
     }
 
     /// ANTI-CRUTCH: was the previous journal entry itself an undo?
@@ -417,17 +425,14 @@ impl JournalReader {
     /// stepping further back.)
     pub fn is_consecutive_undo(&self) -> Result<bool, Error> {
         // MUTANT:anticrutch-disabled
-        Ok(self
-            .last()?
-            .as_ref()
-            .map(|entry| JournalRow::of(entry).kind())
-            == Some(JournalKind::Undo))
+        let (entries, _) = self.rows_since_damage()?;
+        Ok(entries.last().map(|entry| JournalRow::of(entry).kind()) == Some(JournalKind::Undo))
     }
 
     /// ANTI-CRUTCH, the redo half: the real store commands that have run
     /// since the most recent rewind.
     pub fn intervening_commands(&self) -> Result<Vec<JsonValue>, Error> {
-        let entries = self.entries()?;
+        let (entries, _) = self.rows_since_damage()?;
         let mut rewind_at: Option<usize> = None;
         for (index, entry) in entries.iter().enumerate().rev() {
             if JournalRow::of(entry).kind().is_rewind() {
@@ -451,10 +456,12 @@ impl JournalReader {
     /// The 30-day hide window runs AFTER the limit selection, never before;
     /// a row the window cannot date is shown, not hidden. `now` is the
     /// injected clock in epoch milliseconds; a non-finite clock refuses
-    /// (`history/no-clock`) rather than reading one.
+    /// (`history/no-clock`) rather than reading one. Damaged lines are passed
+    /// over and their numbers returned beside the rows.
     pub fn history(&self, limit: Option<i64>, all: bool, now: f64) -> Result<HistoryView, Error> {
         let limit = limit.unwrap_or(10);
-        let entries = self.entries()?;
+        let scan = self.scan_past_damage()?;
+        let entries = scan.rows;
         let start = js_slice_neg_limit_start(entries.len(), limit); // MUTANT:journal-hides-rewinds
         let mut selected: Vec<JsonValue> = Vec::new();
         for entry in entries[start..].iter().rev() {
@@ -490,15 +497,17 @@ impl JournalReader {
         Ok(HistoryView {
             entries: rows,
             window,
+            damaged_lines: scan.damage.map(|damage| damage.lines).unwrap_or_default(),
         })
     }
 
     /// The picker an escalation hands over: recent commands, newest first
     /// (`picker`). Deliberately NOT windowed: a command missing from it is a
-    /// command the operator cannot choose to reverse.
+    /// command the operator cannot choose to reverse. Like undo itself, it
+    /// does not reach back past a damaged line.
     pub fn picker(&self, limit: Option<i64>) -> Result<Vec<JsonValue>, Error> {
         let limit = limit.unwrap_or(10);
-        let entries = self.entries()?;
+        let (entries, _) = self.rows_since_damage()?;
         let commands: Vec<&JsonValue> = entries
             .iter()
             .filter(|entry| JournalRow::of(entry).kind() == JournalKind::Command)

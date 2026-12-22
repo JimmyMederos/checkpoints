@@ -192,7 +192,7 @@ pub fn overwrite_head<F: VerbClock>(
 
         crash_point("overwrite:head-moved-journal-unwritten");
 
-        append_command(
+        let damage = append_command(
             &journal,
             "overwrite",
             format!("overwrite of {}", args.name),
@@ -201,6 +201,7 @@ pub fn overwrite_head<F: VerbClock>(
         )?;
 
         let mut notices = lock_notice_rows(lock);
+        notices.extend(damage);
         notices.extend(
             capture_notices
                 .into_iter()

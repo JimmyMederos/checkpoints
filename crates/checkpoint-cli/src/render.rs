@@ -331,6 +331,15 @@ pub fn journal_lines(view: &JsonValue) -> Vec<String> {
                 .to_string(),
         );
     }
+    if let Some(damaged) = field(view, "damaged_lines").and_then(JsonValue::as_array) {
+        let numbers: Vec<String> = damaged.iter().map(tpl).collect();
+        lines.push(String::new());
+        lines.push(format!(
+            "INCOMPLETE: line {} of the journal file cannot be read, and what it said is not in \
+             this list (`ckpt verify` says what is wrong)",
+            numbers.join(", ")
+        ));
+    }
     if let Some(window) = field(view, "window") {
         lines.extend(render_hide_window(&window_from_json(window)));
     }

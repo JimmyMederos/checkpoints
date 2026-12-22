@@ -668,7 +668,7 @@ fn checkpoint_locked<F: VerbClock>(
         "forward",
         JsonValue::Object(head_state(&heads_reader, &snapshot_names)?),
     );
-    journal_intent::finish(
+    let damage = journal_intent::finish(
         publisher.rooted(),
         &intent,
         &journal,
@@ -676,6 +676,11 @@ fn checkpoint_locked<F: VerbClock>(
         &chosen,
         &record_id,
     )?;
+    if let Some(damage) = damage {
+        // A pending save finished above may have said it already.
+        notices.retain(|notice| notice.get("code") != damage.get("code"));
+        notices.push(damage);
+    }
 
     Ok(CheckpointReceipt {
         record,

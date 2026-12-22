@@ -119,22 +119,22 @@ pub(crate) fn lock_notice_rows(lock: &crate::lock::StoreLock) -> Vec<JsonObject>
 }
 
 /// Append one command row (`{kind:"command", command, summary, inverse,
-/// forward}`); seq/ts come from the journal itself.
+/// forward}`); seq/ts come from the journal itself. Returns the notice for
+/// the receipt when the journal has damaged lines.
 pub(crate) fn append_command(
     journal: &CommandJournal,
     command: &str,
     summary: String,
     inverse: JsonObject,
     forward: JsonObject,
-) -> Result<(), CheckpointError> {
+) -> Result<Option<JsonObject>, CheckpointError> {
     let mut entry = JsonObject::new();
     entry.set("kind", JsonValue::from("command"));
     entry.set("command", JsonValue::from(command));
     entry.set("summary", JsonValue::from(summary.as_str()));
     entry.set("inverse", JsonValue::Object(inverse));
     entry.set("forward", JsonValue::Object(forward));
-    journal.append(&entry)?;
-    Ok(())
+    Ok(journal.append_noting_damage(&entry)?.1)
 }
 
 /// `pre-<basis>-<MMDD>`, sanitized to `[A-Za-z0-9._/-]`, disambiguated with
