@@ -179,6 +179,15 @@ pub(super) fn opt(value: &Option<String>) -> JsonValue {
     value.as_deref().map_or(JsonValue::Null, JsonValue::from)
 }
 
+/// The text of `key`, which need not be there. Of another type it is damage.
+pub(super) fn text_or_null(o: &JsonObject, key: &str) -> Result<Option<String>, String> {
+    match o.get(key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Str(text)) => Ok(Some(text.to_owned())),
+        Some(_) => Err(format!("`{key}` is not a string")),
+    }
+}
+
 pub(super) fn strings_json(items: &[String]) -> JsonValue {
     JsonValue::Array(items.iter().map(|p| JsonValue::from(p.as_str())).collect())
 }
@@ -320,7 +329,7 @@ impl Record {
             created_at: req("created_at")?,
             last_seen_at: req("last_seen_at")?,
             rescue_head: maybe("rescue_head"),
-            released_at: maybe("released_at"),
+            released_at: text_or_null(o, "released_at")?,
             session: match o.get("session") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => {
@@ -345,7 +354,10 @@ impl Record {
             },
             marker_nonce: req("marker_nonce")?,
             store: maybe("store"),
-            worktree: o.get("worktree").and_then(WorktreeInfo::from_json),
+            worktree: match o.get("worktree") {
+                None | Some(JsonValue::Null) => None,
+                Some(value) => Some(WorktreeInfo::from_json(value)?),
+            },
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(ReclaimInfo::from_json(value)?),

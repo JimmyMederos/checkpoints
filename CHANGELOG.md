@@ -17,6 +17,9 @@
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
+- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
+  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
+  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

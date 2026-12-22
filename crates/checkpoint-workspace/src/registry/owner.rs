@@ -272,7 +272,7 @@ fn written_as(text: &Path) -> Vec<PathBuf> {
 
 impl Registry {
     /// This store as its markers and records name it.
-    fn real(&self) -> PathBuf {
+    pub(super) fn real(&self) -> PathBuf {
         real_path(&self.store).unwrap_or_else(|_| self.store.clone())
     }
 
@@ -861,7 +861,7 @@ const DISKS: [&str; 4] = ["/mnt", "/media", "/run/media", "/Volumes"];
 /// `path` is not there. Is that because the disk it was on is not attached?
 /// Then why that is thought.
 #[cfg(windows)]
-fn not_attached(path: &Path, _mounts: &Mounts) -> Option<String> {
+pub(super) fn not_attached(path: &Path, _mounts: &Mounts) -> Option<String> {
     let root = path.ancestors().last()?;
     std::fs::metadata(root).is_err().then(|| {
         format!(
@@ -875,7 +875,7 @@ fn not_attached(path: &Path, _mounts: &Mounts) -> Option<String> {
 /// missing at the level of the disk says nothing about the folder; and a file
 /// system that `/etc/fstab` has may just not be mounted now.
 #[cfg(not(windows))]
-fn not_attached(path: &Path, mounts: &Mounts) -> Option<String> {
+pub(super) fn not_attached(path: &Path, mounts: &Mounts) -> Option<String> {
     let there = path.ancestors().find(|at| std::fs::metadata(at).is_ok())?;
     let said = |what: String| Some(format!("{} is not there, and {what}", path.display()));
     let (mounted, fstab) = mounts.tables();
@@ -913,7 +913,7 @@ fn not_attached(path: &Path, mounts: &Mounts) -> Option<String> {
 /// What is mounted, and what `/etc/fstab` says could be: read when it is first
 /// asked, and once for a listing.
 #[derive(Default)]
-struct Mounts(#[cfg(not(windows))] std::sync::OnceLock<(Vec<PathBuf>, Vec<u8>)>);
+pub(super) struct Mounts(#[cfg(not(windows))] std::sync::OnceLock<(Vec<PathBuf>, Vec<u8>)>);
 
 #[cfg(not(windows))]
 impl Mounts {

@@ -151,8 +151,9 @@ malformed version in a record or store config is damage.
   `store/config-unreadable` if there is no integrity mismatch.
 - A config naming a different project or root than the one asked for refuses
   `store/foreign-store`. Test: `format/src/config.rs :: foreign_store_refuses_with_found_and_wanted`.
-- Optional, validated settings: `retention` and the workspace-rescue age
-  (default 30 days). Tests: `format/src/config.rs :: retention_is_optional_defaulted_and_validated`,
+- Optional, validated settings: `retention`, the workspace-rescue age
+  (default 30 days) and `retention.removed_worktree_days`, how long `gc` keeps the saves of a
+  worktree that Git no longer has (default 90 days, or `"never"`; an older ckpt ignores it). Tests: `format/src/config.rs :: retention_is_optional_defaulted_and_validated`,
   `workspace_rescue_days_default_to_thirty_and_are_validated`.
 
 ### 3.3 Lane manifests
@@ -1002,10 +1003,12 @@ vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
 last_seen_at, rescue_head?, released_at?, session?, marker_nonce, reclaim?,
 restore?, store?, worktree?}`.
 
-`worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null}`.
+`worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null,
+branch | null}`; `branch` is the one that a run last saw it on.
 `git_dir` is Git's own folder of it, whose file `ckpt-id` has the workspace's id and
 nothing else. State `removed` is history, like `reclaimed`: Git no longer has the worktree
-(`removed_at`). A `name` that reads as a path (`.`, `..`, or with `/` or `\`) makes the
+(`removed_at`). Its heads have no `rescue` stamp, so that a ckpt that knows no
+`removed_worktree_days` keeps them; `gc` closes them by this record and then removes it. A `name` that reads as a path (`.`, `..`, or with `/` or `\`) makes the
 record damaged.
 `workspaces/protect.json` is what the runs of `ckpt protect` saw, by workspace. It can be
 deleted: the next run then saves every worktree again.

@@ -225,6 +225,7 @@ fn mark_and_plan(
 
 fn preview(
     request: &GcRequest,
+    expired: Expired<'_>,
     authority: PlatformRootedDir,
     now: f64,
 ) -> Result<GcOutcome, CheckpointError> {
@@ -235,10 +236,19 @@ fn preview(
         let root_text = request.root.display().to_string();
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
+        // Read where it is needed (`expired`), and refused if damaged also when it is not.
+        config.removed_worktree_days(&root_text)?;
         let store = StoreReader::from_authority(&request.root, &authority)?;
-        let plan =
-            rescue::plan_with_pins(&authority, &store, limit, days, now, &pins.checkpoint_ids)
-                .map_err(rescue_cannot_assess)?;
+        let plan = rescue::plan_with_pins(
+            &authority,
+            &store,
+            limit,
+            days,
+            now,
+            &pins.checkpoint_ids,
+            &expired(now)?,
+        )
+        .map_err(rescue_cannot_assess)?;
         (plan, pins)
     };
     let stale_tmp = tmp_sweep::find(&authority, now);
@@ -286,7 +296,7 @@ fn preview(
             "Nothing is collectable, so `ckpt gc --yes` would free nothing.".to_string()
         } else if plan.collectable.is_empty() {
             format!(
-                "`ckpt gc --yes` would close {} rescue head(s) but free no bytes yet.",
+                "`ckpt gc --yes` would close {} head(s) but free no bytes yet.",
                 rescue_plan.close.len()
             )
         } else {
@@ -305,12 +315,31 @@ fn preview(
     Ok(GcOutcome { payload, lines })
 }
 
+/// The names of heads that are no rescues and that the caller lets go of, at the time
+/// given (epoch milliseconds): those of one list go together or not at all. Asked
+/// under the store lock by a run that deletes.
+pub type Expired<'a> = &'a dyn Fn(f64) -> Result<Vec<Vec<String>>, CheckpointError>;
+
 /// Plan or execute one collection through the canonical store owner.
 pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError> {
+    garbage_collect_with(request, &|_| Ok(Vec::new()))
+}
+
+/// [`garbage_collect`] that also closes the heads of workspaces that `expired` names,
+/// but no promoted or current one, and none that a pin or an open restore needs.
+pub fn garbage_collect_with(
+    request: GcRequest,
+    expired: Expired<'_>,
+) -> Result<GcOutcome, CheckpointError> {
     if !request.consented {
         let now = now_ms();
         check_clock(now)?;
-        return preview(&request, PlatformRootedDir::open(&request.root)?, now);
+        return preview(
+            &request,
+            expired,
+            PlatformRootedDir::open(&request.root)?,
+            now,
+        );
     }
 
     let authority = PlatformRootedDir::open(&request.root)?;
@@ -343,11 +372,20 @@ pub fn garbage_collect(request: GcRequest) -> Result<GcOutcome, CheckpointError>
         let root_text = request.root.display().to_string();
         let limit = config.max_rescue_heads(&root_text)?;
         let days = config.workspace_rescue_days(&root_text)?;
+        // Read where it is needed (`expired`), and refused if damaged also when it is not.
+        config.removed_worktree_days(&root_text)?;
         let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
         let store = StoreReader::from_authority(&request.root, &authority)?;
-        let rescue_plan =
-            rescue::plan_with_pins(&authority, &store, limit, days, now, &pins.checkpoint_ids)
-                .map_err(rescue_cannot_assess)?;
+        let rescue_plan = rescue::plan_with_pins(
+            &authority,
+            &store,
+            limit,
+            days,
+            now,
+            &pins.checkpoint_ids,
+            &expired(now)?,
+        )
+        .map_err(rescue_cannot_assess)?;
         let pending = receipts::pending_runs(&authority)?;
         #[cfg(unix)]
         if !pending.is_empty() {

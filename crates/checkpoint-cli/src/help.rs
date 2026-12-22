@@ -696,9 +696,9 @@ be empty or absent; without it a temporary directory is used and removed
 Without --yes this is a PREVIEW: its first line says so, it deletes
 nothing, and its last line says how many objects and bytes `ckpt gc --yes`
 would free. With --yes it deletes objects that no head, undo history or
-recent save reaches. It closes safety heads beyond their retention bound
-and collects their content once nothing else reaches it. On macOS, --yes
-requires an APFS store. A preview can read a store on another filesystem.",
+recent save reaches. It closes safety heads beyond their retention bound,
+and those of worktrees that Git removed 90 days ago (`ckpt protect
+--keep-removed`), each named here first. On macOS, --yes requires APFS.",
         flags: &[
             ("--yes", "actually delete (without it, gc only previews)"),
             ("--dry-run", "the default; accepted for clarity"),

@@ -535,8 +535,8 @@ fn the_folder_of_a_project_that_cannot_be_looked_at_is_not_adopted() {
 /// moves asks once more under the store lock, before it changes anything.
 #[test]
 fn a_project_that_comes_back_before_the_first_change_keeps_its_workspace() {
-    // The pause register law: the first four are armed elsewhere.
-    assert_eq!(checkpoint_format::seam::WS_PAUSE_POINTS[4..], [PAUSE]);
+    // The pause register law: the others are armed elsewhere.
+    assert_eq!(checkpoint_format::seam::WS_PAUSE_POINTS[4..5], [PAUSE]);
     let mut cases = vec![
         (State::Ready, RECLAIM),
         (State::Reclaiming, RECLAIM),

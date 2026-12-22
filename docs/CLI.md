@@ -1670,6 +1670,7 @@ every linked worktree of a repository, whoever made it, and saves it. Linux only
 ckpt protect                       set the project up, then do one run
 ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 ckpt protect status                what is protected, and what is not
+ckpt protect --keep-removed <n>    days that the saves of a removed worktree are kept, or never
 ```
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
@@ -1736,6 +1737,25 @@ looks at a released worktree refuses `ws/busy`. It also says what a save has not
 other disks, worktrees in it that are not protected themselves), and when a detached HEAD has commits
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
+
+**How long the saves of a removed worktree are kept.** 90 days from when a run noted that Git no
+longer has it, or as `ckpt protect --keep-removed <days|never>` says (1 to 36500 days;
+`retention.removed_worktree_days` in `store.json`). `status` says what is in force
+(`keep_removed_days` in `--json`, `null`: for ever). After that `ckpt gc --yes` closes every
+head with saves of it and drops its record; nothing runs that by itself. `ckpt gc` names each
+such worktree first, with its path, branch, day of removal and day of the last save, and the
+`ckpt fork` that keeps its saves (`removed_worktrees` in `--json`). Saves of a project that was
+moved or copied after the removal do not expire, nor do those of a bare repository's or a
+submodule's worktrees. The others are kept too when anything cannot be told or speaks against
+it: the worktree is back; its disk is not attached; a worktree that Git has got no id yet (the
+next run gives it one); the clock was wrong when the removal was noted; or one of its heads was
+changed or saved on since, or is promoted, current or needed by an open restore. The files of a
+save go once nothing else reaches it: undo history reaches each for 90 days, and those of the
+last ten commands always, so a shorter time frees no space sooner. ckpt 0.1.1 and older never
+close these heads.
+
+A removed worktree that comes back with Git's folder of it, from a backup say, goes on as the
+same workspace, unless another one has its name by now: then it is a new one.
 
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.

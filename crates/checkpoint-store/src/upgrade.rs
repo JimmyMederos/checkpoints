@@ -92,7 +92,21 @@ impl UpgradeOutcome {
     }
 }
 
-fn read_config(root: &Path, authority: &PlatformRootedDir) -> Result<StoreConfig, CheckpointError> {
+/// Set how long `gc` keeps the saves of a removed worktree: a number of days in the
+/// range of `removed_worktree_days`, or "never". The rest of `store.json` stays.
+pub fn keep_removed_worktrees(root: &Path, days: JsonValue) -> Result<(), CheckpointError> {
+    crate::lock::with_lock(root, "protect", |_lock| {
+        let publisher = Publisher::open(root)?;
+        let config = read_config(root, publisher.rooted())?;
+        crate::init::write_removed_worktree_days(&publisher, &config, days)
+    })
+}
+
+/// The checked `store.json` of the store `root`.
+pub fn read_config(
+    root: &Path,
+    authority: &PlatformRootedDir,
+) -> Result<StoreConfig, CheckpointError> {
     let root = root.display().to_string();
     let bytes = authority
         .read_file_bounded(STORE_FILE, ByteBudget::STORE_CONFIG)?

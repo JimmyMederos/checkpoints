@@ -6,6 +6,8 @@
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "protect/expiry.rs"]
+mod expiry;
 #[path = "protect/trust.rs"]
 mod trust;
 #[path = "protect/whose.rs"]

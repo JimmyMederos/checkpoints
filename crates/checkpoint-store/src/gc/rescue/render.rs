@@ -104,31 +104,40 @@ pub(crate) fn payload(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Jso
 /// Human lines for the dry run (`outcome == None`) or a real run.
 pub(crate) fn lines(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Vec<String> {
     let mut lines = Vec::new();
+    // Of the others the caller says more than is known here.
+    let is_rescue = |name: &str| {
+        let mut close = plan.close.iter();
+        close.any(|row| row.name == name && row.kind != CloseKind::Expired)
+    };
+    let close: Vec<_> = plan
+        .close
+        .iter()
+        .filter(|row| is_rescue(&row.name))
+        .collect();
     match outcome {
-        None if !plan.close.is_empty() => {
-            let by_age = plan
-                .close
+        None if !close.is_empty() => {
+            let by_age = close
                 .iter()
                 .filter(|row| row.kind == CloseKind::Age)
                 .count();
             lines.push(if by_age == 0 {
                 format!(
                     "This run would CLOSE {} rescue head(s): {} counted against a bound of {}, oldest first.",
-                    plan.close.len(),
+                    close.len(),
                     plan.bounded,
                     plan.limit
                 )
             } else {
                 format!(
                     "This run would CLOSE {} rescue head(s): {} beyond the bound of {} (oldest first) and {} workspace rescue(s) older than {} day(s).",
-                    plan.close.len(),
-                    plan.close.len() - by_age,
+                    close.len(),
+                    close.len() - by_age,
                     plan.limit,
                     by_age,
                     plan.workspace_days
                 )
             });
-            for row in plan.close.iter().take(10) {
+            for row in close.iter().take(10) {
                 let prefix: String = row.checkpoint_id.chars().take(16).collect();
                 lines.push(format!(
                     "  close head {} (at {}, created {}{})",
@@ -142,8 +151,8 @@ pub(crate) fn lines(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Vec<S
                     }
                 ));
             }
-            if plan.close.len() > 10 {
-                lines.push(format!("  ...and {} more", plan.close.len() - 10));
+            if close.len() > 10 {
+                lines.push(format!("  ...and {} more", close.len() - 10));
             }
             lines.push(
                 "-- closing a head removes its NAME only; its checkpoints are collected once nothing else (other heads, undo history inside the journal horizon) reaches them."
@@ -151,17 +160,19 @@ pub(crate) fn lines(plan: &RescuePlan, outcome: Option<&RescueOutcome>) -> Vec<S
             );
         }
         Some(done) => {
-            if !done.closed.is_empty() {
+            let closed = done.closed.iter().filter(|(name, _)| is_rescue(name));
+            let closed: Vec<_> = closed.collect();
+            if !closed.is_empty() {
                 lines.push(format!(
                     "CLOSED {} rescue head(s) beyond the bound of {}:",
-                    done.closed.len(),
+                    closed.len(),
                     plan.limit
                 ));
-                for (name, _) in done.closed.iter().take(10) {
+                for (name, _) in closed.iter().take(10) {
                     lines.push(format!("  {name}"));
                 }
-                if done.closed.len() > 10 {
-                    lines.push(format!("  ...and {} more", done.closed.len() - 10));
+                if closed.len() > 10 {
+                    lines.push(format!("  ...and {} more", closed.len() - 10));
                 }
             }
             for row in &done.skipped {
