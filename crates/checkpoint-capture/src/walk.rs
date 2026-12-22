@@ -58,7 +58,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{EntryKind, RootedDir};
 
 use crate::ignore::{IgnoreSet, IGNORE_FILE};
-use crate::stat_cache::StatStamp;
+use crate::stat::StatStamp;
 
 mod boundary;
 mod traversal;

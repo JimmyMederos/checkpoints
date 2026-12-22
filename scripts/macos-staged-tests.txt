@@ -38,7 +38,7 @@ checkpoint-verbs crash_seams_load 1 cases
 checkpoint-verbs execute_resume 29
 checkpoint-verbs g4_conf 26
 checkpoint-verbs load_verb 16
-checkpoint-capture lib 29
+checkpoint-capture lib 28
 checkpoint-capture observe_walk 8
 checkpoint-capture size_report 3
 checkpoint-cas blob_reader 10

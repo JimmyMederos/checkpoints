@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use checkpoint_capture::stat_cache::default_threads;
+use checkpoint_capture::stat::default_threads;
 use checkpoint_fs::{ByteBudget, EntryKind, PlatformDir, PlatformRootedDir};
 
 use super::{

@@ -8,7 +8,7 @@ use checkpoint_fs::backend::DirHandle;
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryKind, RootedDir};
 
 use crate::ignore::{is_ignored, IgnoreSet};
-use crate::stat_cache::StatStamp;
+use crate::stat::StatStamp;
 use crate::utf16_code_unit_cmp;
 
 use super::boundary::Protection;
@@ -415,7 +415,7 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             EntryKind::Dir => self.descend(dir, &rel, name_at, depth)?,
             EntryKind::File => {
                 // ONE statx relative to the directory handle: the size,
-                // mode and stat-cache tuple of the file, no open.
+                // mode and stat stamp of the file, no open.
                 match self.root.walk_metadata(dir, &rel[name_at..], &rel) {
                     Ok(Some(meta)) => self.push_file(rel, meta),
                     Ok(None) => {

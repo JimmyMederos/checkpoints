@@ -1,7 +1,12 @@
 //! Platform stat observations and compact timestamp representation.
 
 use std::fs::Metadata;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// How much older than an observation a file's newest timestamp must be before
+/// an equal stamp may be taken for "not written since": filesystem timestamps
+/// have coarse ticks, and a write inside the same tick does not move them.
+pub const RACY_MARGIN: Duration = Duration::from_secs(2);
 
 /// Wall clock as signed nanoseconds since the Unix epoch.
 pub fn now_ns() -> i128 {
@@ -21,27 +26,26 @@ fn system_time_ns(t: SystemTime) -> i128 {
 /// The walk keeps one of these per file of the tree, so it is stored
 /// compactly (56 bytes, not 128): timestamps as `i64` nanoseconds since the
 /// Unix epoch (years 1677 to 2262; a time outside that range yields NO
-/// stamp, which means "not cached", never a wrong match), and the optional
+/// stamp, never a wrong match), and the optional
 /// fields as a flag byte beside zeroed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StatStamp {
-    pub(super) size: u64,
-    pub(super) mtime_ns: i64,
-    pub(super) ctime_ns: i64,
-    pub(super) birth_ns: i64,
-    pub(super) inode: u64,
-    pub(super) device: u64,
-    pub(super) mode: u32,
+    size: u64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    birth_ns: i64,
+    inode: u64,
+    device: u64,
+    mode: u32,
     /// Which optional fields are present: see the `HAS_*` bits.
-    pub(super) present: u8,
+    present: u8,
 }
 
-pub(super) const HAS_CTIME: u8 = 1;
-pub(super) const HAS_BIRTH: u8 = 1 << 1;
-pub(super) const HAS_INODE: u8 = 1 << 2;
-pub(super) const HAS_DEVICE: u8 = 1 << 3;
-pub(super) const HAS_MODE: u8 = 1 << 4;
-pub(super) const HAS_ALL: u8 = 0b1_1111;
+const HAS_CTIME: u8 = 1;
+const HAS_BIRTH: u8 = 1 << 1;
+const HAS_INODE: u8 = 1 << 2;
+const HAS_DEVICE: u8 = 1 << 3;
+const HAS_MODE: u8 = 1 << 4;
 
 fn narrow(ns: i128) -> Option<i64> {
     i64::try_from(ns).ok()
@@ -49,7 +53,7 @@ fn narrow(ns: i128) -> Option<i64> {
 
 impl StatStamp {
     /// The stamp of an observed file, or `None` when the platform cannot
-    /// give a modification time (then nothing is cached).
+    /// give a modification time.
     pub fn of(meta: &Metadata) -> Option<StatStamp> {
         let mtime_ns = system_time_ns(meta.modified().ok()?);
         let birth_ns = meta.created().ok().map(system_time_ns);
@@ -80,7 +84,7 @@ impl StatStamp {
     /// (the walk's own stat): the very tuple [`StatStamp::of`] would read
     /// from a second stat of the same file, without making one.
     /// An inode number that does not fit the stamp's 64 bits (a 128-bit
-    /// Windows file id) yields no stamp: not cached, never a wrong match.
+    /// Windows file id) yields no stamp, never a wrong match.
     pub fn from_facts(size: u64, facts: &checkpoint_fs::StatFacts) -> Option<StatStamp> {
         let inode = match facts.inode {
             Some(inode) => Some(u64::try_from(inode).ok()?),
@@ -97,7 +101,7 @@ impl StatStamp {
         )
     }
 
-    pub(super) fn assemble(
+    fn assemble(
         size: u64,
         mtime_ns: i128,
         ctime_ns: Option<i128>,

@@ -202,8 +202,8 @@ compared with its parent by device and by the path its filesystem is mounted
 at (`fstatfs` `f_mntonname`). A volume mounted inside the project before a save
 is skipped and reported; one mounted after the listing, or inside the store,
 makes the save refuse `fs/mount-boundary` and is never read or written
-(`cli/tests/macos_scope.rs`); one over the store's optional `cache/` only
-skips the stat cache. The rule governs what lies beneath an authority, not the
+(`cli/tests/macos_scope.rs`); a save does not use the store's `cache/`, so one
+there does not stop it. The rule governs what lies beneath an authority, not the
 path to it: `init`, walking the store path it was given from `/`, enters each
 existing directory whatever it is mounted on (the `/Users` firmlink, a volume
 under `/Volumes`) as long as it is still the directory it inspected, and

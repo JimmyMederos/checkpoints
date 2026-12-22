@@ -13,7 +13,9 @@
   (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
   The JSON keys that described such a capture are gone too: `capture` in `show`, and
   `capture_notices` in an unconfirmed `load`, `fork` or `overwrite`.
-
+- `save` and `ws` commands no longer write `cache/stat-*.bin` into the store. Nothing read
+  the content of files from it, and saves are no slower without it. A file that is
+  still there is ignored; you may delete it.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

@@ -17,19 +17,13 @@
 //! Cost: the walk already holds each file's size. A file whose size or mode
 //! differs from the manifest is changed without reading it. Only same-size
 //! files are read and hashed on every comparison
-//! ([`checkpoint_capture::hash_files_cached`]); matching stat metadata cannot
-//! prove unchanged bytes. When requested, the derived cache file is the one
-//! write this module can cause, and diff writes the same non-authoritative
-//! hints. Ordinary workspace status omits that bookkeeping; the public comparison
-//! API and named-head/fixed-policy status calls retain it.
+//! ([`checkpoint_capture::hash_files`]); matching stat metadata cannot
+//! prove unchanged bytes. Nothing is written.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use checkpoint_capture::{
-    cache_file_for, hash_files_cached_stamped, root_identity, StatCacheOptions, StatStamp,
-    WalkEntryKind, WalkedEntry,
-};
+use checkpoint_capture::{hash_files, WalkEntryKind, WalkedEntry};
 use checkpoint_format::config::STORE_FILE;
 use checkpoint_format::RecordId;
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, MODE_MASK};
@@ -329,31 +323,8 @@ pub(crate) fn head_root_id(store_root: &Path) -> Result<Option<String>, Saved> {
 ///
 /// The second value lists files whose content could not be read; the caller
 /// moves them to the cannot-tell class.
-/// Retains historical stat-cache bookkeeping for existing comparison callers.
 pub fn check(
     loaded: Loaded,
-    store_root: &Path,
-    root: &Path,
-    rooted: &PlatformRootedDir,
-    entries: &[WalkedEntry],
-    policy: &Policy,
-    unreadable_paths: usize,
-) -> (Saved, Vec<CannotTell>) {
-    check_with_stat_cache(
-        loaded,
-        Some(store_root),
-        root,
-        rooted,
-        entries,
-        policy,
-        unreadable_paths,
-    )
-}
-
-pub(crate) fn check_with_stat_cache(
-    loaded: Loaded,
-    store_root: Option<&Path>,
-    root: &Path,
     rooted: &PlatformRootedDir,
     entries: &[WalkedEntry],
     policy: &Policy,
@@ -374,25 +345,11 @@ pub(crate) fn check_with_stat_cache(
         );
     }
 
-    let root_id = root_identity(root);
-    let cache =
-        store_root.map(|store_root| StatCacheOptions::new(cache_file_for(store_root, &root_id)));
     let mut hasher = |paths: &[String]| -> Vec<HashOutcome> {
-        // The walk's stats are cache metadata hints only; the comparison
-        // still reads and hashes each file's current content.
-        let stamps = stamps_for(entries, paths);
-        hash_files_cached_stamped(
-            root,
-            rooted,
-            paths,
-            Some(&stamps),
-            ByteBudget::FILES_CONTENT,
-            &root_id,
-            cache.as_ref(),
-        )
-        .into_iter()
-        .map(|outcome| outcome.map_err(|err| err.code.to_string()))
-        .collect()
+        hash_files(rooted, paths, ByteBudget::FILES_CONTENT)
+            .into_iter()
+            .map(|outcome| outcome.map_err(|err| err.code.to_string()))
+            .collect()
     };
     let comparison = compare(entries, &head.manifest, policy, &mut hasher);
     if !comparison.unreadable.is_empty() {
@@ -428,23 +385,6 @@ pub(crate) fn check_with_stat_cache(
         })
     };
     (saved, Vec::new())
-}
-
-/// The walk's stat tuples for `paths`, which `compare` takes from `entries`
-/// in order (so one forward pass finds each). A path not found simply gets
-/// no stamp and is probed by path.
-fn stamps_for(entries: &[WalkedEntry], paths: &[String]) -> Vec<Option<StatStamp>> {
-    let mut remaining = entries.iter();
-    paths
-        .iter()
-        .map(|path| {
-            // real-path: tree-relative paths, spelled by the same walk.
-            remaining
-                .by_ref()
-                .find(|entry| entry.path == *path)
-                .and_then(|entry| entry.stamp)
-        })
-        .collect()
 }
 
 /// The files lane payload of one checkpoint, or why it cannot be read.
