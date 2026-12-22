@@ -269,6 +269,9 @@ impl Record {
                 ])),
             );
         }
+        if let Some(worktree) = &self.worktree {
+            o.set("worktree", worktree.to_json());
+        }
         if let Some(store) = &self.store {
             o.set("store", JsonValue::from(store.as_str()));
         }
@@ -338,6 +341,7 @@ impl Record {
             },
             marker_nonce: req("marker_nonce")?,
             store: maybe("store"),
+            worktree: o.get("worktree").and_then(WorktreeInfo::from_json),
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(ReclaimInfo::from_json(value)?),

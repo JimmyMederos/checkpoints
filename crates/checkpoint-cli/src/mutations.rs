@@ -747,9 +747,14 @@ pub(crate) fn notice_lines(code: &str, total: usize, rows: &[(String, String)]) 
             let shown: Vec<&str> = rows.iter().take(3).map(|(path, _)| path.as_str()).collect();
             return vec![format!(
                 "!! {code}: {total} nested Git worktree(s) not saved here: {}{}; each is saved \
-                 on its own, with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
+                 on its own, {}with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
                 shown.join(", "),
                 more(shown.len()),
+                if cfg!(target_os = "linux") {
+                    "by `ckpt protect`, or "
+                } else {
+                    ""
+                },
             )];
         }
         _ => {}

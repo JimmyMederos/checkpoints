@@ -26,6 +26,19 @@ pub(crate) fn exclude_marker_from_git(tree: &Path) -> Option<bool> {
     }
 }
 
+/// Does Git leave `path` alone: a rule ignores it, and it is not tracked? Also
+/// `true` where Git has no working tree.
+pub fn git_ignores(path: &Path) -> Result<bool, String> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Err(format!(
+            "{} has no name that Git can be asked about",
+            path.display()
+        ));
+    };
+    let args = ["check-ignore", "-q", "--", &format!("./{name}")];
+    Ok(ignores(dir, &args)?.unwrap_or(true))
+}
+
 fn append_marker(tree: &Path) -> Option<()> {
     append_line(tree, MARKER_FILE.as_bytes()).ok()
 }

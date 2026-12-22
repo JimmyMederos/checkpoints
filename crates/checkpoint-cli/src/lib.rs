@@ -53,6 +53,7 @@ mod log_view;
 mod materialize_verb;
 pub mod mutations;
 mod platform_scope;
+mod protect_verb;
 pub mod refusal;
 pub mod render;
 mod report_verbs;
@@ -268,6 +269,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "gc" => gc_verb::cmd_gc(parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
+        "protect" => protect_verb::cmd_protect(parsed, stdout),
         "restore-files" => restore_files_verb::cmd_restore_files(parsed, stdout),
         "materialize" => materialize_verb::cmd_materialize(parsed, stdout),
         "heads" => {

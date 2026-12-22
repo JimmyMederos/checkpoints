@@ -24,6 +24,8 @@
 //! - [`recycle`]: `ws new --recycle`, a released tree turned into a new
 //!   workspace in place (rescued and proven first, then only proven bytes
 //!   removed), so its build output stays warm.
+//! - [`protect`]: `ckpt protect`: every Git worktree of the project registered
+//!   and saved, whoever made it.
 //! - [`reclaim`]: the one part that acts. `ws save` onto the workspace's own
 //!   head, and `ws reclaim`: rescue, verify, move to trash, delete, record,
 //!   as a resumable state machine.
@@ -45,6 +47,7 @@ mod git_attrs;
 mod git_metadata;
 pub mod observe;
 pub mod policy;
+pub mod protect;
 #[cfg(test)]
 mod real_path_tests;
 pub mod reclaim;

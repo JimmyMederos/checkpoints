@@ -1073,7 +1073,15 @@ Record (schema 1): `{schema: 1, workspace_id: "ws-<16 hex>", name, path
 (canonical, symlinks resolved), project_id | null, base: {checkpoint | null,
 vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
 last_seen_at, rescue_head?, released_at?, session?, marker_nonce, reclaim?,
-restore?, store?}`.
+restore?, store?, worktree?}`.
+
+`worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null,
+fuller_save | null}`. `git_dir` is Git's own folder of it, whose file `ckpt-id` has the
+workspace's id on its first line and the store on its second. State `removed` is history,
+like `reclaimed`: Git no longer has the worktree (`removed_at`). `fuller_save` is the
+checkpoint before the last one, when that has files that the last one has not.
+`workspaces/protect.json` is what the last `ckpt protect` saw. It can be deleted: the next
+run then saves every worktree again.
 
 `released_at` (an ISO time) is there while the workspace is released: `ws
 release` writes it (and keeps the first time), `ws release --undo` removes it,

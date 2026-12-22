@@ -33,6 +33,32 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// The lock that one `ckpt protect` holds from its first look to the end of
+    /// its run. The system lets go of it when the process dies. `protect/busy`:
+    /// another run has it.
+    pub fn protect_lock(&self) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
+        let busy = |why: String| {
+            refusal(
+                "protect/busy",
+                format!(
+                    "another `ckpt protect` is at work on this project ({why}). Nothing was done \
+                     here; that run saves what it finds"
+                ),
+                JsonObject::new(),
+            )
+        };
+        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
+        let file = open_lock(&dir.join(".protect.lock")).map_err(|err| busy(err.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
+            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
+        }
+    }
+}
+
 /// Open the lock file at `path`, made when it is not there.
 pub(super) fn open_lock(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     checkpoint_fs::wait_limit::bounded(|| {

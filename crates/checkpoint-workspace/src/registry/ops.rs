@@ -611,7 +611,7 @@ impl Registry {
                     let back = move_back_command(&self.store, selector(record));
                     format!("; {back} returns it")
                 } else {
-                    String::new()
+                    crate::reclaim::advice::and_if_removed(&self.store, record)
                 }
             ),
             detail([("state", JsonValue::from(record.state.as_str()))]),

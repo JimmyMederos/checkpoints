@@ -88,6 +88,9 @@ pub struct Activity {
     /// `false` where `/proc` is not available: the holder scan did not run
     /// and nothing can be said about holders.
     pub process_scan: bool,
+    /// Of the path, the change time, the inode, the size and the mode of every
+    /// entry, in no order: another one says that something changed.
+    pub digest: u64,
     /// Windows: since when the volume's change journal shows the tree to be
     /// quiet. `None` where the change time alone can be trusted.
     pub quiet: Option<Quiet>,
@@ -139,6 +142,24 @@ fn observe_here(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) 
     (activity, asked)
 }
 
+/// The part of [`observe`] that looks at the entries of `tree` alone. Not on
+/// Windows yet: nothing was looked at there, so nothing is known.
+pub(crate) fn look(tree: &Path) -> Activity {
+    let mut seen = Activity::default();
+    walk(tree, &mut seen);
+    seen
+}
+
+#[cfg(unix)]
+fn digest_of(rel: &Path, meta: &std::fs::Metadata) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use std::os::unix::fs::MetadataExt;
+    let mut hasher = std::hash::DefaultHasher::new();
+    let changed = (meta.ctime(), meta.ctime_nsec());
+    (rel, changed, meta.ino(), meta.size(), meta.mode()).hash(&mut hasher);
+    hasher.finish()
+}
+
 #[cfg(unix)]
 fn walk(tree: &Path, activity: &mut Activity) {
     use std::os::unix::fs::MetadataExt;
@@ -168,6 +189,7 @@ fn walk(tree: &Path, activity: &mut Activity) {
             }
         };
         activity.entries += 1;
+        activity.digest = activity.digest.wrapping_add(digest_of(&rel, &meta));
         let ctime = UNIX_EPOCH
             + Duration::new(
                 u64::try_from(meta.ctime()).unwrap_or(0),
@@ -227,7 +249,7 @@ fn note_change(activity: &mut Activity, ctime: SystemTime, path: &str) {
     }
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn walk(_tree: &Path, activity: &mut Activity) {
     note_unreadable(activity, ".");
 }

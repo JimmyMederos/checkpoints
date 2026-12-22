@@ -172,6 +172,9 @@ pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, Ch
         {
             Ok(Some((*record).clone()))
         }
+        (None, Some(record)) if record.state == STATE_READY && liveness(record).is_ok() => {
+            Ok(Some((*record).clone()))
+        }
         (None, None) if listing.damaged.is_empty() => Ok(None),
         (None, None) => Err(invalid(
             "the workspace registry is damaged, so this tree's saved head cannot be established",

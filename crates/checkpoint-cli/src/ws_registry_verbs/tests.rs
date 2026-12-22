@@ -18,6 +18,7 @@ fn row_with_state(state: &str, live: Liveness) -> Row {
             last_seen_at: "2026-11-01T00:00:00.000Z".to_string(),
             rescue_head: None,
             released_at: None,
+            worktree: None,
             session: None,
             marker_nonce: "nonce".to_string(),
             reclaim: None,
@@ -60,14 +61,17 @@ fn row_health_and_text_word_cover_every_registry_state() {
             "{state:?}: expected {expected_word} in {:?}",
             lines[1]
         );
-        // Without --all only reclaimed and recycled are hidden, and counted.
+        // Without --all only the finished are hidden, and counted.
         let short = list_lines(store, &listing, &[row], false);
-        let hidden = matches!(state, RecordState::Reclaimed | RecordState::Recycled);
+        let hidden = matches!(
+            state,
+            RecordState::Reclaimed | RecordState::Recycled | RecordState::Removed
+        );
         if hidden {
             assert_eq!(short.len(), 2, "{state:?}: {short:?}");
             assert_eq!(
                 short[1],
-                "1 finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+                "1 finished workspace(s) (reclaimed, recycled or removed) hidden; --all shows them"
             );
         } else {
             assert_eq!(short, lines, "{state:?}");

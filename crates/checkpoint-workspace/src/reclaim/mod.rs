@@ -58,9 +58,10 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
-    describe_forget, forget_command, keep_branch_command, move_back_command, named_command,
-    new_command, release_command, restore_command, restore_elsewhere, save_command, selector,
-    status_command, sweep_command, unfinished_new, unfinished_restore, verify_command,
+    describe_forget, forget_command, if_removed, keep_branch_command, move_back_command,
+    named_command, new_command, recover_commands, release_command, restore_command,
+    restore_elsewhere, save_command, selector, status_command, sweep_command, unfinished_new,
+    unfinished_restore, verify_command,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
@@ -72,11 +73,11 @@ pub(crate) use progress::step as progress_step;
 #[cfg(windows)]
 pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
-    check_tree, check_tree_keeping, marker_agrees, require_live, require_project_head,
-    save_and_tag_once, verify_objects,
+    check_tree, check_tree_keeping, marker_agrees, require_live, save_and_tag_once, verify_objects,
 };
 pub use rescue::{
-    head_name, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome, SaveReceipt, StoreIdentity,
+    head_name, require_project_head, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome,
+    SaveReceipt, StoreIdentity,
 };
 /// The programs that use `tree`, or that it cannot be told (Windows; `None`
 /// there says that nobody does, and elsewhere nothing: the processes are in
@@ -322,6 +323,17 @@ pub fn plan(
     }
     match record.state.as_str() {
         STATE_RECLAIMED => return Ok(Plan::AlreadyReclaimed(Box::new(record))),
+        crate::registry::STATE_REMOVED => {
+            let gone = advice::and_if_removed(registry.store(), &record);
+            return Err(refusal(
+                "ws/removed",
+                format!("{} is removed already{gone}", record.name),
+                JsonObject::from([(
+                    "workspace_id",
+                    JsonValue::from(record.workspace_id.as_str()),
+                )]),
+            ));
+        }
         STATE_DAMAGED => {
             return Err(refusal(
                 "ws/reclaim-damaged",

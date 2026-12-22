@@ -1,0 +1,286 @@
+use super::*;
+
+use std::fs;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::activity::Activity;
+use crate::reclaim::{self, SaveOutcome};
+use crate::registry::STATE_REMOVED;
+
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+#[test]
+fn a_listing_is_read_with_any_name_and_every_word_about_it() {
+    let out = b"worktree /p\0HEAD a\0branch refs/heads/main\0\0\
+        worktree /w/two\nlines\0HEAD b\0detached\0locked usb disk\0\0\
+        worktree /w/\xff\0HEAD c\0branch refs/heads/x\0prunable gone\0\0\
+        worktree /w/plain lock\0HEAD d\0locked\0\0";
+    let all = parse(out);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[1].path.as_deref(), Some(Path::new("/w/two\nlines")));
+    assert!(all[1].detached && all[1].head.as_deref() == Some("b"));
+    assert_eq!(all[1].locked.as_deref(), Some("usb disk"));
+    assert_eq!(all[2].path, None, "not UTF-8, and not taken for another");
+    assert_eq!(all[2].prunable.as_deref(), Some("gone"));
+    assert_eq!(all[3].locked.as_deref(), Some(""));
+    assert_eq!(parse(b""), Vec::new());
+}
+
+/// What the last run saw, a look that saw the same, and the time now.
+fn seen(changed_ago: Duration, saved_ago: Duration) -> (Row, Row, Activity, SystemTime) {
+    let now = SystemTime::now();
+    let look = Activity {
+        newest_change: Some((now - changed_ago, "a".to_string())),
+        digest: 7,
+        ..Activity::default()
+    };
+    let mut old = Row::new("/w", iso(now - saved_ago));
+    old.workspace_id = Some("ws-1".to_string());
+    old.checkpoint = Some("c".to_string());
+    old.saved_at = Some(iso(now - saved_ago));
+    old.digest = Some(format!("{:016x}", look.digest));
+    (old.clone(), old, look, now)
+}
+
+#[test]
+fn a_save_is_put_off_only_when_nothing_can_have_changed() {
+    let hours = |n| HOUR * n;
+    let due = |change: &dyn Fn(&mut Row, &mut Row, &mut Activity, &mut SystemTime)| {
+        let (mut old, mut row, mut look, mut now) = seen(hours(3), hours(1));
+        change(&mut old, &mut row, &mut look, &mut now);
+        needs_save(&old, &row, &look, now)
+    };
+    assert!(!due(&|_, _, _, _| {}), "the same as last time");
+    assert!(due(&|_, _, look, _| look.digest = 8), "something changed");
+    assert!(due(&|_, _, look, _| look.unreadable = 1), "not all seen");
+    assert!(due(&|_, _, look, _| look.other_mounts = 1), "a disk in it");
+    assert!(due(&|_, _, look, _| look.newest_change = None), "no time");
+    assert!(due(&|old, _, _, _| old.digest = None), "no look to compare");
+    assert!(due(&|old, _, _, _| old.saved_at = None), "never saved");
+    assert!(
+        due(&|_, row, _, _| row.checkpoint = None),
+        "its save is gone"
+    );
+    let other = |_: &mut Row, row: &mut Row, _: &mut Activity, _: &mut SystemTime| {
+        row.workspace_id = Some("ws-2".to_string());
+    };
+    assert!(due(&other), "another worktree at its path");
+    let back = |_: &mut Row, _: &mut Row, _: &mut Activity, now: &mut SystemTime| {
+        *now -= HOUR * 2;
+    };
+    assert!(due(&back), "the clock was set back");
+}
+
+#[test]
+fn a_worktree_in_use_is_saved_once_a_day_whatever_its_change_times_say() {
+    let due = |changed, saved| {
+        let (old, row, look, now) = seen(changed, saved);
+        needs_save(&old, &row, &look, now)
+    };
+    assert!(!due(DAY * 2, HOUR * 23));
+    assert!(
+        due(DAY * 2, HOUR * 25),
+        "changed this week, saved yesterday"
+    );
+    assert!(!due(DAY * 8, DAY * 5), "nothing changed for a week");
+    // A change just before the look can be followed by one that looks the same.
+    assert!(due(Duration::from_secs(1), Duration::ZERO));
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A repository, `project`, with a saved store, and a worktree of it, `one`.
+struct World(PathBuf);
+
+impl World {
+    fn new(tag: &str) -> World {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "ckpt-protect-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        );
+        let base = real_path(&std::env::temp_dir()).unwrap().join(name);
+        let world = World(base);
+        let dir = world.project().dir;
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        fs::write(dir.join(".gitignore"), ".env\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "one"]);
+        git(&dir, &["worktree", "add", "-q", "../one", "-b", "one"]);
+        fs::write(world.one().join(".env"), "SECRET=1\n").unwrap();
+        world.first_save();
+        world
+    }
+
+    fn project(&self) -> Project {
+        let dir = self.0.join("project");
+        Project {
+            common: dir.join(".git"),
+            dir,
+        }
+    }
+
+    fn one(&self) -> PathBuf {
+        self.0.join("one")
+    }
+
+    fn registry(&self) -> Registry {
+        Registry::open(self.project().dir.join(".checkpoints"))
+    }
+
+    fn first_save(&self) {
+        use checkpoint_store::save::{
+            captured_files_lane_with_notices, checkpoint, CheckpointArgs,
+        };
+        let store = self.project().dir.join(".checkpoints");
+        checkpoint_store::init_store(&store, "p", "p", || 1).unwrap();
+        let publisher = checkpoint_store::Publisher::open(&store).unwrap();
+        let request = checkpoint_capture::payload::CaptureRequest {
+            store_root: Some(store.clone()),
+            ..Default::default()
+        };
+        let dir = self.project().dir;
+        let (lane, _) = captured_files_lane_with_notices(&publisher, &dir, &request).unwrap();
+        let args = CheckpointArgs {
+            lanes: vec![("files".to_string(), lane)],
+            producer_app: "test",
+            producer_version: "0",
+            ts: "2026-01-01T00:00:00.000Z",
+            parent: None,
+            head: Some("main"),
+            promote: false,
+            source_tree: Some(&dir),
+            message: None,
+        };
+        checkpoint(&publisher, "p", "p", || 1, &args).unwrap();
+    }
+
+    /// One run in which `meanwhile` happens before each save, and `after` it.
+    fn run(&self, meanwhile: &dyn Fn(), after: &dyn Fn()) -> Done {
+        let registry = self.registry();
+        let ident = reclaim::identity_from(Some("p"), Some("p"));
+        let save = |record: &Record| -> Result<SaveOutcome, CheckpointError> {
+            meanwhile();
+            let saved = reclaim::save_workspace(&registry, &ident, record);
+            after();
+            saved
+        };
+        let run = Run {
+            registry: &registry,
+            project: &self.project(),
+            project_id: Some("p"),
+            save: &save,
+        };
+        // A `git` that another test starts has this one's lock from its fork to
+        // its exec.
+        for _ in 0..200 {
+            match run.go(None) {
+                Err(err) if err.code == "protect/busy" => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                done => return done.unwrap(),
+            }
+        }
+        panic!("the lock is still held");
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = checkpoint_testdir::remove_tree(&self.0);
+    }
+}
+
+#[test]
+fn a_worktree_that_goes_before_its_save_is_an_ordinary_result() {
+    let world = World::new("gone");
+    let dir = world.project().dir;
+    let remove = || drop(git(&dir, &["worktree", "remove", "../one"]));
+    let done = world.run(&remove, &|| {});
+    assert_eq!(done.rows[0].state, RowState::NotProtected);
+    let reason = done.rows[0].reason.clone().unwrap();
+    assert!(reason.contains("went away"), "{reason}");
+    // Nothing was saved, and the record says that too.
+    let done = world.run(&|| {}, &|| {});
+    assert!(done.rows.is_empty(), "{:?}", done.rows);
+    assert_eq!(done.removed.len(), 1);
+    assert_eq!(done.removed[0].state, STATE_REMOVED);
+    let store = world.project().dir.join(".checkpoints");
+    let said = reclaim::if_removed(&store, &done.removed[0]).unwrap();
+    assert!(said.contains("nothing was saved"), "{said}");
+}
+
+/// HAZARDS H214: `git worktree remove` deletes file by file, and a save can
+/// look in between.
+#[test]
+fn a_save_of_a_half_deleted_worktree_does_not_hide_the_whole_one() {
+    let world = World::new("half");
+    let (dir, one) = (world.project().dir, world.one());
+    let done = world.run(&|| {}, &|| {});
+    assert_eq!(done.rows[0].state, RowState::Protected);
+    let whole = done.rows[0].checkpoint.clone().unwrap();
+
+    let half = || fs::remove_file(one.join(".env")).unwrap();
+    let rest = || drop(git(&dir, &["worktree", "remove", "--force", "../one"]));
+    fs::write(one.join("note"), "x").unwrap();
+    let done = world.run(&half, &rest);
+    assert_eq!(
+        done.rows[0].state,
+        RowState::NotProtected,
+        "{:?}",
+        done.rows
+    );
+    let removed = match done.removed.first() {
+        Some(record) => record.clone(),
+        None => world.run(&|| {}, &|| {}).removed[0].clone(),
+    };
+    let info = removed.worktree.clone().unwrap();
+    assert_eq!(info.fuller_save.as_deref(), Some(whole.as_str()));
+    let commands = reclaim::recover_commands(&dir.join(".checkpoints"), &removed);
+    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert!(commands[1].contains(&whole), "{commands:?}");
+}
+
+#[test]
+fn another_worktree_made_at_the_path_during_a_save_is_not_called_protected() {
+    let world = World::new("swapped");
+    let dir = world.project().dir;
+    let swap = || {
+        git(&dir, &["worktree", "remove", "--force", "../one"]);
+        git(&dir, &["worktree", "add", "-q", "../one", "-b", "other"]);
+    };
+    let done = world.run(&|| {}, &swap);
+    assert_eq!(done.rows[0].state, RowState::NotProtected);
+    let first = done.rows[0].workspace_id.clone();
+    let done = world.run(&|| {}, &|| {});
+    assert_eq!(done.rows[0].state, RowState::Protected);
+    assert_ne!(done.rows[0].workspace_id, first);
+}
+
+#[test]
+fn one_run_at_a_time() {
+    let world = World::new("busy");
+    let registry = world.registry();
+    let held = registry.protect_lock().unwrap();
+    let run = Run {
+        registry: &registry,
+        project: &world.project(),
+        project_id: Some("p"),
+        save: &|_| unreachable!("the other run saves"),
+    };
+    assert_eq!(run.go(None).unwrap_err().code, "protect/busy");
+    drop(held);
+    assert_eq!(world.run(&|| {}, &|| {}).saved, 1);
+}

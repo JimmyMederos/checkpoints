@@ -603,6 +603,7 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
         examples: &["ckpt redo"],
     },
     // ------------------------------------------------------------- workspaces
+    protect::PROTECT,
     Verb {
         name: "ws status",
         group: Group::Workspaces,
@@ -658,20 +659,7 @@ build output (`ws new --recycle`).",
         exit: "",
         examples: &["ckpt ws path agent-2", "ckpt ws path agent-2 --json"],
     },
-    Verb {
-        name: "ws save",
-        group: Group::Workspaces,
-        summary: "save a workspace's tree onto its own head",
-        usage: &["ckpt ws save <name|id|path> [--store <dir>] [--json]"],
-        about: "\
-Saves the workspace's project data (all its policy does not name: its
-.ckptignore, else the project's, else detected build output) onto its own
-head in the store. A tree identical to that head writes nothing. The store
-must already hold a saved project (run `ckpt save` first).",
-        flags: &[],
-        exit: "",
-        examples: &["ckpt ws save agent-2"],
-    },
+    workspace::SAVE,
     workspace::RUN,
     workspace::RELEASE,
     workspace::FORGET,
@@ -922,8 +910,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
     }
     out.push_str(
         "Commands that delete or overwrite files (load, take, restore-files, ws reclaim)
-print their plan first: add --dry-run to see it and change nothing, and
---yes to go ahead. A rescue head keeps what they replaced.
+print a plan first: --dry-run stops there, --yes goes on and keeps a rescue head.
 
 Common options: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
@@ -1039,6 +1026,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 }
 
 mod options;
+mod protect;
 mod reclaim;
 mod restore;
 mod travel;

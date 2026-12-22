@@ -21,11 +21,11 @@ use std::path::PathBuf;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::{
-    forget_command, selector as named, status_command, verify_command,
+    forget_command, recover_commands, selector as named, status_command, verify_command,
 };
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
-    Record, RecordState, Registry, MARKER_FILE, STATE_READY,
+    Record, RecordState, Registry, MARKER_FILE, STATE_READY, STATE_REMOVED,
 };
 use checkpoint_workspace::session::NO_SESSIONS_ON;
 use checkpoint_workspace::{workspace_status, WorkspaceStatus};
@@ -269,21 +269,11 @@ fn adopt_lines(outcome: &AdoptOutcome) -> Vec<String> {
 }
 
 /// The one word `ws list` shows for a row: any non-ready lifecycle state says
-/// so instead of reporting its (moved or deleted) path. Matched exhaustively
-/// over [`RecordState`] so a new state cannot silently fall through.
+/// so instead of reporting its (moved or deleted) path.
 fn row_health(row: &Row) -> &'static str {
     match RecordState::parse(&row.record.state) {
-        Some(RecordState::Reclaiming) => "reclaiming",
-        Some(RecordState::Reclaimed) => "reclaimed",
-        Some(RecordState::Restoring) => "restoring",
-        Some(RecordState::Creating) => "creating",
-        Some(RecordState::Recycling) => "recycling",
-        Some(RecordState::Recycled) => "recycled",
-        Some(RecordState::Preserved) => "preserved",
-        Some(RecordState::Damaged) => "damaged",
-        Some(RecordState::Quarantined) => "quarantined",
-        Some(RecordState::Held) => "held",
         Some(RecordState::Ready) | None => health(&row.live),
+        Some(state) => state.as_str(),
     }
 }
 
@@ -293,7 +283,7 @@ fn health(live: &Liveness) -> &'static str {
         (PathState::Missing, _) => "missing",
         (PathState::NotDirectory, _) => "not_a_directory",
         (PathState::Unreadable(_), _) => "unreadable",
-        (PathState::Ok, MarkerState::Ok) => "ok",
+        (PathState::Ok, MarkerState::Ok | MarkerState::ById) => "ok",
         (PathState::Ok, MarkerState::Missing) => "marker_missing",
         (PathState::Ok, MarkerState::Mismatch) => "marker_mismatch",
         (PathState::Ok, MarkerState::Unreadable(_)) => "marker_unreadable",
@@ -316,6 +306,7 @@ fn health_text(health: &str) -> &'static str {
 fn marker_state_text(state: &MarkerState) -> &'static str {
     match state {
         MarkerState::Ok => "ok",
+        MarkerState::ById => "by_id",
         MarkerState::Missing => "missing",
         MarkerState::Mismatch => "mismatch",
         MarkerState::Unreadable(_) => "unreadable",
@@ -468,12 +459,13 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
 ///               | "marker_missing" | "marker_mismatch" | "marker_unreadable"
 ///               | "creating" | "reclaiming" | "reclaimed" | "quarantined"
 ///               | "held" | "restoring" | "recycling" | "recycled"
-///               | "preserved" | "damaged",
+///               | "preserved" | "damaged" | "removed",
+///       "recover": [ "ckpt materialize ..." ],  // only of a removed one
 ///       "other_store": null | "<store dir>",  // the project it is of, when
 ///                                // that is another one than this store's
 ///       "torn_risk": null | "restarted" | "restart_unknown",  // see `ws verify`
 ///       "live": { "path": "ok"|"missing"|"not_a_directory"|"unreadable",
-///                 "marker": "ok"|"missing"|"mismatch"|"unreadable"|"not_checked" },
+///                 "marker": "ok"|"by_id"|"missing"|"mismatch"|"unreadable"|"not_checked" },
 ///       "status": <the `ws status --json` document>   // only with --status,
 ///               | { "error": { "code", "message" } }  // and only for a tree
 ///     } ],                                            // that is present
@@ -513,6 +505,9 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
                     ),
                 ])),
             );
+            if row.record.state == STATE_REMOVED {
+                object.set("recover", recover_json(store, &row.record));
+            }
             match &row.status {
                 Some(Ok(status)) => object.set("status", status.to_json()),
                 Some(Err(error)) => object.set(
@@ -550,14 +545,21 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
     ]))
 }
 
+/// The commands that bring back the files of a workspace that Git removed.
+pub(crate) fn recover_json(store: &std::path::Path, record: &Record) -> JsonValue {
+    let commands = recover_commands(store, record).into_iter();
+    let plain = commands.map(|command| JsonValue::from(command.trim_matches('`')));
+    JsonValue::Array(plain.collect())
+}
+
 /// A record the lifecycle is done with: reclaimed (the tree deleted, its
 /// rescue recorded) or recycled (the tree taken over by another workspace or,
-/// after an abandoned recycle, left on disk unregistered). The text listing
-/// counts it instead of listing it unless `--all`; `--json` always lists it.
+/// after an abandoned recycle, left on disk unregistered), or removed by Git.
+/// The text listing counts it instead of listing it unless `--all`; `--json` always lists it.
 fn finished(record: &Record) -> bool {
     matches!(
         RecordState::parse(&record.state),
-        Some(RecordState::Reclaimed | RecordState::Recycled)
+        Some(RecordState::Reclaimed | RecordState::Recycled | RecordState::Removed)
     )
 }
 
@@ -583,17 +585,8 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
         .unwrap_or(0);
     for row in rows {
         let word = match RecordState::parse(&row.record.state) {
-            Some(RecordState::Reclaiming) => "RECLAIMING",
-            Some(RecordState::Reclaimed) => "RECLAIMED",
-            Some(RecordState::Restoring) => "RESTORING",
-            Some(RecordState::Creating) => "CREATING",
-            Some(RecordState::Recycling) => "RECYCLING",
-            Some(RecordState::Recycled) => "RECYCLED",
-            Some(RecordState::Preserved) => "PRESERVED",
-            Some(RecordState::Damaged) => "DAMAGED",
-            Some(RecordState::Quarantined) => "QUARANTINED",
-            Some(RecordState::Held) => "HELD",
-            Some(RecordState::Ready) | None => health_text(health(&row.live)),
+            Some(RecordState::Ready) | None => health_text(health(&row.live)).to_string(),
+            Some(state) => state.as_str().to_ascii_uppercase(),
         };
         let line = format!(
             "  {:<name_width$}  {word:<17}{}",
@@ -715,7 +708,7 @@ fn list_lines(store: &std::path::Path, listing: &Listing, rows: &[Row], all: boo
     }
     if hidden > 0 {
         lines.push(format!(
-            "{hidden} finished workspace(s) (reclaimed or recycled) hidden; --all shows them"
+            "{hidden} finished workspace(s) (reclaimed, recycled or removed) hidden; --all shows them"
         ));
     }
     lines

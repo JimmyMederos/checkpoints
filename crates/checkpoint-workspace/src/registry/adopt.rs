@@ -165,6 +165,24 @@ impl Registry {
     /// Register an existing working tree. See the module docs for what it
     /// writes; it never moves, renames or deletes anything.
     pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
+        self.adopt_with(request, true)
+    }
+
+    /// [`Registry::adopt`] of a linked Git worktree that writes nothing into it.
+    /// Git, or another program, can be deleting it just now, and would fail for
+    /// a file that comes while it does.
+    pub(crate) fn adopt_by_id(
+        &self,
+        request: AdoptRequest<'_>,
+    ) -> Result<AdoptOutcome, CheckpointError> {
+        self.adopt_with(request, false)
+    }
+
+    fn adopt_with(
+        &self,
+        request: AdoptRequest<'_>,
+        mark: bool,
+    ) -> Result<AdoptOutcome, CheckpointError> {
         if let Some(name) = request.name {
             validate_name(name)?;
         }
@@ -220,10 +238,10 @@ impl Registry {
                 #[cfg(not(windows))]
                 PlatformRootedDir::open(&tree).map(|dir| HeldTree { dir })
             };
-            self.adopt_locked(&request, hold, &tree_text, &store_real)
+            self.adopt_locked(&request, mark, hold, &tree_text, &store_real)
         })?;
         crash_point("ws-adopt:recorded-unexcluded");
-        let git_excluded = exclude_marker_from_git(&tree);
+        let git_excluded = mark.then(|| exclude_marker_from_git(&tree)).flatten();
         // Last: a stale reclaim can then show that nothing changed since.
         crate::activity::journal::note(self, &tree);
         #[cfg(windows)]
@@ -249,6 +267,7 @@ impl Registry {
     fn adopt_locked(
         &self,
         request: &AdoptRequest<'_>,
+        mark: bool,
         hold: impl FnOnce(&Listing) -> Result<HeldTree, CheckpointError>,
         tree_text: &str,
         store_real: &Path,
@@ -257,6 +276,14 @@ impl Registry {
         let authority = PlatformRootedDir::open(&self.store)?;
         let mut tree = hold(&listing)?;
         let marker = tree.marker()?;
+        let linked = worktree::linked(Path::new(tree_text))?;
+        if !mark && linked.is_none() {
+            return Err(refusal(
+                "ws/no-such-worktree",
+                format!("{tree_text} is no linked worktree of Git any more"),
+                detail([("path", JsonValue::from(tree_text))]),
+            ));
+        }
         let named = match &marker {
             MarkerRead::Valid(_) => owner::marker_store(&tree.dir)?.and_then(|(_, store)| store),
             _ => None,
@@ -265,6 +292,18 @@ impl Registry {
             let known = |r: &Record| r.workspace_id == marker.workspace_id;
             let known = listing.records.iter().any(known);
             self.refuse_anothers_tree(marker, named, tree_text, known)?;
+        }
+        // So does the id of a worktree, which has no marker perhaps.
+        if let Some((id, named)) = linked
+            .as_ref()
+            .and_then(|git| git.id.clone().zip(git.store.clone()))
+        {
+            let known = listing.records.iter().any(|r| r.workspace_id == id);
+            let as_marker = Marker {
+                workspace_id: id,
+                marker_nonce: String::new(),
+            };
+            self.refuse_anothers_tree(&as_marker, &named, tree_text, known)?;
         }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
@@ -371,21 +410,46 @@ impl Registry {
         // The same, registered by a path that still leads here but is no
         // longer the folder's own: never a second workspace of one folder.
         let ready_here = ready_here.or_else(|| registered_by_another_path(&listing, &tree.dir));
+        // Of a Git worktree its id says which workspace it is. Without one it is
+        // the workspace of this path only if the marker says so too, and no id
+        // was written for that one. Else another worktree was here, and is gone.
+        let at_path = ready_here;
+        let marked_as = |r: &Record| {
+            matches!(&marker, MarkerRead::Valid(m)
+            if m.workspace_id == r.workspace_id && m.marker_nonce == r.marker_nonce)
+        };
+        let ready_here = match &linked {
+            None => at_path,
+            Some(git) => {
+                let its_own = |r: &&Record| {
+                    r.state == STATE_READY && git.id.as_deref() == Some(&r.workspace_id)
+                };
+                let by_id = listing.records.iter().find(its_own);
+                by_id.or(at_path.filter(|r| marked_as(r) && !worktree::had_id(r)))
+            }
+        };
+        let another = |r: &&Record| ready_here.is_none_or(|it| it.workspace_id != r.workspace_id);
+        let gone = at_path.filter(another);
+        if let Some(gone) = gone {
+            self.refuse_anothers(gone)?;
+        }
         if let Some(existing) = ready_here {
             self.refuse_anothers(existing)?;
             no_other_workspaces_marker(&listing, existing, &marker, tree_text)?;
-            let agrees = matches!(&marker, MarkerRead::Valid(m)
-                if m.workspace_id == existing.workspace_id
-                    && m.marker_nonce == existing.marker_nonce);
+            let agrees = marked_as(existing);
             let moved = !same_place(&existing.path, tree_text);
             // The marker names the store the project had before it was moved:
             // who adopts the tree says that the workspace is this one's.
             // So where it names none, and the record one that cannot be looked at.
             let named_here = named.as_deref().is_some_and(|named| self.is_at(named));
-            if agrees && !moved && named_here {
+            let unchanged = agrees && !moved && named_here;
+            let id_agrees = |git: &worktree::Linked| {
+                git.is_known_as(existing) && git.store.as_deref().is_some_and(|at| self.is_at(at))
+            };
+            if unchanged && linked.as_ref().is_none_or(id_agrees) {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
             }
-            if !agrees || !named_here {
+            if mark && (!agrees || !named_here) {
                 let bytes = Marker {
                     workspace_id: existing.workspace_id.clone(),
                     marker_nonce: existing.marker_nonce.clone(),
@@ -397,11 +461,16 @@ impl Registry {
             let mut touched = existing.clone();
             self.name_store(&mut touched);
             touched.last_seen_at = now_iso();
-            let mut kind = AdoptKind::MarkerRepaired;
+            let mut kind = if unchanged {
+                AdoptKind::AlreadyRegistered
+            } else {
+                AdoptKind::MarkerRepaired
+            };
             if moved {
                 let from = std::mem::replace(&mut touched.path, tree_text.to_owned());
                 kind = AdoptKind::Moved { from };
             }
+            self.identified(&authority, linked.as_ref(), gone, &mut touched)?;
             self.record_adopted(&authority, &tree, &touched, Some(existing))?;
             return Ok(outcome(touched, kind));
         }
@@ -420,13 +489,14 @@ impl Registry {
                     kind = AdoptKind::Copied {
                         of: old.workspace_id.clone(),
                     };
+                } else if linked.is_some() && worktree::had_id(old) {
+                    // The marker was copied here from a worktree that is gone:
+                    // one that was moved would have its id.
                 } else {
                     self.refuse_anothers(old)?;
                     does_not_hold_it(old, tree_text)?;
-                    if named
-                        .as_deref()
-                        .is_none_or(|named| !same_path(named, store_real))
-                    {
+                    let named = named.as_deref();
+                    if mark && named.is_none_or(|named| !same_path(named, store_real)) {
                         tree.mark(&m.to_bytes(store_real)?)?;
                     }
                     let from = old.path.clone();
@@ -434,6 +504,7 @@ impl Registry {
                     moved.path = tree_text.to_owned();
                     self.name_store(&mut moved);
                     moved.last_seen_at = now_iso();
+                    self.identified(&authority, linked.as_ref(), gone, &mut moved)?;
                     self.record_adopted(&authority, &tree, &moved, Some(old))?;
                     return Ok(outcome(moved, AdoptKind::Moved { from }));
                 }
@@ -442,27 +513,77 @@ impl Registry {
 
         // 3. New identity.
         self.register_new(
-            request, &listing, &authority, &mut tree, tree_text, store_real, kind,
+            request,
+            mark,
+            &listing,
+            &authority,
+            &mut tree,
+            tree_text,
+            store_real,
+            kind,
+            linked.as_ref(),
+            gone,
         )
+    }
+
+    /// Before `record` is written: give the Git worktree its id, and settle the
+    /// workspace `gone`, whose worktree was at this path before: Git moved it, or
+    /// has it no more.
+    fn identified(
+        &self,
+        authority: &PlatformRootedDir,
+        linked: Option<&worktree::Linked>,
+        gone: Option<&Record>,
+        record: &mut Record,
+    ) -> Result<(), CheckpointError> {
+        let Some(git) = linked else {
+            return Ok(());
+        };
+        git.identify(record, &self.store)?;
+        crash_point("ws-adopt:identified-unrecorded");
+        if let Some(gone) = gone {
+            let mut gone = gone.clone();
+            match git.worktree_of(&gone.workspace_id)? {
+                Some((git_dir, tree)) => {
+                    gone.path = tree;
+                    gone.worktree = Some(WorktreeInfo {
+                        git_dir: Some(git_dir),
+                        ..WorktreeInfo::default()
+                    });
+                }
+                None => self.set_removed(&mut gone),
+            }
+            self.write_record(authority, &gone)?;
+            crash_point("ws-adopt:old-settled-new-unrecorded");
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn register_new(
         &self,
         request: &AdoptRequest<'_>,
+        mark: bool,
         listing: &Listing,
         authority: &PlatformRootedDir,
         tree: &mut HeldTree,
         tree_text: &str,
         store_real: &Path,
         kind: AdoptKind,
+        linked: Option<&worktree::Linked>,
+        gone: Option<&Record>,
     ) -> Result<AdoptOutcome, CheckpointError> {
-        // A reclaimed workspace gives its name back.
+        // A reclaimed workspace gives its name back, and so does one that was
+        // here and that Git has nowhere else.
+        let ends = match (linked, gone) {
+            (Some(git), Some(gone)) if git.worktree_of(&gone.workspace_id)?.is_none() => Some(gone),
+            _ => None,
+        };
         let taken = |name: &str| {
-            listing
-                .records
-                .iter()
-                .any(|r| r.name == name && !is_history(&r.state))
+            let mut others = listing.records.iter().filter(|r| !is_history(&r.state));
+            others.any(|r| {
+                r.name == name && ends.is_none_or(|ends| ends.workspace_id != r.workspace_id)
+            })
         };
         let name = match request.name {
             Some(name) if taken(name) => {
@@ -489,7 +610,7 @@ impl Registry {
         let now = now_iso();
         // The effective policy: the tree's own file, else the project's.
         let policy_hash = crate::policy::effective_hash(Path::new(tree_text), store_real);
-        let record = Record {
+        let mut record = Record {
             workspace_id: format!("ws-{}", hex(&id_bytes)),
             name,
             path: tree_text.to_owned(),
@@ -510,20 +631,24 @@ impl Registry {
             create: None,
             recycle: None,
             recycled_from: None,
+            worktree: None,
             store: Some(store_real.to_string_lossy().into_owned()),
         };
         // Marker first: a crash between the two leaves an unclaimed marker,
         // which a later adopt treats as foreign and replaces. The other
         // order would leave a record whose tree can never agree with it.
-        let marker_bytes = Marker {
-            workspace_id: record.workspace_id.clone(),
-            marker_nonce: record.marker_nonce.clone(),
+        if mark {
+            let marker_bytes = Marker {
+                workspace_id: record.workspace_id.clone(),
+                marker_nonce: record.marker_nonce.clone(),
+            }
+            .to_bytes(store_real)?;
+            tree.mark(&marker_bytes)?;
+            crash_point("ws-adopt:marked-unrecorded");
         }
-        .to_bytes(store_real)?;
-        tree.mark(&marker_bytes)?;
-        crash_point("ws-adopt:marked-unrecorded");
         #[cfg(windows)]
         checkpoint_format::seam::pause_point("ws-adopt:marked-before-record");
+        self.identified(authority, linked, gone, &mut record)?;
         self.record_adopted(authority, tree, &record, None)?;
         Ok(AdoptOutcome {
             record,
