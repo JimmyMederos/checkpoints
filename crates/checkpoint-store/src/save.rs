@@ -13,6 +13,7 @@
 mod checkpoint;
 mod journey;
 mod prefix;
+mod unreadable_tip;
 
 #[doc(hidden)]
 pub use checkpoint::checkpoint_if_changed_and_tag_workspace;
@@ -25,6 +26,7 @@ pub use journey::{
     FilesJourneySpec, JourneyReceipt, Notice, SaveJourney, StateJourneySpec,
 };
 pub use prefix::{save_onto_internal_head, save_prefix, SaveArgs, SaveReceipt};
+pub use unreadable_tip::unreadable_tip;
 
 /// Read a captured file for lock-time object repair.
 pub type CaptureSourceReader<'a> = dyn Fn(

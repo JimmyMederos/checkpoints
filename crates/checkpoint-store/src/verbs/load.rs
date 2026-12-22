@@ -82,7 +82,7 @@ pub fn load_head<F: VerbClock>(
             }
             None => JsonValue::Null,
         };
-        let notices: Vec<JsonObject> = capture
+        let mut notices: Vec<JsonObject> = capture
             .as_object()
             .and_then(|capture| capture.get("notices"))
             .and_then(JsonValue::as_array)
@@ -166,7 +166,7 @@ pub fn load_head<F: VerbClock>(
             },
         );
         entry.set("forward", JsonValue::Object(head_state(&heads_r, &[])?));
-        journal(&root, now.clone()).append(&entry)?;
+        notices.extend(journal(&root, now.clone()).append_noting_damage(&entry)?.1);
 
         Ok(LoadReceipt {
             head,

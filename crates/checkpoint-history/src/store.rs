@@ -72,7 +72,7 @@ impl StoreReader {
         })
     }
 
-    fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
+    pub(crate) fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
         crate::reachability::WalkStores {
             records: &self.records,
             heads: &self.heads,
@@ -138,7 +138,9 @@ impl StoreReader {
     /// `store.log(reference, { limit, all, now })`: one line's ancestry as a
     /// windowed history view. The window is applied to the WALK's rows after
     /// the limit cut; `complete`/`truncated`/`stop_reason` are computed from
-    /// the walk, never from the windowed rows.
+    /// the walk, never from the windowed rows. A damaged record below the
+    /// first row ends the list as its own `damaged` row: the newer
+    /// checkpoints are intact, and what is beyond it cannot be followed.
     pub fn log(
         &self,
         reference: Option<&str>,
@@ -148,9 +150,13 @@ impl StoreReader {
     ) -> Result<JsonValue, Error> {
         let limit = limit.unwrap_or(20);
         let from = self.resolve(reference)?;
-        let walk = self
+        let (walk, damaged) = self
             .records
-            .traverse(&from.id, Some(limit.max(0) as usize))?;
+            .traverse_to_damage(&from.id, Some(limit.max(0) as usize))?;
+        let damaged = match damaged {
+            Some((_, error)) if walk.entries.is_empty() => return Err(error),
+            other => other,
+        };
         let mut walked: Vec<JsonValue> = Vec::new();
         for entry in &walk.entries {
             let row = match entry.state {
@@ -213,6 +219,17 @@ impl StoreReader {
             };
             walked.push(row);
         }
+        if let Some((id, error)) = &damaged {
+            walked.push(JsonValue::Object(JsonObject::from([
+                ("state", JsonValue::from("damaged")),
+                ("id", JsonValue::from(id.as_str())),
+                ("short_serial", JsonValue::Null),
+                ("ts", JsonValue::Null),
+                ("lanes", JsonValue::Null),
+                ("parents", JsonValue::Null),
+                ("code", JsonValue::from(error.code_string())),
+            ])));
+        }
         let (rows, window) = apply_hide_window(&walked, now, all, None)?; // MUTANT:log-window-not-applied
         let pruned = walk
             .entries
@@ -224,7 +241,9 @@ impl StoreReader {
             ("truncated", JsonValue::Bool(walk.truncated)),
             (
                 "stop_reason",
-                JsonValue::from(if pruned {
+                JsonValue::from(if damaged.is_some() {
+                    "damaged"
+                } else if pruned {
                     "pruned"
                 } else if walk.truncated {
                     "limit"
