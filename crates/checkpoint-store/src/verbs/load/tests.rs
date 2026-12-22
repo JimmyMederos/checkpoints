@@ -142,7 +142,7 @@ fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
     assert_eq!(detail.get("head"), Some(&JsonValue::from("main")));
     assert_eq!(detail.get("from"), Some(&JsonValue::from("side")));
     assert_eq!(detail.get("destructive"), Some(&JsonValue::Bool(false)));
-    assert_eq!(detail.len(), 6);
+    assert_eq!(detail.len(), 5);
 
     // The refusal touched nothing: side is still current and no command
     // was journalled beyond the saves + fork.

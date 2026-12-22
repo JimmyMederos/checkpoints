@@ -179,7 +179,7 @@ fn nothing_of_a_checkpoint_with_sealed_values_is_collected() {
     assert_eq!(std::fs::read(world.env_manifest()).unwrap(), before);
     world.verify_says_it_once();
 
-    let upgrade = world.ok(&["upgrade", "--yes"]);
+    let upgrade = world.ok(&["upgrade"]);
     assert_eq!(
         std::fs::read(world.env_manifest()).unwrap(),
         before,

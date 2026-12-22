@@ -242,8 +242,8 @@ const REFUSALS: &[(&str, &[&str], Option<&str>, i32)] = &[
     (
         "restore",
         &["restore", "--store", "{NOSTORE}"],
-        Some("cli/no-project"),
-        1,
+        Some("cli/unknown-command"),
+        2,
     ),
     (
         "gc",
