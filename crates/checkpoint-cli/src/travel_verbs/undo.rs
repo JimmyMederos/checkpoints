@@ -21,17 +21,25 @@ pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
     let publisher = Publisher::from_authority(&opened.root, restore_hold.store())?;
     let outcome = undo(&publisher, now_epoch_ms, parsed.flag_bool("escalate"))?;
     let receipt = receipt_json(&outcome.receipt);
-    let payload = JsonValue::Object(JsonObject::from([
+    let mut payload = JsonObject::from([
         ("reversed", JsonValue::from(outcome.reversed.as_str())),
         ("target_seq", JsonValue::Int(outcome.target_seq)),
         ("command", JsonValue::from(outcome.command.as_str())),
         ("receipt", receipt.clone()),
         ("notices", notices_json(outcome.notices)),
-    ]));
-    let lines = vec![
+    ]);
+    let mut lines = vec![
         format!("undone: {}", outcome.reversed),
         format!("receipt: {}", stringify_json(&receipt)?),
     ];
-    emit(parsed, &payload, &lines, stdout)?;
+    super::files::after_undo(
+        parsed,
+        &opened.store,
+        &outcome.command,
+        outcome.target_seq,
+        &mut payload,
+        &mut lines,
+    );
+    emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
     Ok(0)
 }

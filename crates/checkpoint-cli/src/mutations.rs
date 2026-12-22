@@ -24,6 +24,8 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
+use checkpoint_workspace::reclaim::{save_command, selector};
+use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
@@ -32,6 +34,7 @@ use crate::store::{
     explicit_store_root, has_default_name, init_hint, locate_store, preflight_key_input,
     resolve_store, CliError, OpenedStore, DEFAULT_STORE_DIR,
 };
+use crate::store_exclude::keep_from_git;
 use checkpoint_format::layout::WORKSPACE_MARKER;
 
 /// The mutation verbs' default head.
@@ -66,6 +69,7 @@ fn lexical_root(raw: &str) -> PathBuf {
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // `init` creates a store where it stands (or where --store says): it
     // never adopts a store found further up.
+    crate::in_workspace::refuse_init(parsed)?;
     let store_root = explicit_store_root(parsed)?;
     let key_input = preflight_key_input(parsed)?;
     let hint = init_hint(&store_root)?;
@@ -124,7 +128,8 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         format!("project: {project}"),
     ];
     offer_starter_ignore(parsed, &mut payload, &mut lines)?;
-    let payload = JsonValue::Object(payload);
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&store_root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
@@ -388,7 +393,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if !notice_rows.is_empty() {
         payload.set("notices", JsonValue::Array(notice_rows));
     }
-    emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&opened.root, &mut payload, &mut lines);
+    emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
 
@@ -511,11 +518,17 @@ fn save_root(
         } else if cfg!(windows) {
             // Of the store the tree belongs to, which this one need not be.
             let store = checkpoint_workspace::workspace_store(&tree).ok().flatten();
-            let command = checkpoint_workspace::reclaim::save_command(
+            let command = save_command(
                 store.as_deref().unwrap_or(&opened.root),
                 &tree.to_string_lossy(),
             );
             format!("{command} saves the tree onto the workspace's own head.")
+        } else if let Ok(TreeMarker::Workspace { store, record }) = tree_marker(&tree) {
+            format!(
+                "It is the workspace {}: {} saves the tree onto the workspace's own head.",
+                record.name,
+                save_command(&store, selector(&record))
+            )
         } else {
             "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
              it saves the tree onto the workspace's own head."

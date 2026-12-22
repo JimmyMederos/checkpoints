@@ -87,7 +87,7 @@ Linux tests that use `--sudo-scan` require the installed helper. See
 
 ```sh
 mkdir demo && cd demo && echo hello > a.txt
-ckpt init --project demo     # creates ./.checkpoints and a starter .ckptignore
+ckpt init --project demo     # creates ./.checkpoints
 ckpt save -m "first version"
 ckpt log                     # save points, newest first
 
@@ -96,6 +96,11 @@ ckpt diff                    # what changed since the last save
 ckpt verify                  # INTACT / DAMAGED / CANNOT TELL
 ckpt prove                   # rehearses a full restore into scratch
 ```
+
+`ckpt init` also writes a starter `.ckptignore` when it recognises the project
+type (a `Cargo.toml` or a `package.json`, for example) and there is none yet.
+In a Git repository it adds the store to the local `info/exclude`, so Git leaves
+it alone; `git clean -fdx`, with the `x`, still deletes it.
 
 Recover into a fresh directory without touching the working tree:
 

@@ -575,6 +575,29 @@ unknown. Restore and GC previews and commands such as `heads`, `log`,
 on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
 
+## The store and Git
+
+In a Git repository the store is a directory that Git does not know.
+`ckpt init` adds its path to the repository's local `info/exclude` (the common one, for a
+linked worktree), so `git clean -fd` leaves it and `git add -A` does not stage it.
+Nothing is added when some ignore rule covers the store already, and no
+tracked file is changed. `ckpt save` and `ckpt ws new` add the line for a store that an
+older version made, and say so in the run that does.
+
+- **`git clean -fdx` deletes the store**, with every checkpoint in it. `-x` means
+  ignored files too, and ckpt cannot prevent it. Use `git clean -fdx -e .checkpoints`, or
+  keep the store outside the repository (`--store`).
+- **A store that Git tracks** stays in every commit, whatever is ignored. `init`, `save`
+  and `ws new` warn and name the `git rm --cached` command that takes it out of
+  the index and leaves it on disk. They do not change the index. Commits made
+  before still hold what was saved.
+- When a later `!` line of `info/exclude` takes the store back, the line is added
+  again below it. When the line cannot be written, or a `.gitignore` takes it back,
+  the command warns, naming the rule, and still does its own work.
+
+`--json` says it in `store_exclude`, present only when there is something to say:
+`added` (the line, or `null`), `tracked`, `untrack_command` and `error`.
+
 ## Which store, and which directory
 
 Like git finds `.git`, a command that is not given `--store` walks up from the
@@ -618,10 +641,16 @@ working directory to the nearest directory that holds a `.checkpoints`.
   store (a sibling git worktree has no `.checkpoints` above it at all), the
   `ws` commands use the store that marker names, as `ws status` always has.
   A marker that cannot be parsed is refused (`ws/status-identity`), not
-  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
-  is refused `save/workspace-tree` or finds no store.
+  skipped. Other commands are not redirected. Where they find no store above the
+  tree they are refused `cli/workspace-tree` (`save`: `save/workspace-tree`),
+  which names the workspace and the command to use: `ckpt ws save <name>` for
+  `save`, and for `log`, `show`, `diff`, `take`, `load` and `restore-files` one
+  that names the project's store and the workspace's own head. A marker
+  whose store does not list the tree (a copy of a workspace) names nothing.
 - **`init` never discovers.** It creates a store where it stands, or where
-  `--store` says, and never adopts one further up.
+  `--store` says, and never adopts one further up. In a registered workspace, or
+  in a folder of one, it refuses `cli/workspace-tree`: the workspace has its
+  project's store. For a separate project there, state the store with `--store`.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
   `restore-files` act on `--root` or the working directory only. Run from a
   subdirectory of a project, they are refused `files/root-mismatch` by the root
@@ -759,6 +788,16 @@ and `ckpt show`.
   is `null` for the head that the others are compared with, and for every head where
   damage keeps the two histories from being compared. A head with a complete reachable set still reports its own
   retained bytes and count.
+- **`undo` and `redo` move heads and change no files**, and say so (`files_changed`
+  is always `false` in `--json`). After the undo of a `load` the directory still holds
+  what the load wrote. `undo` then prints the `ckpt restore-files` command for the
+  copy that this load made of the files before it began (for one finished with
+  `--continue`, the first copy). As printed it shows the plan; with `--yes` added it
+  acts. It does not move the current head, so the next save goes where it went before
+  the load. `--json` has it in `before_load`: `checkpoint`, `command` and `reason`,
+  which says why there is no command: the directory held no files, the load changed
+  none, the copy is no longer in the store, or an older ckpt made the load and did
+  not record its copy.
 - **`delete`** reports the bytes that may become collectible after retention
   in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
   the estimate is `null` in JSON and `unknown` in text; the delete itself still

@@ -55,7 +55,7 @@ mod overwrite;
 
 pub use delete::{delete_head, DeleteReceipt};
 pub use fork::{fork, ForkArgs, ForkReceipt};
-pub use load::{load_head, LoadArgs, LoadReceipt};
+pub use load::{load_head, FilesBefore, LoadArgs, LoadReceipt};
 pub use mutation::{rescue_head_name, VerbClock, REWIND_CONFIRM_LIMIT, VERB_CRASH_POINTS};
 pub use overwrite::{overwrite_head, OverwriteArgs, OverwriteReceipt};
 
