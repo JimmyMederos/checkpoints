@@ -96,7 +96,7 @@ fn sample_rescued(lineage: Option<Lineage>) -> RestoreIntent {
         planned_deletes: vec!["old/file.txt".to_string()],
         planned_writes: vec!["new/file.txt".to_string()],
         plan_digest: Some("3".repeat(64)),
-        started_at: crate::execute::now_iso(),
+        started_at: "2026-01-01T00:00:00.000Z".to_string(),
         finished_at: None,
         lineage,
     }
