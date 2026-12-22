@@ -38,6 +38,7 @@ use checkpoint_workspace::registry::Registry;
 use crate::args::ParsedArgs;
 use crate::emit::{bytes, emit};
 use crate::store::{has_default_name, resolve_store, CliError};
+use crate::store_exclude::keep_from_git;
 use crate::ws_new_route::{next_steps, row, with_next, Asked, Route};
 use crate::ws_verbs::short;
 
@@ -446,6 +447,10 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
     if let Some(route) = &route {
         route.add_to(&mut doc, &mut lines);
     }
+    // `--abandon` only lets go of a run: it adds nothing to the repository.
+    if report.record.state != "abandoned" {
+        keep_from_git(registry.store(), &mut doc, &mut lines);
+    }
     emit(parsed, &doc, &lines, stdout)?;
     Ok(0)
 }
@@ -560,6 +565,7 @@ fn try_recycle(
             let mut doc = report.to_json();
             let mut lines = recycle_lines(registry.store(), &report);
             route.add_to(&mut doc, &mut lines);
+            keep_from_git(registry.store(), &mut doc, &mut lines);
             emit(parsed, &doc, &lines, stdout)?;
             Ok(Tried::Done)
         }

@@ -58,6 +58,7 @@ mod report_verbs;
 mod restore_files_verb;
 mod restore_verb;
 pub mod store;
+mod store_exclude;
 mod travel_verbs;
 mod upgrade_verb;
 mod version;

@@ -575,6 +575,28 @@ unknown. Restore and GC previews and commands such as `heads`, `log`,
 on exFAT can be saved into an APFS store. Support for stores on external exFAT drives is
 planned in [#53](https://github.com/JimmyMederos/checkpoints/issues/53).
 
+## The store and Git
+
+In a Git repository the store is a directory that Git does not know.
+`ckpt init` adds its path to the repository's local `info/exclude` (the common one, for a
+linked worktree), so `git clean -fd` leaves it and `git add -A` does not stage it.
+Nothing is added when some ignore rule covers the store already, and no
+tracked file is changed. `ckpt save` and `ckpt ws new` add the line for a store that an
+older version made, and say so in the run that does.
+
+- **`git clean -fdx` deletes the store**, with every checkpoint in it. `-x` means
+  ignored files too, and ckpt cannot prevent it. Use `git clean -fdx -e .checkpoints`, or
+  keep the store outside the repository (`--store`).
+- **A store that Git tracks** stays in every commit, whatever is ignored. `init`, `save`
+  and `ws new` warn and name the `git rm --cached` command that takes it out of
+  the index and leaves it on disk. They do not change the index. Commits made
+  before still hold what was saved.
+- When the line cannot be written, or a `.gitignore` takes it back, the command
+  warns and still does its own work.
+
+`--json` says it in `store_exclude`, present only when there is something to say:
+`added` (the line, or `null`), `tracked`, `untrack_command` and `error`.
+
 ## Which store, and which directory
 
 Like git finds `.git`, a command that is not given `--store` walks up from the

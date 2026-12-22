@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
+  repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
+  every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.
+  `init` now adds the store to the repository's local `info/exclude`; `save` and
+  `ws new` do it for an older store, and say so once. A store that Git already tracks is
+  named with the command that takes it out of the index. `git clean -fdx` still deletes
+  the store. See [docs/CLI.md](docs/CLI.md#the-store-and-git).
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

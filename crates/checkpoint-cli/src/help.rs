@@ -74,6 +74,8 @@ Creates the store (a .checkpoints directory) that holds this project's
 checkpoints. It does not save anything yet; run `ckpt save` for that.
 The project name is --project, else the name already in the store, else the
 name of the current directory. Running it again on an existing store is safe.
+In a Git repository the store goes into the local info/exclude, so Git leaves
+it alone; `git clean -fdx` (with -x) still deletes it.
 
 When the project directory has no .ckptignore and ckpt recognises a toolchain
 there (Cargo.toml: target/, package.json: node_modules/, ...), init writes a

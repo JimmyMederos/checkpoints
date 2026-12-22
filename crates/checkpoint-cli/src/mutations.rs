@@ -32,6 +32,7 @@ use crate::store::{
     explicit_store_root, has_default_name, init_hint, locate_store, preflight_key_input,
     resolve_store, CliError, OpenedStore, DEFAULT_STORE_DIR,
 };
+use crate::store_exclude::keep_from_git;
 use checkpoint_format::layout::WORKSPACE_MARKER;
 
 /// The mutation verbs' default head.
@@ -124,7 +125,8 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         format!("project: {project}"),
     ];
     offer_starter_ignore(parsed, &mut payload, &mut lines)?;
-    let payload = JsonValue::Object(payload);
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&store_root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
@@ -416,7 +418,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if !notice_rows.is_empty() {
         payload.set("notices", JsonValue::Array(notice_rows));
     }
-    emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&opened.root, &mut payload, &mut lines);
+    emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
 
