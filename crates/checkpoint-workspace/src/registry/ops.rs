@@ -11,11 +11,36 @@ pub(super) fn same_place(a: &str, b: &str) -> bool {
     same_path(Path::new(a), Path::new(b))
 }
 
+/// The record of the workspace `id`, or why it cannot be read.
+fn read_record(store: &PlatformRootedDir, id: &str) -> Result<Option<Record>, String> {
+    let bytes = store.read_file_bounded(&Registry::rel(id), RECORD_BUDGET);
+    let Some(bytes) = bytes.map_err(|err| err.message)? else {
+        return Ok(None);
+    };
+    let value = parse_json_bytes(&bytes).map_err(|err| err.message)?;
+    let record = Record::from_json(&value)?;
+    if record.workspace_id != id {
+        let says = &record.workspace_id;
+        return Err(format!("file is named {id} but the record says {says}"));
+    }
+    Ok(Some(record))
+}
+
 impl Registry {
     pub fn open(store: impl Into<PathBuf>) -> Registry {
         Registry {
             store: store.into(),
             restore_record: None,
+            leaves_trees_alone: false,
+        }
+    }
+
+    /// The same, for what changes records and writes nothing into a tree, not the
+    /// marker either: Git can be deleting the tree just now.
+    pub fn leaving_trees_alone(self) -> Registry {
+        Registry {
+            leaves_trees_alone: true,
+            ..self
         }
     }
 
@@ -25,6 +50,17 @@ impl Registry {
 
     pub(crate) fn rel(id: &str) -> String {
         format!("{REGISTRY_DIR}/{id}.json")
+    }
+
+    /// The record of the workspace `id`. `None`: there is none that can be read.
+    pub(crate) fn read(&self, id: &str) -> Option<Record> {
+        self.try_read(id).ok()?
+    }
+
+    /// `Err`: there is one that cannot be read, and why.
+    pub(super) fn try_read(&self, id: &str) -> Result<Option<Record>, String> {
+        let store = PlatformRootedDir::open(&self.store).map_err(|err| err.message)?;
+        read_record(&store, id)
     }
 
     /// Every record, without taking the lock. A store with no registry is an
@@ -67,23 +103,11 @@ impl Registry {
                 continue;
             };
             let rel = format!("{REGISTRY_DIR}/{name}");
-            let outcome = match authority.read_file_bounded(&rel, RECORD_BUDGET) {
-                Ok(Some(bytes)) => parse_json_bytes(&bytes)
-                    .map_err(|e| e.message)
-                    .and_then(|v| Record::from_json(&v))
-                    .and_then(|r| {
-                        if r.workspace_id == stem {
-                            Ok(r)
-                        } else {
-                            Err(format!(
-                                "file is named {stem} but the record says {}",
-                                r.workspace_id
-                            ))
-                        }
-                    }),
+            let outcome = match read_record(&authority, stem) {
                 // Vanished between listing and reading (a concurrent reclaim).
                 Ok(None) => continue,
-                Err(err) => Err(err.message),
+                Ok(Some(record)) => Ok(record),
+                Err(reason) => Err(reason),
             };
             match outcome {
                 Ok(record) => listing.records.push(record),
@@ -152,7 +176,7 @@ impl Registry {
         let by_name: Vec<&Record> = listing
             .records
             .iter()
-            .filter(|r| r.name == selector)
+            .filter(|r| r.name == selector && !reads_as_a_path(selector))
             .collect();
         let live: Vec<&Record> = by_name
             .iter()
@@ -188,7 +212,9 @@ impl Registry {
                     .iter()
                     .filter(|r| checkpoint_fs::ntfs::same_path(Path::new(&r.path), &path))
                     .collect();
-                matches.sort_by_key(|r| is_history(&r.state));
+                // One that waits in the trash area is not at its path, where
+                // another one can be.
+                matches.sort_by_key(|r| (is_history(&r.state), r.state != STATE_READY));
                 if let Some(record) = matches.first() {
                     return Ok((*record).clone());
                 }
@@ -342,22 +368,13 @@ impl Registry {
     /// the store lock: the reclaim takes that one in short turns while it
     /// works. `ws/stale-busy` when another run holds it.
     pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
+        self.take_lock(".stale-run.lock", |why| {
             refusal(
                 "ws/stale-busy",
                 format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),
                 JsonObject::new(),
             )
-        };
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = super::reclaim_lock::open_lock(&dir.join(".stale-run.lock"))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
+        })
     }
 
     /// The bytes of a marker naming `workspace_id` with `nonce`, for a tree
@@ -611,7 +628,7 @@ impl Registry {
                     let back = move_back_command(&self.store, selector(record));
                     format!("; {back} returns it")
                 } else {
-                    String::new()
+                    crate::reclaim::advice::and_if_removed(&self.store, record)
                 }
             ),
             detail([("state", JsonValue::from(record.state.as_str()))]),

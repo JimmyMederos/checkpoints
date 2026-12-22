@@ -24,8 +24,9 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
+use checkpoint_workspace::policy::{self, PolicySource, ResolvedPolicy};
 use checkpoint_workspace::reclaim::{save_command, selector};
-use checkpoint_workspace::{tree_marker, TreeMarker};
+use checkpoint_workspace::{starter, tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
@@ -111,7 +112,12 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         format!("initialized checkpoint store at {}", store_root.display()),
         format!("project: {project}"),
     ];
-    offer_starter_ignore(parsed, &mut payload, &mut lines)?;
+    // A `.ckptignore` turns off that a project's build output is detected, in
+    // every worktree of it.
+    let detected = starter::detect(&starter::root_names(&init_project_root(parsed)?));
+    if parsed.command != "protect" || starter::leaves_no_mark(&detected) {
+        offer_starter_ignore(parsed, &mut payload, &mut lines)?;
+    }
     let mut payload = JsonValue::Object(payload);
     keep_from_git(&store_root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
@@ -251,8 +257,10 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
     // comes from the one capture helper in checkpoint-store.
+    let detected = detected_output(parsed, &tree, &opened.root);
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),
+        ignore: detected.as_ref().map(|policy| policy.ignore.clone()),
         ..CaptureRequest::default()
     };
     let (files_payload, file_notices) =
@@ -366,6 +374,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         ("unchanged", JsonValue::Bool(receipt.unchanged)),
         ("root", JsonValue::from(tree.display().to_string())),
     ]);
+    lines.extend(detected.iter().flat_map(|policy| policy.lines()));
     if let Some(rescue) = &receipt.rescue_head {
         payload.set("rescue_head", JsonValue::from(rescue.as_str()));
     }
@@ -379,6 +388,16 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     keep_from_git(&opened.root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
+}
+
+/// The build output in `tree` that the first save of `ckpt protect` leaves out
+/// though no `.ckptignore` says so, by the rules for a workspace. `None`: there is
+/// none, or a file says what is left out.
+fn detected_output(parsed: &ParsedArgs, tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
+    (parsed.command == "protect").then_some(())?;
+    std::fs::symlink_metadata(tree.join(checkpoint_capture::IGNORE_FILE)).err()?;
+    let policy = policy::resolve(tree, store).ok()?;
+    (policy.source == PolicySource::Auto).then_some(policy)
 }
 
 /// The longest message `save -m` stores, in characters.
@@ -486,11 +505,7 @@ fn save_root(
     };
     let marked = found
         .and_then(|found| found.workspace_tree.clone())
-        .or_else(|| {
-            std::fs::symlink_metadata(root.join(WORKSPACE_MARKER))
-                .ok()
-                .map(|_| root.clone())
-        })
+        .or_else(|| checkpoint_workspace::says_workspace(&root).then(|| root.clone()))
         .or_else(|| registered_workspace(opened, &root, found, project_dir.as_deref()))
         .filter(|tree| !same_dir(tree))
         .or_else(|| workspace_above(opened, &root, project_dir.as_deref()));
@@ -639,7 +654,7 @@ fn workspace_above(
     let store = real_path(&opened.root).unwrap_or_else(|_| opened.root.clone());
     // A marker that is there and cannot be read may be this store's.
     let marked = |tree: &Path| {
-        std::fs::symlink_metadata(tree.join(WORKSPACE_MARKER)).is_ok()
+        checkpoint_workspace::says_workspace(tree)
             && match checkpoint_workspace::workspace_store(tree) {
                 Ok(named) => named
                     .is_some_and(|named| same_path(&real_path(&named).unwrap_or(named), &store)),
@@ -729,9 +744,14 @@ pub(crate) fn notice_lines(code: &str, total: usize, rows: &[(String, String)]) 
             let shown: Vec<&str> = rows.iter().take(3).map(|(path, _)| path.as_str()).collect();
             return vec![format!(
                 "!! {code}: {total} nested Git worktree(s) not saved here: {}{}; each is saved \
-                 on its own, with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
+                 on its own, {}with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
                 shown.join(", "),
                 more(shown.len()),
+                if cfg!(target_os = "linux") {
+                    "by `ckpt protect`, or "
+                } else {
+                    ""
+                },
             )];
         }
         _ => {}

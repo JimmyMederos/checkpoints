@@ -89,6 +89,17 @@ pub fn plan(
                 "this workspace is preserved with retained artifacts; it is not restored in place",
                 &record,
             )),
+            crate::registry::STATE_REMOVED => {
+                let gone = advice::and_if_removed(registry.store(), &record);
+                return Err(fail(
+                    "ws/removed",
+                    format!(
+                        "{} was not reclaimed by ckpt, but removed{gone}",
+                        record.name
+                    ),
+                    &record,
+                ));
+            }
             other => {
                 return Err(fail(
                     "ws/restore-not-reclaimed",

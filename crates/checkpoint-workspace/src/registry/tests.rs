@@ -196,6 +196,7 @@ fn record_round_trips_through_json() {
         create: None,
         recycle: None,
         recycled_from: None,
+        worktree: None,
         store: None,
     };
     assert_eq!(Record::from_json(&record.to_json()).unwrap(), record);

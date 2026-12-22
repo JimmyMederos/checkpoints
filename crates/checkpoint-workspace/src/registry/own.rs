@@ -186,7 +186,7 @@ impl Registry {
                 }
                 None => self.write_record(&PlatformRootedDir::open(&self.store)?, &record)?,
             }
-            if ours && record.state == STATE_READY {
+            if ours && record.state == STATE_READY && !self.leaves_trees_alone {
                 self.heal_marker(&record);
             }
             Ok((record, value))

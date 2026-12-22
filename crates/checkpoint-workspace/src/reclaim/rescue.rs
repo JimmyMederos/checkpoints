@@ -98,7 +98,7 @@ pub struct SaveReceipt {
 /// workspace's line the store's current one (`checkpoint` sets `current`
 /// when none is set), and the project's next plain `ckpt save` would then
 /// land on it.
-pub(crate) fn require_project_head(store: &Path) -> Result<(), CheckpointError> {
+pub fn require_project_head(store: &Path) -> Result<(), CheckpointError> {
     let reader = StoreReader::new(store);
     let named = match reader.heads.current() {
         Ok(CurrentHead::Name(value)) => value.as_str().is_some(),
@@ -245,7 +245,8 @@ fn save_and_tag_with_transaction(
     })
 }
 
-/// Why a record cannot be acted on at its registered path.
+/// Why a record cannot be acted on at its registered path. A tree that is to be
+/// deleted or used again needs its marker, whatever Git says of it.
 pub(crate) fn require_live(store: &Path, record: &Record) -> Result<(), CheckpointError> {
     let live = liveness(record);
     let details = |extra: &[(&'static str, JsonValue)]| {
@@ -283,7 +284,7 @@ pub(crate) fn require_live(store: &Path, record: &Record) -> Result<(), Checkpoi
             details(&[]),
         )),
         (PathState::Ok, MarkerState::Ok) => Ok(()),
-        (PathState::Ok, MarkerState::Missing) => Err(refusal(
+        (PathState::Ok, MarkerState::Missing | MarkerState::ById) => Err(refusal(
             "ws/marker-missing",
             format!(
                 "{} has no {} marker, so it cannot be shown to be the workspace the registry \
@@ -344,13 +345,17 @@ pub fn save_workspace(
         return Err(refusal(
             "ws/not-ready",
             format!(
-                "{} is {}, not ready; it cannot be saved",
-                record.name, record.state
+                "{} is {}, not ready; it cannot be saved{}",
+                record.name,
+                record.state,
+                super::advice::and_if_removed(registry.store(), record)
             ),
             JsonObject::from([("state", JsonValue::from(record.state.as_str()))]),
         ));
     }
-    require_live(registry.store(), record)?;
+    if !liveness(record).is_ok() {
+        require_live(registry.store(), record)?;
+    }
     registry.refuse_anothers(record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;

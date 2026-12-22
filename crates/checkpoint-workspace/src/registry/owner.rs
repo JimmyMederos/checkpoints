@@ -404,7 +404,16 @@ impl Registry {
         let mut another = None;
         for tree in trees(record) {
             match named_by_marker(&tree, &ids) {
-                Ok(None) => {}
+                // Without one, the repository that has the tree as a worktree can say
+                // that it is another project's, but not that it is this one's: a
+                // copy that Git was made to repair has the worktree too.
+                Ok(None) => {
+                    let store = worktree::by_id(&tree).map(|(store, _)| store);
+                    another = another.or(store.filter(|store| {
+                        let is = self.named(store, &record.workspace_id, mounts);
+                        matches!(is, Named::Another)
+                    }));
+                }
                 Err(err) => {
                     let why = format!(
                         "the marker in {} cannot be read ({})",

@@ -22,7 +22,8 @@ including under ignored paths.";
 pub(super) const LIST_ABOUT: &str = "\
 Lists registered workspaces with a cheap health check (path present, marker
 agrees). A vanished tree stays listed as MISSING. Reclaimed and recycled
-workspaces are counted, not listed, unless --all (--json lists every one).
+workspaces, and those whose worktree Git removed, are counted, not listed,
+unless --all (--json lists every one).
 --status adds the full `ckpt ws status` of each present tree. Configured Git clean or process
 filters may run and write when Git rechecks files.";
 
@@ -155,6 +156,21 @@ file that differs (torn, or written unseen by git) is named, nothing is
 changed, and the advice keeps its bytes aside before restoring git's.
 On macOS the workspace and registry must be on APFS. Configured Git clean
 or process filters may run and write.";
+
+pub(super) const SAVE: Verb = Verb {
+    name: "ws save",
+    group: Group::Workspaces,
+    summary: "save a workspace's tree onto its own head",
+    usage: &["ckpt ws save <name|id|path> [--store <dir>] [--json]"],
+    about: "\
+Saves the workspace's project data (all its policy does not name: its
+.ckptignore, else the project's, else detected build output) onto its own
+head in the store. A tree identical to that head writes nothing. The store
+must already hold a saved project (run `ckpt save` first).",
+    flags: &[],
+    exit: "",
+    examples: &["ckpt ws save agent-2"],
+};
 
 pub(super) const RELEASE: Verb = Verb {
     name: "ws release",

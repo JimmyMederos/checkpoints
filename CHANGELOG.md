@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`ckpt protect` saves every Git worktree of a project** (HAZARDS H213, H214; Linux), so
+  that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
+  makes a store that only your account can open, saves the project, and then registers and
+  saves each worktree that Git lists, whichever app made it. `ckpt protect --run` does that
+  again for what changed; nothing repeats it by itself yet. A worktree that Git removed gets
+  the new state `removed` and the command that brings its files back, and `ckpt protect
+  status` looks at each worktree, and says what is not protected and why. A new worktree at
+  the path of an old one no longer goes on with that one's saves. See
+  [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

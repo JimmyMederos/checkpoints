@@ -19,7 +19,6 @@
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::layout::WORKSPACE_MARKER;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::store::{CliError, DEFAULT_STORE_DIR};
@@ -359,6 +358,20 @@ fn top_of_filesystem(dir: &Path, parent: &Path) -> Option<Stopped> {
     }
 }
 
+impl Search {
+    /// The workspace that the search began in. The project's own folder, which
+    /// the store is in, is none.
+    pub(crate) fn workspace(&self) -> Option<&PathBuf> {
+        match self {
+            Search::Found(found) => {
+                let tree = found.workspace_tree.as_ref();
+                tree.filter(|tree| **tree != found.holder)
+            }
+            Search::NotFound { workspace_tree, .. } => workspace_tree.as_ref(),
+        }
+    }
+}
+
 /// Walk up from `start` (an absolute directory) looking for a `.checkpoints`.
 pub(crate) fn search(start: &Path, homes: &[Home]) -> Result<Search, CliError> {
     #[cfg(not(windows))]
@@ -383,8 +396,7 @@ pub(crate) fn search(start: &Path, homes: &[Home]) -> Result<Search, CliError> {
     let mut dir_canon: Option<Option<PathBuf>> = None;
     let mut workspace_tree: Option<PathBuf> = None;
     loop {
-        if workspace_tree.is_none() && std::fs::symlink_metadata(dir.join(WORKSPACE_MARKER)).is_ok()
-        {
+        if workspace_tree.is_none() && checkpoint_workspace::says_workspace(&dir) {
             workspace_tree = Some(dir.clone());
         }
         let candidate = dir.join(DEFAULT_STORE_DIR);
@@ -561,6 +573,7 @@ pub(crate) struct NotFound {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use checkpoint_format::layout::WORKSPACE_MARKER;
 
     struct Temp(PathBuf);
 
