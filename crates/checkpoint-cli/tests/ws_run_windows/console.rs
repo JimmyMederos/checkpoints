@@ -60,8 +60,8 @@ fn ctrl_c_during_wait_ends_what_was_left_and_records_the_end() {
     let out = finished(runner);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     // Counted as the command returns: Windows may still list the command
-    // itself, which is ending, beside the one it left. What is ended, below,
-    // is that one alone.
+    // itself, which is ending, beside the one it left (#185). What is ended,
+    // below, is that one alone.
     assert!(
         ["waiting for 1 process(es)", "waiting for 2 process(es)"]
             .iter()

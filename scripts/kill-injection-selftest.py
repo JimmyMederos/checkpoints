@@ -47,12 +47,12 @@ os.close(fd)
 """
 
 
-def invoke(directory, name, target=None, program=PROGRAM):
+def invoke(directory, name, target=None, program=PROGRAM, controller=None):
     world = directory / (name + "-world")
     world.mkdir()
     (world / "readme").write_text("fixture")
     artifacts = directory / name
-    command = [sys.executable, str(HERE / "kill-injection-driver.py"),
+    command = [sys.executable, *(controller or [str(HERE / "kill-injection-driver.py")]),
                "--root", str(world), "--artifacts", str(artifacts), "--timeout", "10"]
     if target is not None:
         target_file = directory / (name + "-target.json")
@@ -229,34 +229,109 @@ PACED = r"""
 import os, sys
 stage = sys.argv[1] + '/.ckpt-wsnew-ws-0123456789abcdef-34e7f360'
 os.makedirs(stage + '/tree')
-def put(path, sync):
+def put(path, sync, timed=False):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
     os.write(fd, b'x')
+    if timed: os.utime(fd, (1, 1))
     if sync: os.fsync(fd)
     os.close(fd)
-put(stage + '/tree/a', PACE)
-put(stage + '/tree/b', False)
+put(stage + '/tree/a', PACE, timed=True)
+put(stage + '/tree/b', False, timed=True)
+put(stage + '/tree/write-1a2b-0123456789abcdef.tmp', True)
+put(stage + '/tree/.git', True)
 put(stage + '/index', True)
-put(stage + '/record', True)
 """
 
 
 def paced_sync_is_no_position(directory):
     counted, _ = invoke(directory, "paced-count", program=PACED.replace("PACE", "False"))
     positions = counted["positions"]
-    assert [p["ordinal"] for p in positions if p["syscall"] == "fsync"] == [1, 2], positions
+    synced = [p for p in positions if p["syscall"] == "fsync"]
+    assert [p["ordinal"] for p in synced] == [1, 2, 3], synced
+    assert [p["fingerprint"].split("/")[-1].split(" ")[0] for p in synced] == \
+        ["write-<pid>-<temporary:root:write:1>.tmp", ".git", "index"], synced
+    again, _ = invoke(directory, "paced-count-again", program=PACED.replace("PACE", "True"))
+    assert [p["fingerprint"] for p in again["positions"]] == [p["fingerprint"] for p in positions]
     for pace in ("False", "True"):
         for index, position in enumerate(positions):
             result, world = invoke(directory, f"paced-{pace}-{index}",
                                    request(position, positions, "caller"),
                                    PACED.replace("PACE", pace))
             assert key(result["killed"]) == key(position), (pace, position)
-            stage = world / ".ckpt-wsnew-ws-0123456789abcdef-34e7f360"
+            tree = world / ".ckpt-wsnew-ws-0123456789abcdef-34e7f360/tree"
             if key(position) == ("root", "fsync", 1):
-                assert (stage / "index").exists() and not (stage / "record").exists()
-    for path in ("/w/.ckpt-wsnew-ws-1-2/index", "/w/project/.checkpoints/tmp/lock-a.tmp",
-                 "/w/tree/src/a.txt"):
-        assert not driver.PACED_SYNC.match(f"fsync(19<{path}>) = 0"), path
+                assert len(list(tree.glob("write-*"))) == 1 and not (tree / ".git").exists()
+    staged = "19</w/.ckpt-wsnew-ws-1-2/tree/a>"
+    timed = f"utimensat({staged}, NULL, [UTIME_OMIT, {{tv_sec=1, tv_nsec=0}}], 0) = 0"
+    assert driver.paced_sync(f"fsync({staged} ) = 0", timed)
+    elsewhere = "19</w/tree/a>"
+    for body, before in ((f"fsync({staged}) = 0", f'write({staged}, "x", 1) = 1'),
+                         (f"fsync({staged}) = 0", ""),
+                         (f"fsync({staged}) = 0", timed.replace("tree/a>", "tree/b>")),
+                         (f"fsync({elsewhere}) = 0", timed.replace(staged, elsewhere)),
+                         (f"fdatasync({staged}) = 0", timed)):
+        assert not driver.paced_sync(body, before), (body, before)
+
+
+# The controller with a tracer that dies right after a caller kill.
+TRACER_DIES = r"""
+import importlib.util, os, signal, sys, time
+spec = importlib.util.spec_from_file_location('controller', sys.argv.pop(1))
+d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
+consume = d.Controller.consume
+def dying(self, line):
+    # The survivor then computes and calls nothing: strace sits in wait4 and
+    # the last line it wrote is whole.
+    consume(self, line)
+    if self.killed and " getppid()" in line:
+        time.sleep(0.05)
+        self.wait_tracer_idle()
+        os.kill(self.process.pid, signal.SIGKILL)
+d.Controller.consume = dying
+sys.exit(d.main())
+"""
+
+# A child writes and is killed; the first process goes on for a while.
+SURVIVOR = r"""
+import os
+pid = os.fork()
+if pid == 0:
+    os.write(1, b'child')
+    os._exit(0)
+os.waitpid(pid, 0)
+os.getppid()
+for _ in range(20_000_000): pass
+os.write(1, b'survivor')
+"""
+
+
+def dead_tracer_is_a_failure(directory):
+    counted, _ = invoke(directory, "tracer-count", program=SURVIVOR)
+    position = next(p for p in counted["positions"] if p["process"] != "root")
+    target = request(position, counted["positions"], "caller")
+    result, _ = invoke(directory, "tracer-lives", target, SURVIVOR)
+    assert result["stdout"] == "childsurvivor", result
+    wrapper = directory / "tracer-dies.py"
+    wrapper.write_text(TRACER_DIES)
+    try:
+        invoke(directory, "tracer-dies", target, SURVIVOR,
+               controller=[str(wrapper), str(HERE / "kill-injection-driver.py")])
+    except AssertionError as error:
+        assert "tracer ended before the first process did" in str(error), error
+    else:
+        raise AssertionError("a caller kill that ended every process was accepted")
+    class FakeProcess:
+        pid = 700001
+    gave_up = driver.Controller(FakeProcess(), "/world", None, "/artifacts", 0)
+    gave_up.identities[700002] = "root"
+    gave_up.ended.add(700002)
+    gave_up.check_tracer("strace: something else\n")
+    try:
+        gave_up.check_tracer("strace: ptrace(PTRACE_SYSCALL,pid:1,sig:0): Input/output error\n")
+    except driver.Failure as error:
+        assert "tracer failed" in str(error)
+    else:
+        raise AssertionError("a tracer that gave up was accepted")
 
 
 def main(directory):
@@ -269,7 +344,9 @@ def main(directory):
     evidence = ["terminal anonymous trace tails require same-thread exit; incomplete traces and later activity refuse"]
     evidence.append(when_semantics(directory))
     paced_sync_is_no_position(directory)
-    evidence.append("the time-paced sync of a staged file is no position; every other fsync is")
+    evidence.append("the time-paced sync of a staged file is no position; the syncs of the marker and .git are")
+    dead_tracer_is_a_failure(directory)
+    evidence.append("a caller kill whose tracer died or gave up is a failure, also on a whole last line")
     exiting_leader_snapshot()
     evidence.append("a leader dying between the two /proc reads stays owned; a live untraced or foreign one is refused")
     late_stop_regression()

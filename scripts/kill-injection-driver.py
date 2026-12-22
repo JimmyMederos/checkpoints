@@ -41,11 +41,7 @@ RESUME = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
 ANON_RESUMED = re.compile(r"^<\.\.\. \?\?\? resumed>\)\s+=\s+\?$")
 TERMINAL = re.compile(r"^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+$")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
-# `ws new` syncs one staged file whenever 100 ms of writing have passed, so
-# whether and where this call appears depends on the machine's speed. It
-# changes no name and no byte: a kill after it leaves what a kill after the
-# call before it leaves. It is neither a position nor counted in an ordinal.
-PACED_SYNC = re.compile(r"^fsync\(\d+<[^>]*/\.ckpt-wsnew-[^/>]+/tree/[^>]+>\s*\)")
+STAGED_SYNC = re.compile(r"^fsync\((\d+<[^>]*/\.ckpt-wsnew-[^/>]+/tree/[^>]+>)\s*\)")
 WRITABLE = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|TMPFILE)\b")
 
 
@@ -138,6 +134,23 @@ def mutating(name, body):
                                    or WRITABLE.search(body) is not None)
 
 
+def paced_sync(body, before):
+    """Whether `body` is a sync that `ws new` makes by the clock.
+
+    It syncs one staged project file whenever 100 ms of writing have passed,
+    so whether and where that call appears depends on the machine's speed. It
+    changes no name and no byte: a kill after it leaves what a kill after the
+    call before it leaves. It is neither a position nor counted in an ordinal.
+
+    Only the writer of project files sets a file's time, and it does so right
+    before this sync. `before` is the thread's last call among CANDIDATES. The
+    syncs of what ckpt itself puts in the tree (its marker, `.git`) follow a
+    write, and stay positions.
+    """
+    synced = STAGED_SYNC.match(body)
+    return synced is not None and before.startswith(f"utimensat({synced[1]}, NULL, ")
+
+
 class Controller:
     def __init__(self, process, root, target, artifacts, cpu):
         self.process = process
@@ -156,6 +169,8 @@ class Controller:
         self.pending_birth = {}
         self.birth_is_thread = {}
         self.unfinished = {}
+        self.last_candidate = {}
+        self.ended = set()
         self.exiting_groups = set()
         self.pending_exit_unknown = {}
         self.exit_unknown_tails = []
@@ -241,6 +256,20 @@ class Controller:
             leader = self.leaders[pid]
             if not self.group_death_acknowledged(leader):
                 raise Failure(f"trace ended with a pending syscall stop: {pid}")
+
+    def check_tracer(self, stderr):
+        """A tracer that gave up or died took every tracee with it.
+
+        Only a tree kill may do that. Otherwise strace reports the end of the
+        first process, whether that one ran on or was the caller killed.
+        """
+        if self.killed and self.target["mode"] == "tree":
+            return
+        for line in stderr.splitlines():
+            if line.startswith("strace: ptrace("):
+                raise Failure("tracer failed: " + line)
+        if not any(self.identities.get(pid) == "root" for pid in self.ended):
+            raise Failure("tracer ended before the first process did")
 
     def owned_pidfd(self, leader):
         before = proc_info(leader)
@@ -400,6 +429,7 @@ class Controller:
             tail = self.pending_exit_unknown.pop(pid)
             self.exit_unknown_tails.append({**tail, "terminal": line})
         if body.startswith("+++"):
+            self.ended.add(pid)
             leader = self.leaders.get(pid)
             if leader in self.group_stops:
                 acknowledgements = self.group_stops[leader]
@@ -484,7 +514,11 @@ class Controller:
             self.birth_is_thread.pop(pid, None)
             if child:
                 self.replay_deferred(int(child[1]))
-        if name not in CANDIDATES or PACED_SYNC.match(body):
+        if name not in CANDIDATES:
+            return
+        before = self.last_candidate.get(pid, "")
+        self.last_candidate[pid] = body
+        if paced_sync(body, before):
             return
         self.ordinals[pid, name] += 1
         position = self.record(pid, name, body)
@@ -723,16 +757,12 @@ def run(args):
             phase = "wait owned process death"
             controller.wait_deaths()
             controller.check_pending()
-            if not (controller.killed and target["mode"] == "tree"):
-                # A tracer that gave up took every tracee with it.
-                for line in (directory / "stderr").read_text(errors="replace").splitlines():
-                    if line.startswith("strace: ptrace(PTRACE_LISTEN"):
-                        raise Failure("tracer failed: " + line)
             if not controller.positions:
                 detail = (directory / "stderr").read_text(errors="replace")
                 if any(word in detail for word in ("Operation not permitted", "Permission denied", "ptrace")):
                     return {"skip": "ptrace unavailable: " + detail}
                 raise Failure("no mutating calls traced: " + detail)
+            controller.check_tracer((directory / "stderr").read_text(errors="replace"))
             if target and controller.killed is None:
                 raise Failure("target counted position was never reached: " + json.dumps(target))
             return {"positions": controller.positions, "killed": controller.killed,

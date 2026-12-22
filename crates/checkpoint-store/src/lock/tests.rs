@@ -196,13 +196,10 @@ fn unreadable_lock_fresh_refused_then_reclaimed_after_grace() {
     let root = TempRoot::new("unreadable");
     std::fs::write(root.path().join(LOCK_FILE), b"").unwrap(); // mid-stamp kill shape
 
-    // Fresh: refused, retry_after carried. The grace is the default one
-    // unless a test says otherwise.
+    // Fresh: refused, retry_after carried. Unless a test says otherwise the
+    // grace is 10 s, written out here: nothing else holds that value.
     let lock = StoreLock::new(root.path()).unwrap();
-    assert_eq!(
-        lock.unreadable_grace,
-        Duration::from_millis(UNREADABLE_LOCK_GRACE_MS)
-    );
+    assert_eq!(lock.unreadable_grace, Duration::from_secs(10));
     let err = lock
         .with_unreadable_grace_ms(LONG_GRACE_MS)
         .acquire("too-soon")
