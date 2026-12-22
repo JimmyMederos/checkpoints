@@ -422,3 +422,77 @@ fn two_repositories_with_one_store_do_not_forget_each_other() {
         assert!(!said.contains("never"), "{name}: {said}");
     }
 }
+
+/// No name that ckpt makes up is one that it would refuse to read.
+#[test]
+fn a_folder_with_any_name_gets_one_record_that_can_be_read() {
+    let world = World::new("names");
+    let long = "\u{6f22}".repeat(80);
+    for name in ["foo\\bar", "--.", "--..", "-m", long.as_str()] {
+        world.add(name);
+    }
+    let first = world.set_up();
+    assert_eq!(get(&first, &["protected"]).as_int(), Some(6));
+    let again = world.run(0);
+    assert_eq!(get(&again, &["registered"]).as_int(), Some(0));
+    // Which ends with 3 for a damaged record.
+    assert_eq!(world.states().len(), 6);
+}
+
+/// The marker of `ws adopt` still names the store of before.
+#[test]
+fn a_run_writes_no_marker_after_the_project_was_moved() {
+    let world = World::new("moved-marker");
+    world.set_up();
+    let tree = world.at("one");
+    assert_eq!(world.ckpt(&["ws", "adopt", tree.to_str().unwrap()]).code, 0);
+    let app = world.at("elsewhere");
+    fs::rename(world.app(), &app).unwrap();
+    git(&app, &["worktree", "repair", tree.to_str().unwrap()]);
+    fs::write(tree.join("new"), "1").unwrap();
+    let before = fs::read(tree.join(MARKER)).unwrap();
+    for args in [&["protect", "--run"][..], &["protect", "status"]] {
+        let out = world.ckpt_in(&app, args);
+        assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert_eq!(fs::read(tree.join(MARKER)).unwrap(), before, "{args:?}");
+    }
+}
+
+/// Such a store goes with the worktree that it is to protect.
+#[test]
+fn a_store_in_a_worktree_or_a_subfolder_is_not_taken() {
+    let world = World::new("store-within");
+    let sub = world.app().join("sub");
+    fs::create_dir(&sub).unwrap();
+    for dir in [world.at("one"), sub] {
+        let out = world.ckpt_in(&dir, &["init", "--store", ".checkpoints"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let store = dir.join(".checkpoints");
+        for args in [
+            &["protect"][..],
+            &["protect", "--run"],
+            &["protect", "status"],
+        ] {
+            let args = [args, &["--store", store.to_str().unwrap()]].concat();
+            let out = world.ckpt(&args);
+            assert_eq!(out.code, 1, "{args:?}: {}", out.stdout);
+            let code = "protect/store-elsewhere";
+            assert!(out.stderr.contains(code), "{args:?}: {}", out.stderr);
+        }
+    }
+    assert_eq!(id_file(&world.at("one")), None);
+}
+
+/// `status` changes nothing in the store, and so makes no lock file either.
+#[test]
+fn a_look_makes_no_lock_file() {
+    let world = World::new("no-lock-file");
+    let one = id(&world.set_up(), "one");
+    let lock = world
+        .store()
+        .join(format!("workspaces/.reclaim-{one}.lock"));
+    assert_eq!(world.ckpt(&["ws", "release", "one"]).code, 0);
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(state(&world.status(0), "one"), "protected");
+    assert!(!lock.exists());
+}

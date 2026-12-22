@@ -364,6 +364,21 @@ fn a_protect_run_leaves_a_worktree_to_the_reclaim_that_has_it() {
     assert!(!out.stderr.contains("ws/busy"), "{}", out.stderr);
 }
 
+/// A reclaim by name takes one that nobody released too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_leaves_a_worktree_that_nobody_released_to_its_reclaim() {
+    let sb = Sandbox::new("status-busy");
+    protected_and_released(&sb);
+    assert_eq!(sb.ckpt(&["ws", "release", "alpha", "--undo"]).code, 0);
+    let status = ["protect", "status", "--json"];
+    assert_eq!(row_of_alpha(&sb.ckpt(&status)).0, "protected");
+    reclaim_paused_at(&sb, "alpha", PAUSE_LOCKED, || {
+        let (state, why) = row_of_alpha(&sb.ckpt(&status));
+        assert_eq!(state, "left_alone", "{why}");
+    });
+}
+
 /// And the other way round: a reclaim waits for its turn, and the release
 /// stands.
 #[cfg(target_os = "linux")]

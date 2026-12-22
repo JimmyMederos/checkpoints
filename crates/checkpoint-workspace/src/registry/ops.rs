@@ -31,6 +31,16 @@ impl Registry {
         Registry {
             store: store.into(),
             restore_record: None,
+            leaves_trees_alone: false,
+        }
+    }
+
+    /// The same, for what changes records and writes nothing into a tree, not the
+    /// marker either: Git can be deleting the tree just now.
+    pub fn leaving_trees_alone(self) -> Registry {
+        Registry {
+            leaves_trees_alone: true,
+            ..self
         }
     }
 
@@ -352,7 +362,7 @@ impl Registry {
     /// the store lock: the reclaim takes that one in short turns while it
     /// works. `ws/stale-busy` when another run holds it.
     pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
-        self.take_lock(".stale-run.lock", false, |why| {
+        self.take_lock(".stale-run.lock", |why| {
             refusal(
                 "ws/stale-busy",
                 format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),

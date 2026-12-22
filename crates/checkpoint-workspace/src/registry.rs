@@ -851,6 +851,8 @@ pub struct Registry {
     /// guard the caller holds (`Registry::with_restore_record`), or, given
     /// none, looked up from the store root without following anything.
     pub(crate) restore_record: Option<crate::reclaim::RestoreRecordReader>,
+    /// See [`Registry::leaving_trees_alone`].
+    leaves_trees_alone: bool,
 }
 
 fn detail(pairs: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonObject {
@@ -947,17 +949,17 @@ fn derived_name(tree: &Path) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
-    let cleaned: String = base
-        .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
-        .take(MAX_NAME_BYTES - 8)
-        .collect();
+    let is_bad = |c: char| c.is_control() || c == '/' || c == '\\';
+    let mut cleaned = base.replace(is_bad, "_");
+    while cleaned.len() > MAX_NAME_BYTES - 8 {
+        cleaned.pop();
+    }
     let name = if reads_as_a_flag(&cleaned) {
         cleaned.trim_start_matches('-')
     } else {
         &cleaned
     };
-    if name.is_empty() {
+    if name.is_empty() || reads_as_a_path(name) {
         "workspace".to_string()
     } else {
         name.to_string()

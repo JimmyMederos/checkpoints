@@ -297,6 +297,9 @@ impl Registry {
         if let Some((store, theirs)) = worktree::by_id(Path::new(tree_text)) {
             self.refuse_anothers_tree(&Marker::of(&theirs), &store, tree_text, false)?;
         }
+        if let Some(git) = &linked {
+            self.refuse_untold(git, tree_text)?;
+        }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
             kind,
@@ -430,7 +433,10 @@ impl Registry {
             Some(git) => {
                 let by_id = listing.records.iter().find(|r| is_known(r));
                 if let Some(r) = by_id {
-                    copy_of = git.is_copy_of(r)?.then(|| r.workspace_id.clone());
+                    // Or the whole project was copied, and the first one is done with it.
+                    let is_copy =
+                        git.is_copy_of(r)? || !git.is_folder_of(r) && self.other_store(r).is_some();
+                    copy_of = is_copy.then(|| r.workspace_id.clone());
                 }
                 let by_id = by_id.filter(|_| copy_of.is_none());
                 by_id.or(at_path.filter(|r| marked_as(r) && !worktree::had_id(r)))
@@ -598,6 +604,7 @@ impl Registry {
                     candidate = format!("{base}-{n}");
                     n += 1;
                 }
+                validate_name(&candidate)?;
                 candidate
             }
         };

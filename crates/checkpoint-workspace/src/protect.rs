@@ -267,23 +267,25 @@ impl Run<'_> {
         &self,
         records: &mut [Record],
         asked: impl Fn(&Record) -> bool,
-        held: &mut Vec<(String, std::fs::File)>,
+        held: &mut Vec<(String, Option<std::fs::File>)>,
         row: &Row,
     ) -> Result<(), Box<Row>> {
         for record in records.iter_mut().filter(|r| asked(r)) {
             let id = record.workspace_id.clone();
             let lock = match self.save {
                 _ if held.iter().any(|(has, _)| *has == id) => continue,
-                Some(_) => self.registry.reclaim_lock(&id),
-                None if record.released_at.is_some() => self.registry.look_lock(&id),
-                None => continue,
+                Some(_) => self.registry.reclaim_lock(&id).map(Some),
+                None => self.registry.look_lock(&id),
             };
             let lock = lock.map_err(|err| {
                 let mut row = row.clone();
                 row.is_of(self.registry, record);
                 row.left_alone(&err.message)
             })?;
-            held.push((id.clone(), lock));
+            // A reclaim that met a look would take back the release. Any other lock is
+            // let go of at once, for a run passes over a worktree that it cannot lock.
+            let keeps = self.save.is_some() || record.released_at.is_some();
+            held.push((id.clone(), lock.filter(|_| keeps)));
             *record = self.registry.read(&id).unwrap_or(record.clone());
         }
         Ok(())

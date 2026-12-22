@@ -1728,7 +1728,7 @@ Git; and one `ckpt save` of the project if it was never saved, without the build
 `ckpt save` detects none: name it in `.ckptignore`.) Again is harmless. A new store has mode 0700 from the
 first moment. The mode of one that is there is never changed: if it lets other accounts in,
 that is said, with the command that closes it. The store is the `.checkpoints` of the
-project's own folder (else `protect/store-elsewhere`). Setting up refuses in a subfolder or a
+project's own folder (else `protect/store-elsewhere`: one in a worktree would go with it). Setting up refuses in a subfolder or a
 linked worktree (`protect/not-the-project`), in a home folder (`protect/home`), outside Git
 (`protect/no-git`), and in a bare repository (`protect/bare`), where `ckpt init` and
 `ckpt save` in the folder above the worktrees do the same, and then `ckpt protect --run

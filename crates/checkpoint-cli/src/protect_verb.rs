@@ -98,7 +98,7 @@ fn go(
     only: Option<&Path>,
     saves: bool,
 ) -> Result<Done, CliError> {
-    let registry = &Registry::open(&opened.root);
+    let registry = &Registry::open(&opened.root).leaving_trees_alone();
     let save =
         |record: &Record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record);
     let run = Run {
@@ -151,9 +151,18 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
     let Some(dir) = dir.map(Path::to_path_buf) else {
         return Err(store_elsewhere(&store));
     };
+    let theirs = protect::repository(&dir)?;
+    // A store in a worktree goes with it, and one in a subfolder is of that folder.
+    let is_part =
+        |is_linked| is_linked || protect::top(&dir).is_some_and(|top| !same_path(&top, &dir));
+    if theirs
+        .as_ref()
+        .is_some_and(|(_, is_linked)| is_part(*is_linked))
+    {
+        return Err(store_elsewhere(&store));
+    }
     // One beside a bare repository is in none: then what `at` is in was meant.
-    let theirs = protect::repository(&dir)?.or(here);
-    let (common, _) = theirs.ok_or_else(|| no_git(&dir))?;
+    let (common, _) = theirs.or(here).ok_or_else(|| no_git(&dir))?;
     let opened = resolve_store(&as_command(parsed, &store, &dir))?;
     Ok(Some((opened, Project { dir, common })))
 }
@@ -163,7 +172,7 @@ fn store_elsewhere(store: &Path) -> CliError {
         "protect/store-elsewhere",
         format!(
             "{} is not the {DEFAULT_STORE_DIR} of its project's own folder. `ckpt protect` tells \
-             from that which project a store is for",
+             from that which project a store is for, and one in a worktree would go with it",
             store.display()
         ),
     )

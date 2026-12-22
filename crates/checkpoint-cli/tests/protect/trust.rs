@@ -230,3 +230,57 @@ fn a_project_that_was_moved_goes_on_with_its_worktrees() {
     let out = world.ckpt_in(&world.at("one"), &["ws", "save", "."]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
+
+/// A copy whose worktree is in it, with the record of a worktree that the first
+/// project has removed since.
+#[test]
+fn a_copied_project_has_its_own_worktree_when_the_first_one_removed_it() {
+    let world = World::new("copy-lives-on");
+    let tree = world.add("app/in");
+    let git_dir = git_dir(&tree);
+    fs::write(tree.join(".git"), "gitdir: ../.git/worktrees/in\n").unwrap();
+    fs::write(git_dir.join("gitdir"), "../../../in/.git\n").unwrap();
+    let original = id(&world.set_up(), "in");
+    let copy = world.at("copy");
+    let cp = Command::new("cp")
+        .arg("-a")
+        .args([&world.app(), &copy])
+        .status();
+    assert!(cp.unwrap().success());
+    git(
+        &world.app(),
+        &["worktree", "remove", "--force", tree.to_str().unwrap()],
+    );
+    // `one`, which is not in the copy, is the first project's.
+    let run = || json(&world.ckpt_in(&copy, &["protect", "--run", "--json"]));
+    if let Some(guard) = unreadable(&world.store()) {
+        let doc = run();
+        let why = text(row(&doc, "copy/in"), &["reason"]);
+        assert!(why.contains("ws/cannot-tell"), "{why}");
+        drop(guard);
+    }
+    let before = snapshot(&world.store());
+    let doc = run();
+    assert_eq!(state(&doc, "copy/in"), "protected");
+    assert_ne!(id(&doc, "copy/in"), original);
+    assert_eq!(snapshot(&world.store()), before);
+}
+
+/// Without a marker the id says whose a worktree is, and here nobody can tell.
+#[test]
+fn a_worktree_whose_own_store_cannot_be_read_is_not_adopted_by_another_project() {
+    let world = World::new("unread-owner");
+    let one = id(&world.set_up(), "one");
+    let other = World::new("taker");
+    other.set_up();
+    let Some(guard) = unreadable(&world.store()) else {
+        return;
+    };
+    let tree = world.at("one");
+    let out = other.ckpt(&["ws", "adopt", tree.to_str().unwrap()]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("ws/cannot-tell"), "{}", out.stderr);
+    assert_eq!(id_file(&tree), Some(one));
+    assert!(!tree.join(MARKER).exists());
+    drop(guard);
+}

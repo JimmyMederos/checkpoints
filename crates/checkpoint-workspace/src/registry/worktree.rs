@@ -253,6 +253,24 @@ pub(crate) fn had_id(record: &Record) -> bool {
 }
 
 impl Registry {
+    /// Refuse the worktree `git` at `tree` for its id, which this store does not know,
+    /// where the store of its own project does not say whether it does.
+    pub(super) fn refuse_untold(&self, git: &Linked, tree: &str) -> Result<(), CheckpointError> {
+        let asked = git.id.as_ref().zip(git.store());
+        let Some((id, store)) = asked.filter(|(id, _)| self.read(id).is_none()) else {
+            return Ok(());
+        };
+        let owner::Named::Unknown(why) = self.ask(&store, id) else {
+            return Ok(());
+        };
+        let message = format!(
+            "whether {tree} is the workspace {id} of its own project cannot be told: {why}. \
+             Nothing was changed. Make that store readable and run this again"
+        );
+        let detail = detail([("path", JsonValue::from(tree))]);
+        Err(refusal("ws/cannot-tell", message, detail))
+    }
+
     /// `record` is [`STATE_REMOVED`] from now on: the caller has seen that Git no
     /// longer has its worktree, holds the store lock, and writes it.
     pub(crate) fn set_removed(&self, record: &mut Record) {
