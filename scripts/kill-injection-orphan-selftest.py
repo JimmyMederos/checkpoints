@@ -67,6 +67,8 @@ WRAPPER = r'''
 import importlib.util, pathlib, sys, time
 spec = importlib.util.spec_from_file_location('controller', sys.argv.pop(1))
 d = importlib.util.module_from_spec(spec); spec.loader.exec_module(d)
+selftest = importlib.util.spec_from_file_location('orphan_selftest', sys.argv.pop(1))
+o = importlib.util.module_from_spec(selftest); selftest.loader.exec_module(o)
 consume = d.Controller.consume
 waited = False
 def slow_reader(self, line):
@@ -76,14 +78,8 @@ def slow_reader(self, line):
         root = pathlib.Path(self.root)
         until = time.monotonic()+5
         while time.monotonic()<until:
-            if (root/'orphan').exists() and (root/'parent').exists():
-                parent = int((root/'parent').read_text())
-                try:
-                    state = d.proc_info(parent)['state']
-                except (FileNotFoundError, ProcessLookupError):
-                    state = 'X'
-                if state in {'Z','X'}:
-                    break
+            if o.orphaned(d, root):
+                break
             time.sleep(.001)
         else:
             raise d.Failure('fixture never reached orphaned vfork schedule')
@@ -98,6 +94,27 @@ def load_driver(path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def orphaned(driver, root):
+    """Whether the vfork child has lost the process that created it.
+
+    The creator is a worker thread. Its group leader can be a zombie while
+    the worker still waits in vfork: the child is then still its child, and
+    letting it exec would complete the clone this fixture needs to lose.
+    Only the child's own parent link shows that the worker is gone.
+    """
+    if not (root / 'orphan').exists():
+        return False
+    parent = int((root / 'parent').read_text())
+    try:
+        if driver.proc_info(parent)['state'] not in {'Z', 'X'}:
+            return False
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    # The dead leader wrote this file, so it is complete.
+    child = int((root / 'orphan').read_text())
+    return driver.proc_info(child)['parent'] != parent
 
 
 def negative_controls(driver):
@@ -215,7 +232,8 @@ def run(driver_path, directory, repetitions=3, controls=True):
         world.mkdir()
         os.mkfifo(world / 'gate')
         artifacts = directory / name
-        command = [sys.executable, str(wrapper), str(driver_path), '--root', str(world),
+        command = [sys.executable, str(wrapper), str(driver_path), str(Path(__file__).resolve()),
+                   '--root', str(world),
                    '--artifacts', str(artifacts), '--timeout', '6']
         if baseline is not None:
             position = next(p for p in baseline['positions']
@@ -232,14 +250,11 @@ def run(driver_path, directory, repetitions=3, controls=True):
         finished = threading.Event()
         def release_gate():
             while not finished.wait(.001):
-                if not (world/'orphan').exists():
-                    continue
-                parent = int((world/'parent').read_text())
                 try:
-                    if driver.proc_info(parent)['state'] not in {'Z','X'}:
+                    if not orphaned(driver, world):
                         continue
                 except (FileNotFoundError, ProcessLookupError):
-                    pass
+                    return  # the controller failed and took the child with it
                 try:
                     fd = os.open(world/'gate', os.O_WRONLY|os.O_NONBLOCK)
                 except OSError:
