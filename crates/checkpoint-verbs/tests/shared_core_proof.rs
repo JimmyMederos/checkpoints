@@ -184,6 +184,7 @@ fn empty_observation(root: &Path) -> TreeObservation {
         entries: Vec::new(),
         specials: Vec::new(),
         ignored: vec![],
+        nested_worktrees: vec![],
     }
 }
 

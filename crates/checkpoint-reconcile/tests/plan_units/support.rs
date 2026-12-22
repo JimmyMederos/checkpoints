@@ -53,6 +53,7 @@ pub(super) fn observation(entries: Vec<ObservedEntry>) -> TreeObservation {
         entries,
         specials: vec![],
         ignored: vec![],
+        nested_worktrees: vec![],
     }
 }
 

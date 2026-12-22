@@ -172,6 +172,11 @@ pub(super) fn render_load(
                 count("deleted"), count("written"), count("announced_overwrites"),
                 count("announced_overwrite_bytes"), count("verified") - count("mode_repaired")
             ));
+            if let Some(announcement) = &outcome.announcement {
+                lines.extend(checkpoint_reconcile::announce::render_inert(
+                    &announcement.inert_by_boundary,
+                ));
+            }
             lines.extend(checkpoint_reconcile::announce::render_modes_set(
                 &outcome.mode_repaired,
             ));

@@ -678,11 +678,7 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             "-- skipped: protected boundary — {path} will NOT be deleted ({boundary})"
         ));
     }
-    for (path, reason) in &announcement.inert_by_boundary {
-        lines.push(format!(
-            "-- skipped: protected boundary — {path} is in the manifest but will NOT be written ({reason})"
-        ));
-    }
+    lines.extend(render_inert(&announcement.inert_by_boundary));
 
     // THE LOUDEST LINE AMONG THE WARNINGS: restoring outside the captured
     // root sets aside the engine's usual identity guarantee.
@@ -725,6 +721,34 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
         announcement.relinks.len(),
         announcement.untouched_count(),
     ));
+    lines
+}
+
+/// How a plan names a boundary that is a linked Git worktree, before its path.
+pub const NESTED_WORKTREE: &str = "nested-git-worktree:";
+
+/// The paths a checkpoint holds that a restore leaves alone, with the
+/// boundary each is behind: a line per path, or per nested worktree, which
+/// may hold thousands.
+pub fn render_inert(rows: &[(String, String)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut worktrees: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (path, reason) in rows {
+        match reason.strip_prefix(NESTED_WORKTREE) {
+            Some(worktree) => worktrees.entry(worktree).or_default().push(path),
+            None => lines.push(format!(
+                "-- skipped: protected boundary — {path} is in the checkpoint but will NOT be written ({reason})"
+            )),
+        }
+    }
+    for (worktree, paths) in worktrees {
+        lines.push(format!(
+            "-- left alone: {worktree} is a Git worktree of its own (or its .git cannot be told from one); the {} path(s) this checkpoint holds there are not written: {}{}",
+            paths.len(),
+            paths[..paths.len().min(3)].join(", "),
+            if paths.len() > 3 { ", ..." } else { "" },
+        ));
+    }
     lines
 }
 

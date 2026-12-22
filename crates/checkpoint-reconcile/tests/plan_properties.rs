@@ -116,6 +116,7 @@ fn random_case(seed: u64) -> Case {
         entries: dest_entries,
         specials: vec![],
         ignored: vec![],
+        nested_worktrees: vec![],
     };
 
     let policy = ReconcilePolicy {
@@ -343,6 +344,7 @@ fn an_identity_observation_plans_only_link_rewrites() {
         entries: observed,
         specials: vec![],
         ignored: vec![],
+        nested_worktrees: vec![],
     };
     let plan = plan_reconcile(&source, &dest, &ReconcilePolicy::default()).unwrap();
     assert!(
@@ -388,6 +390,7 @@ fn a_10k_entry_plan_is_fast_and_deterministic() {
         entries: observed,
         specials: vec![],
         ignored: vec![],
+        nested_worktrees: vec![],
     };
     let first = plan_reconcile(&source, &dest, &ReconcilePolicy::default()).unwrap();
     let second = plan_reconcile(&source, &dest, &ReconcilePolicy::default()).unwrap();

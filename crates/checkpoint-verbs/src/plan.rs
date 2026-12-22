@@ -677,10 +677,14 @@ pub(crate) fn plan_restore(
             rp.conflicts
                 .iter()
                 .filter_map(|conflict| match (inert, conflict) {
-                    (true, Conflict::InertByBoundary { path, .. }) => {
+                    (true, Conflict::InertByBoundary { path, boundary }) => {
+                        let reason = match boundary {
+                            Boundary::NestedWorktree(_) => boundary_string(boundary),
+                            _ => "protected boundary".to_string(),
+                        };
                         Some(JsonValue::Object(JsonObject::from([
                             ("path", JsonValue::from(path.as_str())),
-                            ("reason", JsonValue::from("protected boundary")),
+                            ("reason", JsonValue::from(reason)),
                         ])))
                     }
                     (false, Conflict::ProtectedByBoundary { path, boundary }) => {
@@ -787,6 +791,9 @@ pub(crate) fn boundary_string(boundary: &Boundary) -> String {
         Boundary::ProtectedName(name) => name.clone(),
         Boundary::CheckpointStore => "checkpoint-store".to_string(),
         Boundary::StateFloor => "state-lane-floor".to_string(),
+        Boundary::NestedWorktree(dir) => {
+            format!("{}{dir}", checkpoint_reconcile::announce::NESTED_WORKTREE)
+        }
     }
 }
 

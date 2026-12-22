@@ -11,7 +11,8 @@
 //!
 //! Per manifest entry:
 //!
-//! - **protected at plan time** (store root, state floor, protected dir name) →
+//! - **protected at plan time** (store root, state floor, protected dir name,
+//!   a linked Git worktree that is there now) →
 //!   `inert_by_boundary` — the manifest *claims* the path but the plan refuses
 //!   to touch it.
 //! - **absent on disk** → `create`. A missing parent directory is
@@ -177,6 +178,8 @@ pub enum Boundary {
     CheckpointStore,
     /// Inside a state floor (session floor, runtime floor).
     StateFloor,
+    /// In the linked Git worktree at this path, or in the way of it.
+    NestedWorktree(String),
 }
 
 /// A non-effect plan row: something the planner reports in its auxiliary
@@ -418,7 +421,7 @@ pub fn plan_reconcile_with_scoped_undo(
     let is_written = |e: &&ManifestEntry| {
         scope.is_none_or(|selectors| in_selection_for(selectors, e.path(), policy.apfs_names))
     };
-    let boundary = BoundaryPolicy::new(policy);
+    let boundary = BoundaryPolicy::new(policy).with_nested_worktrees(&dest.nested_worktrees);
     // Admission and effect classification may ask about the same path.
     // Reuse its boundary result across passes on an APFS destination.
     let apfs_checks = policy.apfs_names.map(|_| RefCell::new(HashMap::new()));

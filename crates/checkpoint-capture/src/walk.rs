@@ -38,6 +38,11 @@
 //!   [`WalkOutput::mounts`], never silently dropped. A mount table that
 //!   cannot be read refuses a capture (`files/mount-table-unreadable`) and is
 //!   an unreadable path to an observation.
+//! - a NESTED LINKED WORKTREE is never listed further: a directory below the
+//!   root whose `.git` is a file naming `<repository>/worktrees/<id>` is
+//!   another checkout with checkpoints of its own. Each is reported in
+//!   [`WalkOutput::nested_worktrees`]. The root itself may be one, and a
+//!   submodule or a clone is entered like any directory.
 //! - budgets: explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
@@ -61,6 +66,7 @@ use crate::ignore::{IgnoreSet, IGNORE_FILE};
 use crate::stat_cache::StatStamp;
 
 mod boundary;
+mod nested;
 mod traversal;
 
 pub use boundary::{
@@ -136,6 +142,13 @@ pub struct WalkOutput {
     /// Mount points the walk did not enter (relative paths, sorted): data
     /// that lives on another filesystem and is not part of this tree.
     pub mounts: Vec<String>,
+    /// Directories below the root that are linked Git worktrees, which the
+    /// walk did not enter (relative paths, sorted).
+    pub nested_worktrees: Vec<String>,
+    /// Directories below the root whose `.git` is no directory and cannot be
+    /// told from a linked worktree's (relative paths, sorted). They are
+    /// entered; a reader that acts on what it sees must leave them alone.
+    pub unclear_worktrees: Vec<String>,
     /// Why the mount table could not be read, when a walk that only reads went
     /// on without it. Bind mounts of the same filesystem may then go
     /// undetected on a kernel without `openat2`.
@@ -175,7 +188,8 @@ pub struct ObservedWalk {
     pub walk: WalkOutput,
     /// Outermost paths matched by the ignore set, in discovery order.
     pub ignored: Vec<PrunedRow>,
-    /// Outermost protected paths (`.git`, the store, floors, extra names).
+    /// Outermost protected paths (`.git`, the store, floors, extra names),
+    /// the `.git` of a nested linked worktree included.
     pub protected: Vec<String>,
     /// Paths that could not be listed, inspected or named portably. A
     /// capture refuses the whole tree on the first of these; an observation

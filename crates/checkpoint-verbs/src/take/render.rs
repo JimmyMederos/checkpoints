@@ -151,12 +151,9 @@ pub(super) fn render_take(
             }
         ));
     }
-    for row in &announcement.inert_by_boundary {
-        lines.push(format!(
-            "-- skipped: protected boundary — {} is in the checkpoint but will NOT be written ({})",
-            row.0, row.1
-        ));
-    }
+    lines.extend(checkpoint_reconcile::announce::render_inert(
+        &announcement.inert_by_boundary,
+    ));
     if let Some(override_row) = &announcement.root_override {
         // THE LOUDEST LINE — the ordinary case for this verb, because two
         // worktrees have two absolute paths by definition.

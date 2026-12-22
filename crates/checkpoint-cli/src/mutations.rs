@@ -348,26 +348,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // structured in the --json payload) — unchanged rendering.
     let mut notice_rows: Vec<JsonValue> = Vec::new();
     for n in &file_notices {
-        if n.code == "files/mount-table-unreadable" {
-            // Not a skip: one line saying what could not be detected.
-            let why = n.rows.first().map_or("", |(_, kind)| kind.as_str());
-            lines.push(format!("!! {}: {why}", n.code));
-        } else {
-            lines.push(format!(
-                "!! {}: skipped {} entr{}",
-                n.code,
-                n.total_skipped,
-                if n.total_skipped == 1 { "y" } else { "ies" }
-            ));
-        }
-        lines.extend(notice_detail_lines(
-            &n.code,
-            n.total_skipped,
-            n.rows.iter().map(|(path, _)| path.as_str()),
-        ));
+        lines.extend(notice_lines(&n.code, n.total_skipped, &n.rows));
         let mut row = JsonObject::from([
             ("level", JsonValue::from(n.level.as_str())),
             ("code", JsonValue::from(n.code.as_str())),
+            ("total_skipped", JsonValue::from(n.total_skipped as i64)),
         ]);
         row.set(
             "rows",
@@ -744,23 +729,40 @@ fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
     err.into_checkpoint("store read")
 }
 
-/// The lines that say WHAT a capture notice skipped, for the notices whose
-/// rows a person must see to act on (a mount point's contents are not saved;
-/// naming the directory is the point). Other notices keep their count line.
-pub(crate) fn notice_detail_lines<'a>(
-    code: &str,
-    total: usize,
-    paths: impl Iterator<Item = &'a str>,
-) -> Vec<String> {
-    if code != "files/mount-point-skipped" {
-        return Vec::new();
+/// The lines of one capture notice of a save: how much was skipped, and WHAT,
+/// for the notices whose rows a person must see to act on (the contents of a
+/// mount point or of a nested worktree are not saved; naming the directory is
+/// the point).
+pub(crate) fn notice_lines(code: &str, total: usize, rows: &[(String, String)]) -> Vec<String> {
+    let more = |shown: usize| if total > shown { ", ..." } else { "" };
+    match code {
+        // Not a skip: one line saying what could not be detected.
+        "files/mount-table-unreadable" => {
+            let why = rows.first().map_or("", |(_, kind)| kind.as_str());
+            return vec![format!("!! {code}: {why}")];
+        }
+        "files/nested-worktree-skipped" => {
+            let shown: Vec<&str> = rows.iter().take(3).map(|(path, _)| path.as_str()).collect();
+            return vec![format!(
+                "!! {code}: {total} nested Git worktree(s) not saved here: {}{}; each is saved \
+                 on its own, with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
+                shown.join(", "),
+                more(shown.len()),
+            )];
+        }
+        _ => {}
     }
-    let mut lines: Vec<String> = Vec::new();
-    for path in paths {
-        lines.push(format!("   not saved: {path} is a separate filesystem"));
-    }
-    if total > lines.len() {
-        lines.push(format!("   and {} more (see --json)", total - lines.len()));
+    let mut lines = vec![format!(
+        "!! {code}: skipped {total} entr{}",
+        if total == 1 { "y" } else { "ies" }
+    )];
+    if code == "files/mount-point-skipped" {
+        for (path, _) in rows {
+            lines.push(format!("   not saved: {path} is a separate filesystem"));
+        }
+        if total > rows.len() {
+            lines.push(format!("   and {} more (see --json)", total - rows.len()));
+        }
     }
     lines
 }

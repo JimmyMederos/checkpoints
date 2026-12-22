@@ -324,11 +324,9 @@ nothing is lost, and your other heads do not move.
 
 Always look first: --dry-run prints exactly what would be deleted and
 overwritten and changes nothing. Without --yes the command prints the same
-plan and refuses. A delete set that is unusual needs --confirm-unusual as
-well: more than 100 files or 50 MiB, more than half of the files here (and
-more than 10), or one ckpt cannot assess. A directory other than the one the
-checkpoint was saved from needs --accept-different-root, and
---confirm-unusual if it holds files no checkpoint has.
+plan and refuses. What the plan calls UNUSUAL (over 100 files, 50 MiB or half
+of the tree to delete, say) needs --confirm-unusual as well. A directory other
+than the one the checkpoint was saved from needs --accept-different-root.
 
 If a load stops part way (a file was read-only or held open, the machine
 died), the tree is half one checkpoint and half the other and ckpt refuses
@@ -442,11 +440,9 @@ was is first saved on a pre-restore-* head, and your current head does not
 move. A directory that was empty has nothing to save, and no head is made.
 
 --dry-run FIRST: it prints the measured delete set and changes nothing.
-Without --yes the command prints the same plan and refuses. A delete set that
-is unusual needs --confirm-unusual as well: more than 100 files or 50 MiB,
-more than half of the files here (and more than 10), one ckpt cannot assess,
-or files no checkpoint has in a directory the checkpoint was not saved from.
-This is also how a deleted workspace is brought back from its rescue head:
+Without --yes the command prints the same plan and refuses. What the plan
+calls UNUSUAL needs --confirm-unusual as well (see `ckpt load --help`). This is
+also how a deleted workspace is brought back from its rescue head:
 `ckpt restore-files <rescue head> --root <empty dir> --yes`.
 
 If a restore-files stops part way, ckpt refuses `save` and every restore until

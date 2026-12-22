@@ -617,6 +617,9 @@ pub fn take_from_store(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    lines.extend(checkpoint_reconcile::announce::render_inert(
+        &announcement.inert_by_boundary,
+    ));
     lines.extend(checkpoint_reconcile::announce::render_modes_set(
         &taken.mode_repaired,
     ));

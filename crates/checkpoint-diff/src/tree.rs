@@ -37,7 +37,7 @@
 //! never a refusal: the refusal belongs to the act,
 //! and this verb performs none.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::payload::root_identity;
@@ -54,7 +54,9 @@ use checkpoint_reconcile::ignored::{name_the_rules, IgnoredPaths};
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
 };
-use checkpoint_reconcile::plan::{plan_reconcile, Conflict, DestinationMatcher, Effect};
+use checkpoint_reconcile::plan::{
+    plan_reconcile, Boundary as PlanBoundary, Conflict, DestinationMatcher, Effect,
+};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use crate::budget::ResponseBudget;
@@ -198,6 +200,32 @@ pub(crate) fn diff_tree_with_budget(
         notices.push(notice);
     }
 
+    // A nested worktree's files are nobody's rows and not "unchanged" either.
+    let mut elsewhere: HashSet<&str> = HashSet::new();
+    let mut worktrees: BTreeMap<&str, usize> = BTreeMap::new();
+    for conflict in &plan.conflicts {
+        if let Conflict::InertByBoundary {
+            path,
+            boundary: PlanBoundary::NestedWorktree(worktree),
+        } = conflict
+        {
+            elsewhere.insert(path);
+            *worktrees.entry(worktree).or_default() += 1;
+        }
+    }
+    for (worktree, paths) in worktrees {
+        notices.push(JsonObject::from([
+            ("level", JsonValue::from("loud")),
+            (
+                "message",
+                JsonValue::from(format!(
+                    "{worktree} is a Git worktree of its own: the {paths} path(s) this \
+                     checkpoint holds there were not compared"
+                )),
+            ),
+        ]));
+    }
+
     // ---- EFFECTS -> ROWS ----------------------------------------------------
     let manifest = ManifestMap::new(&from_payload);
     let manifest_entry = |path: &str| -> SideEntry {
@@ -320,7 +348,13 @@ pub(crate) fn diff_tree_with_budget(
     }
 
     // THE COUNTS, taken from the MATCHED rows.
-    let mut summary = summarize(&matched, &manifest.order.clone(), &selectors);
+    let compared: Vec<String> = manifest
+        .order
+        .iter()
+        .filter(|path| !elsewhere.contains(path.as_str()))
+        .cloned()
+        .collect();
+    let mut summary = summarize(&matched, &compared, &selectors);
     let ignored_in_scope = ignored_paths
         .iter()
         .filter(|candidate| {
@@ -483,6 +517,7 @@ fn observe_tree(
         entries: Vec::with_capacity(walked.entries.len()),
         specials: Vec::with_capacity(walked.skipped.len()),
         ignored: ignored.into_left_out(),
+        nested_worktrees: walked.nested_worktrees,
     };
     let mut unreadable: HashMap<String, String> = HashMap::new();
     // Hash every file in one pass on a bounded pool of threads. The store's

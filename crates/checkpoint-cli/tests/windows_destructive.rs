@@ -122,11 +122,11 @@ fn take_never_writes_through_a_junction_that_replaced_a_directory() {
     assert_eq!(names(&outside), ["a.txt"]);
 }
 
-/// An ignored junction is skipped by save. A restore that reaches the
-/// junction during observation refuses before writing. A take of a sibling
-/// file can still put back that file.
+/// An ignored junction is skipped by save, and by every verb that compares
+/// with or restores a checkpoint whose own rules ignore it. A checkpoint that
+/// holds a file beneath it reaches the junction, and refuses before writing.
 #[test]
-fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
+fn an_ignored_junction_is_skipped_unless_the_checkpoint_holds_a_path_there() {
     for (tag, ignore, junction_at) in [
         ("top", "jn\n", "jn"),
         ("in-ignored-dir", "build/\n", "build/jn"),
@@ -175,11 +175,16 @@ fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
             assert_junction_unchanged();
             out
         };
-        let diff = assert_refusal(&["diff", "main"], "fs/link-unsupported");
+        let diff = assert_refusal(&["diff", "before-junction"], "fs/link-unsupported");
         for args in [
-            &["load", "main", "--yes", "--confirm-unusual"][..],
-            &["restore-files", "main", "--yes", "--confirm-unusual"],
-            &["take", "main", "--yes", "--", "."],
+            &["load", "before-junction", "--yes", "--confirm-unusual"][..],
+            &[
+                "restore-files",
+                "before-junction",
+                "--yes",
+                "--confirm-unusual",
+            ],
+            &["take", "before-junction", "--yes", "--", "."],
         ] {
             assert_refusal(args, "fs/link-unsupported");
         }
@@ -199,16 +204,24 @@ fn an_ignored_junction_allows_save_and_a_take_that_selects_a_sibling() {
             );
         }
         assert!(
-            diff.stderr.contains(
-                "`take` refuses when the selection includes the link or a path beneath it"
-            ),
+            diff.stderr
+                .contains("when the checkpoint was saved with that line and holds nothing there"),
             "{}",
             diff.text()
         );
 
-        must_succeed(ckpt(&project, &["take", "main", "--yes", "--", "a.txt"]));
-        assert_eq!(read(project.join("a.txt")), "one", "{tag}");
-        assert_junction_unchanged();
+        must_succeed(ckpt(&project, &["diff", "main"]));
+        for args in [
+            &["take", "before-junction", "--yes", "--", "a.txt"][..],
+            &["take", "main", "--yes", "--", "."],
+            &["restore-files", "main", "--yes"],
+            &["load", "main", "--yes"],
+        ] {
+            std::fs::write(project.join("a.txt"), "two").unwrap();
+            must_succeed(ckpt(&project, args));
+            assert_eq!(read(project.join("a.txt")), "one", "{tag} {args:?}");
+            assert_junction_unchanged();
+        }
     }
 }
 

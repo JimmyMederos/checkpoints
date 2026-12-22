@@ -99,6 +99,37 @@ fn assert_recycle_refuses_bad_blob(w: &World, ws: &Path, code: &str) {
     assert!(!w.ws("a2").exists());
 }
 
+/// Another agent's `git worktree add` inside the released tree.
+#[test]
+fn a_tree_that_holds_a_linked_worktree_is_refused() {
+    if !sudo_ok("a_tree_that_holds_a_linked_worktree_is_refused") {
+        return;
+    }
+    let (w, c1, _) = world("recycle-inner-worktree");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let inner = ws.join(".claude/worktrees/x");
+    w.git(
+        &ws,
+        &["worktree", "add", "-q", "--detach", inner.to_str().unwrap()],
+    );
+    write(&inner, "unsaved.txt", "another agent's work\n");
+    let out = ck(
+        &w,
+        &[
+            "ws",
+            "new",
+            "a2",
+            "--recycle-from",
+            "agent-1",
+            "--sudo-scan",
+        ],
+    );
+    assert_ne!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("ws/nested-vcs"), "{}", out.stderr);
+    assert!(inner.join("unsaved.txt").exists());
+    assert!(ws.join("target/debug/app").exists());
+}
+
 #[test]
 fn a_tree_a_process_uses_is_refused() {
     if !sudo_ok("a_tree_a_process_uses_is_refused") {

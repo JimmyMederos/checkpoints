@@ -261,6 +261,17 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
                     list_lines(label, &named, &mut out);
                 }
             }
+            let rows = announcement.get("inert_by_boundary");
+            let left_alone: Vec<(String, String)> = rows
+                .and_then(JsonValue::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|row| {
+                    let field = |key| row.as_object()?.get(key)?.as_str().map(str::to_string);
+                    Some((field("path")?, field("reason")?))
+                })
+                .collect();
+            out.extend(checkpoint_reconcile::announce::render_inert(&left_alone));
         }
         if let Some(assessment) = consequence.get("assessment").and_then(JsonValue::as_object) {
             let unsaved = assessment.get("never_captured");

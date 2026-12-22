@@ -222,6 +222,11 @@ pub(crate) fn present(
     }
     lines.push(rescue_line);
     lines.push(summary_line);
+    if !outcome.cross_root {
+        lines.extend(checkpoint_reconcile::announce::render_inert(
+            &executed.announcement.inert_by_boundary,
+        ));
+    }
     lines.extend(checkpoint_reconcile::announce::render_modes_set(
         &executed.mode_repaired,
     ));

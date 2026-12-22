@@ -502,7 +502,7 @@ mod describe_tests {
             "-- skipped: protected boundary — gone-prot.txt will NOT be deleted (.git)"
         )));
         assert!(lines.iter().any(|l| l.contains(
-            "-- skipped: protected boundary — inert.txt is in the manifest but will NOT be written"
+            "-- skipped: protected boundary — inert.txt is in the checkpoint but will NOT be written"
         )));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_format::{parse_json, JsonValue};
 
+#[path = "restore_plan/nested_worktrees.rs"]
+mod nested_worktrees;
+
 struct World {
     base: PathBuf,
 }

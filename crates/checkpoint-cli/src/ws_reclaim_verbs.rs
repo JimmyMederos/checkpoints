@@ -149,6 +149,7 @@ fn saved_json(outcome: &SaveOutcome) -> JsonValue {
                         JsonValue::Object(JsonObject::from([
                             ("level", JsonValue::from(n.level.as_str())),
                             ("code", JsonValue::from(n.code.as_str())),
+                            ("total_skipped", count(n.total_skipped as u64)),
                             (
                                 "rows",
                                 JsonValue::Array(
@@ -196,20 +197,10 @@ fn saved_lines(outcome: &SaveOutcome) -> Vec<String> {
             .map(|warning| format!("!! {warning}")),
     );
     for notice in &receipt.notices {
-        lines.push(format!(
-            "!! {}: skipped {} entr{}",
-            notice.code,
-            notice.total_skipped,
-            if notice.total_skipped == 1 {
-                "y"
-            } else {
-                "ies"
-            }
-        ));
-        lines.extend(crate::mutations::notice_detail_lines(
+        lines.extend(crate::mutations::notice_lines(
             &notice.code,
             notice.total_skipped,
-            notice.rows.iter().map(|(path, _)| path.as_str()),
+            &notice.rows,
         ));
     }
     lines

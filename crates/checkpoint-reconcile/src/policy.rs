@@ -173,6 +173,7 @@ pub fn boundary_differs_by_case(policy: &ReconcilePolicy, rel: &str) -> bool {
         floor_prefixes: &policy.floor_prefixes,
         fold: false,
         folding_dirs: &[],
+        nested_worktrees: &[],
     };
     if boundary.check(rel).is_some() {
         return false;
@@ -228,6 +229,7 @@ pub(crate) struct BoundaryPolicy<'a> {
     floor_prefixes: &'a [String],
     fold: bool,
     folding_dirs: &'a [String],
+    nested_worktrees: &'a [String],
 }
 
 impl<'a> BoundaryPolicy<'a> {
@@ -249,7 +251,31 @@ impl<'a> BoundaryPolicy<'a> {
             floor_prefixes: &policy.floor_prefixes,
             fold: policy.fold_boundaries,
             folding_dirs: &policy.folding_dirs,
+            nested_worktrees: &[],
         }
+    }
+
+    /// The linked Git worktrees found below the destination are boundaries
+    /// too.
+    pub(crate) fn with_nested_worktrees(mut self, worktrees: &'a [String]) -> Self {
+        self.nested_worktrees = worktrees;
+        self
+    }
+
+    /// The nested worktree `rel` is in, or stands above: a file written at
+    /// `rel` would need the directory that holds the worktree gone.
+    fn nested_worktree(&self, rel: &str) -> Option<Boundary> {
+        let contains = |outer: &str, inner: &str| match &self.apfs {
+            Some(apfs) => {
+                let key = |path| apfs.names.boundary_key(path);
+                key(outer).contains(&key(inner))
+            }
+            None => prefix_contains(outer, inner, self.fold || self.under_folding_dir(inner)),
+        };
+        self.nested_worktrees
+            .iter()
+            .find(|worktree| contains(worktree, rel) || contains(rel, worktree))
+            .map(|worktree| Boundary::NestedWorktree(worktree.clone()))
     }
 
     /// Does a directory above `rel` fold names (listed by the caller)?
@@ -261,6 +287,10 @@ impl<'a> BoundaryPolicy<'a> {
 
     /// Classify `rel` against the boundaries; `None` = not protected.
     pub(crate) fn check(&self, rel: &str) -> Option<Boundary> {
+        self.check_fixed(rel).or_else(|| self.nested_worktree(rel))
+    }
+
+    fn check_fixed(&self, rel: &str) -> Option<Boundary> {
         if let Some(apfs) = &self.apfs {
             return apfs.check(rel).map(apfs_boundary);
         }
@@ -412,6 +442,32 @@ mod tests {
             prepared_keys <= bound,
             "prepared {prepared_keys} keys, bound was {bound}"
         );
+    }
+
+    #[test]
+    fn a_nested_worktree_bounds_what_is_in_it_and_what_is_in_its_way() {
+        let worktrees = ["agents/w1".to_string()];
+        let apfs = Some(ApfsNamePolicy::CONSERVATIVE);
+        for (apfs_names, fold) in [(None, false), (None, true), (apfs, false)] {
+            let policy = ReconcilePolicy {
+                apfs_names,
+                fold_boundaries: fold,
+                ..ReconcilePolicy::default()
+            };
+            let boundary = BoundaryPolicy {
+                fold,
+                ..BoundaryPolicy::new(&policy).with_nested_worktrees(&worktrees)
+            };
+            let bounded = |path| boundary.check(path).is_some();
+            for path in ["agents/w1/a", "agents/w1", "agents"] {
+                assert!(bounded(path), "{path}");
+            }
+            for path in ["agents/w10/a", "agents/other", "agent", "w1/a"] {
+                assert!(!bounded(path), "{path}");
+            }
+            let folds = fold || apfs_names.is_some();
+            assert_eq!(bounded("Agents/W1/a"), folds);
+        }
     }
 
     #[test]
