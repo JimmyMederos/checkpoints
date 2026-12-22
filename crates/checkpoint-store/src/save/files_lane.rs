@@ -5,7 +5,7 @@ use checkpoint_format::{CheckpointError, JsonValue};
 
 use crate::publish::Publisher;
 
-use checkpoint_capture::payload::{capture_files_cached, CaptureOutcome, CaptureRequest};
+use checkpoint_capture::payload::{capture_files, CaptureOutcome, CaptureRequest};
 use checkpoint_fs::PlatformRootedDir;
 
 /// A publishing `CaptureSink`: every captured file's bytes flow to the CAS
@@ -143,18 +143,11 @@ pub fn captured_files_lane_with_notices(
         &publisher.paths().root,
     )?;
     root.forbid_identity(store_identity);
-    // The stat cache lives inside the store, keyed by the capture root, and
-    // is read and written through the store handle the publisher holds.
-    let cache = checkpoint_capture::StatCacheOptions::in_store(
-        std::sync::Arc::new(publisher.rooted().try_clone()?),
-        &publisher.paths().root,
-        &checkpoint_capture::payload::root_identity(root_path),
-    );
     // Blobs are published as ONE batch: staged without per-object fsync,
     // then synced/renamed/dir-synced in parallel, all complete BEFORE
     // `with_batch` returns, i.e. before any manifest or record can name them.
     let outcome: CaptureOutcome = publisher.with_batch(|batch| {
-        capture_files_cached(
+        capture_files(
             root_path,
             &root,
             // The pinned public signature borrows the request; capture_files
@@ -173,7 +166,6 @@ pub fn captured_files_lane_with_notices(
             },
             &mut PublishingSink { batch },
             &NoProbe,
-            Some(&cache),
         )
     })?;
     let notices = outcome

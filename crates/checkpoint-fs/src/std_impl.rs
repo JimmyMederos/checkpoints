@@ -19,7 +19,7 @@
 //!   are re-checked by `fstat` on the returned handle (C4).
 //!
 //! - [`DirHandle::symlink_metadata`] is ONE `statx(dirfd, name,
-//!   AT_SYMLINK_NOFOLLOW)`: type, size, mode and the stat-cache tuple in one
+//!   AT_SYMLINK_NOFOLLOW)`: type, size, mode and the stamp tuple in one
 //!   syscall, relative to the handle.
 //!
 //! The flag values come from rustix's own audited tables. Directory enumeration is
@@ -124,7 +124,7 @@ fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
 }
 
 /// Darwin's `stat` carries the birth time, so one `fstatat` gives the whole
-/// stamp the stat cache compares.
+/// stamp `checkpoint_capture::StatStamp` compares.
 #[cfg(target_os = "macos")]
 fn meta_of_stat(st: &rustix::fs::Stat) -> EntryMeta {
     let st_mode = u32::from(st.st_mode);

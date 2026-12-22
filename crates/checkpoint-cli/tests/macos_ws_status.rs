@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use checkpoint_capture::{root_identity, stat_cache::cache_file_for};
 use checkpoint_format::{parse_json, JsonValue};
 use checkpoint_workspace::registry::{AdoptRequest, Registry};
 
@@ -163,7 +162,9 @@ fn status_leaves_the_store_cache_and_git_index_untouched() {
         ],
     );
     ok(&project, &["save"]);
-    let cache = cache_file_for(&project.join(".checkpoints"), &root_identity(&project));
+    let cache = project.join(".checkpoints/cache/stat-old.bin");
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(&cache, b"a table of an older version").unwrap();
     let index = project.join(".git/index");
     // Give Git stale stat data for a file whose bytes still match the index.
     fs::File::open(project.join("notes"))

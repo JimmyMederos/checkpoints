@@ -110,8 +110,7 @@ pub(super) fn resolve_target(
 /// only the refusal consults the canonical form. A lexical escape is not
 /// the only way in, so the lexical prefix check runs first and the
 /// canonical one follows: the store root exists, the target may not —
-/// canonicalize its deepest existing ancestor and re-append the tail (the
-/// same check checkpoint-salvage runs on `--dest`).
+/// canonicalize its deepest existing ancestor and re-append the tail.
 fn assert_not_inside_store(path: &Path, store_root: &Path) -> Result<(), Error> {
     let store = lexical_resolve(store_root)?;
     let display = path.display().to_string();

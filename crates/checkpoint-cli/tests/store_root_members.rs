@@ -1,7 +1,7 @@
-//! The members the engine really writes at a store root are all known to
-//! salvage: a store that has been through init, save, `ws adopt`, GC and
-//! `upgrade --repack` reports no unknown members, and a file dropped into
-//! the root is reported.
+//! The members the engine really writes at a store root are the ones
+//! docs/STORE-FORMAT.md lists: a store that has been through init, save,
+//! `ws adopt`, GC and `upgrade --repack` has no other, and a file or folder
+//! somebody drops into the root harms nothing and is left alone.
 #![cfg(unix)]
 #![allow(dead_code)]
 
@@ -10,8 +10,24 @@ mod ws_sandbox;
 
 use std::fs;
 
-use checkpoint_fs::PlatformRootedDir;
-use checkpoint_salvage::scan::scan_store;
+/// Every member of the layout table in docs/STORE-FORMAT.md section 2.
+const DOCUMENTED: [&str; 15] = [
+    "store.json",
+    "current-head.json",
+    "heads",
+    "records",
+    "objects",
+    "tmp",
+    "journal.jsonl",
+    "journal-pending",
+    "quarantine",
+    "lock.guard",
+    "lock.json",
+    "restore",
+    "gc",
+    "cache",
+    "workspaces",
+];
 
 fn root_members(store: &std::path::Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(store)
@@ -23,7 +39,7 @@ fn root_members(store: &std::path::Path) -> Vec<String> {
 }
 
 #[test]
-fn a_store_the_engine_has_used_has_no_unknown_members_and_a_stray_is_reported() {
+fn a_used_store_has_only_the_documented_members_and_a_stray_is_harmless() {
     let sb = ws_sandbox::Sandbox::new("root-members");
     let tree = sb.tree("w1");
     sb.adopt(&tree);
@@ -47,14 +63,23 @@ fn a_store_the_engine_has_used_has_no_unknown_members_and_a_stray_is_reported() 
             "the engine did not write {expected}: {members:?}"
         );
     }
-    let root = PlatformRootedDir::open(&sb.store()).unwrap();
-    assert_eq!(
-        scan_store(&root).unknown_members,
-        Vec::<String>::new(),
-        "root members: {members:?}"
-    );
+    for member in &members {
+        assert!(
+            DOCUMENTED.contains(&member.as_str()),
+            "{member}: {members:?}"
+        );
+    }
 
-    fs::write(sb.store().join("stray.txt"), "not ours\n").unwrap();
-    let root = PlatformRootedDir::open(&sb.store()).unwrap();
-    assert_eq!(scan_store(&root).unknown_members, vec!["stray.txt"]);
+    fs::write(sb.store().join("notes.txt"), "not ours\n").unwrap();
+    fs::create_dir(sb.store().join("backup-dir")).unwrap();
+    fs::write(sb.store().join("backup-dir/x"), "x").unwrap();
+    let verify = sb.ckpt(&["verify"]);
+    assert_eq!(verify.code, 0, "{}{}", verify.stdout, verify.stderr);
+    let gc = sb.ckpt(&["gc", "--yes"]);
+    assert_eq!(gc.code, 0, "{}{}", gc.stdout, gc.stderr);
+    assert_eq!(
+        fs::read(sb.store().join("notes.txt")).unwrap(),
+        b"not ours\n"
+    );
+    assert_eq!(fs::read(sb.store().join("backup-dir/x")).unwrap(), b"x");
 }

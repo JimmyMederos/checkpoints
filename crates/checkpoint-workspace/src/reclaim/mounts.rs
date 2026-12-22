@@ -164,7 +164,7 @@ pub fn find_nested_mounts_with(
         }
         Ok(())
     };
-    let threads = checkpoint_capture::stat_cache::default_threads().max(1);
+    let threads = checkpoint_capture::stat::default_threads().max(1);
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| loop {

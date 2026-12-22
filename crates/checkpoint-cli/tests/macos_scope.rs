@@ -439,9 +439,8 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 /// A volume mounted inside the STORE (over `tmp/`, where blobs are staged,
-/// or `cache/`, where the stat cache is written) receives nothing: every
-/// store authority refuses to cross a mount on macOS. Staging refuses the
-/// save; the cache, being optional, is simply not written.
+/// or `cache/`, which a save does not use) receives nothing: every store
+/// authority refuses to cross a mount on macOS, so staging refuses the save.
 #[test]
 fn a_volume_mounted_inside_the_store_is_never_written() {
     if std::env::var_os("CKPT_TEST_HDIUTIL").is_none_or(|v| v != "1") {
@@ -481,9 +480,8 @@ fn a_volume_mounted_inside_the_store_is_never_written() {
             outcome.stdout,
             outcome.stderr
         );
-        // Staging needs `tmp/`, so a volume over it refuses the save. The
-        // stat cache is optional: a volume over `cache/` only means this
-        // save neither reads nor writes it, and the save still publishes.
+        // Staging needs `tmp/`, so a volume over it refuses the save. One
+        // over `cache/` is none of its business: the save publishes.
         if member == "tmp" {
             assert_ne!(outcome.code, 0, "{}", outcome.stdout);
             assert!(

@@ -1,7 +1,7 @@
 //! The lock-time recheck of the objects a save is about to name.
 //!
 //! Capture, and every "do we already hold this object?" decision it makes
-//! (the batch's `holds`, the pack index, the stat cache), run BEFORE the
+//! (the batch's `holds`, the pack index), run BEFORE the
 //! store lock: holding the lock across a capture would serialise every
 //! agent's cold save. An object that was only deduped, never written, can
 //! therefore be swept by a collection between that decision and the lock: an

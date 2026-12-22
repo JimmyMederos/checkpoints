@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use checkpoint_capture::stat_cache::default_threads;
+use checkpoint_capture::stat::default_threads;
 use checkpoint_capture::walk::PrunedRow;
 use checkpoint_format::os_code;
 use checkpoint_fs::EntryKind;
