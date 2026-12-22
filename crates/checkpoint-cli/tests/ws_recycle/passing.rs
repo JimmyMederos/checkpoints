@@ -136,3 +136,28 @@ fn one_that_ends_does_not_stop_a_stale_reclaim() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!ws.exists(), "{}{}", out.stdout, out.stderr);
 }
+
+/// A tree with a real holder is settled at once, so nothing was learnt of the
+/// process beside it: for the next tree it is waited for.
+#[test]
+fn one_seen_beside_a_holder_is_waited_for_at_the_next_tree() {
+    if !sudo_ok("one_seen_beside_a_holder_is_waited_for_at_the_next_tree") {
+        return;
+    }
+    let (w, c1, _c2) = world("passing-two");
+    for name in ["agent-1", "agent-2"] {
+        ok(&w, &["ws", "new", name, "--rev", &c1, "--no-sync"]);
+        ok(&w, &["ws", "release", name]);
+    }
+    let (held, free) = (w.ws("agent-1"), w.ws("agent-2"));
+    let pushed = ["update-ref", "refs/remotes/origin/main", "HEAD"];
+    w.git(&w.proj(), &pushed);
+    let env = [("HELD", held.to_str().unwrap())];
+    let script = format!("(cd \"$HELD\" && exec sleep 60) & {START} shift 2; \"$@\"");
+    let args = ["ws", "reclaim", "--stale", "--yes", "--idle", "0s"];
+    let Some(out) = alone(&w, &script, &env, &args) else {
+        return;
+    };
+    assert!(held.exists(), "{}{}", out.stdout, out.stderr);
+    assert!(!free.exists(), "{}{}", out.stdout, out.stderr);
+}

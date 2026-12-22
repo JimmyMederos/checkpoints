@@ -29,7 +29,7 @@ pub fn holders(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) {
     static STAYED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
     let stayed = || STAYED.lock().unwrap_or_else(|p| p.into_inner());
     let first = Instant::now();
-    let (seen, asked) = again_while_passing(
+    let ((seen, asked), waited) = again_while_passing(
         || {
             let mut seen = Activity::default();
             scan_processes(tree, &mut seen);
@@ -50,18 +50,22 @@ pub fn holders(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) {
             }
         },
     );
-    stayed().extend(seen.unreadable_processes.iter().map(|(pid, _)| *pid));
+    // Only after the whole wait: a holder ends the looks at once.
+    if waited >= AT_MOST {
+        stayed().extend(seen.unreadable_processes.iter().map(|(pid, _)| *pid));
+    }
     (seen, asked)
 }
 
 type Look = (Activity, Result<(), String>);
 
-/// `pause` waits a little, and says how long ago the first look was.
+/// `pause` waits a little, and says how long ago the first look was. With what
+/// was found, how long it took.
 fn again_while_passing(
     mut look: impl FnMut() -> Look,
     stays: impl Fn(u32) -> bool,
     mut pause: impl FnMut(&[(u32, String)]) -> Duration,
-) -> Look {
+) -> (Look, Duration) {
     let mut found = look();
     let mut since = Duration::ZERO;
     while since < AT_MOST {
@@ -76,7 +80,7 @@ fn again_while_passing(
         since = pause(unread);
         found = look();
     }
-    found
+    (found, since)
 }
 
 /// Only a reason to look again now, never an answer.
@@ -116,7 +120,7 @@ mod tests {
     /// uninspected, how many looks and how long.
     fn run(looks: &[Look], stays: &[u32]) -> (Look, usize, Duration) {
         let (mut made, mut waited) = (0, Duration::ZERO);
-        let found = again_while_passing(
+        let (found, since) = again_while_passing(
             || {
                 made += 1;
                 looks[(made - 1).min(looks.len() - 1)].clone()
@@ -127,6 +131,7 @@ mod tests {
                 waited
             },
         );
+        assert_eq!(since, waited);
         (found, made, waited)
     }
 
