@@ -799,7 +799,7 @@ Any named role can be raised with `CHECKPOINT_RS_BUDGET_OVERRIDES="record=16MiB"
 | head file | 2 MiB |
 | record file | 4 MiB |
 | restore intent | 64 MiB |
-| journal: per line / whole file / retained rows / retained row bytes / witness bytes | 16 MiB / 64 MiB / 64 Ki rows / 64 MiB / 64 MiB |
+| journal: per line / whole file | 16 MiB / 64 MiB |
 | directory enumeration (`dir-entries`) | 64 Ki entries |
 | recover walk: directories / entries / records / record bytes | 64 Ki / 128 Ki / 64 Ki / 32 MiB (operation-wide, not per shard) |
 | parser nesting | 1024 levels (`MAX_DEPTH`) |

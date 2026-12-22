@@ -48,8 +48,8 @@
 //! kernel about each entry RELATIVE TO THAT HANDLE (`statx(dirfd, name,
 //! AT_SYMLINK_NOFOLLOW)` on Linux): one syscall per file, no per-file path
 //! resolution, no file opened. The stat it makes is kept
-//! ([`WalkedEntry::stamp`]) for metadata observations and the stat cache.
-//! Capture and content comparison still read every selected file.
+//! ([`WalkedEntry::stamp`]) for metadata observations. Capture and
+//! content comparison still read every selected file.
 //! Statting on a thread pool was measured and does not pay on a warm tree
 //! (same CPU, same wall), so files are statted inline, in discovery order.
 
@@ -116,9 +116,7 @@ pub struct WalkedEntry {
     pub kind: WalkEntryKind,
     /// The stat tuple of the walk's own lstat of this file, when the
     /// platform's rooted backend reports one in that same call (Linux). It
-    /// can be used as the pre-read metadata observation when recording a
-    /// historical cache row. It never proves unchanged content. Always
-    /// `None` for links.
+    /// never proves unchanged content. Always `None` for links.
     pub stamp: Option<StatStamp>,
 }
 

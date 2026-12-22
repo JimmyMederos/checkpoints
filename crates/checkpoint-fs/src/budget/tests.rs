@@ -84,23 +84,13 @@ fn calibrated_roles_cover_the_corpus_with_the_stated_headroom() {
     // The corpus maxima the calibration text cites (14 fixtures,
     // 2026-08-21): each calibrated default must be >= corpus_max x 4096,
     // except the content-model-derived roles documented per constant.
-    let corpus: [(&str, u64, ByteBudget); 13] = [
+    let corpus: [(&str, u64, ByteBudget); 10] = [
         ("store-config", 806, ByteBudget::STORE_CONFIG),
         ("current-head", 55, ByteBudget::CURRENT_HEAD),
         ("head", 406, ByteBudget::HEAD),
         ("record", 737, ByteBudget::RECORD),
         ("journal-line", 925, ByteBudget::JOURNAL_LINE),
-        // Journal aggregate roles: file bytes /
-        // rows / retained parsed bytes / republish payload, all off the
-        // history-window maxima (10171 B file, 12 rows).
         ("journal-bytes", 10171, ByteBudget::JOURNAL_BYTES),
-        ("journal-rows", 12, ByteBudget::JOURNAL_ROWS),
-        ("journal-row-bytes", 10171, ByteBudget::JOURNAL_ROW_BYTES),
-        (
-            "journal-witness-bytes",
-            10171,
-            ByteBudget::JOURNAL_WITNESS_BYTES,
-        ),
         // Operation-wide traversal roles.
         ("walk-dirs", 13, ByteBudget::WALK_DIRS),
         ("walk-entries", 24, ByteBudget::WALK_ENTRIES),

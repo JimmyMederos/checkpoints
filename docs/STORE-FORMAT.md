@@ -197,9 +197,8 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
   `recover/tests/damaged_records.rs :: ref_and_list_verify_record_id_and_integrity_hashes`.
 - R3a. A read is bound to the id it was asked for: a record that verifies on
   its own but is filed under another id (`records/<hh>/<X>.json` holding
-  record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
-  re-files such a record under its verified id. Tests: `history/tests/hostile.rs
-  :: a_record_filed_under_another_id_is_refused_not_served`;
+  record Y) is `record/misfiled`, which verify reports DAMAGED. Tests:
+  `history/tests/hostile.rs :: a_record_filed_under_another_id_is_refused_not_served`;
   `integrity/tests/verify/evidence.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
