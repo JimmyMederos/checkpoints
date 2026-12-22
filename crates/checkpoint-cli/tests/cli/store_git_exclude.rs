@@ -60,10 +60,7 @@ fn git(cwd: &Path, args: &[&str]) -> String {
 
 /// `ckpt <args>` in `cwd`, which must succeed: what it printed.
 fn ckpt(cwd: &Path, args: &[&str]) -> String {
-    let (code, out, err) = say(Command::new(BIN)
-        .current_dir(cwd)
-        .args(args)
-        .env_remove("CHECKPOINT_ENV_KEY"));
+    let (code, out, err) = say(Command::new(BIN).current_dir(cwd).args(args));
     assert_eq!(code, 0, "ckpt {args:?}: {out}{err}");
     assert_eq!(err, "", "ckpt {args:?}");
     out

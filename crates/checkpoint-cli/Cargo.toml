@@ -38,8 +38,6 @@ checkpoint-store = { path = "../checkpoint-store" }
 checkpoint-capture = { path = "../checkpoint-capture" }
 # checkpoint-fs: PlatformRootedDir acquisition of the live-tree authority
 checkpoint-fs = { path = "../checkpoint-fs" }
-# checkpoint-cas: BlobReader over lane payloads during restore planning
-checkpoint-cas = { path = "../checkpoint-cas" }
 # checkpoint-reconcile: the shared planner and restore ceremony executor
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 # checkpoint-verbs: the composition bridge (build_restore_plan,
@@ -49,12 +47,9 @@ checkpoint-verbs = { path = "../checkpoint-verbs" }
 # starter `.ckptignore` that `init` offers
 checkpoint-workspace = { path = "../checkpoint-workspace" }
 
-[target.'cfg(unix)'.dependencies]
-# Nonblocking open so a FIFO passed as --key-file cannot wait for a writer.
-rustix = { version = "1", features = ["fs"] }
-
 [dev-dependencies]
 checkpoint-testdir = { path = "../checkpoint-testdir" }
+checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }

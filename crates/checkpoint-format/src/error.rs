@@ -20,8 +20,6 @@ pub enum ErrorKind {
     /// Stored bytes did not match the address they were stored under
     /// (`CheckpointIntegrityError`).
     Integrity,
-    /// A sealed ENV entry could not be opened (`CheckpointKeyError`).
-    Key,
     /// The per-project single-writer lock is held elsewhere
     /// (`CheckpointLockError`).
     Lock,
@@ -40,7 +38,6 @@ impl ErrorKind {
         match self {
             ErrorKind::Refusal => "CheckpointRefusal",
             ErrorKind::Integrity => "CheckpointIntegrityError",
-            ErrorKind::Key => "CheckpointKeyError",
             ErrorKind::Lock => "CheckpointLockError",
             ErrorKind::Io => "Error",
         }
@@ -100,15 +97,6 @@ pub fn integrity_error(
     CheckpointError::new(ErrorKind::Integrity, code, message, detail)
 }
 
-/// Build a key error (`CheckpointKeyError`).
-pub fn key_error(
-    code: &'static str,
-    message: impl Into<String>,
-    detail: JsonObject,
-) -> CheckpointError {
-    CheckpointError::new(ErrorKind::Key, code, message, detail)
-}
-
 impl CheckpointError {
     /// Wrap a raw OS error. The errno spelling (`ENOENT`, `EACCES`, `EIO`, …)
     /// becomes BOTH `code` and `detail["code"]` — that is exactly where
@@ -151,7 +139,6 @@ mod tests {
             ErrorKind::Integrity.js_class_name(),
             "CheckpointIntegrityError"
         );
-        assert_eq!(ErrorKind::Key.js_class_name(), "CheckpointKeyError");
         assert_eq!(ErrorKind::Lock.js_class_name(), "CheckpointLockError");
         // Io models a raw OS error with an errno `.code`, not a checkpoint class.
         assert_eq!(ErrorKind::Io.js_class_name(), "Error");

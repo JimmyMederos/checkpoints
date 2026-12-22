@@ -32,8 +32,8 @@ use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
 use crate::emit::emit;
 use crate::store::{
-    explicit_store_root, has_default_name, init_hint, locate_store, preflight_key_input,
-    resolve_store, CliError, OpenedStore, DEFAULT_STORE_DIR,
+    explicit_store_root, has_default_name, init_hint, locate_store, resolve_store, CliError,
+    OpenedStore, DEFAULT_STORE_DIR,
 };
 use crate::store_exclude::keep_from_git;
 use checkpoint_format::layout::WORKSPACE_MARKER;
@@ -65,14 +65,12 @@ fn lexical_root(raw: &str) -> PathBuf {
 
 /// `init`: choose explicit, stored, or cwd-basename project identity;
 /// mint fresh CLI stores with `root_id = project_id`; preserve an existing
-/// store's stamped root identity byte-for-byte. External key bytes are read
-/// before any init effect and derived against the winning stored KDF.
+/// store's stamped root identity byte-for-byte.
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // `init` creates a store where it stands (or where --store says): it
     // never adopts a store found further up.
     crate::in_workspace::refuse_init(parsed)?;
     let store_root = explicit_store_root(parsed)?;
-    let key_input = preflight_key_input(parsed)?;
     let hint = init_hint(&store_root)?;
     let project = parsed
         .flag("project")
@@ -102,21 +100,7 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         .and_then(|config| config.root_id());
     let root_id = stored_root_id.unwrap_or(project.as_str()).to_owned();
 
-    // Existing stores can derive before repair/mutation. Fresh stores need
-    // the KDF salt minted by the initializer, so derivation follows init but
-    // never re-reads the external pathname/environment.
-    let derived_before_init = hint
-        .config
-        .as_ref()
-        .is_some_and(|config| stored_root_id.is_some() && key_input.can_derive_before_init(config));
-    if derived_before_init {
-        let config = hint.config.as_ref().expect("checked above");
-        let _ = key_input.derive(config)?;
-    }
     let outcome = checkpoint_store::init_store(&store_root, &project, &root_id, now_epoch_ms)?;
-    if !derived_before_init {
-        let _ = key_input.derive(outcome.store.config())?;
-    }
     let mut payload = JsonObject::from([
         ("store", JsonValue::from(store_root.display().to_string())),
         (
@@ -251,9 +235,8 @@ fn refuse_over_interrupted_restore(
     Ok((hold, head, existed))
 }
 
-/// `save --files --root <dir>`: capture a files lane THE SAME WAY the
-/// journey pipeline captures it, then run it through the FULL production
-/// save verb [`checkpoint`]. Everything the
+/// `save --files --root <dir>`: capture the files lane, then run it through
+/// the FULL production save verb [`checkpoint`]. Everything the
 /// old hand-rolled head wiring bypassed now happens INSIDE the verb: parent
 /// derivation from the head's tip (the derive-from-head law), displaced-tip
 /// rescue on a rewound head, the crash seams, the command journal row, and
@@ -273,8 +256,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     let root_id = opened.config.root_id().unwrap_or("").to_string();
 
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
-    // comes from the SAME capture implementation the full journey uses
-    // (one shared helper in checkpoint-store).
+    // comes from the one capture helper in checkpoint-store.
     let detected = detected_output(parsed, &tree, &opened.root);
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),

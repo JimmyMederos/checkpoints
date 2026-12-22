@@ -8,35 +8,15 @@ use checkpoint_history::error::Error;
 use checkpoint_history::lanes::FILES_LANE;
 use checkpoint_history::read_manifest;
 use checkpoint_history::store::StoreReader;
-use checkpoint_integrity::envelope::{KeyProvider, StaticKeyProvider};
 use checkpoint_integrity::prove::prove_checkpoint;
 use checkpoint_integrity::verify::verify_store;
 
 use super::semantics::field;
 use super::{thrown, Produced};
-use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
 
-pub(super) fn verify_answer(
-    store: &StoreReader,
-    expected: &ExpectedDoc,
-    with_key: bool,
-    now: f64,
-) -> Result<JsonValue, Error> {
-    let key_id = expected
-        .constant_str("key_id")
-        .unwrap_or_else(|_| "conformance-key".to_string());
-    let key_version = expected
-        .constant_str("key_version")
-        .unwrap_or_else(|_| "1".to_string());
-    let provider =
-        with_key.then(|| StaticKeyProvider::new().insert(&key_id, &key_version, &[0x03; 32]));
-    verify_store(
-        store,
-        provider.as_ref().map(|p| p as &dyn KeyProvider),
-        true,
-        || now,
-    )
+pub(super) fn verify_answer(store: &StoreReader, now: f64) -> Result<JsonValue, Error> {
+    verify_store(store, true, || now)
 }
 
 // ---- prove ------------------------------------------------------------------

@@ -22,7 +22,6 @@ fn ckpt_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Outcome {
         .env_remove("HOME")
         .env_remove("HOMEDRIVE")
         .env_remove("HOMEPATH")
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("spawn ckpt");
     Outcome {

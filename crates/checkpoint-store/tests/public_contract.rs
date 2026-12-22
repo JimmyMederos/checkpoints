@@ -65,10 +65,6 @@ fn frozen_module_surface_still_compiles() {
         JOURNAL_FILE, JOURNAL_HEAL_CRASH_POINT,
     };
     #[allow(unused_imports)]
-    use checkpoint_store::lane_env::{
-        capture_env, no_env_key_refusal, EnvCaptureSpec, EnvProviderSpec, RawEnvEntry,
-    };
-    #[allow(unused_imports)]
     use checkpoint_store::lock::{
         pause_point, with_lock, LockNotice, LockStamp, StoreLock, LOCK_FILE, PAUSE_POINTS,
         UNREADABLE_LOCK_GRACE_MS,
@@ -83,9 +79,8 @@ fn frozen_module_surface_still_compiles() {
     use checkpoint_store::record::{MintArgs, MintedRecord, RecordWriter};
     #[allow(unused_imports)]
     use checkpoint_store::save::{
-        captured_files_lane, captured_files_lane_with_notices, checkpoint, save_journey,
-        save_prefix, CheckpointArgs, CheckpointReceipt, EnvJourneySpec, FilesJourneySpec,
-        JourneyReceipt, Notice, SaveArgs, SaveJourney, SaveReceipt, StateJourneySpec,
+        captured_files_lane, captured_files_lane_with_notices, checkpoint, save_prefix,
+        CheckpointArgs, CheckpointReceipt, Notice, SaveArgs, SaveReceipt,
     };
     #[allow(unused_imports)]
     use checkpoint_store::travel::{
@@ -120,7 +115,7 @@ fn cleanup_modules_remain_private() {
     }
 
     let save = fs::read_to_string(source.join("save.rs")).expect("read save.rs");
-    for module in ["checkpoint", "journey", "prefix"] {
+    for module in ["checkpoint", "files_lane", "prefix"] {
         assert_private_module(&save, module);
     }
 
@@ -156,9 +151,6 @@ fn store_owned_refusal_snapshot_is_exact() {
         "cas/address-unverified",
         "cas/corrupt-object",
         "ceremony/confirmation-required",
-        "cli/no-env-key",
-        "env/bad-payload",
-        "env/entry-not-unicode",
         // Also asserted by the streaming content-comparison unit tests.
         "files/root-inside-store",
         "fs/budget-exceeded",

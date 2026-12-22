@@ -18,7 +18,7 @@ mod cases {
     use checkpoint_format::{JsonObject, JsonValue, RecordId};
     use checkpoint_history::lanes::{read_manifest, FILES_LANE};
     use checkpoint_reconcile::announce::CapturedPaths;
-    use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+    use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
     use checkpoint_store::Publisher;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -75,27 +75,27 @@ mod cases {
         })
         .unwrap();
         let publisher = Publisher::open(&store.path).unwrap();
-        let mut journey = SaveJourney {
-            publisher: &publisher,
-            project_id: "verbs-project",
-            root_id: "verbs-root",
-            producer_app: "checkpoint",
-            producer_version: "0.0.0",
-            now: &clock,
-            files: Some(FilesJourneySpec {
-                root_path: project.path.clone(),
-                request: CaptureRequest {
-                    store_root: Some(store.path.clone()),
-                    ..Default::default()
-                },
-            }),
-            env: None,
-            state: None,
-            parent: None,
-        };
-        let receipt = save_journey(&mut journey).unwrap();
-        // save_journey moves no head; the record id IS the ref.
-        let record_id = receipt.save.record.id().as_str().to_string();
+        let files = captured_files_lane(
+            &publisher,
+            &project.path,
+            &CaptureRequest {
+                store_root: Some(store.path.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let receipt = save_prefix(
+            &publisher,
+            "verbs-project",
+            "verbs-root",
+            &SaveArgs {
+                source_tree: Some(&project.path),
+                ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+            },
+        )
+        .unwrap();
+        // save_prefix moves no head; the record id IS the ref.
+        let record_id = receipt.record.id().as_str().to_string();
         Fixture {
             project,
             store,

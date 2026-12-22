@@ -8,28 +8,10 @@ use checkpoint_format::{CheckpointError, JsonValue};
 use checkpoint_fs::{ByteBudget, DirEntryInfo, EntryMeta};
 use checkpoint_history::error::Error;
 use checkpoint_history::store::StoreReader;
-use checkpoint_integrity::envelope::{KeyDerivation, KeyProvider, SealedEntry, StaticKeyProvider};
 use checkpoint_integrity::receipts::{GoneExplanation, StoreFs};
-use zeroize::Zeroizing;
 
 #[test]
 fn frozen_root_and_module_surfaces_compile() {
-    {
-        #[allow(unused_imports)]
-        use checkpoint_integrity::crypto::{
-            gcm256_open, gcm256_seal, hkdf_sha256, random_bytes, same_secret, scrypt,
-            DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R, KEY_BYTES, NONCE_BYTES,
-            SALT_BYTES, TAG_BYTES,
-        };
-    }
-    {
-        #[allow(unused_imports)]
-        use checkpoint_integrity::envelope::{
-            key_from_passphrase, key_material_from_input, open_all, open_value, same_secret,
-            seal_value, KeyDerivation, KeyProvider, SealedEntry, StaticKeyProvider,
-            DEFAULT_SCRYPT_N, DEFAULT_SCRYPT_P, DEFAULT_SCRYPT_R,
-        };
-    }
     {
         #[allow(unused_imports)]
         use checkpoint_integrity::prove::{
@@ -56,9 +38,8 @@ fn frozen_root_and_module_surfaces_compile() {
     {
         #[allow(unused_imports)]
         use checkpoint_integrity::{
-            key_from_passphrase, prove_checkpoint, render_prove, render_verify, verify_store,
-            KeyProvider, StaticKeyProvider, CANNOT_TELL_CODES, NOT_PROVED, PROVED,
-            PROVE_CANNOT_TELL, VERIFY_SCHEMA_VERSION,
+            prove_checkpoint, render_prove, render_verify, verify_store, CANNOT_TELL_CODES,
+            NOT_PROVED, PROVED, PROVE_CANNOT_TELL, VERIFY_SCHEMA_VERSION,
         };
     }
 }
@@ -68,71 +49,7 @@ fn frozen_root_and_module_surfaces_compile() {
 #[allow(clippy::type_complexity)]
 #[test]
 fn frozen_function_signatures_and_data_shapes_compile() {
-    use checkpoint_integrity::{b64, crypto, envelope, prove, receipts, verify};
-
-    let _: fn(&str) -> Vec<u8> = b64::decode_lenient;
-    let _: fn(&[u8]) -> String = b64::encode_standard;
-
-    let _: fn(&[u8], &[u8], &[u8], usize) -> Vec<u8> = crypto::hkdf_sha256;
-    let _: fn(&[u8], &[u8], u64, u32, u32, usize) -> Vec<u8> = crypto::scrypt;
-    let _: fn(usize) -> Vec<u8> = crypto::random_bytes;
-    let _: fn(&[u8; 32], &[u8; 12], &[u8], &[u8]) -> (Vec<u8>, [u8; 16]) = crypto::gcm256_seal;
-    let _: fn(&[u8; 32], &[u8; 12], &[u8], &[u8], &[u8; 16]) -> Option<Vec<u8>> =
-        crypto::gcm256_open;
-    let _: fn(&[u8], &[u8]) -> bool = crypto::same_secret;
-
-    let _: fn() -> StaticKeyProvider = StaticKeyProvider::new;
-    let _: fn(StaticKeyProvider, &str, &str, &[u8]) -> StaticKeyProvider =
-        StaticKeyProvider::insert;
-    let _: fn(&str, &[u8], u64, u32, u32) -> Result<Vec<u8>, CheckpointError> =
-        envelope::key_from_passphrase;
-    let _: fn(
-        &dyn KeyProvider,
-        &JsonValue,
-        &JsonValue,
-        &JsonValue,
-        &JsonValue,
-        Option<&JsonValue>,
-        &str,
-    ) -> Result<JsonValue, CheckpointError> = envelope::seal_value;
-    let _: fn(&str, &str) -> bool = envelope::same_secret;
-    let _: fn(
-        &[u8],
-        &[u8],
-        u64,
-        u32,
-        u32,
-    ) -> Result<(Zeroizing<Vec<u8>>, KeyDerivation), CheckpointError> =
-        envelope::key_material_from_input;
-    let _: fn(
-        &dyn KeyProvider,
-        &JsonValue,
-        &JsonValue,
-        &JsonValue,
-        Option<&JsonValue>,
-    ) -> Result<Vec<u8>, CheckpointError> = envelope::open_value;
-    let _: fn(
-        &dyn KeyProvider,
-        &[SealedEntry],
-        Option<&JsonValue>,
-    ) -> Result<Vec<JsonValue>, CheckpointError> = envelope::open_all;
-    let _ = SealedEntry {
-        name: JsonValue::Null,
-        scope: JsonValue::Null,
-        envelope: JsonValue::Null,
-    };
-    fn provider_call(
-        provider: &dyn KeyProvider,
-        key_id: &JsonValue,
-        key_version: &JsonValue,
-    ) -> Result<Option<Vec<u8>>, CheckpointError> {
-        provider.get_key(key_id, key_version)
-    }
-    let _: fn(
-        &dyn KeyProvider,
-        &JsonValue,
-        &JsonValue,
-    ) -> Result<Option<Vec<u8>>, CheckpointError> = provider_call;
+    use checkpoint_integrity::{prove, receipts, verify};
 
     fn prove_calls(store: &StoreReader, path: &Path) {
         let now = 0.0;
@@ -173,31 +90,14 @@ fn frozen_function_signatures_and_data_shapes_compile() {
     };
 
     let _: fn(&str) -> &'static str = verify::classify_error_code;
-    fn verify_call(
-        store: &StoreReader,
-        provider: Option<&dyn KeyProvider>,
-    ) -> Result<JsonValue, Error> {
+    fn verify_call(store: &StoreReader) -> Result<JsonValue, Error> {
         let now = 0.0;
-        verify::verify_store(store, provider, true, move || now)
+        verify::verify_store(store, true, move || now)
     }
-    let _: fn(&StoreReader, Option<&dyn KeyProvider>) -> Result<JsonValue, Error> = verify_call;
+    let _: fn(&StoreReader) -> Result<JsonValue, Error> = verify_call;
     let _: fn(i64) -> String = verify::format_bytes;
     let _: fn(&JsonValue) -> Vec<String> = verify::render_verify;
 
-    assert_eq!(crypto::KEY_BYTES, 32);
-    assert_eq!(crypto::SALT_BYTES, 16);
-    assert_eq!(crypto::NONCE_BYTES, 12);
-    assert_eq!(crypto::TAG_BYTES, 16);
-    assert!(matches!(KeyDerivation::Raw, KeyDerivation::Raw));
-    assert!(matches!(KeyDerivation::Scrypt, KeyDerivation::Scrypt));
-    assert_eq!(
-        (
-            crypto::DEFAULT_SCRYPT_N,
-            crypto::DEFAULT_SCRYPT_R,
-            crypto::DEFAULT_SCRYPT_P
-        ),
-        (1 << 15, 8, 1)
-    );
     assert_eq!((prove::PROVE_SCHEMA_VERSION, prove::ENTRY_SAMPLE), (1, 10));
     assert_eq!(
         (verify::VERIFY_SCHEMA_VERSION, verify::FINDING_SAMPLE),
@@ -245,17 +145,6 @@ fn integrity_owned_refusal_snapshot_is_exact() {
         }
     }
     let expected: BTreeSet<String> = [
-        "cli/bad-key",
-        "env/authentication-failed",
-        "env/bad-kdf-params",
-        "env/bad-kdf-salt",
-        "env/bad-key-length",
-        "env/envelope-malformed",
-        "env/key-missing",
-        "env/no-capture-id",
-        "env/unknown-key",
-        "env/unknown-key-version",
-        "env/unopenable-entries",
         "fs/budget-exceeded",
         "fs/type-mismatch",
         "json/too-deep",

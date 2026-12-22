@@ -9,7 +9,7 @@ use crate::mutations::now_epoch_ms;
 use crate::store::CliError;
 
 pub(crate) fn cmd_fork(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let (opened, _) = crate::open(parsed)?;
+    let opened = crate::store::resolve_store(parsed)?;
     // Held to the end of the command: no restore starts under it.
     let restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open(
         &opened.root,

@@ -53,8 +53,8 @@
 //! kernel about each entry RELATIVE TO THAT HANDLE (`statx(dirfd, name,
 //! AT_SYMLINK_NOFOLLOW)` on Linux): one syscall per file, no per-file path
 //! resolution, no file opened. The stat it makes is kept
-//! ([`WalkedEntry::stamp`]) for metadata observations and historical cache
-//! recording. Capture and content comparison still read every selected file.
+//! ([`WalkedEntry::stamp`]) for metadata observations and the stat cache.
+//! Capture and content comparison still read every selected file.
 //! Statting on a thread pool was measured and does not pay on a warm tree
 //! (same CPU, same wall), so files are statted inline, in discovery order.
 

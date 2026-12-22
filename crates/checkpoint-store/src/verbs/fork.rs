@@ -1,7 +1,7 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
-use checkpoint_history::{capture_provenance, Resolution, StoreReader};
+use checkpoint_history::{Resolution, StoreReader};
 
 use crate::heads::CreateOptions;
 use crate::journal::CommandJournal;
@@ -25,8 +25,7 @@ pub struct ForkArgs<'a> {
     pub set_current: bool,
     /// Fork is a HEAVY verb (it has a confirmation ceremony):
     /// unconfirmed forks refuse
-    /// `ceremony/confirmation-required` carrying the consequence. The
-    /// capture notices are measured before ceremony and returned on success.
+    /// `ceremony/confirmation-required` carrying the consequence.
     pub confirm: bool,
     /// Stamp the new head as a rescue head (restore/load/take rescue
     /// forks) so GC retention can bound it.
@@ -84,15 +83,8 @@ pub fn fork<F: VerbClock>(
         let short_serial = record.short_serial().unwrap_or_default();
         let subject = from.head.as_deref().unwrap_or(short_serial);
         // current is read here even though the local is otherwise unused;
-        // malformed/unreadable current state must precede provenance/ceremony.
+        // malformed/unreadable current state must precede the ceremony.
         let _previous_current = reader.heads.current().map_err(flatten)?;
-        let capture = capture_provenance(&reader, &record).map_err(flatten)?;
-        let capture_notices = capture
-            .as_object()
-            .and_then(|value| value.get("notices"))
-            .and_then(JsonValue::as_array)
-            .map(<[JsonValue]>::to_vec)
-            .unwrap_or_default();
 
         // #ceremony("fork", confirm, …). The sentence is
         // machine-stable prose, ported word-for-word (the loadAfter clause
@@ -122,7 +114,6 @@ pub fn fork<F: VerbClock>(
                             ("head", JsonValue::from(name.as_str())),
                             ("at", JsonValue::from(short_serial)),
                             ("destructive", JsonValue::Bool(false)),
-                            ("capture_notices", JsonValue::Array(capture_notices.clone())),
                         ])),
                     ),
                     ("confirm_with", JsonValue::from("confirm: true (CLI: --yes)")),
@@ -163,11 +154,6 @@ pub fn fork<F: VerbClock>(
 
         let mut notices = lock_notice_rows(lock);
         notices.extend(damage);
-        notices.extend(
-            capture_notices
-                .into_iter()
-                .filter_map(|value| value.as_object().cloned()),
-        );
         Ok(ForkReceipt {
             head,
             at_id: from.id.clone(),

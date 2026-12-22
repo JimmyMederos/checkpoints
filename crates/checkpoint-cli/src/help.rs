@@ -57,10 +57,10 @@ pub(crate) struct Verb {
 
 /// Flags every command that opens a store accepts. Named on each page and
 /// explained once, by `ckpt help options`.
-pub(crate) const COMMON_FLAGS: [&str; 5] = ["store", "json", "lock-timeout", "project", "key-file"];
+pub(crate) const COMMON_FLAGS: [&str; 4] = ["store", "json", "lock-timeout", "project"];
 
 const COMMON_LINE: &str = "Common options (`ckpt help options`):
-  --store <dir>  --json  --lock-timeout <secs>  --project <id>  --key-file <path>";
+  --store <dir>  --json  --lock-timeout <secs>  --project <id>";
 
 pub(crate) const VERBS: &[Verb] = &[
     // ---------------------------------------------------------------- inspect
@@ -93,10 +93,6 @@ Everything not named in .ckptignore is saved.",
             (
                 "--root <dir>",
                 "the project directory the starter .ckptignore goes in (default: here)",
-            ),
-            (
-                "--key-file <path>",
-                "key for sealing environment values (or CHECKPOINT_ENV_KEY)",
             ),
         ],
         exit: "",
@@ -519,23 +515,6 @@ says so.",
         ],
     },
     Verb {
-        name: "restore",
-        group: Group::Travel,
-        summary: "re-apply the saved environment values of a checkpoint",
-        usage: &["ckpt restore [<ref>] [--scopes <csv>] [--lanes <csv>] [--dry-run]"],
-        about: "\
-Applies the environment (ENV) lane of a checkpoint. It never touches files:
-for those use `ckpt restore-files` or `ckpt load`. Values are sealed with the
-store's key (--key-file or CHECKPOINT_ENV_KEY) and are never printed.",
-        flags: &[
-            ("--scopes <csv>", "only these scopes, comma separated"),
-            ("--lanes <csv>", "only these lanes, comma separated"),
-            ("--dry-run", "say what would be applied and apply nothing"),
-        ],
-        exit: "",
-        examples: &["ckpt restore --dry-run"],
-    },
-    Verb {
         name: "fork",
         group: Group::Travel,
         summary: "give a checkpoint a head name",
@@ -672,19 +651,13 @@ build output (`ws new --recycle`).",
         name: "verify",
         group: Group::Maintenance,
         summary: "is the store intact: re-reads and re-hashes everything",
-        usage: &["ckpt verify [--quick] [--key-file <path>]"],
+        usage: &["ckpt verify [--quick]"],
         about: "\
 Reads every record, every head and every object either references, hashes
 the bytes again, and reports INTACT, DAMAGED, CANNOT TELL, or UNKNOWN SCHEMA.
 --quick checks presence only. Objects it did not read count as cannot-tell.
 Writes nothing.",
-        flags: &[
-            ("--quick", "check presence only (cannot say INTACT)"),
-            (
-                "--key-file <path>",
-                "key for opening sealed environment values (or CHECKPOINT_ENV_KEY)",
-            ),
-        ],
+        flags: &[("--quick", "check presence only (cannot say INTACT)")],
         exit: "0 INTACT, 1 DAMAGED, 3 CANNOT TELL or UNKNOWN SCHEMA.",
         examples: &["ckpt verify", "ckpt verify --quick"],
     },
@@ -1008,18 +981,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
             };
             match lookup(&name) {
                 Some(verb) => Ok(page(verb)),
-                None => Err(refusal(
-                    "cli/unknown-command",
-                    format!("unknown command: {name}"),
-                    JsonObject::from([
-                        ("command", JsonValue::from(name.as_str())),
-                        (
-                            "hint",
-                            JsonValue::from("run `ckpt --help` to list the commands"),
-                        ),
-                    ]),
-                )
-                .into()),
+                None => Err(crate::unknown_command(&name)),
             }
         }
     }

@@ -1,5 +1,5 @@
 //! Tree-form diff (`diff <ref>` against the live working tree) on disposable
-//! temp project roots + disposable stores (`init_store` + `save_journey`).
+//! temp project roots + disposable stores (`init_store` + a save).
 //!
 //! Golden structural equality uses the conformance comparator's semantics:
 //! object key order ignored, everything else exact.
@@ -16,7 +16,7 @@ use checkpoint_diff::{
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{sha256_hex, stringify_json};
 use checkpoint_history::store::StoreReader;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 
 // ---------------------------------------------------------------------------
 // Disposable fixtures
@@ -89,29 +89,29 @@ fn fixture(label: &str, seed: impl FnOnce(&Path)) -> Fixture {
     })
     .unwrap();
     let publisher = checkpoint_store::Publisher::open(&store.path).unwrap();
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "diff-project",
-        root_id: "diff-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: project.path.clone(),
-            request: CaptureRequest {
-                store_root: Some(store.path.clone()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: None,
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
+    let files = captured_files_lane(
+        &publisher,
+        &project.path,
+        &CaptureRequest {
+            store_root: Some(store.path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &publisher,
+        "diff-project",
+        "diff-root",
+        &SaveArgs {
+            source_tree: Some(&project.path),
+            ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+        },
+    )
+    .unwrap();
     Fixture {
         project,
         store,
-        record_id: receipt.save.record.id().as_str().to_string(),
+        record_id: receipt.record.id().as_str().to_string(),
     }
 }
 
@@ -682,7 +682,6 @@ fn tight_budget_drops_hunks_never_rows() {
 
 #[test]
 fn a_corrupt_state_manifest_refuses_the_tree_diff_instead_of_dropping_floors() {
-    use checkpoint_store::save::StateJourneySpec;
     let project = TempDir::new("corrupt-state-proj");
     put(&project.path, "a.txt", b"a\n", 0o644);
     std::fs::create_dir_all(project.path.join(".state")).unwrap();
@@ -700,30 +699,35 @@ fn a_corrupt_state_manifest_refuses_the_tree_diff_instead_of_dropping_floors() {
             JsonValue::from(project.path.join(".state/m.jsonl").display().to_string()),
         ),
     ]))]);
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "diff-project",
-        root_id: "diff-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: project.path.clone(),
-            request: CaptureRequest {
-                store_root: Some(store_dir.path.clone()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: Some(StateJourneySpec {
-            floors,
-            transaction: None,
-            read_cursor: None,
-        }),
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    let id = receipt.save.record.id().as_str().to_string();
+    let files = captured_files_lane(
+        &publisher,
+        &project.path,
+        &CaptureRequest {
+            store_root: Some(store_dir.path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &publisher,
+        "diff-project",
+        "diff-root",
+        &SaveArgs {
+            source_tree: Some(&project.path),
+            ..SaveArgs::new(
+                vec![
+                    ("files".to_string(), files),
+                    (
+                        "state".to_string(),
+                        JsonValue::Object(JsonObject::from([("floors", floors)])),
+                    ),
+                ],
+                &clock(),
+            )
+        },
+    )
+    .unwrap();
+    let id = receipt.record.id().as_str().to_string();
     let options = DiffOptions {
         detail: Detail::Files,
         ..DiffOptions::default()
@@ -735,7 +739,6 @@ fn a_corrupt_state_manifest_refuses_the_tree_diff_instead_of_dropping_floors() {
 
     // Corrupt the state manifest blob; the lane stays PRESENT in the record.
     let hash = receipt
-        .save
         .record
         .lanes()
         .and_then(|lanes| lanes.get("state"))

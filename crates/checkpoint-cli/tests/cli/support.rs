@@ -66,12 +66,11 @@ pub(super) struct Outcome {
     pub(super) stderr: String,
 }
 
-/// Run the binary with the ambient key/clock variables REMOVED (the harness
+/// Run the binary with the ambient clock variables REMOVED (the harness
 /// pins everything it means to pin).
 pub(super) fn run_cli(args: &[&str]) -> Outcome {
     let output = Command::new(BIN)
         .args(args)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .output()
         .expect("spawn ckpt");
@@ -89,7 +88,6 @@ pub(super) fn run_cli_at(store: &Path, now: f64, args: &[&str]) -> Outcome {
     full.extend(args.iter().map(|s| s.to_string()));
     let output = Command::new(BIN)
         .args(&full)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .output()
         .expect("spawn ckpt");
@@ -220,8 +218,11 @@ pub(super) fn answers_match(
                 }
                 if key == "detail" {
                     if let Some(detail) = expected_value.as_str() {
-                        if detail.contains("Unterminated string in JSON") {
-                            // Rule 2: V8 parser text.
+                        if detail.contains("Unterminated string in JSON")
+                            || detail.contains("no key was supplied")
+                        {
+                            // Rule 2: V8 parser text, or the sentence about
+                            // sealed values, which ckpt words its own way.
                             if mine_value.as_str().is_none() {
                                 return Err(format!(
                                     "{path}.detail: Rust side must still carry a detail"
@@ -292,7 +293,14 @@ pub(super) fn check_answer(doc: &JsonValue, key: &str, outcome: &Outcome, store:
                 "{key}: expected success, got exit {} stderr {}",
                 outcome.code, outcome.stderr
             );
-            let mine = json_stdout(outcome, key);
+            let mut mine = json_stdout(outcome, key);
+            if key == "show" {
+                // The original engine also told where the environment values
+                // came from. No fixture checkpoint it was asked about has any.
+                let mut shown = mine.as_object().expect("show").clone();
+                shown.set("capture", JsonValue::Null);
+                mine = JsonValue::Object(shown);
+            }
             let normalized = normalize_paths(&mine, &store.display().to_string(), "$STORE");
             if let Err(reason) = answers_match(expected, &normalized, key) {
                 panic!("{key}: --json answer mismatch: {reason}");

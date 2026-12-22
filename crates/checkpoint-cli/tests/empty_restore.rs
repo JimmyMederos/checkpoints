@@ -58,7 +58,6 @@ impl World {
             .current_dir(self.proj())
             .args(args)
             .env("HOME", self.base.join("home"))
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .output()
             .expect("spawn ckpt");

@@ -43,7 +43,6 @@ fn run(program: &Path, cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(program)
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()

@@ -5,7 +5,6 @@ use checkpoint_format::value::JsonValue;
 use super::records::{at, compare_named_rows, compare_records, compare_verify, field};
 use super::special::{
     compare_prove_copy, compare_reachability, compare_thrown, compare_writer_config,
-    compare_writer_lanes_state_window,
 };
 use super::structural::{first_mismatch, normalize_store_paths, snippet};
 use super::Verdict;
@@ -50,7 +49,6 @@ pub fn compare_answer(
         "verify" | "verify_without_key" => compare_verify(expected, actual, key),
         "prove_on_copy" | "prove_damaged_copy" => compare_prove_copy(expected, actual, key),
         "writer_config_integrity" => compare_writer_config(expected, actual),
-        "writer_lanes_state_window" => compare_writer_lanes_state_window(expected, actual),
         "heads" => {
             if let Some(found) = first_mismatch(
                 at(expected, "current"),

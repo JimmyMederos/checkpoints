@@ -1,7 +1,6 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
-use checkpoint_history::records::EntryState;
-use checkpoint_history::{capture_provenance, Resolution, StoreReader};
+use checkpoint_history::{Resolution, StoreReader};
 
 use crate::heads::{CreateOptions, MoveOptions};
 use crate::journal::CommandJournal;
@@ -74,11 +73,12 @@ pub fn overwrite_head<F: VerbClock>(
                 JsonObject::new(),
             )
         })?;
-        let losing_tip = before_head
-            .get("checkpoint_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default()
-            .to_string();
+        // A head without a real id must not read as an empty history: the
+        // rescue head and the journal row would carry the damage on. Nor is a
+        // damaged record of its own a line that the rescue head preserves.
+        let losing_id = RecordId::from_json_field(before_head.get("checkpoint_id"))?;
+        records.read_if_present(&losing_id).map_err(flatten)?;
+        let losing_tip = losing_id.to_string();
 
         // Only counted, so damage in an old record does not refuse here.
         let (losing, _) = records
@@ -93,46 +93,6 @@ pub fn overwrite_head<F: VerbClock>(
         let incoming_id = RecordId::new(from.id.clone())?;
         let incoming = records.read(&incoming_id).map_err(flatten)?;
         let incoming_serial = incoming.short_serial().unwrap_or_default();
-        let capture = capture_provenance(&reader, &incoming).map_err(flatten)?;
-        let capture_notices = capture
-            .as_object()
-            .and_then(|value| value.get("notices"))
-            .and_then(JsonValue::as_array)
-            .map(<[JsonValue]>::to_vec)
-            .unwrap_or_default();
-        let losing_id = RecordId::new(losing_tip.clone())?;
-        let losing_record = records.read_if_present(&losing_id).map_err(flatten)?;
-        let rescue_capture = match losing_record.state {
-            EntryState::Present => capture_provenance(
-                &reader,
-                losing_record.record.as_ref().expect("present record"),
-            )
-            .map_err(flatten)?,
-            EntryState::Pruned => JsonValue::Null,
-        };
-        let rescue_notices = rescue_capture
-            .as_object()
-            .and_then(|value| value.get("notices"))
-            .and_then(JsonValue::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(JsonValue::as_object)
-            .map(|notice| {
-                let mut row = notice.clone();
-                let message = notice
-                    .get("message")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("");
-                row.set("head", JsonValue::from(rescue.as_str()));
-                row.set(
-                    "message",
-                    JsonValue::from(format!(
-                        "the rescue fork \"{rescue}\" preserves a line whose ENV lane is itself flagged: {message}"
-                    )),
-                );
-                row
-            })
-            .collect::<Vec<_>>();
 
         // §1a ceremony: the SENTENCE is
         // machine-stable prose.
@@ -150,7 +110,6 @@ pub fn overwrite_head<F: VerbClock>(
         if !args.confirm {
             let mut consequence = JsonObject::new();
             consequence.set("verb", JsonValue::from("overwrite"));
-            consequence.set("capture_notices", JsonValue::Array(capture_notices.clone()));
             consequence.set("sentence", JsonValue::from(sentence.as_str()));
             consequence.set("head", JsonValue::from(args.name));
             consequence.set("losing_tip", JsonValue::from(losing_tip.as_str()));
@@ -202,12 +161,6 @@ pub fn overwrite_head<F: VerbClock>(
 
         let mut notices = lock_notice_rows(lock);
         notices.extend(damage);
-        notices.extend(
-            capture_notices
-                .into_iter()
-                .filter_map(|value| value.as_object().cloned()),
-        );
-        notices.extend(rescue_notices);
         Ok(OverwriteReceipt {
             head,
             from_id: from.id.clone(),

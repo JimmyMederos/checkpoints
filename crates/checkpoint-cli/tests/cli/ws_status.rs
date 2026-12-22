@@ -73,7 +73,6 @@ fn run_in(dir: &Path, args: &[&str]) -> Out {
     let output = Command::new(BIN)
         .current_dir(dir)
         .args(args)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .output()
         .expect("spawn ckpt");

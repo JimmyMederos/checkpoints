@@ -113,7 +113,7 @@ fn go(
 /// `parsed` for another command, with this store and this root, and as text.
 fn as_command(parsed: &ParsedArgs, store: &Path, root: &Path) -> ParsedArgs {
     let mut args = parsed.clone();
-    let kept = ["project", "key-file", "lock-timeout"];
+    let kept = ["project", "lock-timeout"];
     args.flags.retain(|(flag, _)| kept.contains(&flag.as_str()));
     for (flag, path) in [("store", store), ("root", root)] {
         let path = FlagValue::Value(path.to_string_lossy().into_owned());

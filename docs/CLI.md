@@ -1213,70 +1213,18 @@ introduced.
 `ckpt --help` lists the commands. `ckpt help <command>` and `ckpt <command> --help`
 print a command's page (usage, flags, examples); `ckpt help ws` describes the
 workspace commands, and `ckpt help options` the options every command that opens a
-store accepts (`--store`, `--json`, `--lock-timeout`, `--project`, `--key-file`).
+store accepts (`--store`, `--json`, `--lock-timeout`, `--project`).
 
-## The store key: `--key-file` and `CHECKPOINT_ENV_KEY`
+## Sealed environment values in old stores
 
-Sealed environment values are opened with the key given by `--key-file <path>`
-(the file's bytes) or, without that flag, the `CHECKPOINT_ENV_KEY` variable (its
-bytes). A key file must be a regular file of at most 64 KiB. An oversized
-file refuses with `cli/key-file-too-large`, and a device or pipe refuses with
-`cli/key-file-not-regular`. Both inputs go through one rule:
-
-1. exactly 32 bytes are the key, used as they are;
-2. otherwise the input is read as text and trimmed of surrounding whitespace
-   (a trailing newline included); text that is strict base64 of exactly 32
-   bytes (the standard alphabet with `=` padding, the canonical encoding,
-   nothing else inside) is decoded, and those 32 bytes are the key;
-3. anything else is a passphrase: the trimmed text is stretched with scrypt
-   against the store's own salt (`settings.env_key_kdf`).
-
-So `openssl rand -base64 32` gives the same key whether it is in a file or in the
-variable. Everything else is stretched, with two exceptions that follow from the
-rule: input of exactly 32 bytes is used as it is on both routes (32 typed
-characters, for example `openssl rand -hex 16`, are used unstretched, while the
-same characters followed by a newline in a file are a passphrase), and a
-passphrase that happens to be canonical base64 of 32 bytes (44 characters, the
-last one `=`, with no other character) is decoded and used raw. A passphrase with
-any other character in it, a space included, is stretched however many base64
-characters it contains.
-
-Older versions read the two routes differently (hazard H125): the variable was
-base64-decoded leniently (characters outside the alphabet skipped) and used raw
-when that gave 32 bytes, else stretched, so 32 characters were stretched; a key
-file was raw only at exactly 32 bytes, else stretched, so base64 text in a file
-was stretched. A store sealed under one of those readings still opens: when the
-key from the rule above fails to authenticate a sealed value, the old readings
-of the same input that give a different key (at most one does, for any input)
-are tried as further candidate keys, each through the full AES-256-GCM check.
-Both old readings are tried whichever way the key was given, since the same key
-text may have been sealed through the other one; the old variable reading is
-tried only for input a variable could hold (valid UTF-8, no NUL byte), so a
-binary key file has no fallback. Candidates are tried per value, so a store with
-some values under each key opens whole. The first candidate that authenticates
-opens the value and `ckpt` prints one line on stderr:
-
-```
-ckpt: warning: sealed values opened only under the retired <rule>; to migrate, ...
-```
-
-naming the old rule. To stop relying on it, re-seal the values with a key the
-rule above reads the same way, or pass the key the old rule produced as 32 raw
-bytes in a `--key-file`; then set `CHECKPOINT_NO_LEGACY_KEYS=1`, which turns the
-fallback off so the old reading (for the lenient variable reading, an
-unstretched key) is no longer accepted. `0`, empty or unset leaves it on; any
-other value refuses `cli/usage`.
-
-The fallback is derived only after the first key has failed, at most once per
-command, so a store sealed under the current rule pays nothing for it. A
-fallback that would need scrypt runs only when the store's cost parameters are
-no higher than the defaults (`N` 2^15, `r` 8, `p` 1); above them the candidate is
-skipped, so a store someone tampered with cannot make a raw-key user pay for an
-expensive stretch. When no candidate authenticates, the answer is the one for a
-wrong key: `verify` reports the sealed values DAMAGED (exit 1), `restore` refuses
-`env/unopenable-entries`. A value sealed under another key id stays cannot-tell.
-`ckpt` itself never seals environment values (no verb writes the ENV lane), so
-nothing it writes can end up under an old reading.
+Older versions could seal environment values into a checkpoint (its `env` lane)
+and re-apply them with `ckpt restore`. No command ever wrote that lane, and this
+version does not read it: `ckpt restore`, `--key-file`, `--scopes`, `--lanes`,
+`CHECKPOINT_ENV_KEY` and `CHECKPOINT_NO_LEGACY_KEYS` are gone. The files in such
+a checkpoint work as in any other. `show` names the lane, `gc` keeps its object
+as long as it keeps the checkpoint, and `verify` says once per checkpoint that it
+holds sealed values it does not read: that is `cannot-tell` (exit 3), neither
+damaged nor intact. ckpt 0.1.1 is the last version that opens the values.
 
 ## Corrupt or missing `store.json`
 
@@ -1290,7 +1238,7 @@ directory that holds nothing but what a half-finished `init` of its own leaves
 (the working directories empty, scratch files in `tmp/`, its own lock files).
 Anything else, such as records, heads, objects, a journal, workspaces or an
 unknown entry, means a store that already existed, and `init` refuses rather than
-write a config with a new key salt that would make sealed values unreadable. No
+write a new config over it. No
 refusal ever suggests running `init` to fix a damaged store.
 
 ## Usage errors

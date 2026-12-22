@@ -276,7 +276,6 @@ fn paused_status(scratch: &Path, project: &Path, seam: &str, change: impl FnOnce
     let mut child = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(["ws", "status", "--json"])
         .current_dir(project)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)

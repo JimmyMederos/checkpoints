@@ -175,7 +175,6 @@ fn fork_refusal_details_and_current_read_order_are_frozen() {
         "\"consequence\": {",
         "\"head\": \"side\"",
         "\"destructive\": false",
-        "\"capture_notices\": []",
         "\"confirm_with\": \"confirm: true (CLI: --yes)\"",
     ] {
         assert!(

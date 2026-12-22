@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use checkpoint_conformance::answers::{produce, Produced};
+use checkpoint_conformance::answers::{produce, removed, Produced};
 use checkpoint_conformance::compare::{compare_answer, Verdict};
 use checkpoint_conformance::expected::ExpectedDoc;
 use checkpoint_conformance::hashgate;
@@ -69,7 +69,9 @@ fn conformance_gate() {
             .unwrap_or_else(|err| panic!("cannot create scratch dir for {}: {err}", fixture.name));
         for (key, expected_answer) in answers.iter() {
             let row = format!("{}::{key}", fixture.name);
-            if let Some(reason) = not_comparable_on_this_platform(&fixture.name, key) {
+            if let Some(reason) = removed(&fixture.name, key)
+                .or_else(|| not_comparable_on_this_platform(&fixture.name, key))
+            {
                 eprintln!("{row}: not run: {reason}");
                 continue;
             }

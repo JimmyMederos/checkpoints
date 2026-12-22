@@ -71,27 +71,6 @@ fn save(store: &Store, tag: &str, ts: &str) -> crate::save::CheckpointReceipt {
     .unwrap()
 }
 
-fn save_env(store: &Store, ts: &str) -> crate::save::CheckpointReceipt {
-    checkpoint(
-        &store.publisher(),
-        "proj",
-        "root",
-        || FIXED_MS,
-        &CheckpointArgs::new(
-            vec![(
-                "env".to_string(),
-                JsonValue::Object(JsonObject::from([
-                    ("capture_id", JsonValue::from("same-capture")),
-                    ("captured_at", JsonValue::from("2026-08-17T20:53:20.000Z")),
-                    ("entries", JsonValue::Array(vec![])),
-                ])),
-            )],
-            ts,
-        ),
-    )
-    .unwrap()
-}
-
 fn load(
     store: &Store,
     name: &str,
@@ -164,7 +143,7 @@ fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
     assert_eq!(detail.get("head"), Some(&JsonValue::from("main")));
     assert_eq!(detail.get("from"), Some(&JsonValue::from("side")));
     assert_eq!(detail.get("destructive"), Some(&JsonValue::Bool(false)));
-    assert_eq!(detail.len(), 6);
+    assert_eq!(detail.len(), 5);
 
     // The refusal touched nothing: side is still current and no command
     // was journalled beyond the saves + fork.
@@ -220,48 +199,6 @@ fn confirmed_load_moves_current_and_journals_inverse_forward() {
     );
     let forward = row.get("forward").unwrap().as_object().unwrap();
     assert_eq!(forward.get("current"), Some(&JsonValue::from("main")));
-
-    drop(store);
-}
-
-#[test]
-fn load_returns_capture_provenance_not_lock_metadata() {
-    let store = Store::new("provenance");
-    save_env(&store, "2026-08-17T20:53:20.000Z");
-    save_env(&store, "2026-08-17T20:53:21.000Z");
-
-    let expected = vec![
-        JsonValue::from("env/capture-unreadable"),
-        JsonValue::from("env/capture-reused"),
-    ];
-    let error = load(&store, "main", None, false).unwrap_err();
-    assert_eq!(error.detail.len(), 3);
-    let consequence = error
-        .detail
-        .get("consequence")
-        .and_then(JsonValue::as_object)
-        .unwrap();
-    assert_eq!(consequence.len(), 6);
-    let ceremony_codes: Vec<_> = consequence
-        .get("capture_notices")
-        .and_then(JsonValue::as_array)
-        .unwrap()
-        .iter()
-        .map(|notice| notice.as_object().unwrap().get("code").cloned().unwrap())
-        .collect();
-    assert_eq!(ceremony_codes, expected);
-
-    let receipt = load(&store, "main", None, true).unwrap();
-    let codes: Vec<_> = receipt
-        .notices
-        .iter()
-        .map(|notice| notice.get("code").cloned().unwrap())
-        .collect();
-    assert_eq!(codes, expected);
-    assert!(receipt
-        .notices
-        .iter()
-        .all(|notice| notice.get("code") != Some(&JsonValue::from("stale-lock-reclaimed"))));
 
     drop(store);
 }

@@ -98,6 +98,26 @@ fn recovery_writes_files_modes_and_receipt() {
     assert_eq!(outcome.receipt.out.as_deref(), Some(out_s.as_str()));
 }
 
+/// An old checkpoint that also carries sealed environment values and a state
+/// lane, neither of which is read any more: its files all come back.
+#[test]
+fn the_files_of_a_checkpoint_with_retired_lanes_come_back() {
+    const ID: &str = "982971861fd429ef7b0ccccf101f0fb8094a54734ab130870c9c208a2480e938";
+    let store = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../checkpoint-conformance/fixtures/full-lanes");
+    let record = std::fs::read_to_string(store.join(format!("records/98/{ID}.json"))).unwrap();
+    for lane in ["env", "files", "state"] {
+        assert!(record.contains(&format!("\"{lane}\":{{")), "{lane}");
+    }
+    let dir = TempDir::new("retired-lanes");
+    let out = dir.path().join("out");
+    let outcome = recover(&store, ID, Some(&out), false, &default_policy(), false).unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.receipt.files, 2);
+    assert_eq!(std::fs::read(out.join("config.toml")).unwrap().len(), 29);
+    assert_eq!(std::fs::read(out.join("notes.md")).unwrap().len(), 13);
+}
+
 #[test]
 fn without_out_the_run_says_it_wrote_nothing() {
     let (dir, id, _manifest) = build_store();

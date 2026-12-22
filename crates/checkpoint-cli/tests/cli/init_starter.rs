@@ -44,7 +44,6 @@ fn init(cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .current_dir(cwd)
         .arg("init")
         .args(args)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("spawn ckpt");
     (

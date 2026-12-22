@@ -258,18 +258,6 @@ pub fn read_manifest(
             ]),
         ));
     }
-    if lane_name == ENV_LANE && manifest_codec != ENV_CODEC_VERSION {
-        return Err(refusal(
-            "env/unsupported-codec-version",
-            format!(
-                "env lane manifest is codec v{manifest_codec}; this version of ckpt decodes only v{ENV_CODEC_VERSION}"
-            ),
-            JsonObject::from([
-                ("wrote", JsonValue::Int(manifest_codec)),
-                ("speaks", JsonValue::Int(ENV_CODEC_VERSION)),
-            ]),
-        ));
-    }
     let payload = js_field(&manifest, "payload").cloned();
     decode_lane_payload(lane.name, payload)
 }
@@ -343,8 +331,10 @@ fn decode_files_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> 
     Ok(payload.expect("checked above"))
 }
 
-/// env-lane `decode`. Values are sealed INTO the manifest itself, so this
-/// lane references no blob beyond the manifest blob the walk already marks.
+/// env-lane `decode`. Older versions of ckpt sealed environment values INTO
+/// this manifest; this one never opens them, but it still checks the manifest's
+/// shape, so that `verify` does not call one it cannot follow intact. It
+/// references no blob beyond the manifest blob the walk already marks.
 fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
     let Some(payload_value) = payload.as_ref() else {
         return Err(refusal(
@@ -397,18 +387,31 @@ fn decode_env_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
     Ok(payload.expect("checked above"))
 }
 
-/// state-lane `decode`.
+/// state-lane `decode`. Every floor names the path it protects from a restore;
+/// a row without one is refused, because skipping it would drop a protection.
 fn decode_state_payload(payload: Option<JsonValue>) -> Result<JsonValue, Error> {
-    let floors_ok = payload
+    let Some(floors) = payload
         .as_ref()
         .and_then(|p| js_field(p, "floors"))
-        .is_some_and(|p| p.as_array().is_some());
-    if !floors_ok {
+        .and_then(JsonValue::as_array)
+    else {
         return Err(refusal(
             "state/bad-manifest",
             "state lane manifest is not a floor-cursor payload",
             JsonObject::from([("payload", payload.clone().unwrap_or(JsonValue::Null))]),
         ));
+    };
+    for floor in floors {
+        if js_field(floor, "path")
+            .and_then(JsonValue::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err(refusal(
+                "state/bad-manifest",
+                "a state floor needs a non-empty path",
+                JsonObject::from([("floor", floor.clone())]),
+            ));
+        }
     }
     Ok(payload.expect("checked above"))
 }
@@ -533,7 +536,6 @@ fn has_dotdot_segment(path: &str) -> bool {
 pub fn plan_restore(
     record: &CheckpointRecord,
     registry: &LaneRegistryReader,
-    select: Option<&[String]>,
 ) -> Result<PlanRestore, Error> {
     let mut apply = Vec::new();
     let mut excluded = Vec::new();
@@ -546,7 +548,6 @@ pub fn plan_restore(
     entries.sort_by(|(a, _), (b, _)| utf16_cmp(a, b));
 
     for (name, entry) in entries {
-        let chosen = select.is_none_or(|select| select.iter().any(|s| s == name));
         if !registry.has(name) {
             excluded.push(PlanExcluded {
                 lane: name.to_string(),
@@ -608,11 +609,17 @@ pub fn plan_restore(
             });
             continue;
         }
-        if !chosen {
+        if name == ENV_LANE {
             excluded.push(PlanExcluded {
                 lane: name.to_string(),
-                reason: ExclusionReason::NotSelected,
+                reason: ExclusionReason::NotRestorable,
                 entry: entry.clone(),
+            });
+            notices.push(PlanNotice {
+                level: NoticeLevel::Notice,
+                code: "lane/not-restorable",
+                lane: name.to_string(),
+                message: "this checkpoint holds sealed environment values (lane \"env\"), which this version of ckpt does not read; they are kept, never restored.".to_string(),
             });
             continue;
         }
@@ -647,20 +654,17 @@ pub enum ExclusionReason {
     ReportOnly,
     /// The lane cannot be restored at all.
     NotRestorable,
-    /// The caller's selector did not name this lane.
-    NotSelected,
 }
 
 impl ExclusionReason {
     /// The pinned string (`unknown-lane` / `codec-too-new` / `report-only` /
-    /// `not-restorable` / `not-selected`).
+    /// `not-restorable`).
     pub fn as_str(self) -> &'static str {
         match self {
             ExclusionReason::UnknownLane => "unknown-lane",
             ExclusionReason::CodecTooNew => "codec-too-new",
             ExclusionReason::ReportOnly => "report-only",
             ExclusionReason::NotRestorable => "not-restorable",
-            ExclusionReason::NotSelected => "not-selected",
         }
     }
 }
@@ -750,6 +754,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn state_decoder_refuses_a_floor_without_a_path() {
+        let decode = |floors: &str| {
+            let payload = checkpoint_format::parse_json(&format!(r#"{{"floors":{floors}}}"#));
+            decode_lane_payload(STATE_LANE, Some(payload.unwrap()))
+        };
+        for bad in [
+            "[42]",
+            "[{}]",
+            r#"[{"path":7}]"#,
+            r#"[{"path":""}]"#,
+            r#"[{"path":"/a"},null]"#,
+        ] {
+            let error = decode(bad).unwrap_err();
+            assert_eq!(error.code_string(), "state/bad-manifest", "{bad}");
+        }
+        assert!(decode("[]").is_ok());
+        assert!(decode(r#"[{"name":"a","path":"/a"}]"#).is_ok());
+    }
+
     fn record_with_lanes(lanes: JsonObject) -> CheckpointRecord {
         let draft = JsonObject::from([
             ("schema_version", JsonValue::from("1.0")),
@@ -808,26 +832,22 @@ mod tests {
     }
 
     #[test]
-    fn plan_restore_fences_the_state_lane() {
+    fn plan_restore_applies_the_files_lane_alone() {
         let registry = LaneRegistryReader::engine_lanes();
         let record = record_with_lanes(JsonObject::from([
             ("files", lane_entry(1)),
             ("env", lane_entry(1)),
             ("state", lane_entry(1)),
         ]));
-        let plan = plan_restore(&record, &registry, None).unwrap();
+        let plan = plan_restore(&record, &registry).unwrap();
         let applied: Vec<&str> = plan.apply.iter().map(|a| a.lane.as_str()).collect();
-        assert_eq!(applied, vec!["env", "files"]); // sorted, state fenced out
+        assert_eq!(applied, vec!["files"]);
         let state = plan.excluded.iter().find(|e| e.lane == "state").unwrap();
         assert_eq!(state.reason, ExclusionReason::ReportOnly);
-        // An explicit selection narrows further.
-        let plan = plan_restore(&record, &registry, Some(&["files".to_string()])).unwrap();
-        assert_eq!(plan.apply.len(), 1);
-        assert_eq!(plan.apply[0].lane, "files");
-        assert!(plan
-            .excluded
-            .iter()
-            .any(|e| e.lane == "env" && e.reason == ExclusionReason::NotSelected));
+        // Sealed values are kept and named, never applied.
+        let env = plan.excluded.iter().find(|e| e.lane == "env").unwrap();
+        assert_eq!(env.reason, ExclusionReason::NotRestorable);
+        assert!(plan.notices.iter().any(|n| n.lane == "env"));
     }
 
     #[test]
@@ -837,7 +857,7 @@ mod tests {
             ("files", lane_entry(2)),     // codec too new
             ("holochain", lane_entry(1)), // unknown
         ]));
-        let plan = plan_restore(&record, &registry, None).unwrap();
+        let plan = plan_restore(&record, &registry).unwrap();
         assert!(plan.apply.is_empty());
         let files = plan.excluded.iter().find(|e| e.lane == "files").unwrap();
         assert_eq!(files.reason, ExclusionReason::CodecTooNew);

@@ -1,15 +1,14 @@
 use super::evidence::{
-    account_for_missing, classify_checkpoint_error, classify_error, count_orphans, paths_by_hash,
-    reason, reason_checkpoint, verify_sealed, Live, Recorder, Referenced,
+    account_for_missing, classify_checkpoint_error, classify_error, count_orphans, note_sealed,
+    paths_by_hash, reason, reason_checkpoint, Live, Recorder, Referenced,
 };
 
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{ContentHash, RecordId};
 use checkpoint_history::error::Error;
-use checkpoint_history::lanes::{lane_blob_refs, read_manifest};
+use checkpoint_history::lanes::{lane_blob_refs, read_manifest, ENV_LANE};
 use checkpoint_history::store::StoreReader;
 
-use crate::envelope::KeyProvider;
 use crate::jsval::field;
 use crate::receipts::StoreFs;
 
@@ -18,7 +17,7 @@ use super::{
     VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT, VERIFY_SCHEMA_VERSION,
     VERIFY_UNKNOWN_SCHEMA,
 };
-/// `verify_store({store, registry, keyProvider, readData, now})`.
+/// `verify_store({store, registry, readData, now})`.
 ///
 /// The registry is the store's own (`LaneRegistryReader::engine_lanes()`);
 /// the registry is not a parameter. `now` is a millisecond clock (the
@@ -26,7 +25,6 @@ use super::{
 /// is why `elapsed_ms` is 0 there).
 pub(super) fn verify_store(
     store: &StoreReader,
-    key_provider: Option<&dyn KeyProvider>,
     read_data: bool,
     now: impl Fn() -> f64,
 ) -> Result<JsonValue, Error> {
@@ -195,7 +193,7 @@ pub(super) fn verify_store(
             );
         }
 
-        // ===== Q1c. LANES: MANIFESTS, CONTENT REFERENCES, SEALED VALUES. =====
+        // ===== Q1c. LANES: MANIFESTS AND CONTENT REFERENCES. =====
         let lanes: Vec<(String, JsonValue)> = entry
             .lanes()
             .map(|lanes| {
@@ -311,8 +309,8 @@ pub(super) fn verify_store(
                 );
             }
 
-            if lane == "env" {
-                verify_sealed(id, lane, &payload, key_provider, &mut recorder);
+            if lane == ENV_LANE {
+                note_sealed(id, lane, &payload, &mut recorder);
             }
         }
     }
@@ -895,7 +893,8 @@ pub(super) fn verify_store(
         ),
         ("state", JsonValue::from(state)),
         ("read_data", JsonValue::Bool(read_data)),
-        ("key_supplied", JsonValue::Bool(key_provider.is_some())),
+        // This version takes no key; the field keeps the report's shape.
+        ("key_supplied", JsonValue::Bool(false)),
         (
             "checked",
             JsonValue::Object(JsonObject::from([

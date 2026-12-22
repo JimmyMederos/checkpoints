@@ -184,7 +184,7 @@ fn json_answers_match_the_corpus() {
         let outcome = run_cli_at(&store, now, &["log", "--json"]);
         check_answer(&doc, "log", &outcome, &store);
 
-        // show — resolve + record + planRestore + captureProvenance.
+        // show — resolve + record + planRestore.
         let outcome = run_cli_at(&store, now, &["show", "--json"]);
         check_answer(&doc, "show", &outcome, &store);
 
@@ -196,9 +196,9 @@ fn json_answers_match_the_corpus() {
         let outcome = run_cli_at(&store, now, &["reachability", "--json"]);
         check_answer(&doc, "reachability", &outcome, &store);
 
-        // verify — WITHOUT a key. Every fixture but full-lanes carries no
-        // sealed entries, so `answers.verify` is the no-key answer; full-lanes
-        // compares against `verify_without_key` (the committed cannot-tell).
+        // verify. The original engine was given a key; ckpt takes none. Only
+        // full-lanes has sealed values, and there the answer that engine gave
+        // without its key is the one to match.
         let outcome = run_cli_at(&store, now, &["verify", "--json"]);
         let mine = json_stdout(&outcome, "verify");
         let key = if fixture == "full-lanes" {
@@ -208,8 +208,7 @@ fn json_answers_match_the_corpus() {
         };
         match expected_verdict(&doc, key) {
             Ok(expected) => {
-                // The corpus ran `answers.verify` WITH the conformance key;
-                // this run is keyless, so the ONE tolerated delta is the
+                // The ONE tolerated delta of `answers.verify` is the
                 // `key_supplied` flag itself. Overwriting it with the
                 // expected value makes any OTHER difference still fail.
                 let mut adjusted = mine.clone();
@@ -277,17 +276,6 @@ fn json_answers_match_the_corpus() {
             let outcome = run_cli_at(&store, now, &["log", "experiment", "--json"]);
             check_answer(&doc, "log_experiment", &outcome, &store);
         }
-        if answers(&doc).get("show_first").is_some() {
-            // show_first resolves the one parentless record by id.
-            let expected = answers(&doc).get("show_first").expect("show_first");
-            let root_id = field(expected, "record")
-                .and_then(|r| field(r, "id"))
-                .and_then(JsonValue::as_str)
-                .expect("show_first record id");
-            let outcome = run_cli_at(&store, now, &["show", root_id, "--json"]);
-            check_answer(&doc, "show_first", &outcome, &store);
-        }
-
         let _ = std::fs::remove_dir_all(&work);
     }
 }
@@ -328,43 +316,6 @@ fn verify_exit_codes_carry_the_three_answers() {
         !outcome.stdout.contains("INTACT"),
         "--quick can never print INTACT:\n{}",
         outcome.stdout
-    );
-    let _ = std::fs::remove_dir_all(&work);
-}
-
-#[test]
-fn a_key_under_the_wrong_id_is_cannot_tell_never_damaged() {
-    // through the CLI surface: the full-lanes envelopes are sealed under
-    // key id "conformance-key"; the CLI's id is "checkpoint-env". Supplying
-    // the right BYTES under the wrong id must answer cannot-tell, not damage.
-    let corpus = corpus_dir();
-    let work = tempdir("wrong-key-id");
-    let store = work.join("store");
-    copy_dir(&corpus.join("fixtures").join("full-lanes"), &store);
-    let key_file = work.join("key.bin");
-    std::fs::write(&key_file, [0x03u8; 32]).expect("key file");
-    let doc = expected_doc(&corpus, "full-lanes");
-    let now = answer_now_ms(&doc);
-
-    let outcome = run_cli_at(
-        &store,
-        now,
-        &[
-            "verify",
-            "--key-file",
-            &key_file.display().to_string(),
-            "--json",
-        ],
-    );
-    assert_eq!(
-        outcome.code, 3,
-        "wrong key id must exit 3: {}",
-        outcome.stderr
-    );
-    let verdict = json_stdout(&outcome, "verify --key-file");
-    assert_eq!(
-        field(&verdict, "state").and_then(JsonValue::as_str),
-        Some("cannot-tell")
     );
     let _ = std::fs::remove_dir_all(&work);
 }

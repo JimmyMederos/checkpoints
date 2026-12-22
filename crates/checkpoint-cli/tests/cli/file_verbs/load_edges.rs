@@ -127,7 +127,6 @@ pub(super) fn run_printed_command(cwd: &std::path::Path, command: &str) -> Strin
     let output = std::process::Command::new("sh")
         .args(["-c", &command])
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .unwrap();
     assert!(
@@ -901,7 +900,7 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
     use checkpoint_capture::payload::CaptureRequest;
     use checkpoint_format::JsonObject;
     use checkpoint_store::heads::{HeadStore, MoveOptions};
-    use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney, StateJourneySpec};
+    use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
     let store_root = temp.join(".checkpoints");
     let publisher = checkpoint_store::Publisher::open(&store_root).unwrap();
     let floor = temp.join("work/one.txt");
@@ -910,36 +909,36 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
         ("path", JsonValue::from(floor.display().to_string())),
     ]))]);
     let clock = || "2026-08-25T12:00:00.000Z".to_string();
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "wave3",
-        root_id: "wave3-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: temp.join("work"),
-            request: CaptureRequest {
-                store_root: Some(store_root.clone()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: Some(StateJourneySpec {
-            floors,
-            transaction: None,
-            read_cursor: None,
-        }),
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    let id = receipt.save.record.id().as_str().to_string();
+    let state = JsonValue::Object(JsonObject::from([("floors", floors)]));
+    let work = temp.join("work");
+    let files = captured_files_lane(
+        &publisher,
+        &work,
+        &CaptureRequest {
+            store_root: Some(store_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &publisher,
+        "wave3",
+        "wave3-root",
+        &SaveArgs {
+            source_tree: Some(&work),
+            ..SaveArgs::new(
+                vec![("files".to_string(), files), ("state".to_string(), state)],
+                &clock(),
+            )
+        },
+    )
+    .unwrap();
+    let id = receipt.record.id().as_str().to_string();
     let heads = HeadStore::new(&publisher).with_now_epoch_ms(|| 1_767_225_600_000);
     heads
         .move_head("main", &id, &MoveOptions::default())
         .unwrap();
     let hash = receipt
-        .save
         .record
         .lanes()
         .and_then(|lanes| lanes.get("state"))

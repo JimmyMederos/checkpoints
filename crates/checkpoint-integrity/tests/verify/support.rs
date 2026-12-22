@@ -4,7 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::JsonValue;
+use checkpoint_format::records::{compute_id, compute_integrity};
+use checkpoint_format::{JsonObject, JsonValue};
 
 pub(super) fn corpus_fixtures() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -173,4 +174,58 @@ pub(super) fn tip_and_parent(store_root: &Path) -> (String, String) {
         .expect("the fixture's tip has a parent")
         .to_string();
     (tip, parent)
+}
+
+/// Give `main` a new tip: its present one with a `lane` whose manifest holds
+/// `payload`. Every id and hash in it is right.
+pub(super) fn add_lane_to_tip(store_root: &Path, lane: &str, payload: &str) {
+    let write = |path: PathBuf, text: &str| {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write");
+    };
+    let read = |path: &Path| {
+        let text = std::fs::read_to_string(path).expect("read");
+        let value = checkpoint_format::parse_json(&text).expect("parses");
+        value.as_object().expect("object").clone()
+    };
+    let record_path = |id: &str| {
+        store_root
+            .join("records")
+            .join(&id[..2])
+            .join(format!("{id}.json"))
+    };
+    let canonical = |object: &JsonObject| {
+        checkpoint_format::canonicalize(&JsonValue::Object(object.clone())).expect("canonical")
+    };
+
+    let manifest = format!(r#"{{"codec_version":1,"lane":"{lane}","payload":{payload}}}"#);
+    let hash = checkpoint_format::sha256_hex(manifest.as_bytes());
+    write(
+        store_root.join("objects").join(&hash[..2]).join(&hash),
+        &manifest,
+    );
+
+    let head_path = store_root.join("heads").join("main.json");
+    let mut head = read(&head_path);
+    let tip = head.get("checkpoint_id").and_then(JsonValue::as_str);
+    let mut record = read(&record_path(tip.expect("tip")));
+    let mut lanes = record
+        .get("lanes")
+        .and_then(JsonValue::as_object)
+        .expect("lanes")
+        .clone();
+    let entry = JsonObject::from([
+        ("codec_version", JsonValue::Int(1)),
+        ("manifest_hash", JsonValue::from(hash.as_str())),
+    ]);
+    lanes.set(lane, JsonValue::Object(entry));
+    record.set("lanes", JsonValue::Object(lanes));
+    let id = compute_id(&record).expect("id").to_string();
+    record.set("id", JsonValue::from(id.as_str()));
+    record.set("short_serial", JsonValue::from(&id[..8]));
+    let integrity = compute_integrity(&record).expect("integrity").to_string();
+    record.set("integrity", JsonValue::from(integrity.as_str()));
+    write(record_path(&id), &canonical(&record));
+    head.set("checkpoint_id", JsonValue::from(id.as_str()));
+    write(head_path, &canonical(&head));
 }

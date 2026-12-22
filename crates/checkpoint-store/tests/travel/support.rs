@@ -154,34 +154,6 @@ pub(super) fn save(store: &Store, tag: &str, ts: &str) -> checkpoint_store::Chec
     .unwrap()
 }
 
-pub(super) fn save_env(store: &Store, ts: &str) -> checkpoint_store::CheckpointReceipt {
-    checkpoint(
-        &store.publisher(),
-        "proj",
-        "root",
-        || FIXED_MS,
-        &CheckpointArgs {
-            lanes: vec![(
-                "env".to_string(),
-                JsonValue::Object(JsonObject::from([
-                    ("capture_id", JsonValue::from("shared-capture")),
-                    ("captured_at", JsonValue::from("2026-08-17T20:00:00.000Z")),
-                    ("entries", JsonValue::Array(Vec::new())),
-                ])),
-            )],
-            producer_app: "checkpoint",
-            producer_version: "0.0.0",
-            ts,
-            parent: None,
-            head: None,
-            promote: false,
-            source_tree: None,
-            message: None,
-        },
-    )
-    .unwrap()
-}
-
 pub(super) fn save_on(
     store: &Store,
     head: &str,

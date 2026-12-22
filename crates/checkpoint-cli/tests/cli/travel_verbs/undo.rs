@@ -251,69 +251,6 @@ fn undo_retired_target_refuses_through_binary_without_mutating_any_survivor() {
 }
 
 #[test]
-fn undo_resurrection_notices_reach_json_from_history_owner() {
-    let (_temp, cwd, store) = direct_store("undo-provenance-cli");
-    let env = || {
-        JsonValue::Object(checkpoint_format::JsonObject::from([
-            ("capture_id", JsonValue::from("shared-capture")),
-            ("captured_at", JsonValue::from("2026-08-17T20:00:00.000Z")),
-            ("entries", JsonValue::Array(Vec::new())),
-        ]))
-    };
-    direct_save(&store, "2026-08-17T20:10:00.000Z", "env", env());
-    direct_save(&store, "2026-08-17T20:20:00.000Z", "env", env());
-    let store_arg = store.to_string_lossy();
-    assert_eq!(
-        run(&cwd, &["--store", &store_arg, "delete", "main", "--force"]).code,
-        0
-    );
-    let outcome = run(&cwd, &["--store", &store_arg, "undo", "--json"]);
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    let payload = checkpoint_format::parse_json(outcome.stdout.trim()).unwrap();
-    let notices = payload
-        .as_object()
-        .and_then(|value| value.get("notices"))
-        .and_then(JsonValue::as_array)
-        .unwrap();
-    assert_eq!(
-        notices
-            .iter()
-            .filter_map(|notice| notice.as_object()?.get("code")?.as_str())
-            .collect::<Vec<_>>(),
-        vec!["env/capture-unreadable", "env/capture-reused"]
-    );
-    assert!(notices.iter().all(|notice| {
-        notice.as_object().and_then(|notice| notice.get("head")) == Some(&JsonValue::from("main"))
-    }));
-}
-
-#[test]
-fn undo_loads_key_before_travel_and_invalid_key_leaves_everything_untouched() {
-    let world = World::new("undo-key-order");
-    assert_eq!(world.run(&["fork", "main", "side", "--yes"]).code, 0);
-    let before = world.mutable_bytes();
-    let refused = world.run(&[
-        "undo",
-        "--key-file",
-        "/definitely/missing/checkpoint-wave2-key",
-    ]);
-    assert_eq!(refused.code, 1);
-    #[cfg(not(windows))]
-    assert!(refused.stderr.contains("No such file") || refused.stderr.contains("os error"));
-    // Windows spells ERROR_PATH_NOT_FOUND (3) its own way; exact, not a
-    // loosening of the Linux assertion above.
-    #[cfg(windows)]
-    assert!(
-        refused.stderr.contains(
-            "code: 3, kind: NotFound, message: \"The system cannot find the path specified.\""
-        ),
-        "{}",
-        refused.stderr
-    );
-    assert_eq!(world.mutable_bytes(), before);
-}
-
-#[test]
 fn undo_nothing_and_irreversible_refuse_without_mutation() {
     let empty = TempDir::new("undo-empty");
     let cwd = empty.0.join("box");

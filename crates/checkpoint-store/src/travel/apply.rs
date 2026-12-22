@@ -153,14 +153,3 @@ pub fn apply_head_state(
         current: current_now,
     })
 }
-
-/// The names whose tips a rewind REVIVED (created/moved rows) — the
-/// structured slot ENV-replay
-/// notices hang on (see module doc).
-pub(super) fn resurrection_tips(applied: &[AppliedStep]) -> Vec<String> {
-    applied
-        .iter()
-        .filter(|step| matches!(step.action, "created" | "moved"))
-        .map(|step| step.head.clone())
-        .collect()
-}

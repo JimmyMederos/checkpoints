@@ -65,7 +65,6 @@ impl World {
             .env("HOME", self.home())
             // A shell sets PWD to the path as typed, links included.
             .env("PWD", cwd)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .env_remove("CHECKPOINT_ALLOW_CRASH_POINTS")
             .env_remove("CHECKPOINT_CRASH_AT");
@@ -230,7 +229,6 @@ fn run_as(
         .env("PWD", cwd)
         .env("CHECKPOINT_RS_PASSWD_FILE", &passwd)
         .env("CHECKPOINT_ALLOW_TEST_HOOKS", "1")
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("USERPROFILE");
     match home_env {

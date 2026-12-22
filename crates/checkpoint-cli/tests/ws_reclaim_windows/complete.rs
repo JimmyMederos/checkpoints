@@ -9,7 +9,6 @@ fn powershell(dir: &Path, script: &str) -> Out {
     let out = Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .current_dir(dir)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .unwrap();
     Out {

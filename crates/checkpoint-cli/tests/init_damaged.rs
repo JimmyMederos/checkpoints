@@ -36,7 +36,6 @@ impl World {
             .current_dir(self.proj())
             .args(args)
             .env("HOME", self.base.join("home"))
-            .env_remove("CHECKPOINT_ENV_KEY")
             .output()
             .unwrap();
         (

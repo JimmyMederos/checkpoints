@@ -322,7 +322,6 @@ fn prove_default_scratch_creates_a_missing_tmpdir() {
             "--json",
             "--no-tree",
         ])
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .env("TMPDIR", &missing)
         // Windows' temp directory comes from TMP / TEMP, not TMPDIR.
@@ -364,7 +363,6 @@ fn prove_default_scratch_refuses_a_tmpdir_inside_the_store() {
             "--json",
             "--no-tree",
         ])
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", format!("{now}"))
         .env("TMPDIR", &store)
         // Windows' temp directory comes from TMP / TEMP, not TMPDIR.
@@ -415,7 +413,6 @@ fn prove_rebuilds_a_directory_that_holds_only_links() {
         Command::new(BIN)
             .args(args)
             .current_dir(&root)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .output()
             .expect("spawn ckpt")
     };

@@ -53,8 +53,7 @@ fn both_status_modes_suppress_inherited_and_configured_git_traces() {
         }
         command
             .env("HOME", settings.path())
-            .env("XDG_CONFIG_HOME", settings.path())
-            .env_remove("CHECKPOINT_ENV_KEY");
+            .env("XDG_CONFIG_HOME", settings.path());
         if inherit_traces {
             command.envs(inherited.iter().map(|(var, path)| (var, path)));
         }

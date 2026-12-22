@@ -437,21 +437,6 @@ fn take_open_argv_and_separator_order_are_exact() {
     assert_eq!(no_store.code, 1);
     assert!(no_store.stderr.contains("cli/no-project"));
     initialize(&empty.0);
-    let before = tree_bytes(&empty.0.join(".checkpoints"));
-    let bad_key = run(
-        &empty.0,
-        &[
-            "take",
-            "main",
-            "--key-file",
-            "/definitely/absent",
-            "--yes",
-            "--",
-            "one.txt",
-        ],
-    );
-    assert_eq!(bad_key.code, 1);
-    assert_eq!(tree_bytes(&empty.0.join(".checkpoints")), before);
     let no_paths = run(&empty.0, &["take", "main", "one.txt", "--yes"]);
     assert_eq!(no_paths.code, 1);
     assert!(no_paths.stderr.contains("take/no-paths"));

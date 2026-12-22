@@ -149,6 +149,17 @@
   system): not after a build that ended while the recycle prepared its files, nor after
   one that somebody ran while it was stopped. A build tool that goes by times could
   take such a file for unchanged.
+- **Removed: `ckpt restore` and sealed environment values.** `ckpt restore`
+  re-applied environment values sealed into a checkpoint, but no command ever saved
+  any, so only a store from the old JavaScript version can hold them. They can no
+  longer be opened: `ckpt restore`, `--key-file`, `--scopes`, `--lanes`,
+  `CHECKPOINT_ENV_KEY` and `CHECKPOINT_NO_LEGACY_KEYS` are gone. For files, use
+  `ckpt load`, `ckpt take` or `ckpt restore-files`. Such a store still opens, the
+  files in it come back as before, `gc` deletes nothing of a checkpoint it keeps, and
+  `verify` says once per checkpoint that it holds sealed values it does not read
+  (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
+  The JSON keys that described such a capture are gone too: `capture` in `show`, and
+  `capture_notices` in an unconfirmed `load`, `fork` or `overwrite`.
 - **`ws new --abandon` of a recycle that was stopped itself** is finished by the next
   one, which locks the worktree and says what is left. It said that the recycle never
   began.

@@ -126,7 +126,6 @@ impl Project {
             .arg("--store")
             .arg(&self.store)
             .current_dir(&self.tree)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
             .env("CHECKPOINT_CRASH_AT", seam)
             .output()

@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::records::CheckpointRecord;
 use checkpoint_format::JsonValue;
 use checkpoint_history::error::Error;
 use checkpoint_history::graph::{
@@ -15,12 +14,6 @@ use checkpoint_history::graph::{
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::StoreReader;
-
-#[test]
-fn capture_provenance_owner_paths_compile() {
-    let _: fn(&StoreReader, &CheckpointRecord) -> Result<JsonValue, Error> =
-        checkpoint_history::capture_provenance;
-}
 
 #[test]
 fn retained_store_authority_constructor_is_frozen() {
@@ -128,11 +121,6 @@ fn history_protocol_code_vocabulary_is_exact() {
         "cas/object-unreadable",
         "env/bad-manifest",
         "env/bad-scope",
-        "env/capture-reused",
-        "env/capture-shared-ambiguous-order",
-        "env/capture-unreadable",
-        "env/evidence-pruned",
-        "env/unsupported-codec-version",
         "files/bad-manifest",
         "files/bad-scope",
         "files/empty-scope",
@@ -161,6 +149,7 @@ fn history_protocol_code_vocabulary_is_exact() {
         "lane/codec-too-new",
         "lane/manifest-codec-mismatch",
         "lane/manifest-lane-mismatch",
+        "lane/not-restorable",
         "lane/report-only",
         "lane/unknown",
         "lane/unknown-preserved",

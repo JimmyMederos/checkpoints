@@ -46,7 +46,6 @@ pub(super) fn ckpt(cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .expect("spawn ckpt");
     Outcome {

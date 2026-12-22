@@ -3,7 +3,7 @@ use checkpoint_format::value::JsonValue;
 use crate::jsval::field;
 
 use super::{
-    FINDING_SAMPLE, OBJECT_BLOB, OBJECT_RECORD, VERIFY_CANNOT_TELL, VERIFY_DAMAGED, VERIFY_INTACT,
+    FINDING_SAMPLE, OBJECT_BLOB, OBJECT_RECORD, VERIFY_DAMAGED, VERIFY_INTACT,
     VERIFY_UNKNOWN_SCHEMA,
 };
 const HEADLINE_INTACT: &str = "INTACT — every object read back exactly as it was written";
@@ -199,22 +199,12 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
     } else if state == VERIFY_UNKNOWN_SCHEMA {
         lines.push("Nothing above says this store is damaged. Part of it was written by a newer version of ckpt in a schema this one cannot read: use that newer version to verify it. Nothing was changed by this run.".to_string());
     } else {
-        // THE KEY HINT ONLY WHERE THERE IS A LOCK.
-        let needs_key = findings.iter().any(|row| {
-            field(row, "q").and_then(JsonValue::as_str) == Some("sealed-entries-open")
-                && field(row, "state").and_then(JsonValue::as_str) == Some(VERIFY_CANNOT_TELL)
-        });
         lines.push(format!(
-            "Nothing above says this store is damaged. It says these questions could not be answered{}{}.",
+            "Nothing above says this store is damaged. It says these questions could not be answered{}.",
             if read_data {
                 ""
             } else {
                 " because --quick did not read the contents"
-            },
-            if needs_key {
-                "; the sealed values need --key-file or CHECKPOINT_ENV_KEY"
-            } else {
-                ""
             }
         ));
     }
