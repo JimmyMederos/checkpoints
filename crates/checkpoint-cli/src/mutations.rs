@@ -385,24 +385,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         );
         notice_rows.push(JsonValue::Object(row));
     }
-    notice_rows.extend(
-        receipt
-            .notices
-            .iter()
-            .filter(|notice| {
-                let code = notice.get("code").and_then(JsonValue::as_str);
-                matches!(
-                    code,
-                    Some(
-                        "save/journal-repaired"
-                            | "save/journal-repair-uncertain"
-                            | "journal/damaged-line"
-                    )
-                )
-            })
-            .cloned()
-            .map(JsonValue::Object),
-    );
+    notice_rows.extend(receipt.notices.iter().cloned().map(JsonValue::Object));
 
     let mut payload = JsonObject::from([
         ("record", JsonValue::Object(record.value().clone())),

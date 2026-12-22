@@ -176,6 +176,8 @@ pub struct JournalDamage {
     pub lines: Vec<usize>,
     /// How many of the scan's rows come before the last of them.
     pub rows_before: usize,
+    /// How many lines the file has, an unfinished last one included.
+    pub total_lines: usize,
     /// The refusal of a reader that needs the whole journal.
     pub refusal: checkpoint_format::CheckpointError,
 }
@@ -280,6 +282,7 @@ impl JournalReader {
                     let damage = scan.damage.get_or_insert_with(|| JournalDamage {
                         lines: Vec::new(),
                         rows_before: 0,
+                        total_lines: total,
                         refusal: refusal(),
                     });
                     damage.lines.push(index + 1);
@@ -321,12 +324,22 @@ impl JournalReader {
     /// The rows undo and redo may act on: those after the last damaged line.
     /// What such a line said is unknown, so nothing is reversed across it.
     /// When these rows do not answer, the damage (second) is the answer; with
-    /// no row after the damage it is the answer at once.
+    /// no row after the damage it is the answer at once. So it is when a crash
+    /// left the last line unfinished as well: the newest command is not known,
+    /// and with damage in the file that line is not taken out before the next
+    /// row, but ended where it stops, which is damage after the older rows.
     fn rows_since_damage(&self) -> Result<(Vec<JsonValue>, Option<Error>), Error> {
         let mut scan = self.scan_past_damage()?;
-        let Some(damage) = scan.damage else {
+        let Some(mut damage) = scan.damage else {
             return Ok((scan.rows, None));
         };
+        if scan.torn.is_some() {
+            damage.refusal.message.push_str(
+                ". Its last line is unfinished as well, so the newest command is not known, and \
+                 undo and redo do nothing. They work again on what is done after the next save",
+            );
+            return Err(damage.refusal.into());
+        }
         let rows = scan.rows.split_off(damage.rows_before);
         if rows.is_empty() {
             return Err(damage.refusal.into());

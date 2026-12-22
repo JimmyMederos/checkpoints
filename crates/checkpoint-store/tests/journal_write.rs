@@ -395,6 +395,12 @@ fn undo_and_redo_never_reach_back_past_damage() {
     // The undo itself was before the damage: redo does not repeat it.
     let journal = rows(&[command(1), rewind("undo", 2, 1), bad, command(4)].concat());
     assert_eq!(journal.redo_target().unwrap_err().code, damaged);
+
+    // An unfinished line after it may be a newer command.
+    let journal = rows(&(undone + "{\"kind\":\"comm"));
+    assert_eq!(journal.undo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.redo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.is_consecutive_undo().unwrap_err().code, damaged);
 }
 
 #[test]

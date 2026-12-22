@@ -7,8 +7,7 @@
 //!
 //! short id, age, how many files that save changed against its parent, the
 //! heads that name it (safety heads are not listed), and the message given
-//! to `ckpt save -m`. `--json` is untouched apart from a `message` key on
-//! entries that have one.
+//! to `ckpt save -m`.
 
 use std::collections::HashMap;
 
@@ -66,6 +65,7 @@ fn files_changed(before: &Files, now: &Files) -> usize {
     // Two rows are equal by their canonical JSON; rows of one writer are
     // equal as they stand, so that is only asked of the few that are not.
     let alike = |a: &JsonValue, b: &JsonValue| {
+        // real-path: canonical JSON of a manifest row, not a path on disk.
         a == b || matches!((canonicalize(a), canonicalize(b)), (Ok(a), Ok(b)) if a == b)
     };
     let kept = |(path, row): &(&String, &JsonValue)| {

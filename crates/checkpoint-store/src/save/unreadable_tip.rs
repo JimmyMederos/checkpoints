@@ -45,8 +45,8 @@ pub fn unreadable_tip(
              save again: \"{name}\" then starts anew"
         ),
         (None, _) => format!(
-            "To save the files now, remove the damaged head (`ckpt delete {name} --force`) \
-             and save again: \"{name}\" then starts anew. Before that, `ckpt ids` lists the \
+            "To save the files now, in the project directory: remove the damaged head \
+             (`ckpt delete {name} --force`) and save again: \"{name}\" then starts anew. Before that, `ckpt ids` lists the \
              checkpoints that can still be read, and `ckpt fork <id> --yes` keeps one and the \
              history before it"
         ),

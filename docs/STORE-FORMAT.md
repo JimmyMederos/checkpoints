@@ -384,7 +384,9 @@ retired ones.
   does not parse is DAMAGED, `journal/torn-interior`, the last one included when it
   has its newline. A reader that needs every row (`gc`, `verify`) refuses. A writer
   appends after the damage, never rewrites a journal that has any, and counts each
-  damaged line as one `seq`. Undo and redo read only the rows after the last one.
+  damaged line as one `seq`. In such a journal a torn last line gets its newline and is
+  damage from then on. Undo and redo read only the rows after the last damaged line,
+  and refuse while the last line is torn as well.
   Undo and redo consult only `kind` and `target_seq`, so unknown kinds pass
   through. **Format-locked acceptance.** Tests: `store/tests/journal_write.rs ::
   torn_last_line_tolerated_and_reported_as_data`, `torn_interior_refuses_journal_torn_interior`,

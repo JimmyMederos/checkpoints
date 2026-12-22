@@ -6,7 +6,8 @@
   record, or one damaged line in `journal.jsonl`, made every later `ckpt save` refuse.
   Now the save is made and the damage is shown: by `verify`, `log`, `heads`, `journal`,
   and a notice on each command that adds to a damaged journal. Nothing is taken out of
-  the journal, `undo` does not go back past the damaged line, and `gc` still refuses.
+  the journal, `undo` does not go back past the damaged line, and `gc` still refuses,
+  now before it closes old safety heads.
   If the current checkpoint itself is damaged, `save` still refuses, and prints the
   commands that save the files and keep the older history. See
   [docs/CLI.md](docs/CLI.md#ckpt-save).

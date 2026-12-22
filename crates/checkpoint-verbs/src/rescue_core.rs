@@ -19,9 +19,10 @@
 
 use checkpoint_capture::{CaptureRequest, CaptureSink};
 use checkpoint_format::error::refusal as fmt_refusal;
-use checkpoint_format::CheckpointError;
+use checkpoint_format::{CheckpointError, JsonObject};
 use checkpoint_reconcile::LiveTreeAuthority;
 use checkpoint_store::{fork, rescue_head_name, CheckpointArgs, ForkArgs, Publisher};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 // THE RESCUE CONTRACT (trait + reference) lives in checkpoint-reconcile —
@@ -72,7 +73,7 @@ impl checkpoint_reconcile::RescueSink for StoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
-        self.capture_scoped(authority, required, None, None)
+        Ok(self.capture_scoped(authority, required, None, None)?.0)
     }
 }
 
@@ -80,6 +81,21 @@ pub(crate) struct ScopedStoreRescue {
     rescue: StoreRescue,
     selectors: Option<Vec<String>>,
     effective_selectors: Option<Vec<String>>,
+    /// What the store said while the rescue was saved.
+    notices: RefCell<Vec<JsonObject>>,
+}
+
+impl ScopedStoreRescue {
+    /// What the store said while the rescue was saved, then `later`, each once.
+    pub(crate) fn notices_and(&self, later: Vec<JsonObject>) -> Vec<JsonObject> {
+        let mut notices = self.notices.borrow().clone();
+        for notice in later {
+            if !notices.contains(&notice) {
+                notices.push(notice);
+            }
+        }
+        notices
+    }
 }
 
 impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
@@ -101,12 +117,15 @@ impl checkpoint_reconcile::RescueSink for ScopedStoreRescue {
         authority: &LiveTreeAuthority,
         required: &[&str],
     ) -> Result<RescueRef, CheckpointError> {
-        self.rescue.capture_scoped(
+        let (rescue, said) = self.rescue.capture_scoped(
             authority,
             required,
             self.selectors.as_deref(),
             self.effective_selectors.as_deref(),
-        )
+        )?;
+        let notices = self.notices_and(said);
+        self.notices.replace(notices);
+        Ok(rescue)
     }
 }
 
@@ -120,6 +139,7 @@ impl StoreRescue {
             rescue: self,
             selectors,
             effective_selectors,
+            notices: RefCell::default(),
         }
     }
 
@@ -129,7 +149,7 @@ impl StoreRescue {
         required: &[&str],
         selectors: Option<&[String]>,
         effective_selectors: Option<&[String]>,
-    ) -> Result<RescueRef, CheckpointError> {
+    ) -> Result<(RescueRef, Vec<JsonObject>), CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
         let request = CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
@@ -182,12 +202,13 @@ impl StoreRescue {
         // special file) proves there is none, and no head is made to hold
         // nothing. Anything the capture could not see keeps the rescue.
         if checkpoint_reconcile::capture_holds_nothing(&outcome) {
-            return Ok(RescueRef {
+            let nothing = RescueRef {
                 ref_: checkpoint_reconcile::NOTHING_TO_RESCUE.to_string(),
                 head: None,
                 id: None,
                 digests,
-            });
+            };
+            return Ok((nothing, Vec::new()));
         }
 
         let now_ms = || {
@@ -254,7 +275,7 @@ impl StoreRescue {
                 ))
             }
         };
-        fork(
+        let forked = fork(
             &publisher,
             now_ms,
             &ForkArgs {
@@ -304,12 +325,13 @@ impl StoreRescue {
             &|path, budget| authority.read_rescue_file(path, budget),
         )?;
         let serial = rescued.record.short_serial().unwrap_or_default();
-        Ok(RescueRef {
+        let rescue = RescueRef {
             ref_: format!("{name}@{serial}"),
             head: Some(name),
             id: Some(rescued.record.id().as_str().to_string()),
             digests,
-        })
+        };
+        Ok((rescue, [forked.notices, rescued.notices].concat()))
     }
 }
 

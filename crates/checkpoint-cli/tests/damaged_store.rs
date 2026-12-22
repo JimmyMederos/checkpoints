@@ -226,6 +226,9 @@ fn a_damaged_old_record_stops_no_save_and_log_and_heads_show_it() {
     let heads = w.ok(&["heads"]);
     assert!(heads.contains("* main"), "{heads}");
     assert!(heads.contains("size unknown"), "{heads}");
+    // Neither head can be compared, and each row has every key.
+    let json = w.ok(&["heads", "--json"]);
+    assert_eq!(json.matches("\"divergence\": null").count(), 2, "{json}");
     let (code, stdout, _) = w.run(&w.proj(), &["verify"]);
     assert_eq!(code, 1, "{stdout}");
     assert!(stdout.contains(&old[..12]), "{stdout}");
@@ -264,11 +267,37 @@ fn a_damaged_checkpoint_that_undo_left_keeps_a_head() {
     let left = w.save("two\n");
     w.ok(&["undo"]);
     w.damage_record(&left);
-    w.save("three\n");
+    fs::write(w.proj().join("a.txt"), "three\n").unwrap();
+    let saved = w.ok(&["save"]);
+    assert!(saved.contains("is an OVERWRITE"), "{saved}");
     w.save("four\n");
     let heads = w.ok(&["heads", "--json"]);
     assert_eq!(heads.matches("\"name\": \"pre-main-").count(), 1, "{heads}");
     assert!(heads.contains(&left), "{heads}");
+}
+
+/// `World::new`, committed to git, with a workspace `w1`; its directory.
+fn world_with_workspace(tag: &str) -> (World, PathBuf) {
+    let w = World::new(tag);
+    fs::write(w.proj().join(".gitignore"), ".checkpoints\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."],
+        &["commit", "-q", "-m", "first"],
+    ] {
+        let git = Command::new("git")
+            .current_dir(w.proj())
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .env("HOME", w.base.join("home"))
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{git:?}");
+    }
+    w.ok(&["ws", "new", "w1"]);
+    let tree = w.base.join("home/proj.ws/slot-01");
+    assert!(tree.join("a.txt").is_file());
+    (w, tree)
 }
 
 /// The commands between backticks in a message, without `ckpt`.
@@ -331,6 +360,31 @@ fn a_damaged_only_checkpoint_refuses_with_commands_that_save_the_files() {
     assert!(w.ok(&["log"]).contains("first save"));
 }
 
+/// The same for a workspace's own head: its commands need the project
+/// directory, and the message says so, since `ws save` runs from anywhere.
+#[test]
+fn a_damaged_only_checkpoint_of_a_workspace_says_where_its_commands_run() {
+    let (w, tree) = world_with_workspace("ws-tip");
+    fs::write(tree.join("a.txt"), "work\n").unwrap();
+    let saved = w.ok(&["ws", "save", "w1", "--json"]);
+    let saved = checkpoint_format::parse_json(&saved).unwrap();
+    let text = |key: &str| {
+        let value = saved.as_object().unwrap().get(key).unwrap();
+        value.as_str().unwrap().to_string()
+    };
+    w.damage_record(&text("checkpoint_id"));
+    fs::write(tree.join("a.txt"), "more work\n").unwrap();
+    let (code, _, stderr) = w.run(&tree, &["ws", "save", "w1"]);
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("in the project directory"), "{stderr}");
+    let head = text("head");
+    let way_out = commands(&stderr);
+    assert_eq!(way_out[0], ["delete", &head, "--force"], "{stderr}");
+    w.ok(&["delete", &head, "--force"]);
+    let (code, stdout, stderr) = w.run(&tree, &["ws", "save", "w1"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
 #[test]
 fn a_damaged_journal_line_stops_no_save_and_every_view_says_so() {
     let w = World::new("journal-line");
@@ -365,4 +419,82 @@ fn a_damaged_journal_line_stops_no_save_and_every_view_says_so() {
     assert_ne!(code, 0);
     assert!(stderr.contains("journal/torn-interior"), "{stderr}");
     assert!(stderr.contains("`ckpt gc` does not run"), "{stderr}");
+}
+
+/// Damage line 1 of the journal.
+fn damage_journal(w: &World) {
+    let journal = w.proj().join(".checkpoints/journal.jsonl");
+    let text = fs::read_to_string(&journal).unwrap();
+    let damaged = text.replacen("\"seq\":1", "\"seq\"1", 1);
+    assert_ne!(text, damaged);
+    fs::write(&journal, damaged).unwrap();
+}
+
+/// Every command that adds to a damaged journal does its work, ends well and
+/// says that the journal is damaged, in text and in `--json`.
+#[test]
+fn every_command_that_adds_to_a_damaged_journal_ends_well_and_says_so() {
+    let (w, tree) = world_with_workspace("journal-notice");
+    w.save("one\n");
+    w.ok(&["fork", "main", "other", "--yes"]);
+    w.save("two\n");
+    damage_journal(&w);
+    let commands: [&[&str]; 4] = [
+        &["load", "other", "--yes"],
+        &["take", "main", "--yes", "--", "a.txt"],
+        &["restore-files", "main", "--yes"],
+        &["ws", "save", "w1"],
+    ];
+    for (round, json) in [false, true].into_iter().enumerate() {
+        for args in commands {
+            // Something to save, and to rescue.
+            let content = format!("{round} {}\n", args[0]);
+            fs::write(w.proj().join("a.txt"), &content).unwrap();
+            fs::write(tree.join("a.txt"), &content).unwrap();
+            let mut args = args.to_vec();
+            if json {
+                args.insert(1 + usize::from(args[0] == "ws"), "--json");
+            }
+            let said = w.ok(&args);
+            let once = if json {
+                "\"code\": \"journal/damaged-line\""
+            } else {
+                "!! the journal has 1 damaged line (1)"
+            };
+            assert_eq!(said.matches(once).count(), 1, "{args:?}: {said}");
+        }
+        w.ok(&["load", "main", "--yes"]);
+    }
+}
+
+/// Damage, and after it a line that a crash left unfinished. A save goes on
+/// and names both lines. `undo` cannot tell which command was the newest, so
+/// it changes nothing.
+#[test]
+fn undo_refuses_when_the_damaged_journal_also_ends_in_an_unfinished_line() {
+    let w = World::new("journal-tail");
+    w.save("one\n");
+    w.save("two\n");
+    damage_journal(&w);
+    let journal = w.proj().join(".checkpoints/journal.jsonl");
+    let mut text = fs::read_to_string(&journal).unwrap();
+    text.push_str("{\"command\":\"checkp");
+    fs::write(&journal, &text).unwrap();
+    let tip = w.tip();
+    for args in [&["undo"][..], &["undo", "--escalate"], &["redo"]] {
+        let (code, _, stderr) = w.run(&w.proj(), args);
+        assert_ne!(code, 0, "{args:?}");
+        assert!(stderr.contains("journal/torn-interior"), "{stderr}");
+        assert!(stderr.contains("unfinished"), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&journal).unwrap(), text);
+    assert_eq!(w.tip(), tip);
+
+    fs::write(w.proj().join("a.txt"), "three\n").unwrap();
+    let saved = w.ok(&["save"]);
+    assert!(saved.contains("2 damaged lines (1, 4)"), "{saved}");
+    // The save is a finished row after the damage: it can be undone.
+    w.ok(&["undo"]);
+    assert_eq!(w.tip(), tip);
+    w.ok(&["redo"]);
 }

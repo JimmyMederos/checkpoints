@@ -305,10 +305,16 @@ impl CommandJournal {
         // a blank tail kept as blank lines, no half state.
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
+        // A torn line that was kept is damage from now on: the notice names it.
+        let mut damage = scan.damage;
+        let kept_torn = scan.torn.is_some() && !heal;
+        if let (true, Some(damage)) = (kept_torn, &mut damage) {
+            damage.lines.push(damage.total_lines);
+        }
+
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: the highest one the
         // file can have held + 1, seeded at 1. Row removal from the OLD end
         // cannot walk this backwards. A torn line kept above counts too.
-        let kept_torn = scan.torn.is_some() && !heal;
         let seq = scan.highest_seq.saturating_add(1 + i64::from(kept_torn));
 
         // {seq, ts, ...entry} — the spread comes LAST, so
@@ -344,7 +350,7 @@ impl CommandJournal {
                 AppendParentSync::AfterWrite,
             )?;
         }
-        Ok((row, scan.damage.as_ref().map(damage_notice)))
+        Ok((row, damage.as_ref().map(damage_notice)))
     }
 
     // -- travel-target machinery (delegates; ONE implementation) ------------
