@@ -10,10 +10,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same pull request supersedes a running one. Runs on
-# main are never cancelled, so every commit on main gets a full result.
+# A newer push to the same pull request supersedes a running one. Any other run
+# has a group to itself: in a shared one, a run on main waits for the one before
+# it, and the next push cancels the one that waits. So every commit on main
+# gets a full result, however long a job there waits for a machine.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
