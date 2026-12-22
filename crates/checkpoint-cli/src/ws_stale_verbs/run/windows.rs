@@ -499,12 +499,16 @@ fn wait_for_the_rest(job: &JobChild, name: &str) {
     loop {
         match job.active_processes() {
             Ok(0) | Err(_) => return,
-            Ok(n) if !told => {
-                told = true;
-                crate::emit::diagnostic(format_args!(
-                    "ckpt: {name}: waiting for {n} process(es) the command left running \
-                     (Ctrl-C ends them)"
-                ));
+            Ok(listed) if !told => {
+                // The job may still list the command, which has returned.
+                let left = job.running().map_or(listed as usize, |pids| pids.len());
+                if left > 0 {
+                    told = true;
+                    crate::emit::diagnostic(format_args!(
+                        "ckpt: {name}: waiting for {left} process(es) the command left running \
+                         (Ctrl-C ends them)"
+                    ));
+                }
             }
             Ok(_) => {}
         }
@@ -515,9 +519,10 @@ fn wait_for_the_rest(job: &JobChild, name: &str) {
     }
 }
 
-/// Name what is still in the job, end it, and wait (bounded) for it to empty.
+/// Name what still runs in the job, end the job whatever that says, and wait
+/// (bounded) for it to empty.
 fn end_what_is_left(job: &JobChild, name: &str) {
-    let left = job.process_ids().unwrap_or_default();
+    let left = job.running().unwrap_or_default();
     if !left.is_empty() {
         let names = windows_job::process_names(&left);
         let listed: Vec<String> = left
