@@ -12,7 +12,6 @@ members = [
     "crates/checkpoint-reconcile",
     "crates/checkpoint-integrity",
     "crates/checkpoint-cli",
-    "crates/checkpoint-salvage",
     "crates/checkpoint-recover",
     "crates/checkpoint-store",
     "crates/checkpoint-capture",

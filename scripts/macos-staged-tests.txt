@@ -77,4 +77,3 @@ checkpoint-cli macos_ws_verify 9
 checkpoint-cli save_store_alias 2
 checkpoint-cli diff_writes_nothing 1
 checkpoint-recover macos_gate 1
-checkpoint-salvage macos_gate 1

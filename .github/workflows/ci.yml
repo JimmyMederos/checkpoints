@@ -366,7 +366,7 @@ jobs:
       # --tests builds every staged CLI target, including macos_history_scope.
       - name: Build staged APFS suites
         # checkpoint-cli --tests includes macos_ws_registry.
-        run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
+        run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
         id: apfs-volumes
         run: |

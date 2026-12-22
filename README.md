@@ -206,7 +206,6 @@ limitations, such as the instant before an unlink (H76, H101).
 | `checkpoint-holder-scan` | finds processes using a tree; the `ckpt-holder-scan` helper |
 | `checkpoint-cli` | the `ckpt` binary |
 | `checkpoint-recover` | the standalone `checkpoint-recover` binary |
-| `checkpoint-salvage` | independent store scan and reconstruction |
 | `checkpoint-conformance` | golden stores and conformance tests |
 
 ## License

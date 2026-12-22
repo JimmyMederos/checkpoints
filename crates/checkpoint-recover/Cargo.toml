@@ -1,6 +1,5 @@
 # checkpoint-recover — engine-independent recovery executable (selected
-# checkpoint -> project FILES recovery). NOT the same tool as
-# checkpoint-salvage (store salvage/reconstruction of damaged stores).
+# checkpoint -> project FILES recovery).
 [package]
 name = "checkpoint-recover"
 description = "Recover checkpoint files without relying on a working store"

@@ -60,13 +60,13 @@ pub const BUDGET_OVERRIDES_ENV: &str = "CHECKPOINT_RS_BUDGET_OVERRIDES";
 
 /// The sentence every budget refusal should end with, so an operator staring
 /// at a valid-but-oversized historical store learns the exact way through
-/// (the refusal must name the override path). Salvage and recover also
-/// accept `--budget <role>=<bytes>`; all surfaces parse the same spec.
+/// (the refusal must name the override path). `checkpoint-recover` also
+/// accepts `--budget <role>=<bytes>`; all surfaces parse the same spec.
 pub fn override_hint(role: &str) -> String {
     format!(
         "to admit this member, raise the '{role}' budget explicitly: \
          {BUDGET_OVERRIDES_ENV}=\"{role}=<bytes>\" \
-         (checkpoint-salvage and checkpoint-recover also accept --budget {role}=<bytes>); \
+         (checkpoint-recover also accepts --budget {role}=<bytes>); \
          an override raises one named role, it never disables the budget system"
     )
 }
@@ -239,7 +239,7 @@ impl ByteBudget {
 
     /// Every role [`BudgetPolicy::parse`] accepts. Custom lane-registered
     /// budgets are not reachable through the operator override surface yet
-    /// (FS-THREAT-MODEL §8); `cas-object` is the salvage blob-read role
+    /// (FS-THREAT-MODEL §8); `cas-object` is the blob-read role
     /// (mirrors the engine's CAS read ceiling); `dir-entries` bounds
     /// directory enumeration cardinality (its `bytes` is an entry count);
     /// the `walk-*` roles bound ONE operation-wide traversal (counts for
@@ -278,7 +278,7 @@ impl ByteBudget {
 /// Two operator surfaces parse the same spec (`role=bytes`, comma-separated,
 /// with optional `KiB`/`MiB`/`GiB` suffixes): the
 /// `CHECKPOINT_RS_BUDGET_OVERRIDES` environment variable ([`Self::from_env`])
-/// and checkpoint-salvage's repeatable `--budget` flag.
+/// and checkpoint-recover's repeatable `--budget` flag.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BudgetPolicy {
     /// role name → raised ceiling. Only values ABOVE the role's calibrated
