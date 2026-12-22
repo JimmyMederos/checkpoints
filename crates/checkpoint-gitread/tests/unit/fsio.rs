@@ -297,7 +297,7 @@ fn unwinding_a_consumer_releases_returned_storage() {
 #[cfg(target_os = "linux")]
 #[test]
 fn already_open_queries_still_refuse_zero_time_budgets() {
-    use crate::{GitRepo, ReachOpts, RefSet, StatusOptions};
+    use crate::GitRepo;
 
     struct TestRepo(PathBuf);
     impl Drop for TestRepo {
@@ -321,14 +321,9 @@ fn already_open_queries_still_refuse_zero_time_budgets() {
     let tree = PlatformRootedDir::open(&fixture.0).unwrap();
     let mut repo = GitRepo::open(&tree, Limits::default()).unwrap();
     repo.limits.time = std::time::Duration::ZERO;
+    assert_eq!(repo.head().unwrap_err().reason, Reason::BudgetTime);
     assert_eq!(
-        repo.reach(&[RefSet::Head], &[], ReachOpts::default())
-            .unwrap_err()
-            .reason,
-        Reason::BudgetTime
-    );
-    assert_eq!(
-        repo.status(StatusOptions::default()).unwrap_err().reason,
+        repo.resolve_commit("HEAD").unwrap_err().reason,
         Reason::BudgetTime
     );
 }

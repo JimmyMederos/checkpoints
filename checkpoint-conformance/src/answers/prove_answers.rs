@@ -21,9 +21,8 @@ pub(super) fn verify_answer(store: &StoreReader, now: f64) -> Result<JsonValue, 
 
 // ---- prove ------------------------------------------------------------------
 
-/// The `note` strings are part of the wire shape: the generator wrote them
-/// (`gen/generate.mjs`), so the Rust
-/// legs emit them verbatim.
+/// The `note` strings are part of the wire shape: the generator wrote
+/// them, so the Rust legs emit them verbatim.
 const PROVE_ON_COPY_NOTE: &str = "run against a throwaway fs.cp copy of the fixture under .work (deleted afterwards): prove reads through the CAS, which quarantines a corrupt blob, so it must never run against the fixture itself";
 const PROVE_DAMAGED_COPY_NOTE: &str = "one content blob overwritten in a throwaway fs.cp copy under .work (deleted afterwards); the copy's CAS quarantined it on read";
 

@@ -22,22 +22,16 @@ pub struct Limits {
     pub memory: u64,
     /// Largest single inflated object (bytes).
     pub max_object: u64,
-    /// Largest index file (bytes).
-    pub max_index: u64,
     /// Largest pack index file (bytes).
     pub max_pack_idx: u64,
-    /// Most commits one reachability query may visit.
-    pub max_commits: u64,
-    /// Most index entries.
-    pub max_index_entries: u64,
+    /// Most files in one tree.
+    pub max_tree_files: u64,
     /// Most refs.
     pub max_refs: u64,
-    /// Most untracked or listed work-tree entries.
+    /// Most directories in one tree.
     pub max_listed: u64,
     /// Longest delta chain followed (git itself never writes more than 4095).
     pub max_delta_depth: u32,
-    /// Threads for the work-tree stat and hash pass. 0 = pick (at most 8).
-    pub threads: usize,
 }
 
 #[cfg(test)]
@@ -84,19 +78,6 @@ mod tests {
         assert_eq!(b.reserve(1).unwrap_err().reason, Reason::BudgetMemory);
         assert_eq!(b.live(), u64::MAX);
         drop((a, c));
-        assert_eq!(b.live(), 0);
-    }
-
-    #[test]
-    fn holds_and_reservations_share_headroom() {
-        let b = budget(16);
-        b.hold(12).unwrap();
-        assert_eq!(b.hold(5).unwrap_err().reason, Reason::BudgetMemory);
-        let a = b.reserve(4).unwrap();
-        assert_eq!(b.live(), 16);
-        b.release(12);
-        assert_eq!(b.live(), 4);
-        drop(a);
         assert_eq!(b.live(), 0);
     }
 
@@ -164,48 +145,27 @@ impl Default for Limits {
             time: Duration::from_secs(300),
             memory: 2 << 30,
             max_object: 256 << 20,
-            max_index: 1 << 30,
             max_pack_idx: 1 << 30,
-            max_commits: 10_000_000,
-            max_index_entries: 10_000_000,
+            max_tree_files: 10_000_000,
             max_refs: 1_000_000,
             max_listed: 10_000_000,
             max_delta_depth: 4096,
-            threads: 0,
         }
     }
 }
 
-/// The running budget of one call. Shared by reference across the threads
-/// of the work-tree pass, hence atomics.
+/// The running budget of one call.
 #[derive(Debug)]
 pub(crate) struct Budget {
     pub limits: Limits,
     deadline: Option<Instant>,
-    allocations: Arc<CallAllocations>,
+    account: Arc<MemoryAccount>,
 }
 
 #[derive(Debug)]
 pub(crate) struct MemoryAccount {
     limit: u64,
     live: AtomicU64,
-}
-
-/// Conservative temporary admissions made with `hold` belong to this call.
-/// This group never transfers into retained results or caches. Individual
-/// reservations follow escaped storage owners instead.
-#[derive(Debug)]
-pub(crate) struct CallAllocations {
-    account: Arc<MemoryAccount>,
-    held: AtomicU64,
-}
-
-impl Drop for CallAllocations {
-    fn drop(&mut self) {
-        self.account
-            .live
-            .fetch_sub(*self.held.get_mut(), Ordering::Relaxed);
-    }
 }
 
 /// Memory held against the budget until dropped.
@@ -216,9 +176,6 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
-    pub(crate) fn account(&self) -> Arc<MemoryAccount> {
-        Arc::clone(&self.account)
-    }
     pub(crate) fn new(account: Arc<MemoryAccount>, bytes: u64) -> Result<Self> {
         Budget::admit(&account, bytes)?;
         Ok(Self { account, bytes })
@@ -266,15 +223,12 @@ impl Budget {
         Budget {
             limits: *limits,
             deadline: Instant::now().checked_add(limits.time),
-            allocations: Arc::new(CallAllocations {
-                account,
-                held: AtomicU64::new(0),
-            }),
+            account,
         }
     }
 
     pub(crate) fn account(&self) -> Arc<MemoryAccount> {
-        Arc::clone(&self.allocations.account)
+        Arc::clone(&self.account)
     }
 
     pub(crate) fn output(&self) -> crate::retained::Output {
@@ -315,7 +269,7 @@ impl Budget {
     }
 
     fn add(&self, bytes: u64) -> Result<()> {
-        Self::admit(&self.allocations.account, bytes)
+        Self::admit(&self.account, bytes)
     }
 
     pub(crate) fn admit(account: &Arc<MemoryAccount>, bytes: u64) -> Result<()> {
@@ -348,26 +302,9 @@ impl Budget {
         })
     }
 
-    /// Hold `bytes` for the rest of the call.
-    pub fn hold(&self, bytes: u64) -> Result<()> {
-        self.add(bytes)?;
-        self.allocations.held.fetch_add(bytes, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Release bytes taken with [`Budget::hold`].
-    #[cfg(test)]
-    pub fn release(&self, bytes: u64) {
-        self.allocations.held.fetch_sub(bytes, Ordering::Relaxed);
-        self.allocations
-            .account
-            .live
-            .fetch_sub(bytes, Ordering::Relaxed);
-    }
-
     #[cfg(test)]
     pub(crate) fn live(&self) -> u64 {
-        self.allocations.account.live.load(Ordering::Relaxed)
+        self.account.live.load(Ordering::Relaxed)
     }
 }
 

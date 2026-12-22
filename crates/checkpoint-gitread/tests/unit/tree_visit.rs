@@ -43,7 +43,7 @@ fn row(mode: &str, name: &str, oid: Oid) -> Vec<u8> {
 }
 
 #[test]
-fn borrowed_visitor_matches_flattened_paths_and_validates_after_last_leaf() {
+fn visitor_gives_paths_in_order_and_validates_after_last_leaf() {
     let fixture = Fixture::new();
     let child = fixture.object(&row("100644", "x", Oid([1; 20])));
     let empty = fixture.object(b"");
@@ -54,50 +54,31 @@ fn borrowed_visitor_matches_flattened_paths_and_validates_after_last_leaf() {
     let root = fixture.object(&raw);
     let odb = fixture.odb();
     let budget = Budget::new(&crate::Limits::default());
-    let flattened = flatten_tree(&odb, &root, &budget, &mut |_, _| false).unwrap();
     let mut visited = Vec::new();
-    walk_tree(
-        &odb,
-        &root,
-        &budget,
-        &mut |_, _| false,
-        &mut |path, mode, oid| {
-            visited.push(TreeFile {
-                path: path.to_vec(),
-                mode,
-                oid,
-            });
-            Ok(())
-        },
-    )
+    walk_tree(&odb, &root, &budget, &mut |path, mode, oid| {
+        visited.push((path.to_vec(), mode, oid));
+        Ok(())
+    })
     .unwrap();
-    assert_eq!(&**flattened, visited.as_slice());
     assert_eq!(
-        visited
-            .iter()
-            .map(|e| e.path.as_slice())
-            .collect::<Vec<_>>(),
-        [b"a-b".as_slice(), b"a/x", b"z"]
+        visited,
+        [
+            (b"a-b".to_vec(), MODE_FILE, Oid([2; 20])),
+            (b"a/x".to_vec(), MODE_FILE, Oid([1; 20])),
+            (b"z".to_vec(), MODE_GITLINK, Oid([3; 20])),
+        ]
     );
 
     // The final empty subtree produces no leaf to compare, but must be read.
     let hex = empty.to_hex();
     std::fs::remove_file(fixture.0.join(&hex[..2]).join(&hex[2..])).unwrap();
     let mut leaves = 0;
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| false, &mut |_, _, _| {
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
         leaves += 1;
         Ok(())
     })
     .unwrap_err();
     assert_eq!(leaves, 3, "all preceding leaves must actually be visited");
-    assert_eq!(error.reason, Reason::MissingObject);
-    let mut omitted_calls = 0;
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| true, &mut |_, _, _| {
-        omitted_calls += 1;
-        Ok(())
-    })
-    .unwrap_err();
-    assert_eq!(omitted_calls, 0);
     assert_eq!(error.reason, Reason::MissingObject);
 }
 
@@ -111,32 +92,16 @@ fn malformed_tail_refuses_before_any_visitor_or_child_lookup() {
     raw.extend(b"100644 z\0short");
     let root = fixture.object(&raw);
     let odb = fixture.odb();
-    for omit in [false, true] {
-        let budget = Budget::new(&crate::Limits::default());
-        let mut skipped = 0;
-        let mut visited = 0;
-        let error = walk_tree(
-            &odb,
-            &root,
-            &budget,
-            &mut |_, _| {
-                skipped += 1;
-                omit
-            },
-            &mut |_, _, _| {
-                visited += 1;
-                Ok(())
-            },
-        )
-        .unwrap_err();
-        assert_eq!(error.reason, Reason::CorruptObject);
-        assert_eq!(error.detail, "tree: truncated entry");
-        assert_eq!(visited, 0);
-        assert_eq!(
-            skipped, 0,
-            "parent preflight precedes even the skip callback"
-        );
-    }
+    let budget = Budget::new(&crate::Limits::default());
+    let mut visited = 0;
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
+        visited += 1;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.reason, Reason::CorruptObject);
+    assert_eq!(error.detail, "tree: truncated entry");
+    assert_eq!(visited, 0);
 }
 
 #[test]
@@ -147,11 +112,11 @@ fn cursor_walker_keeps_leaf_count_and_full_path_limits() {
     let root = fixture.object(&raw);
     let odb = fixture.odb();
     let budget = Budget::new(&crate::Limits {
-        max_index_entries: 1,
+        max_tree_files: 1,
         ..crate::Limits::default()
     });
     let mut visited = 0;
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| false, &mut |_, _, _| {
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
         visited += 1;
         Ok(())
     })
@@ -167,7 +132,7 @@ fn cursor_walker_keeps_leaf_count_and_full_path_limits() {
     let root = fixture.object(&row("40000", &name, child));
     let budget = Budget::new(&crate::Limits::default());
     let mut visited = 0;
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| false, &mut |_, _, _| {
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
         visited += 1;
         Ok(())
     })
@@ -195,22 +160,8 @@ fn repeated_empty_subtrees_spend_the_directory_budget() {
         max_listed: 16,
         ..crate::Limits::default()
     });
-    let mut directories = 0;
-    let result = walk_tree(
-        &odb,
-        &root,
-        &budget,
-        &mut |path, _| {
-            directories += usize::from(!path.is_empty());
-            false
-        },
-        &mut |_, _, _| panic!("the fixture has no leaves"),
-    );
-    assert_eq!(result.unwrap_err().reason, Reason::BudgetCount);
-    assert_eq!(directories, 16);
-
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| true, &mut |_, _, _| {
-        panic!("omitted subtrees emit no leaves")
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
+        panic!("the fixture has no leaves")
     })
     .unwrap_err();
     assert_eq!(error.reason, Reason::BudgetCount);
@@ -224,26 +175,15 @@ fn repeated_empty_subtrees_spend_the_directory_budget() {
         max_listed: 2,
         ..crate::Limits::default()
     });
-    walk_tree(
-        &odb,
-        &two_root,
-        &exact,
-        &mut |_, _| false,
-        &mut |_, _, _| panic!("no leaves"),
-    )
-    .unwrap();
+    walk_tree(&odb, &two_root, &exact, &mut |_, _, _| panic!("no leaves")).unwrap();
     let short = Budget::new(&crate::Limits {
         max_listed: 1,
         ..crate::Limits::default()
     });
     assert_eq!(
-        walk_tree(
-            &odb,
-            &two_root,
-            &short,
-            &mut |_, _| false,
-            &mut |_, _, _| { panic!("no leaves") }
-        )
+        walk_tree(&odb, &two_root, &short, &mut |_, _, _| {
+            panic!("no leaves")
+        })
         .unwrap_err()
         .reason,
         Reason::BudgetCount
@@ -260,7 +200,7 @@ fn cursor_walker_accepts_the_depth_boundary_and_refuses_one_more() {
     let odb = fixture.odb();
     let budget = Budget::new(&crate::Limits::default());
     let mut visits = 0;
-    walk_tree(&odb, &root, &budget, &mut |_, _| false, &mut |_, _, _| {
+    walk_tree(&odb, &root, &budget, &mut |_, _, _| {
         visits += 1;
         Ok(())
     })
@@ -270,7 +210,7 @@ fn cursor_walker_accepts_the_depth_boundary_and_refuses_one_more() {
         "all entries are directories ending in an empty tree"
     );
     root = fixture.object(&row("40000", "d", root));
-    let error = walk_tree(&odb, &root, &budget, &mut |_, _| false, &mut |_, _, _| {
+    let error = walk_tree(&odb, &root, &budget, &mut |_, _, _| {
         visits += 1;
         Ok(())
     })

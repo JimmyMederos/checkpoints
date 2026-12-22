@@ -5,8 +5,6 @@ use crate::budget::Budget;
 use crate::error::{ct, CannotTell, Reason, Result};
 use crate::hash::Oid;
 use crate::odb::{Kind, Odb};
-#[cfg(test)]
-use crate::retained::Retained;
 use crate::retained::{Buffer, Charged};
 use std::rc::Rc;
 
@@ -18,12 +16,6 @@ pub(crate) const MODE_GITLINK: u32 = 0o160000;
 
 const MAX_PARENTS: usize = 4096;
 
-#[derive(Debug)]
-pub(crate) struct Commit {
-    pub tree: Oid,
-    pub parents: std::rc::Rc<crate::retained::Charged<Vec<Oid>>>,
-}
-
 fn bad(what: &str, why: &str) -> CannotTell {
     CannotTell::new(Reason::CorruptObject, format!("{what}: {why}"))
 }
@@ -33,37 +25,18 @@ fn hex_after(line: &[u8], key: &[u8]) -> Option<Oid> {
     Oid::from_hex(rest)
 }
 
-pub(crate) fn parse_commit(data: &[u8], budget: &Budget) -> Result<Commit> {
+/// The commit's tree. The parent lines are checked too.
+pub(crate) fn parse_commit(data: &[u8]) -> Result<Oid> {
     let mut lines = data.split(|c| *c == b'\n');
     let first = lines.next().unwrap_or(&[]);
     let tree = hex_after(first, b"tree").ok_or_else(|| bad("commit", "no tree line"))?;
-    let count = lines
-        .clone()
-        .take_while(|l| l.starts_with(b"parent "))
-        .count();
-    if count > MAX_PARENTS {
-        return Err(bad("commit", "too many parents"));
-    }
-    let memory = budget.reserve((count * std::mem::size_of::<Oid>()) as u64)?;
-    let mut parents = Vec::new();
-    parents
-        .try_reserve_exact(count)
-        .map_err(|_| CannotTell::new(Reason::BudgetMemory, "allocate commit parents"))?;
-    for l in lines {
-        if l.starts_with(b"parent ") {
-            let p = hex_after(l, b"parent").ok_or_else(|| bad("commit", "bad parent line"))?;
-            if parents.len() >= MAX_PARENTS {
-                return Err(bad("commit", "too many parents"));
-            }
-            parents.push(p);
-        } else {
-            break;
+    for (count, line) in lines.take_while(|l| l.starts_with(b"parent ")).enumerate() {
+        if count >= MAX_PARENTS {
+            return Err(bad("commit", "too many parents"));
         }
+        hex_after(line, b"parent").ok_or_else(|| bad("commit", "bad parent line"))?;
     }
-    Ok(Commit {
-        tree,
-        parents: std::rc::Rc::new(crate::retained::Charged::new(parents, memory)),
-    })
+    Ok(tree)
 }
 
 /// The object a tag points at, and its type name.
@@ -425,15 +398,6 @@ pub(crate) fn parse_tree(data: &[u8], budget: &Budget) -> Result<Charged<Vec<Tre
     Ok(Charged::new(out, memory))
 }
 
-/// One non-directory entry of a tree, with its full path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(test)]
-pub(crate) struct TreeFile {
-    pub path: Vec<u8>,
-    pub mode: u32,
-    pub oid: Oid,
-}
-
 pub(crate) const MAX_TREE_DEPTH: usize = 1024;
 pub(crate) const MAX_PATH: usize = 1 << 16;
 
@@ -450,45 +414,20 @@ fn append_tree_name(path: &mut Buffer<'_, u8>, name: &[u8]) -> Result<()> {
     path.extend_from_slice(name)
 }
 
-/// Every non-directory entry under `tree`, in path (byte) order. Iterative:
-/// a hostile tree cannot overflow the stack. `skip` suppresses output for an
-/// unchanged subtree, but never its object validation (including descendants).
-#[cfg(test)]
-pub(crate) fn flatten_tree(
-    odb: &Odb,
-    tree: &Oid,
-    budget: &Budget,
-    skip: &mut dyn FnMut(&[u8], &Oid) -> bool,
-) -> Result<Retained<Vec<TreeFile>>> {
-    let mut output = budget.output();
-    let mut out = Buffer::new(budget);
-    walk_tree(odb, tree, budget, skip, &mut |path, mode, oid| {
-        out.push(TreeFile {
-            path: output.bytes(path)?,
-            mode,
-            oid,
-        })
-    })?;
-    let out = output.absorb(out.finish());
-    Ok(output.finish(out))
-}
-
 /// Visit non-directory entries in byte-path order, borrowing the traversal's
-/// current path. A visitor never suppresses validation of later entries or
-/// descendants. Success is reported only after the entire tree has validated.
+/// current path. Iterative: a hostile tree cannot overflow the stack. Success
+/// is reported only after the entire tree has validated.
 pub(crate) type TreeVisitor<'a> = dyn FnMut(&[u8], u32, Oid) -> Result<()> + 'a;
 
 pub(crate) fn walk_tree(
     odb: &Odb,
     tree: &Oid,
     budget: &Budget,
-    skip: &mut dyn FnMut(&[u8], &Oid) -> bool,
     visit: &mut TreeVisitor<'_>,
 ) -> Result<()> {
     struct Frame {
         entries: TreeCursor,
         path_len: usize,
-        omit: bool,
     }
     let load = |oid: &Oid| -> Result<TreeCursor> {
         let o = odb.read(oid, budget)?;
@@ -507,7 +446,6 @@ pub(crate) fn walk_tree(
     stack.push(Frame {
         entries: load(tree)?,
         path_len: 0,
-        omit: skip(&[], tree),
     })?;
     while let Some(top) = stack.last_mut() {
         budget.tick()?;
@@ -516,7 +454,6 @@ pub(crate) fn walk_tree(
             stack.pop();
             continue;
         };
-        let omit = top.omit;
         let mode = e.mode;
         let oid = e.oid;
         let base = path.len();
@@ -531,24 +468,16 @@ pub(crate) fn walk_tree(
             }
             dirs_seen += 1;
             path.push(b'/')?;
-            // An equal index-derived id does not prove that the stored object
-            // exists or is intact. Still load and traverse every tree.
-            let omit = omit || skip(&path, &oid);
             let entries = load(&oid)?;
             stack.push(Frame {
                 entries,
                 path_len: base,
-                omit,
             })?;
         } else {
-            if files_seen >= budget.limits.max_index_entries {
+            if files_seen >= budget.limits.max_tree_files {
                 return ct(Reason::BudgetCount, "too many tree entries");
             }
             files_seen += 1;
-            if omit {
-                path.truncate(base);
-                continue;
-            }
             visit(&path, mode, oid)?;
             path.truncate(base);
         }
@@ -594,16 +523,20 @@ mod tests {
     fn commit_header() {
         let t = "1".repeat(40);
         let p = "2".repeat(40);
-        let c = format!("tree {t}\nparent {p}\nparent {p}\nauthor x\n\nmsg\nparent {p}\n");
-        let c = parse_commit(c.as_bytes(), &Budget::new(&crate::Limits::default())).unwrap();
-        assert_eq!(c.parents.len(), 2);
-        assert!(parse_commit(b"parent x\n", &Budget::new(&crate::Limits::default())).is_err());
-        assert!(parse_commit(
-            format!("tree {}\n", "g".repeat(40)).as_bytes(),
-            &Budget::new(&crate::Limits::default())
-        )
-        .is_err());
-        assert!(parse_commit(b"", &Budget::new(&crate::Limits::default())).is_err());
+        let c = format!("tree {t}\nparent {p}\nparent {p}\nauthor x\n\nmsg\nparent bad\n");
+        assert_eq!(parse_commit(c.as_bytes()).unwrap().to_hex(), t);
+        for bad in [
+            String::new(),
+            "parent x\n".to_string(),
+            format!("tree {}\n", "g".repeat(40)),
+            format!("tree {t}\nparent x\n"),
+            format!(
+                "tree {t}\n{}",
+                format!("parent {p}\n").repeat(MAX_PARENTS + 1)
+            ),
+        ] {
+            assert!(parse_commit(bad.as_bytes()).is_err());
+        }
     }
 
     #[test]

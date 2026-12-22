@@ -115,17 +115,16 @@ work (H104/H105). No dependency version or feature is changed by this record.
   both detected result variants refuse before bytes are exposed. These inputs
   are not colliding Git objects. Existing real-Git differential and corrupt-tree
   tests remain. Detection does not establish general SHA-1 collision resistance,
-  authenticate content or scrub every object. Metadata existence/stat/empty-blob
-  shortcuts may bypass hashing; packed intermediate objects are not each
+  authenticate content or scrub every object. The existence check
+  does not hash; packed intermediate objects are not each
   independently verified. H105 remains OPEN pending qualification and reader
   admission. No destructive caller is added and H104 is unchanged.
 - Removal seam: `checkpoint-gitread/src/hash.rs` plus the manifest edge removes
   this direct detector dependency. All production hashing sites propagate
   typed refusal before digest equality/identity use. Replacing this fallible
   seam must preserve that refusal contract and ordinary Git output bytes.
-  Staged comparison now merges validated stored tree entries directly with the
-  index; it no longer computes synthetic index-tree IDs. The remaining sites
-  check index and pack-index checksums, returned objects, file bytes and symlinks.
+  The sites check pack-index checksums and returned objects, and
+  `checkpoint-workspace` hashes the files, links and index it writes or verifies.
 
 **Git reader hash: `sha1dc` 0.1.5.** Status now: it is no longer an isolated
 prototype. `checkpoint-gitread` hashes with it, and `checkpoint-workspace`

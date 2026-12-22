@@ -30,9 +30,8 @@ use crate::inventory::Fixture;
 //   saved again the way `ckpt save` does it, and the files-lane manifest hash
 //   must be the original's (no absolute path enters it).
 
-/// The seeded files of writer-lanes — EXACT mirrors of `WRITER_LANES_SEEDS` in
-/// `gen/generate.mjs` (changing either side without the other is a corpus
-/// defect the certify gate turns red).
+/// The seeded files of writer-lanes — EXACT mirrors of the generator's
+/// seeds (changing them without the corpus fails the gate).
 const WRITER_LANES_SEEDS: [(&str, &str, u32); 3] = [
     ("etc/app.conf", "mode fact: 0o600\n", 0o600),
     ("notes.txt", "writer-lanes notes\n", 0o644),

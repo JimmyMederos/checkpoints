@@ -1,8 +1,8 @@
 //! The fixture byte-manifest gate.
 //!
-//! `fixture-hashes.txt` is the contractual manifest (`gen/fixture-hashes.mjs`
-//! owns its regeneration): one line per FILE under `fixtures/`, format
-//! `<64-hex-sha256>  <fixture>/<posix-relpath>`, LF endings. This module
+//! `fixture-hashes.txt` is the contractual manifest: one line per FILE under
+//! `fixtures/`, format `<64-hex-sha256>  <fixture>/<posix-relpath>`, sorted by
+//! path, LF endings (`sha256sum` output). This module
 //! parses it and recomputes every fixture file's sha256, comparing
 //! BIDIRECTIONALLY — a missing file, an extra file, and a hash mismatch are
 //! each named explicitly. Entries that are not plain files (symlinks,
