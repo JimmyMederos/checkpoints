@@ -21,14 +21,14 @@ pub(super) fn path(name: &str) -> Result<String, CheckpointError> {
 pub(super) fn stage(
     root: &PlatformRootedDir,
     rel: &str,
-    journal: &CommandJournal,
+    journal: &CommandJournal<'_>,
     entry: &JsonObject,
     request: &JsonValue,
 ) -> Result<(), CheckpointError> {
     let receipt = JsonObject::from([
         ("entry", JsonValue::Object(entry.clone())),
         ("request", request.clone()),
-        ("journal_tail", journal.end(root)?.end.tail()),
+        ("journal_tail", journal.end()?.tail()),
     ]);
     root.durable_write(
         rel,
@@ -41,7 +41,7 @@ pub(super) fn stage(
 pub(super) fn finish(
     root: &PlatformRootedDir,
     rel: &str,
-    journal: &CommandJournal,
+    journal: &CommandJournal<'_>,
     entry: &JsonObject,
     name: &str,
     tip: &str,
@@ -72,7 +72,7 @@ pub(super) struct Recovery {
 pub(super) fn recover(
     publisher: &Publisher,
     rel: &str,
-    journal: &CommandJournal,
+    journal: &CommandJournal<'_>,
     heads: &HeadStore<'_>,
     name: &str,
     live: &JsonObject,
@@ -92,15 +92,13 @@ pub(super) fn recover(
         if !skip_unchanged {
             return Ok(None);
         }
-        let known = journal.end(root)?;
-        let mut found = if known.end.records(name, live) {
+        let end = journal.end()?;
+        let mut found = if end.records(name, live) {
             Recovery::default()
         } else {
             uncertain().unwrap_or_default()
         };
-        found
-            .notices
-            .extend(known.end.damage.as_ref().map(damage_notice));
+        found.notices.extend(end.damage.as_ref().map(damage_notice));
         Ok(Some(found))
     };
     let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {

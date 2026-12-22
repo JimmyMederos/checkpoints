@@ -1,5 +1,5 @@
-//! One save reads the journal once, many saves of one process read it once
-//! between them, and what somebody else does to it in between is seen.
+//! A save reads the journal once while it holds the store lock, and what
+//! somebody else does to the file before the next save is seen, always.
 
 use super::*;
 use crate::journal::READS;
@@ -32,31 +32,25 @@ fn damaged(receipt: &CheckpointReceipt) -> bool {
         .any(|notice| notice.get("code") == Some(&code))
 }
 
+/// The lock is free between two saves, and nothing about the file proves that
+/// nobody wrote to it there: so the second reads it too, also in one process.
 #[test]
-fn a_process_reads_the_journal_once_for_all_its_saves() {
+fn every_save_reads_the_journal_once() {
     let store = Store::new("journal-once");
-    save(&store.publisher(), HEAD, 0);
-    // A new publisher stands for a new process.
     let publisher = store.publisher();
-    assert_eq!(reads(|| assert!(!save(&publisher, HEAD, 1).unchanged)), 1);
-    let later = reads(|| {
-        for state in 2..6 {
-            assert!(!save(&publisher, HEAD, state).unchanged);
-            assert!(!save(&publisher, "other", state).unchanged);
-        }
+    for state in 0..4 {
         for head in [HEAD, "other"] {
-            let unchanged = save(&publisher, head, 5);
-            assert!(unchanged.unchanged);
-            assert_eq!(unchanged.notices, [], "its row is known");
+            let changed = || assert!(!save(&publisher, head, state).unchanged);
+            assert_eq!(reads(changed), 1, "{head} {state}");
+            let unchanged = || {
+                let receipt = save(&publisher, head, state);
+                assert!(receipt.unchanged);
+                assert_eq!(receipt.notices, [], "its row is found");
+            };
+            assert_eq!(reads(unchanged), 1, "{head} {state} unchanged");
         }
-    });
-    assert_eq!(later, 0);
-    assert_eq!(seqs(&store), (1..=10).collect::<Vec<_>>());
-    // What was carried on is what a read finds.
-    assert_eq!(
-        reads(|| assert!(save(&store.publisher(), HEAD, 5).unchanged)),
-        1
-    );
+    }
+    assert_eq!(seqs(&store), (1..=8).collect::<Vec<_>>());
 }
 
 #[test]
@@ -66,7 +60,7 @@ fn a_row_of_another_process_in_between_is_read() {
     save(&here, HEAD, 1);
     save(&there, "other", 1);
     save(&there, "other", 2);
-    assert_eq!(reads(|| drop(save(&here, HEAD, 2))), 1);
+    save(&here, HEAD, 2);
     assert_eq!(seqs(&store), [1, 2, 3, 4]);
     // The other's head, saved unchanged from here: its row is found.
     assert_eq!(save(&here, "other", 2).notices, []);
@@ -109,4 +103,37 @@ fn a_journal_that_was_changed_by_hand_is_read_again() {
     assert_eq!(save(&publisher, HEAD, 6).notices.len(), 1);
     save(&publisher, HEAD, 7);
     assert_eq!(seqs(&store), [1]);
+}
+
+/// What was read before an append that failed is not what the file has now.
+#[cfg(unix)]
+#[test]
+fn an_append_that_fails_leaves_nothing_remembered() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let store = Store::new("journal-failed");
+    let file = store.root.join(crate::JOURNAL_FILE);
+    let publisher = store.publisher();
+    save(&publisher, HEAD, 1);
+    let may_write = |mode| {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    crate::lock::with_lock(&store.root, "test", |lock| {
+        let journal = CommandJournal::with_publisher(&publisher, lock, || FIXED_MS)?;
+        let entry = JsonObject::from([("kind", JsonValue::from("command"))]);
+        assert_eq!(journal.end()?.highest_seq, 1);
+        may_write(0o444);
+        journal.append_synced(&entry).unwrap_err();
+        may_write(0o644);
+        // Half a row, as a write leaves it that the disk had no room for.
+        let mut half = std::fs::File::options().append(true).open(&file).unwrap();
+        half.write_all(b"{\"seq\":2,").unwrap();
+        let again = reads(|| drop(journal.append_synced(&entry).unwrap()));
+        assert_eq!(again, 1);
+        let kept = reads(|| drop(journal.append_synced(&entry).unwrap()));
+        assert_eq!(kept, 0, "the lock is still held");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seqs(&store), [1, 2, 3]);
 }

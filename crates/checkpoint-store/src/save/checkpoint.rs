@@ -135,6 +135,7 @@ fn checkpoint_with_capture_source<F: VerbClock>(
         // then displaced-line notices.
         let mut receipt = checkpoint_locked(
             publisher,
+            lock,
             project_id,
             root_id,
             now.clone(),
@@ -206,6 +207,7 @@ pub fn checkpoint_onto_existing_head<F: VerbClock>(
         }
         let mut receipt = checkpoint_locked(
             publisher,
+            lock,
             project_id,
             root_id,
             now.clone(),
@@ -279,6 +281,7 @@ fn checkpoint_if_changed_then<F: VerbClock>(
     crate::lock::with_lock(&root, "checkpoint", |lock| {
         let mut receipt = checkpoint_locked(
             publisher,
+            lock,
             project_id,
             root_id,
             now.clone(),
@@ -351,8 +354,10 @@ fn save_request(
     Ok(JsonValue::from(sha256_hex(&canonical_bytes(&request)?)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn checkpoint_locked<F: VerbClock>(
     publisher: &Publisher,
+    lock: &crate::lock::StoreLock,
     project_id: &str,
     root_id: &str,
     now: F,
@@ -376,7 +381,7 @@ fn checkpoint_locked<F: VerbClock>(
     // The name gate runs here even though every head-store entry re-gates:
     // an invalid name refuses before ANY read or write.
     let intent = journal_intent::path(&chosen)?;
-    let journal = CommandJournal::with_publisher(publisher, now.clone())?;
+    let journal = CommandJournal::with_publisher(publisher, lock, now.clone())?;
 
     let head_exists = heads.exists(&chosen)?;
     let head_before: Option<JsonObject> = if head_exists {

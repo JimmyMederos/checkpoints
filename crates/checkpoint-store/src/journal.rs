@@ -51,8 +51,8 @@
 //!   so a caller field CAN override the computed `seq`/`ts` — preserved
 //!   verbatim (canonical bytes make the key order invisible anyway).
 
+use std::cell::{RefCell, RefMut};
 use std::path::{Path, PathBuf};
-use std::sync::MutexGuard;
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{rooted::AppendParentSync, PlatformRootedDir, PublishOptions};
@@ -60,11 +60,11 @@ use checkpoint_history::{JournalDamage, JournalReader};
 
 mod end;
 
-use end::Known;
 #[cfg(test)]
 pub(crate) use end::READS;
-pub(crate) use end::{tail_digest, KnownEnd};
+pub(crate) use end::{tail_digest, JournalEnd};
 
+use crate::lock::StoreLock;
 use crate::publish::Publisher;
 use crate::record::flatten;
 
@@ -127,21 +127,27 @@ pub(crate) fn damage_notice(damage: &JournalDamage) -> JsonObject {
 /// authority. Timestamps come from the injected clock (deterministic in
 /// tests); production keeps the system
 /// clock.
-pub struct CommandJournal {
+///
+/// One that a verb opens with the store lock it holds ([`Self::with_publisher`])
+/// remembers the end of the file, and cannot be used once the lock is given up.
+/// Any other reads the file anew for each append.
+pub struct CommandJournal<'lock> {
     root: PathBuf,
     authority: Option<PlatformRootedDir>,
-    known_end: KnownEnd,
+    held: Option<&'lock StoreLock>,
+    end: RefCell<Option<JournalEnd>>,
     now_epoch_ms: Box<dyn Fn() -> u64 + Send>,
 }
 
-impl CommandJournal {
+impl<'lock> CommandJournal<'lock> {
     /// `new CommandJournal({storeRoot})`. The root directory itself must
     /// exist or be creatable; [`Self::append`] ensures it.
     pub fn new(root: impl AsRef<Path>) -> Self {
         CommandJournal {
             root: root.as_ref().to_path_buf(),
             authority: None,
-            known_end: KnownEnd::default(),
+            held: None,
+            end: RefCell::default(),
             now_epoch_ms: Box::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -155,20 +161,22 @@ impl CommandJournal {
     /// barrier and the journal it appends after that barrier.
     pub(crate) fn for_history(
         publisher: &Publisher,
+        held: &'lock StoreLock,
         now: impl Fn() -> u64 + Send + 'static,
     ) -> Result<Self, CheckpointError> {
         publisher.rooted().check_append_target(JOURNAL_FILE)?;
-        Self::with_publisher(publisher, now)
+        Self::with_publisher(publisher, held, now)
     }
 
     /// Bind save intents, their journal scans and their appends to the same root.
     pub(crate) fn with_publisher(
         publisher: &Publisher,
+        held: &'lock StoreLock,
         now: impl Fn() -> u64 + Send + 'static,
     ) -> Result<Self, CheckpointError> {
         let mut journal = Self::new(&publisher.paths().root).with_now_epoch_ms(now);
         journal.authority = Some(publisher.rooted().try_clone()?);
-        journal.known_end = publisher.journal_end().clone();
+        journal.held = Some(held);
         Ok(journal)
     }
 
@@ -208,13 +216,21 @@ impl CommandJournal {
         self.reader()?.scan_past_damage().map_err(flatten)
     }
 
-    /// What a save needs of the journal, read again only if it was changed by
-    /// somebody else. The caller holds the store lock.
-    pub(crate) fn end(
-        &self,
-        authority: &PlatformRootedDir,
-    ) -> Result<MutexGuard<'_, Known>, CheckpointError> {
-        self.known_end.read(authority, &self.root)
+    /// What a save needs of the journal, read once for each hold of the lock.
+    pub(crate) fn end(&self) -> Result<RefMut<'_, JournalEnd>, CheckpointError> {
+        let end = self.take_end(&self.reader()?)?;
+        Ok(RefMut::map(self.end.borrow_mut(), |known| {
+            known.insert(end)
+        }))
+    }
+
+    /// The end of the file, no longer remembered. Without the lock, what was
+    /// remembered says nothing.
+    fn take_end(&self, reader: &JournalReader) -> Result<JournalEnd, CheckpointError> {
+        match self.end.take().filter(|_| self.held.is_some()) {
+            Some(end) => Ok(end),
+            None => JournalEnd::read(reader),
+        }
     }
 
     /// Every parsed row (`entries`).
@@ -288,8 +304,9 @@ impl CommandJournal {
                 &opened
             }
         };
-        let mut known = self.end(authority)?;
-        let end = &mut known.end;
+        // Taken, before the first byte is written: an append that stops half way
+        // leaves a file that has to be read again.
+        let mut end = self.take_end(&JournalReader::from_authority(authority, &self.root)?)?;
 
         // HEAL THE TORN TAIL BEFORE WRITING PAST IT: an append
         // would convert the tail tear into an interior tear permanently, so
@@ -373,9 +390,8 @@ impl CommandJournal {
             )?;
         }
         if damage.is_none() {
-            known.appended(authority, &row)?;
-        } else {
-            known.forget();
+            end.appended(&row)?;
+            self.end.replace(Some(end));
         }
         Ok((row, damage.as_ref().map(damage_notice)))
     }

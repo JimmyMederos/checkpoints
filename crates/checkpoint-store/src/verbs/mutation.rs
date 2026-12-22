@@ -64,7 +64,7 @@ pub(super) fn records_reader(publisher: &Publisher) -> RecordStoreReader {
 pub(super) fn journal(
     root: &std::path::Path,
     now: impl Fn() -> u64 + Send + 'static,
-) -> CommandJournal {
+) -> CommandJournal<'static> {
     CommandJournal::new(root).with_now_epoch_ms(now)
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn lock_notice_rows(lock: &crate::lock::StoreLock) -> Vec<JsonObject>
 /// forward}`); seq/ts come from the journal itself. Returns the notice for
 /// the receipt when the journal has damaged lines.
 pub(crate) fn append_command(
-    journal: &CommandJournal,
+    journal: &CommandJournal<'_>,
     command: &str,
     summary: String,
     inverse: JsonObject,

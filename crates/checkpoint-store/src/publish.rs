@@ -307,8 +307,6 @@ pub struct Publisher {
     packs_enabled: OnceLock<bool>,
     /// The authority-bound reader (and with it the loaded pack set).
     reader: OnceLock<checkpoint_cas::BlobReader>,
-    /// The end of the journal, for a process that saves more than once.
-    journal_end: crate::journal::KnownEnd,
 }
 
 /// How a publication witnesses a file's inode identity (REVISION 4).
@@ -443,7 +441,6 @@ impl Publisher {
             identity,
             packs_enabled: OnceLock::new(),
             reader: OnceLock::new(),
-            journal_end: Default::default(),
         }
     }
 
@@ -456,10 +453,6 @@ impl Publisher {
     /// rooted reads around their publications).
     pub(crate) fn rooted(&self) -> &PlatformRootedDir {
         &self.root
-    }
-
-    pub(crate) fn journal_end(&self) -> &crate::journal::KnownEnd {
-        &self.journal_end
     }
 
     /// The typed `cas/corrupt-object` refusal with the reader's exact

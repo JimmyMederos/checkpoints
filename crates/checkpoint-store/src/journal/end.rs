@@ -1,40 +1,23 @@
-//! What a save has to know of the journal, kept from one use to the next.
+//! What a save has to know of the journal: the digest of the last row, the
+//! next `seq`, and whether the head's move is on record. One read of the whole
+//! file finds it, and no row has to stay in memory for it.
 //!
-//! A save asks for the digest of the last row, the next `seq`, and whether
-//! the head's move is on record; no row has to stay in memory for that. The
-//! answer is found by one read of the whole file and then carried on by each
-//! append, for as long as the [`crate::Publisher`] lives.
-//!
-//! The store lock is free between two saves, so another process may write to
-//! the journal there. [`Stamp`] is compared before every use: a file that is
-//! not exactly as this process left it is read again from the start.
+//! [`super::CommandJournal`] keeps it from the first use to the last, and that
+//! no longer than one hold of the store lock: once the lock is free another
+//! process may write to the journal, and no length, time or number of the file
+//! proves on every file system that it did not.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use checkpoint_format::{canonical_bytes, sha256_hex, CheckpointError, JsonObject, JsonValue};
-use checkpoint_fs::{backend::file_id, FileId, PlatformRootedDir};
 use checkpoint_history::{JournalDamage, JournalReader};
 
-use super::JOURNAL_FILE;
 use crate::record::flatten;
 
 #[cfg(test)]
 thread_local! {
     /// How often this thread read the whole journal for its end.
     pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The end of the journal as one [`crate::Publisher`] knows it.
-#[derive(Clone, Default)]
-pub(crate) struct KnownEnd(Arc<Mutex<Known>>);
-
-#[derive(Default)]
-pub(crate) struct Known {
-    /// The file `end` was read from or appended to. `None`: do not use `end`.
-    stamp: Option<Stamp>,
-    pub(crate) end: JournalEnd,
 }
 
 #[derive(Default)]
@@ -49,47 +32,8 @@ pub(crate) struct JournalEnd {
     moves: HashSet<String>,
 }
 
-impl KnownEnd {
-    /// The end of the journal as it is now. The caller holds the store lock.
-    pub(crate) fn read(
-        &self,
-        authority: &PlatformRootedDir,
-        root: &std::path::Path,
-    ) -> Result<MutexGuard<'_, Known>, CheckpointError> {
-        let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let stamp = Stamp::of(authority);
-        if stamp.is_none() || known.stamp != stamp {
-            known.stamp = None;
-            known.end = JournalEnd::read(&JournalReader::from_authority(authority, root)?)?;
-            known.stamp = stamp.filter(|before| Stamp::of(authority).as_ref() == Some(before));
-        }
-        Ok(known)
-    }
-}
-
-impl Known {
-    /// `row` is the last line now, and every line is whole.
-    pub(super) fn appended(
-        &mut self,
-        authority: &PlatformRootedDir,
-        row: &JsonValue,
-    ) -> Result<(), CheckpointError> {
-        self.stamp = None;
-        self.end.torn = false;
-        self.end.unterminated_tail = false;
-        self.end.note(row);
-        self.end.tail = Some(tail_digest(Some(row))?);
-        self.stamp = Stamp::of(authority);
-        Ok(())
-    }
-
-    pub(super) fn forget(&mut self) {
-        *self = Known::default();
-    }
-}
-
 impl JournalEnd {
-    fn read(reader: &JournalReader) -> Result<Self, CheckpointError> {
+    pub(super) fn read(reader: &JournalReader) -> Result<Self, CheckpointError> {
         #[cfg(test)]
         READS.set(READS.get() + 1);
         let mut end = JournalEnd::default();
@@ -106,6 +50,15 @@ impl JournalEnd {
         end.unterminated_tail = scan.unterminated_tail;
         end.damage = scan.damage;
         Ok(end)
+    }
+
+    /// `row` is the last line now, and every line is whole.
+    pub(super) fn appended(&mut self, row: &JsonValue) -> Result<(), CheckpointError> {
+        self.torn = false;
+        self.unterminated_tail = false;
+        self.note(row);
+        self.tail = Some(tail_digest(Some(row))?);
+        Ok(())
     }
 
     fn note(&mut self, row: &JsonValue) {
@@ -150,34 +103,4 @@ pub(crate) fn tail_digest(row: Option<&JsonValue>) -> Result<JsonValue, Checkpoi
     row.map(|row| canonical_bytes(row).map(|bytes| JsonValue::from(sha256_hex(&bytes))))
         .transpose()
         .map(|value| value.unwrap_or(JsonValue::Null))
-}
-
-/// Which file the journal is, and its length and times. An append changes the
-/// length, a repair or a copy put back changes the file, an edit in place the
-/// times.
-#[derive(PartialEq)]
-struct Stamp {
-    file: FileId,
-    len: u64,
-    modified: SystemTime,
-    /// The change time, which a program cannot set.
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
-impl Stamp {
-    /// `None`: there is no journal, or it cannot be told apart from another.
-    fn of(authority: &PlatformRootedDir) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let file = authority.open_regular_file(JOURNAL_FILE).ok()??;
-        let meta = file.metadata().ok()?;
-        Some(Stamp {
-            file: file_id(&file).ok()?,
-            len: meta.len(),
-            modified: meta.modified().ok()?,
-            #[cfg(unix)]
-            changed: (meta.ctime(), meta.ctime_nsec()),
-        })
-    }
 }
