@@ -1564,8 +1564,9 @@ policy: /work/app/.ckptignore (inherited from project)
    "ignore nothing", and also turns detection off);
 2. else the project's `.ckptignore`, at the project root. The store does not
    record a path, so the root is the parent of a store named `.checkpoints`
-   (what `ckpt init` creates), confirmed against the store: the project's
-   current head must have been saved from that very directory. A store with
+   (what `ckpt init` creates), confirmed against the store: one of its
+   heads, which need not be the current one, must have been saved from that very
+   directory. A store with
    no saved project, or one copied beside some other file, does not lend it;
    `policy: none (...)` says why. Such a root might hold a `.ckptignore`
    (an empty one opts out of detection), so build output is not detected
@@ -3138,6 +3139,6 @@ which is the safe direction (not run on either platform).
 Stores written by earlier versions carry a legacy 32-hex identity that
 lowercased the path, and so also named every case-variant sibling. It never
 equals a current identity: a restore into any directory needs
-`--accept-different-root`, and a project whose current head carries one lends
+`--accept-different-root`, and a project whose heads carry only such ones lends
 no `.ckptignore` ("saved by an older version, save the project again") until
 the next save records the current identity.

@@ -222,6 +222,29 @@ fn reclaim_rescues_measures_and_frees_under_the_same_inherited_policy() {
     );
 }
 
+/// A load moves the current head to a workspace's: the project is still the project.
+#[test]
+fn the_policy_does_not_depend_on_which_head_is_current() {
+    let w = World::new("policy-current");
+    let (one, two) = (w.bare_tree("one"), w.bare_tree("two"));
+    let (one_id, _) = (w.sb.adopt(&one), w.sb.adopt(&two));
+    let ok = |args: &[&str]| {
+        let out = w.sb.ckpt(args);
+        assert_eq!(out.code, 0, "{args:?} {}{}", out.stdout, out.stderr);
+        out
+    };
+    ok(&["ws", "save", "one"]);
+    let root = one.to_str().unwrap();
+    ok(&["load", &one_id, "--root", root, "--yes"]);
+    let doc = json(&ok(&["ws", "save", "two", "--json"]));
+    assert_eq!(text(&doc, &["policy", "source"]), "project", "{doc:?}");
+    // Nor is detection turned off, where the project has no file.
+    fs::remove_file(w.policy_file()).unwrap();
+    let doc = json(&w.status(&two));
+    let note = text(&doc, &["policy", "note"]);
+    assert!(note.contains("none at the project root"), "{note}");
+}
+
 #[test]
 fn a_store_that_is_not_the_projects_does_not_lend_its_neighbour_policy() {
     // A copy of the store beside a different .ckptignore: the project head

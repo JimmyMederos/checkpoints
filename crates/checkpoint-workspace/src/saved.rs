@@ -31,7 +31,7 @@ use checkpoint_capture::{
     WalkEntryKind, WalkedEntry,
 };
 use checkpoint_format::config::STORE_FILE;
-use checkpoint_format::RecordId;
+use checkpoint_format::{JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, MODE_MASK};
 use checkpoint_history::error::Error as HistoryError;
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
@@ -293,16 +293,33 @@ fn resolve_head(
     }
 }
 
-/// The root identity the store's current head checkpoint was captured from
-/// (its manifest's `root_id`). The head is resolved every time; the
+/// Was the checkpoint of a head of the store captured from the root that `is_it`
+/// knows by its identity? The current head is asked first, and then all that are
+/// no workspace's: a workspace's can be the current one, after a load of it.
+pub(crate) fn has_head_from(store_root: &Path, is_it: impl Fn(&str) -> bool) -> bool {
+    let is_from_it = |name| matches!(head_root_id(store_root, name), Ok(Some(id)) if is_it(&id));
+    if is_from_it(None) {
+        return true;
+    }
+    let heads = StoreReader::new(store_root).heads.list();
+    let heads = heads.unwrap_or_default();
+    let mut heads = heads.iter().filter_map(JsonValue::as_object);
+    heads.any(|head| {
+        let text = |key| head.get(key).and_then(JsonValue::as_str);
+        text("workspace").is_none() && text("name").is_some_and(|name| is_from_it(Some(name)))
+    })
+}
+
+/// The root identity the checkpoint of the store's head `name`, or its current
+/// one, was captured from (its manifest's `root_id`). The head is resolved every time; the
 /// identity is read from its manifest once per checkpoint in a process (a
 /// checkpoint never changes), not on every policy lookup: a large tree's
 /// manifest is tens of megabytes.
-pub(crate) fn head_root_id(store_root: &Path) -> Result<Option<String>, Saved> {
+pub(crate) fn head_root_id(store_root: &Path, name: Option<&str>) -> Result<Option<String>, Saved> {
     use std::sync::{Mutex, OnceLock};
     type Known = HashMap<(std::path::PathBuf, String), Option<String>>;
     static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
-    let (reader, head) = resolve_head(store_root, None)?;
+    let (reader, head) = resolve_head(store_root, name)?;
     let key = (store_root.to_path_buf(), head.id.clone());
     let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = known.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
