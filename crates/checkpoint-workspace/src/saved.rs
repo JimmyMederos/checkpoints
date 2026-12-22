@@ -25,10 +25,11 @@ use std::path::Path;
 
 use checkpoint_capture::{hash_files, WalkEntryKind, WalkedEntry};
 use checkpoint_format::config::STORE_FILE;
-use checkpoint_format::RecordId;
+use checkpoint_format::{JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, MODE_MASK};
 use checkpoint_history::error::Error as HistoryError;
-use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::files_lane::OpenLane;
+use checkpoint_history::lanes::{open_lane, FILES_LANE};
 use checkpoint_history::{StoreFs, StoreReader};
 use checkpoint_reconcile::manifest::{ManifestEntry, TreeManifest};
 
@@ -387,11 +388,13 @@ pub fn check(
     (saved, Vec::new())
 }
 
-/// The files lane payload of one checkpoint, or why it cannot be read.
+/// What `read` finds in the files lane of one checkpoint, or why it cannot be
+/// read.
 fn load_payload(
     reader: &StoreReader,
     checkpoint: &str,
-) -> Result<checkpoint_format::JsonValue, String> {
+    read: impl Fn(OpenLane) -> Result<JsonValue, HistoryError>,
+) -> Result<JsonValue, String> {
     let id = RecordId::new(checkpoint.to_string())
         .map_err(|err| format!("the head names a malformed checkpoint ({})", err.code))?;
     let record = reader.records.read(&id).map_err(|err| {
@@ -400,7 +403,7 @@ fn load_payload(
             err.code_string()
         )
     })?;
-    match read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE) {
+    match open_lane(&reader.blobs, &reader.registry, &record, FILES_LANE).and_then(read) {
         Ok(payload) => Ok(payload),
         Err(HistoryError::Checkpoint(err)) if err.code == "lane/absent" => {
             Err("the head's checkpoint carries no files lane".to_string())
@@ -417,7 +420,7 @@ pub(crate) fn load_manifest(
     reader: &StoreReader,
     checkpoint: &str,
 ) -> Result<TreeManifest, String> {
-    let payload = load_payload(reader, checkpoint)?;
+    let payload = load_payload(reader, checkpoint, |lane| lane.join(&reader.blobs))?;
     TreeManifest::from_payload(&payload)
         .map_err(|err| format!("the head's files manifest is malformed ({})", err.code))
 }
@@ -442,7 +445,8 @@ pub(crate) fn load_ignore(
     reader: &StoreReader,
     checkpoint: &str,
 ) -> Result<checkpoint_capture::IgnoreSet, String> {
-    let payload = load_payload(reader, checkpoint)?;
+    // Not the list: the patterns are beside it.
+    let payload = load_payload(reader, checkpoint, |lane| Ok(lane.payload))?;
     let ignore = payload
         .as_object()
         .and_then(|o| o.get("ignore"))

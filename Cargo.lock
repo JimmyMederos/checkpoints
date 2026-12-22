@@ -112,6 +112,7 @@ dependencies = [
  "checkpoint-history",
  "checkpoint-integrity",
  "checkpoint-reconcile",
+ "checkpoint-recover",
  "checkpoint-store",
  "checkpoint-testdir",
  "checkpoint-verbs",

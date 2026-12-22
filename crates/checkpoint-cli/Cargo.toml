@@ -50,6 +50,7 @@ checkpoint-workspace = { path = "../checkpoint-workspace" }
 [dev-dependencies]
 checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-cas = { path = "../checkpoint-cas" }
+checkpoint-recover = { path = "../checkpoint-recover" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 checkpoint-fs = { path = "../checkpoint-fs", features = ["test-directory-sync", "test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }

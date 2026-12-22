@@ -1,10 +1,11 @@
 use checkpoint_format::records::CheckpointRecord;
-use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
+use checkpoint_format::{canonicalize, CheckpointError, JsonObject, JsonValue};
+use checkpoint_history::lanes::LaneRegistryReader;
 use checkpoint_history::records::RecordStoreReader;
 
-use super::prefix::{save_prefix_locked, SaveArgs};
+use super::prefix::{carry_lanes_forward, mint_save, publish_lanes};
 use crate::publish::Publisher;
-use crate::record::flatten;
+use crate::record::{flatten, MintArgs};
 
 use checkpoint_format::error::refusal;
 use checkpoint_history::heads::HeadStoreReader;
@@ -298,85 +299,18 @@ fn checkpoint_if_changed_then<F: VerbClock>(
 #[path = "checkpoint/tests.rs"]
 mod tests;
 
-/// The tip's record when saving `lanes` onto it would record nothing new:
-/// every given lane is already on the tip under the codec this engine writes,
-/// and its manifest payload is byte-identical to the new one apart from
-/// `captured_at` (the capture time, which differs on every save by
-/// construction). The resulting lane membership must also match: omitted
-/// known lanes are dropped by normal publication, while unknown/newer lanes
-/// carry forward. Anything unreadable or different answers `None`.
-fn identical_tip(
-    publisher: &Publisher,
-    records: &RecordStoreReader,
-    tip: &str,
-    lanes: &[(String, JsonValue)],
-) -> Result<Option<CheckpointRecord>, CheckpointError> {
-    let id = checkpoint_format::RecordId::new(tip)?;
-    let record = records.read(&id).map_err(flatten)?;
-    let Some(stored) = record.lanes() else {
-        return Ok(None);
+/// Whether a save of `lanes` (published already) onto `tip` would record
+/// nothing new: the record would have exactly the lanes the tip has. Equal
+/// lanes have equal ids, so no list is read for this. Omitted known lanes are
+/// dropped by a save, and unknown or newer ones are carried forward.
+fn is_unchanged(tip: &CheckpointRecord, lanes: &JsonObject) -> Result<bool, CheckpointError> {
+    let Some(stored) = tip.lanes() else {
+        return Ok(false);
     };
-    let registry = checkpoint_history::lanes::LaneRegistryReader::engine_lanes();
-    let blobs = publisher.blob_reader()?;
-    let mut captured = JsonObject::new();
-    for (name, payload) in lanes {
-        let Ok(lane) = registry.get(name) else {
-            return Ok(None);
-        };
-        let Some(entry) = stored.get(name).and_then(JsonValue::as_object) else {
-            return Ok(None);
-        };
-        if entry.get("codec_version").and_then(JsonValue::as_int) != Some(lane.codec_version) {
-            return Ok(None);
-        }
-        let Some(hash) = entry.get("manifest_hash").and_then(JsonValue::as_str) else {
-            return Ok(None);
-        };
-        let Ok(hash) = checkpoint_format::ContentHash::new(hash.to_string()) else {
-            return Ok(None);
-        };
-        let Ok(bytes) = blobs.read_bytes(&hash) else {
-            return Ok(None);
-        };
-        let Ok(manifest) = checkpoint_format::parse_json_bytes(&bytes) else {
-            return Ok(None);
-        };
-        let Some(theirs) = manifest
-            .as_object()
-            .and_then(|manifest| manifest.get("payload"))
-        else {
-            return Ok(None);
-        };
-        if comparable(theirs)? != comparable(payload)? {
-            return Ok(None);
-        }
-        captured.set(name, JsonValue::Object(entry.clone()));
-    }
-    // Every supplied entry above is exactly one of the stored entries. The
-    // shared publication rule can only drop omitted known lanes; comparing
-    // cardinality therefore checks the full prospective membership without
-    // making a second, divergent copy of the carry-forward predicate.
-    if super::prefix::carry_lanes_forward(Some(stored), &captured, &registry).len() != stored.len()
-    {
-        return Ok(None);
-    }
-    Ok(Some(record))
-}
-
-/// Canonical bytes of a lane payload without its `captured_at`.
-fn comparable(payload: &JsonValue) -> Result<Vec<u8>, CheckpointError> {
-    match payload.as_object() {
-        Some(object) if object.get("captured_at").is_some() => {
-            let mut trimmed = JsonObject::new();
-            for (key, value) in object.iter() {
-                if key != "captured_at" {
-                    trimmed.set(key, value.clone());
-                }
-            }
-            checkpoint_format::canonical_bytes(&JsonValue::Object(trimmed))
-        }
-        _ => checkpoint_format::canonical_bytes(payload),
-    }
+    let registry = LaneRegistryReader::engine_lanes();
+    let next = carry_lanes_forward(Some(stored), lanes, &registry);
+    let text = |lanes: &JsonObject| canonicalize(&JsonValue::Object(lanes.clone()));
+    Ok(text(&next)? == text(stored)?)
 }
 
 /// Identify the save inputs independently of generated timestamps and the
@@ -385,20 +319,11 @@ fn save_request(
     project_id: &str,
     root_id: &str,
     args: &CheckpointArgs<'_>,
+    lanes: &JsonObject,
     skip_unchanged: bool,
 ) -> Result<JsonValue, CheckpointError> {
     use checkpoint_format::{canonical_bytes, sha256_hex};
 
-    let lanes = args
-        .lanes
-        .iter()
-        .map(|(name, value)| {
-            Ok(JsonValue::Array(vec![
-                JsonValue::from(name.as_str()),
-                JsonValue::from(sha256_hex(&comparable(value)?)),
-            ]))
-        })
-        .collect::<Result<Vec<_>, CheckpointError>>()?;
     let request = JsonValue::Object(JsonObject::from([
         ("project", JsonValue::from(project_id)),
         ("root", JsonValue::from(root_id)),
@@ -421,7 +346,7 @@ fn save_request(
         ),
         ("promote", JsonValue::from(args.promote)),
         ("skip_unchanged", JsonValue::from(skip_unchanged)),
-        ("lanes", JsonValue::Array(lanes)),
+        ("lanes", JsonValue::Object(lanes.clone())),
     ]));
     Ok(JsonValue::from(sha256_hex(&canonical_bytes(&request)?)))
 }
@@ -467,23 +392,34 @@ fn checkpoint_locked<F: VerbClock>(
         None
     };
 
-    // The tip is this save's parent. One that cannot be read refuses here,
-    // before anything is written, with the commands that save the files.
-    if let (Some(head), None) = (&head_before, args.parent) {
-        if let Some(tip) = head.get("checkpoint_id").and_then(JsonValue::as_str) {
-            let id = checkpoint_format::RecordId::new(tip)?;
-            if let Err(error) = records.read(&id) {
-                return Err(super::unreadable_tip(
-                    &heads_reader,
-                    &records,
-                    &chosen,
-                    error,
-                ));
-            }
+    // The tip is this save's parent, unless the caller names one. A parent
+    // that cannot be read refuses here, before anything is written; for the
+    // tip, with the commands that save the files.
+    let tip = head_before
+        .as_ref()
+        .and_then(|head| head.get("checkpoint_id"))
+        .and_then(JsonValue::as_str);
+    let parent = match args.parent.or(tip) {
+        Some(id) => {
+            let read = records.read(&checkpoint_format::RecordId::new(id)?);
+            Some(read.map_err(|error| match args.parent {
+                Some(_) => flatten(error),
+                None => super::unreadable_tip(&heads_reader, &records, &chosen, error),
+            })?)
         }
-    }
+        None => None,
+    };
 
-    let request = save_request(project_id, root_id, args, skip_unchanged)?;
+    // The lanes first, and then "unchanged" by their ids: so a save repairs
+    // what the store has damaged of this very list, also when it is unchanged.
+    let published = publish_lanes(publisher, &args.lanes, args.source_tree, source_reader)?;
+    let request = save_request(
+        project_id,
+        root_id,
+        args,
+        &published.entries,
+        skip_unchanged,
+    )?;
     let mut notices = Vec::new();
     if let Some(head) = &head_before {
         // A pending intent is completed before ANY save onto this head,
@@ -491,9 +427,10 @@ fn checkpoint_locked<F: VerbClock>(
         // changed files; otherwise its journal row would be overwritten.
         let pending = publisher.rooted().metadata(&intent)?.is_some();
         let may_skip = skip_unchanged && args.parent.is_none();
-        let tip = head.get("checkpoint_id").and_then(JsonValue::as_str);
         if let Some(tip) = tip.filter(|_| pending || may_skip) {
-            let identical = identical_tip(publisher, &records, tip, &args.lanes)?;
+            let id = checkpoint_format::RecordId::new(tip)?;
+            let record = records.read(&id).map_err(flatten)?;
+            let identical = is_unchanged(&record, &published.entries)?.then_some(record);
             let skip = may_skip && identical.is_some();
             if pending || skip {
                 // The interrupted head publication may still need its directory barrier.
@@ -542,32 +479,22 @@ fn checkpoint_locked<F: VerbClock>(
     }
     let before = head_state(&heads_reader, &snapshot_names)?;
 
-    // Parent: explicit argument wins, else the existing head's tip, else a
-    // root save.
-    let parent_id: Option<String> = match args.parent {
-        Some(parent) => Some(parent.to_string()),
-        None => head_before
-            .as_ref()
-            .and_then(|head| head.get("checkpoint_id"))
-            .and_then(JsonValue::as_str)
-            .map(str::to_string),
-    };
-
-    // Manifests → record through the hardened prefix (identical seams).
-    let save = save_prefix_locked(
+    // The record, through the hardened prefix (identical seams).
+    let save = mint_save(
         publisher,
-        project_id,
-        root_id,
-        &SaveArgs {
-            lanes: args.lanes.clone(),
+        parent.as_ref(),
+        published,
+        MintArgs {
+            project_id,
+            root_id,
             producer_app: args.producer_app,
             producer_version: args.producer_version,
             ts: args.ts,
-            parent: parent_id.as_deref(),
-            source_tree: args.source_tree,
+            parents: args.parent.or(tip).iter().map(|p| p.to_string()).collect(),
+            timeline_id: None,
             message: args.message,
+            lanes: JsonObject::new(),
         },
-        source_reader,
     )?;
     let record = save.record;
     let record_id = record.id().as_str().to_string();

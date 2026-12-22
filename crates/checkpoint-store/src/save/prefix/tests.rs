@@ -42,7 +42,8 @@ fn files_payload() -> JsonValue {
         "entries",
         JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from("a.txt")),
-            ("digest", JsonValue::from("deadbeef")),
+            ("kind", JsonValue::from("link")),
+            ("target", JsonValue::from("to")),
         ]))]),
     )]))
 }
@@ -73,17 +74,18 @@ fn save_prefix_publishes_manifests_then_the_record() {
     assert_eq!(receipt.entries.len(), 2);
     for (name, entry) in receipt.entries.iter() {
         let entry = entry.as_object().unwrap();
-        assert!(matches!(
-            entry.get("codec_version"),
-            Some(&JsonValue::Int(1))
-        ));
+        let codec = if name == "files" { 2 } else { 1 };
+        assert_eq!(entry.get("codec_version"), Some(&JsonValue::Int(codec)));
         let hash = entry
             .get("manifest_hash")
             .and_then(JsonValue::as_str)
             .unwrap();
-        // Each manifest blob really sits in the CAS at that address.
-        let path = root.path().join(format!("objects/{}/{}", &hash[..2], hash));
-        assert!(path.is_file(), "manifest for {name} missing from CAS");
+        // Each manifest blob really is in the store.
+        let hash = checkpoint_format::ContentHash::new(hash).unwrap();
+        let blobs = publisher.blob_reader().unwrap();
+        blobs
+            .read_bytes(&hash)
+            .unwrap_or_else(|err| panic!("manifest for {name}: {err}"));
     }
     // The record's lanes equal the captured entries.
     assert_eq!(receipt.record.lanes(), Some(&receipt.entries));
@@ -200,63 +202,32 @@ fn explicit_parent_and_lane_carry_forward() {
     assert!(!carried_empty.contains_key("state"));
 }
 
-/// Unknown lane refusal from the registry gate. With the unknown lane
-/// FIRST nothing lands; a refusal MID-LOOP also leaves
-/// earlier manifests already published (unreferenced CAS blobs) — both
-/// facts pinned here, never papered over.
+/// Unknown lane refusal from the registry gate: nothing lands, wherever in
+/// the list of lanes it is.
 #[test]
-fn unknown_lane_refusal_and_mid_loop_partial_publication() {
-    let root = TempRoot::new("unknown-lane-first");
-    let store = open(root.path());
-    let err = save_prefix(
-        store.publisher(),
-        "proj",
-        "root",
-        &SaveArgs::new(
-            vec![
-                ("mystery".into(), JsonValue::Null),
-                ("files".into(), files_payload()),
-            ],
-            "t",
-        ),
-    )
-    .unwrap_err();
-    assert_eq!(err.code, "lane/unknown");
-    assert_eq!(
-        err.message,
-        "this version of ckpt does not know the mystery lane"
-    );
-    // Nothing was published: no objects, no records.
-    let objects_empty = std::fs::read_dir(root.path().join("objects"))
-        .unwrap()
-        .next()
-        .is_none();
-    assert!(objects_empty);
-
-    // Mid-loop: files first, then the refusal — files' manifest stays
-    // published exactly as the loop leaves it.
-    let root = TempRoot::new("unknown-lane-mid");
-    let store = open(root.path());
-    let err = save_prefix(
-        store.publisher(),
-        "proj",
-        "root",
-        &SaveArgs::new(
-            vec![
-                ("files".into(), files_payload()),
-                ("mystery".into(), JsonValue::Null),
-            ],
-            "t",
-        ),
-    )
-    .unwrap_err();
-    assert_eq!(err.code, "lane/unknown");
-    let published = std::fs::read_dir(root.path().join("objects"))
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .flat_map(|entry| std::fs::read_dir(entry.path()))
-        .count();
-    assert_eq!(published, 1, "the first manifest remains in the CAS");
+fn an_unknown_lane_refuses_and_publishes_nothing() {
+    for (tag, unknown_first) in [("first", true), ("last", false)] {
+        let root = TempRoot::new(&format!("unknown-lane-{tag}"));
+        let store = open(root.path());
+        let mut lanes = vec![
+            ("files".into(), files_payload()),
+            ("mystery".into(), JsonValue::Null),
+        ];
+        if unknown_first {
+            lanes.reverse();
+        }
+        let args = SaveArgs::new(lanes, "t");
+        let err = save_prefix(store.publisher(), "proj", "root", &args).unwrap_err();
+        assert_eq!(err.code, "lane/unknown");
+        assert_eq!(
+            err.message,
+            "this version of ckpt does not know the mystery lane"
+        );
+        for dir in ["objects", "records", "tmp"] {
+            let mut left = std::fs::read_dir(root.path().join(dir)).unwrap();
+            assert!(left.next().is_none(), "{tag}: {dir}");
+        }
+    }
 }
 
 /// A bad parent refuses BEFORE any manifest is published (the parent

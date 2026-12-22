@@ -68,14 +68,16 @@ impl Fixture {
         verify_store(&StoreReader::new(&self.store), read_data, || 0.0).unwrap()
     }
 
+    /// The pack of the contents. The file list is in the other one.
     fn pack(&self) -> PathBuf {
-        let packs: Vec<PathBuf> = std::fs::read_dir(self.store.join("objects/pack"))
+        let mut packs: Vec<PathBuf> = std::fs::read_dir(self.store.join("objects/pack"))
             .unwrap()
             .flatten()
             .map(|e| e.path())
             .collect();
-        assert_eq!(packs.len(), 1, "one pack per save");
-        packs.into_iter().next().unwrap()
+        assert_eq!(packs.len(), 2, "the contents, and the list");
+        packs.sort_by_key(|pack| std::fs::read(pack).unwrap().len());
+        packs.pop().unwrap()
     }
 }
 
@@ -135,7 +137,7 @@ fn full_verify_of_a_packed_store_is_intact_and_reports_the_pack() {
         .get("packs")
         .and_then(JsonValue::as_object)
         .expect("a store with packs carries a packs section");
-    assert_eq!(packs.get("count"), Some(&JsonValue::Int(1)));
+    assert_eq!(packs.get("count"), Some(&JsonValue::Int(2)));
     assert_eq!(
         orphans(&report),
         (0, 0),
@@ -255,7 +257,7 @@ fn verify_with_authority_under_dt_unknown_loads_packs_and_treats_metadata_error_
             .get("packs")
             .and_then(JsonValue::as_object)
             .unwrap();
-        assert_eq!(packs.get("count"), Some(&JsonValue::Int(1)));
+        assert_eq!(packs.get("count"), Some(&JsonValue::Int(2)));
     }
 
     // Part 2: metadata failure on the DT_UNKNOWN pack is CANNOT TELL, never DAMAGED.

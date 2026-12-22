@@ -263,7 +263,6 @@ fn mint_scoped_rescue_head(
             "root_id",
             JsonValue::from(checkpoint_capture::root_identity(&temp.0.join("work")).as_str()),
         ),
-        ("captured_at", JsonValue::from("2026-08-25T12:00:00.000Z")),
         (
             "ignore",
             JsonValue::Object(JsonObject::from([
@@ -911,11 +910,11 @@ fn scoped_abort_succeeds_when_widened_target_is_pruned_and_maps_corrupt_rescue()
     let main_record = RecordStoreReader::new(&paths.records_dir)
         .read(&main_id)
         .unwrap();
-    // Publish a rescue whose files payload fails TreeManifest::from_payload
-    // (missing required `entries` field), while `read_manifest` itself succeeds.
+    // Publish a rescue whose files payload is not one: a scope that is no scope.
     let bad_payload = JsonValue::Object(JsonObject::from([
         ("root_id", JsonValue::from("r2-bad")),
-        ("captured_at", JsonValue::from("2026-08-25T12:00:00.000Z")),
+        ("entries", JsonValue::Array(Vec::new())),
+        ("scope", JsonValue::Int(7)),
     ]));
     let mut args = CheckpointArgs::new(
         vec![(FILES_LANE.to_string(), bad_payload)],

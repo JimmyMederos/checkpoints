@@ -55,7 +55,8 @@ fn payload(tag: &str) -> JsonValue {
         "entries",
         JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from(format!("{tag}.txt"))),
-            ("digest", JsonValue::from("deadbeef")),
+            ("kind", JsonValue::from("link")),
+            ("target", JsonValue::from("to")),
         ]))]),
     )]))
 }

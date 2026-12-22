@@ -3,8 +3,9 @@
 //! for the CLI to render.
 //!
 //! Envelope shape (canonicalization sorts keys):
-//! `{root_id, captured_at, ignore:{source,patterns}, scope?, entries,
-//! skipped}` where:
+//! `{root_id, ignore:{source,patterns}, scope?, entries, skipped}` where:
+//! - nothing says WHEN it was captured (the record does): the same tree under
+//!   the same rules is the same payload;
 //! - `scope` is OMITTED ENTIRELY when the capture was whole-root
 //!   so an unscoped manifest is byte-identical to pre-scope manifests;
 //! - entries carry `{path, kind:"file", size, hash}` (+ `mode` ONLY when the
@@ -318,8 +319,6 @@ pub struct CaptureRequest {
     pub max_file_bytes: u64,
     /// Explicit walk budgets.
     pub budgets: WalkBudgets,
-    /// Override for `captured_at`; wall clock when absent.
-    pub captured_at: Option<String>,
 }
 
 impl Default for CaptureRequest {
@@ -332,7 +331,6 @@ impl Default for CaptureRequest {
             root_id: None,
             max_file_bytes: MAX_CAPTURE_FILE_BYTES,
             budgets: WalkBudgets::default(),
-            captured_at: None,
         }
     }
 }
@@ -595,14 +593,9 @@ where
         Some(id) => id.clone(),
         None => root_identity(root_path),
     };
-    let captured_at = match &request.captured_at {
-        Some(ts) => ts.clone(),
-        None => iso8601_utc(SystemTime::now()),
-    };
 
     let mut payload = JsonObject::new();
     payload.set("root_id", JsonValue::from(root_id));
-    payload.set("captured_at", JsonValue::from(captured_at));
     let mut ignore_object = JsonObject::new();
     ignore_object.set(
         "source",

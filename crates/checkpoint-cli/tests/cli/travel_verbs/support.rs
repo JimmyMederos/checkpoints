@@ -75,7 +75,13 @@ pub(super) fn direct_save(
 pub(super) fn simple_payload(tag: &str) -> JsonValue {
     JsonValue::Object(checkpoint_format::JsonObject::from([(
         "entries",
-        JsonValue::Array(vec![JsonValue::from(tag)]),
+        JsonValue::Array(vec![JsonValue::Object(
+            checkpoint_format::JsonObject::from([
+                ("path", JsonValue::from(tag)),
+                ("kind", JsonValue::from("link")),
+                ("target", JsonValue::from("to")),
+            ]),
+        )]),
     )]))
 }
 

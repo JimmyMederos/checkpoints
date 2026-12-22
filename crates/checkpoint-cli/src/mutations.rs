@@ -682,12 +682,15 @@ fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
             error,
         )
     })?;
-    let payload = read_manifest(
+    // The list itself is not asked: a save onto a head whose list has lost a
+    // part is what writes that part anew.
+    let payload = open_lane(
         &opened.store.blobs,
         &opened.store.registry,
         &record,
         FILES_LANE,
     )
+    .map(|lane| lane.payload)
     .map_err(|error| {
         // The record itself is fine, so a save onto it works once the
         // directory does not have to be confirmed from the damaged list.
@@ -707,7 +710,7 @@ fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
         .map(str::to_string))
 }
 
-use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::lanes::{open_lane, FILES_LANE};
 
 fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
     err.into_checkpoint("store read")

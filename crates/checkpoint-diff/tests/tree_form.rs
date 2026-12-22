@@ -747,8 +747,15 @@ fn a_corrupt_state_manifest_refuses_the_tree_diff_instead_of_dropping_floors() {
         .and_then(JsonValue::as_str)
         .unwrap()
         .to_string();
-    let blob = store_dir.path.join("objects").join(&hash[..2]).join(&hash);
-    std::fs::write(&blob, b"{ not the manifest").unwrap();
+    let hash = checkpoint_format::ContentHash::new(hash).unwrap();
+    let bytes = StoreReader::new(&store_dir.path)
+        .blobs
+        .read_bytes(&hash)
+        .unwrap();
+    assert_eq!(
+        checkpoint_testdir::damage_stored(&store_dir.path, &bytes),
+        1
+    );
     let store = StoreReader::new(&store_dir.path);
     let err = diff_tree(&store, Some(&id), &project.path, &options)
         .expect_err("an unreadable state lane must not silently declare no floors");

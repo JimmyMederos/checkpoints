@@ -895,8 +895,8 @@ fn load_source_tip_moved_after_planning_refuses_without_load_effects() {
 
 /// Re-point `main` at a checkpoint that carries FILES + a STATE lane (one
 /// floor inside `work/`), built through the library: the binary's own `save`
-/// has no state-lane flag. Returns the state manifest's blob path.
-fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
+/// has no state-lane flag. Returns the state manifest's bytes.
+fn main_with_state_lane(temp: &std::path::Path) -> Vec<u8> {
     use checkpoint_capture::payload::CaptureRequest;
     use checkpoint_format::JsonObject;
     use checkpoint_store::heads::{HeadStore, MoveOptions};
@@ -947,7 +947,8 @@ fn main_with_state_lane(temp: &std::path::Path) -> std::path::PathBuf {
         .and_then(JsonValue::as_str)
         .unwrap()
         .to_string();
-    store_root.join("objects").join(&hash[..2]).join(&hash)
+    let hash = checkpoint_format::ContentHash::new(hash).unwrap();
+    publisher.blob_reader().unwrap().read_bytes(&hash).unwrap()
 }
 
 #[test]
@@ -972,7 +973,7 @@ fn restore_files_refuses_when_the_state_manifest_is_corrupt_not_floorless() {
     );
     assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
 
-    std::fs::write(&blob, b"{ not the manifest").unwrap();
+    checkpoint_testdir::damage_stored(&temp.0.join(".checkpoints"), &blob);
     let before = tree_bytes(&temp.0.join("work"));
     let out = run(
         &temp.0,

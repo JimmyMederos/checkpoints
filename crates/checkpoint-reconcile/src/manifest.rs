@@ -1,7 +1,7 @@
 //! Typed tree manifests — the planner's inputs.
 //!
 //! The planner's inputs are the decoded FILES payload
-//! (`{root_id, captured_at, ignore, scope?, entries, skipped}` —
+//! (`{root_id, ignore, scope?, entries, skipped}` —
 //! the capture output) and a live walk of the
 //! target tree. Both arrive here as DATA:
 //!

@@ -392,7 +392,9 @@ pub fn corrupt_state_manifest(fixture: &StoreFixture, record_id: &str) {
         .and_then(JsonValue::as_str)
         .expect("record carries a state lane")
         .to_string();
-    let blob = paths.objects_dir.join(&hash[..2]).join(&hash);
-    assert!(blob.exists(), "state manifest blob at {}", blob.display());
-    std::fs::write(&blob, b"{ this is not the manifest").unwrap();
+    let hash = checkpoint_format::ContentHash::new(hash).unwrap();
+    let bytes = checkpoint_cas::BlobReader::new(paths)
+        .read_bytes(&hash)
+        .unwrap();
+    assert_eq!(checkpoint_testdir::damage_stored(&paths.root, &bytes), 1);
 }

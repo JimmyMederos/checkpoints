@@ -49,7 +49,8 @@ fn files_payload() -> checkpoint_format::JsonValue {
         "entries",
         JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from("a.txt")),
-            ("digest", JsonValue::from("deadbeef")),
+            ("kind", JsonValue::from("link")),
+            ("target", JsonValue::from("to")),
         ]))]),
     )]))
 }
@@ -265,14 +266,8 @@ fn seam_manifests_written_record_unwritten() -> Result<(), String> {
     );
     assert_killed_at("save:manifests-written-record-unwritten", status, &stdout);
 
-    // Complete manifests: exactly the two lane blobs sit in objects/.
-    let mut object_files = all_files_under(&root.0.join("objects"));
-    object_files.sort();
-    assert_eq!(
-        object_files.len(),
-        2,
-        "manifests complete: {object_files:?}"
-    );
+    // Complete manifests: exactly the two lane blobs, in one pack.
+    assert_eq!(packed(&root.0), 2, "manifests complete");
 
     // NO record: records/ exists but holds nothing.
     let records_dir = root.0.join("records");
@@ -289,6 +284,14 @@ fn seam_manifests_written_record_unwritten() -> Result<(), String> {
     );
 
     Ok(())
+}
+
+/// How many objects the one pack of the store holds.
+fn packed(root: &Path) -> usize {
+    assert_eq!(all_files_under(&root.join("objects")).len(), 1);
+    let blobs = checkpoint_cas::BlobReader::new(&checkpoint_format::layout::layout(root));
+    let packs = blobs.pack_set().unwrap();
+    packs.packs()[0].index.entries.len()
 }
 
 /// Seam 2 post-mortem: a complete, hash-verifying record; manifests intact;
@@ -327,7 +330,7 @@ fn seam_record_written_head_unmoved() -> Result<(), String> {
     assert_eq!(record.parents(), Some(&[][..]));
 
     // Manifests survived beside it.
-    assert_eq!(all_files_under(&root.0.join("objects")).len(), 2);
+    assert_eq!(packed(&root.0), 2);
 
     // No head moved — the save prefix never reaches heads.
     let heads_dir = root.0.join("heads");

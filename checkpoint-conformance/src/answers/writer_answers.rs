@@ -87,8 +87,7 @@ pub(super) fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJ
     // MANIFEST + RECORD — the save prefix over a hand-built files payload of
     // exactly the entries the original mint built (whole-root capture, empty ignore
     // set, mode recorded off-win32 masked).
-    let captured_at = checkpoint_store::iso_ms_utc(epoch_ms);
-    let ts = captured_at.clone();
+    let ts = checkpoint_store::iso_ms_utc(epoch_ms);
     let mut entries = Vec::new();
     for (path, hash, size) in &blobs {
         let mode = WRITER_SEEDS
@@ -106,7 +105,6 @@ pub(super) fn run_writer_journey(expected: &ExpectedDoc, work: &Path) -> WriterJ
     }
     let payload = JsonObject::from([
         ("root_id", JsonValue::from(files_root_id.as_str())),
-        ("captured_at", JsonValue::from(captured_at.as_str())),
         (
             "ignore",
             JsonValue::Object(JsonObject::from([

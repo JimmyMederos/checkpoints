@@ -525,7 +525,6 @@ pub fn import_blobs(
     let now = crate::registry::now_iso();
     let mut payload = JsonObject::new();
     payload.set("root_id", JsonValue::from(root_id));
-    payload.set("captured_at", JsonValue::from(now.as_str()));
     payload.set(
         "ignore",
         JsonValue::Object(JsonObject::from([

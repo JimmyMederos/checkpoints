@@ -152,6 +152,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "cas/corrupt-object",
         "ceremony/confirmation-required",
         // Also asserted by the streaming content-comparison unit tests.
+        "files/bad-manifest",
         "files/root-inside-store",
         "fs/budget-exceeded",
         // matched (not raised) by lock reclaim/release and CAS repair when a

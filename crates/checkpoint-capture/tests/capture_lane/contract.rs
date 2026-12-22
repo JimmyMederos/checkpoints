@@ -54,14 +54,12 @@ fn golden_whole_root_payload() {
     let mut sink = MemorySink::default();
     let request = CaptureRequest {
         root_id: Some("golden-root-id".to_string()),
-        captured_at: Some("2026-08-22T00:00:00.000Z".to_string()),
         ..Default::default()
     };
     let outcome = capture_files(root_path, &root, request, &mut sink, &()).unwrap();
 
     let mut expected = JsonObject::new();
     expected.set("root_id", JsonValue::from("golden-root-id"));
-    expected.set("captured_at", JsonValue::from("2026-08-22T00:00:00.000Z"));
     let mut ignore = JsonObject::new();
     ignore.set("source", JsonValue::from(".ckptignore"));
     ignore.set(
