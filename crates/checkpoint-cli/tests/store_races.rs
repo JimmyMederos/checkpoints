@@ -215,7 +215,21 @@ fn restore_rescue_republishes_an_object_collected_after_it_was_deduped() {
         &sb,
         &["restore-files", "main", "--yes", "--confirm-unusual"],
     );
-    collect(&sb);
+    let out = sb.ckpt(&["gc", "--yes"]);
+    assert_eq!(out.code, 1, "gc: {}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("restore/another-restore-running"),
+        "{}",
+        out.stderr
+    );
+    assert!(pack.exists() && loose.exists());
+    // An older ckpt does not take the restore guard, and collects all the same.
+    checkpoint_store::garbage_collect(checkpoint_store::GcRequest {
+        root: sb.store(),
+        consented: true,
+        project_id: None,
+    })
+    .unwrap();
     assert_swept(&pack, &loose);
     let out = restore.release();
     assert_eq!(out.code, 0, "restore: {}{}", out.stdout, out.stderr);

@@ -25,10 +25,12 @@ use std::path::Path;
 
 use checkpoint_capture::{hash_files, WalkEntryKind, WalkedEntry};
 use checkpoint_format::config::STORE_FILE;
-use checkpoint_format::{JsonValue, RecordId};
+use checkpoint_format::heads::DEFAULT_HEAD;
+use checkpoint_format::{JsonObject, JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, MODE_MASK};
 use checkpoint_history::error::Error as HistoryError;
 use checkpoint_history::files_lane::OpenLane;
+use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::lanes::{open_lane, FILES_LANE};
 use checkpoint_history::{StoreFs, StoreReader};
 use checkpoint_reconcile::manifest::{ManifestEntry, TreeManifest};
@@ -258,14 +260,7 @@ fn resolve_head(
     store_root: &Path,
     name: Option<&str>,
 ) -> Result<(StoreReader, checkpoint_history::Resolution), Saved> {
-    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Err(Saved::NoStore),
-        Err(err) => {
-            return Err(why("the store config could not be read", err.code));
-        }
-    }
-    let reader = StoreReader::new(store_root);
+    let reader = open_store(store_root)?;
     if let Some(name) = name {
         match reader.heads.exists(name) {
             Ok(true) => {}
@@ -288,29 +283,116 @@ fn resolve_head(
     }
 }
 
-/// The root identity the store's current head checkpoint was captured from
-/// (its manifest's `root_id`). The head is resolved every time; the
-/// identity is read from its manifest once per checkpoint in a process (a
-/// checkpoint never changes), not on every policy lookup: a large tree's
-/// manifest is tens of megabytes.
-pub(crate) fn head_root_id(store_root: &Path) -> Result<Option<String>, Saved> {
+fn open_store(store_root: &Path) -> Result<StoreReader, Saved> {
+    match StoreFs::open(store_root).read_file(STORE_FILE, ByteBudget::STORE_CONFIG) {
+        Ok(Some(_)) => Ok(StoreReader::new(store_root)),
+        Ok(None) => Err(Saved::NoStore),
+        Err(err) => Err(why("the store config could not be read", err.code)),
+    }
+}
+
+/// The head that stands for the store's project.
+pub(crate) struct ProjectHead {
+    pub(crate) name: String,
+    /// What its checkpoint was captured from (its manifest's `root_id`).
+    pub(crate) root_id: Option<String>,
+}
+
+/// The project's head: the current one, or `main` while that is a workspace's
+/// or a rescue, or the one of the others that was updated last. The head is
+/// chosen every time, but its manifest, the only one read, is read once per
+/// checkpoint in a process (a checkpoint never changes): a large tree's is
+/// tens of megabytes.
+pub(crate) fn project_head(store_root: &Path) -> Result<ProjectHead, Saved> {
     use std::sync::{Mutex, OnceLock};
     type Known = HashMap<(std::path::PathBuf, String), Option<String>>;
     static KNOWN: OnceLock<Mutex<Known>> = OnceLock::new();
-    let (reader, head) = resolve_head(store_root, None)?;
-    let key = (store_root.to_path_buf(), head.id.clone());
+    let reader = open_store(store_root)?;
+    let (name, head) = choose_project_head(&reader)?;
+    let id = head.get("checkpoint_id").and_then(JsonValue::as_str);
+    let id = id.unwrap_or_default().to_string();
+    let key = (store_root.to_path_buf(), id.clone());
     let known = KNOWN.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(found) = known.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
-        return Ok(found.clone());
+        let root_id = found.clone();
+        return Ok(ProjectHead { name, root_id });
     }
-    let manifest =
-        load_manifest(&reader, &head.id).map_err(|reason| Saved::CannotTell { reason })?;
+    let manifest = load_manifest(&reader, &id).map_err(|reason| Saved::CannotTell {
+        reason: format!("the project's head {name:?} could not be read: {reason}"),
+    })?;
     let root_id = manifest.root_id().map(str::to_string);
     known
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .insert(key, root_id.clone());
-    Ok(root_id)
+    Ok(ProjectHead { name, root_id })
+}
+
+fn choose_project_head(reader: &StoreReader) -> Result<(String, JsonObject), Saved> {
+    let current = match reader.heads.current() {
+        Ok(CurrentHead::Name(name)) => name.as_str().map(str::to_string),
+        Ok(CurrentHead::Absent | CurrentHead::NoName) => None,
+        Err(err) => {
+            return Err(why(
+                "the store's current head could not be looked up",
+                &err.code_string(),
+            ));
+        }
+    };
+    // `main` by its name: another head that is damaged does not matter to it.
+    for name in current.into_iter().chain([DEFAULT_HEAD.to_string()]) {
+        if is_other_name(&name) {
+            continue;
+        }
+        let what = format!("the project's head {name:?} could not be read");
+        let unread = |err: HistoryError| why(&what, &err.code_string());
+        if !reader.heads.exists(&name).map_err(unread)? {
+            continue;
+        }
+        let head = reader.heads.read(&name).map_err(unread)?;
+        let head = head.as_object().ok_or_else(|| why(&what, "no object"))?;
+        if is_project_head(&name, head) {
+            return Ok((name, head.clone()));
+        }
+    }
+    let heads = reader
+        .heads
+        .list()
+        .map_err(|err| why("the store's heads could not be listed", &err.code_string()))?;
+    let mut found = Vec::new();
+    for head in heads.iter().filter_map(JsonValue::as_object) {
+        let text = |key| head.get(key).and_then(JsonValue::as_str);
+        let name = text("name").unwrap_or_default();
+        if is_project_head(name, head) {
+            let updated = text("updated_at").and_then(checkpoint_format::parse_iso_ms_utc);
+            let updated =
+                updated.ok_or_else(|| why("a head has no time of its last save", name))?;
+            found.push((updated as i64, name, head));
+        }
+    }
+    let last = found.into_iter().max_by_key(|(updated, ..)| *updated);
+    let (_, name, head) = last.ok_or(Saved::NoHead)?;
+    Ok((name.to_string(), head.clone()))
+}
+
+/// A workspace's head and a rescue carry the root of another folder: the
+/// workspace's, or the one that a restore wrote into.
+fn is_project_head(name: &str, head: &JsonObject) -> bool {
+    let unset = |key| {
+        matches!(
+            head.get(key),
+            None | Some(JsonValue::Null | JsonValue::Bool(false))
+        )
+    };
+    !is_other_name(name) && unset("workspace") && unset("rescue")
+}
+
+/// The names of a workspace's head and of the one of its automatic saves, which
+/// can be without their `workspace` (a killed save, an `undo`), and of a rescue,
+/// which had no `rescue` in old stores.
+fn is_other_name(name: &str) -> bool {
+    let id = name.strip_suffix("-auto").unwrap_or(name);
+    crate::registry::is_workspace_id(id) || name.starts_with("pre-")
 }
 
 /// Say whether `entries` (the project data under `root`) is already
@@ -420,6 +502,8 @@ pub(crate) fn load_manifest(
     reader: &StoreReader,
     checkpoint: &str,
 ) -> Result<TreeManifest, String> {
+    #[cfg(test)]
+    tests::MANIFESTS_READ.set(tests::MANIFESTS_READ.get() + 1);
     let payload = load_payload(reader, checkpoint, |lane| lane.join(&reader.blobs))?;
     TreeManifest::from_payload(&payload)
         .map_err(|err| format!("the head's files manifest is malformed ({})", err.code))
@@ -471,6 +555,130 @@ pub(crate) fn load_ignore(
 mod tests {
     use super::*;
     use checkpoint_capture::{Boundary, IgnoreSet};
+
+    thread_local! {
+        pub(super) static MANIFESTS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Save `dir` onto the head `name`, and return the head's file.
+    fn save_onto(store: &Path, dir: &Path, name: &str) -> std::path::PathBuf {
+        use checkpoint_store::save::{captured_files_lane_with_notices, checkpoint};
+        let publisher = checkpoint_store::Publisher::open(store).unwrap();
+        let request = checkpoint_capture::CaptureRequest::default();
+        let (lane, _) = captured_files_lane_with_notices(&publisher, dir, &request).unwrap();
+        let args = checkpoint_store::save::CheckpointArgs {
+            lanes: vec![("files".to_string(), lane)],
+            producer_app: "test",
+            producer_version: "0",
+            ts: "2026-01-01T00:00:00.000Z",
+            parent: None,
+            head: Some(name),
+            promote: false,
+            source_tree: None,
+            message: None,
+        };
+        checkpoint(&publisher, "p", "p", || 1, &args).unwrap();
+        store.join("heads").join(format!("{name}.json"))
+    }
+
+    #[test]
+    fn one_head_is_the_projects_and_only_its_manifest_is_read() {
+        let base = std::env::temp_dir().join(format!("ckpt-project-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let base = checkpoint_testdir::TestDir::adopt(base);
+        let store = base.join("store");
+        checkpoint_store::init_store(&store, "p", "p", || 1).unwrap();
+        // Each head from a folder of its own, updated in this order.
+        let names = [
+            "old",
+            "work",
+            "main",
+            "ws-0a1b",
+            "ws-0a1b-auto",
+            "pre-load-0101",
+            "tagged",
+            "rescue",
+        ];
+        let mut files = HashMap::new();
+        for (day, name) in names.iter().enumerate() {
+            let dir = base.join(format!("from {name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.txt"), name).unwrap();
+            let file = save_onto(&store, &dir, name);
+            let mut head = read(&file);
+            let updated = format!("2026-01-0{}T00:00:00.000Z", day + 1);
+            head.set("updated_at", JsonValue::from(updated));
+            match *name {
+                "tagged" => head.set("workspace", JsonValue::from("ws-ff")),
+                "rescue" => head.set("rescue", JsonValue::Bool(true)),
+                _ => {}
+            }
+            write(&file, head);
+            files.insert(*name, file);
+        }
+        let current = |name: &str| {
+            let head = JsonObject::from([("name", JsonValue::from(name))]);
+            write(&store.join("current-head.json"), head);
+        };
+        let is = |expected: &str| {
+            MANIFESTS_READ.set(0);
+            let Ok(head) = project_head(&store) else {
+                panic!("no head, not {expected}");
+            };
+            assert_eq!(head.name, expected);
+            let root = checkpoint_capture::root_identity(&base.join(format!("from {expected}")));
+            assert_eq!(head.root_id, Some(root));
+            MANIFESTS_READ.get()
+        };
+        current("old");
+        assert_eq!((is("old"), is("old")), (1, 0));
+        current("main");
+        assert_eq!(is("main"), 1);
+        for other in [
+            "ws-0a1b",
+            "ws-0a1b-auto",
+            "pre-load-0101",
+            "tagged",
+            "rescue",
+            "gone",
+        ] {
+            current(other);
+            assert_eq!(is("main"), 0, "{other}");
+        }
+        std::fs::remove_file(&files["main"]).unwrap();
+        assert_eq!(is("work"), 1);
+
+        let unknown = |of: &str| match project_head(&store) {
+            Err(Saved::CannotTell { reason }) => assert!(reason.contains(of), "{reason}"),
+            Err(other) => panic!("{other:?}"),
+            Ok(head) => panic!("{}", head.name),
+        };
+        // Which was the last cannot be told.
+        let mut head = read(&files["old"]);
+        head.remove("updated_at");
+        write(&files["old"], head);
+        unknown("old");
+        // One that is damaged and can be the project's is not passed over.
+        std::fs::write(&files["old"], "{").unwrap();
+        unknown("listed");
+        current("old");
+        unknown("\"old\"");
+        for name in ["old", "work"] {
+            std::fs::remove_file(&files[name]).unwrap();
+        }
+        assert!(matches!(project_head(&store), Err(Saved::NoHead)));
+    }
+
+    fn read(file: &Path) -> JsonObject {
+        let head = checkpoint_format::parse_json_bytes(&std::fs::read(file).unwrap()).unwrap();
+        head.as_object().unwrap().clone()
+    }
+
+    fn write(file: &Path, head: JsonObject) {
+        let bytes = checkpoint_format::canonical_bytes(&JsonValue::Object(head)).unwrap();
+        std::fs::write(file, bytes).unwrap();
+    }
 
     fn policy(patterns: &[&str]) -> Policy {
         Policy {

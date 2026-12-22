@@ -875,9 +875,12 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn is_record_file(name: &str) -> Option<&str> {
-    let stem = name.strip_suffix(".json")?;
-    let digits = stem.strip_prefix("ws-")?;
-    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(stem)
+    name.strip_suffix(".json").filter(|id| is_workspace_id(id))
+}
+
+pub(crate) fn is_workspace_id(name: &str) -> bool {
+    name.strip_prefix("ws-")
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Canonical absolute path of an existing tree (symlinks resolved).

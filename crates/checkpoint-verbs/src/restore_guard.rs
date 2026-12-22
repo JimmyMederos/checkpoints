@@ -15,10 +15,11 @@
 //! however it exits, so no stale guard exists and nothing needs reclaiming.
 //! It is taken without waiting: a second restore is refused, not queued.
 //!
-//! A restore holds it EXCLUSIVELY. A command that saves a tree or moves a head
-//! holds it SHARED for the whole of its operation (PR #4 review 1, R8), so a
-//! restore cannot begin in the middle of a capture and put half of one
-//! checkpoint into the save; any number of those commands, and any number of
+//! A restore holds it EXCLUSIVELY. A command that saves a tree or moves a head,
+//! and `gc --yes`, holds it SHARED for the whole of its operation (PR #4
+//! review 1, R8), so a restore cannot begin in the middle of a capture and put
+//! half of one checkpoint into the save, nor be loading what a collection
+//! deletes; any number of those commands, and any number of
 //! dry runs, can hold it at once, and only a restore excludes them (and they a
 //! restore). A dry run or a look takes it shared for an instant: two of them
 //! never refuse each other.
@@ -131,9 +132,9 @@ fn running(path: &Path) -> CheckpointError {
         "restore/another-restore-running",
         format!(
             "another ckpt command is using this store in a way that excludes this one right now \
-             (a restore, or a save or head change that must not run beside one; it holds {}); it \
-             has not finished, so it is not an interrupted restore. Nothing was changed. Wait \
-             for it to finish and run this again",
+             (a restore, or a save, a gc or a head change that must not run beside one; it holds \
+             {}); it has not finished, so it is not an interrupted restore. Nothing was changed. \
+             Wait for it to finish and run this again",
             path.display()
         ),
         JsonObject::from([
