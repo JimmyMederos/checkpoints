@@ -127,7 +127,7 @@ fn plan_inner(
         if let Some(build) = &build {
             // Before the deep look, a gap without the carried output: a
             // tree that loses even so is not looked at.
-            let first = cost::estimate(tracked, considered[index].drift, None, build);
+            let first = cost::estimate(tracked, considered[index].drift, None, 0, build);
             if first.verdict == cost::Verdict::Slower {
                 considered[index].refusal = Some((SLOWER, first.describe()));
                 considered[index].estimate = Some(first);
@@ -155,6 +155,7 @@ fn plan_inner(
                         tracked,
                         drift,
                         Some((found.carried.0, found.carried.1)),
+                        found.unsaved_bytes,
                         build,
                     )
                 });
@@ -420,6 +421,8 @@ pub(super) fn drift_of(
 /// What the deep look at a candidate found.
 pub(super) struct Found {
     saved: (u64, u64),
+    /// Of what is saved, what a commit does not hold already.
+    unsaved_bytes: u64,
     carried: (u64, Option<u64>, Vec<String>),
     policy: ResolvedPolicy,
     git: GitRecord,
@@ -588,6 +591,7 @@ pub(super) fn deep_check(
     roots_sorted.sort();
     Ok(Found {
         saved: plan.saved_totals(),
+        unsaved_bytes: c.project_data.bytes,
         carried: (
             c.ignored.files,
             // Counted by name only (Linux), the size is not known, unless

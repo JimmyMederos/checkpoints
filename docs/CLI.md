@@ -2497,9 +2497,10 @@ says the recycle pays off:
    files, and real build output thousands.
 2. The extra time of the switch over a fresh tree is estimated from what
    the plan knows: the new commit's entries N, the paths D that differ
-   from the tree's commit, the carried entries C, and the platform
-   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C; Windows:
-   about 0.4 s + 0.5 ms × D + 0.081 ms × C). These are measured, and change
+   from the tree's commit, the carried entries C, the MiB R to save first that
+   no commit holds, and the platform
+   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C + 13 ms × R;
+   Windows: about 0.4 s + 0.5 ms × D + 0.081 ms × C + 13 ms × R). These are measured, and change
    as the recycle gets faster.
 3. The build a warm tree saves is estimated as `ckpt.buildSeconds`
    (default 20) times the unchanged share, 1 − D/N.
@@ -2551,9 +2552,9 @@ reason, estimate, warm_build_lost, considered, next}`: `taken` is
 rather than passed over, `considered` lists the trees
 looked at, and `next` what would let a refused recycle go ahead. A
 `considered` row has `estimate` (or `null`): `{tracked, drift,
-carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
+carried_files, carried_bytes, rescue_bytes, gap_ms, saving_ms, build_seconds,
 build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
-`slower`, `carried_*` `null` when the tree was passed over before its
+`slower`, `carried_*` and `rescue_bytes` `null` when the tree was passed over before its
 deep look, and `carried_bytes` `null` too when the plan did not measure the
 sizes (they are reported where known, never decided on). A row passed over has the code
 `ws/recycle-no-output`, `ws/recycle-slower` or `ws/recycle-ask-first`; its `eligible` is `true` when

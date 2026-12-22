@@ -12,6 +12,8 @@
   `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
   output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone
   (`ws/recycle-ask-first`); the `route` line says that `--recycle` would reuse it.
+- **The estimate of `ws new` counts what must be saved first**: 6 GiB of git-ignored
+  data was estimated at a second and took 83. `estimate.rescue_bytes` in `--json`.
 - **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
   `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
   `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.

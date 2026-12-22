@@ -1,5 +1,5 @@
 //! What the automatic route leaves for `--recycle`: build output its tool does
-//! not check again (HAZARDS H154).
+//! not check again (HAZARDS H154), and a tree with much to save first.
 
 use super::auto_route::{considered, route, still_released};
 use super::*;
@@ -118,4 +118,35 @@ fn output_a_ckptignore_names_is_carried_by_the_automatic_route() {
     let doc = ok(&w, &["ws", "new", "agent-2", "--rev", &c1, "--sudo-scan"]);
     assert_eq!(text(route(&doc), &["taken"]), "recycled", "{doc:?}");
     assert!(ws.join("node_modules/left-pad/index.js").exists());
+}
+
+/// Saving what the previous agent left counts: 200 MiB of git-ignored data
+/// (sparse here; the estimate goes by the size) takes longer than a build of
+/// two seconds saves.
+#[test]
+fn what_must_be_saved_first_counts() {
+    if !sudo_ok("what_must_be_saved_first_counts") {
+        return;
+    }
+    let (w, c1, _c2) = world("route-saved");
+    let ws = agent_day(&w, "agent-1", &c1);
+    super::auto_route::warm(&ws);
+    w.git(&w.proj(), &["config", "ckpt.buildSeconds", "2"]);
+    let args = ["ws", "new", "agent-2", "--rev", &c1, "--sudo-scan"];
+    let doc = ok(&w, &[&args[..], &["--dry-run"]].concat());
+    assert_eq!(text(route(&doc), &["taken"]), "recycled", "{doc:?}");
+    let data = fs::File::create(ws.join("data.local")).unwrap();
+    data.set_len(200 << 20).unwrap();
+    drop(data);
+    let doc = ok(&w, &args);
+    assert_eq!(text(route(&doc), &["taken"]), "fresh", "{doc:?}");
+    let row = &considered(&doc)[0];
+    assert_eq!(text(row, &["code"]), "ws/recycle-slower");
+    let bytes = get(row, &["estimate", "rescue_bytes"]).as_int().unwrap();
+    assert!((200 << 20..201 << 20).contains(&bytes), "{bytes}");
+    assert!(
+        text(route(&doc), &["reason"]).contains("200.0 MiB to save first"),
+        "{doc:?}"
+    );
+    still_released(&w, &ws);
 }
