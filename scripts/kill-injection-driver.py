@@ -41,6 +41,11 @@ RESUME = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
 ANON_RESUMED = re.compile(r"^<\.\.\. \?\?\? resumed>\)\s+=\s+\?$")
 TERMINAL = re.compile(r"^\+\+\+ (?:exited with \d+|killed by SIG[A-Z0-9]+(?: \(core dumped\))?) \+\+\+$")
 QUOTED = re.compile(r'"(?:[^"\\]|\\.)*"')
+# `ws new` syncs one staged file whenever 100 ms of writing have passed, so
+# whether and where this call appears depends on the machine's speed. It
+# changes no name and no byte: a kill after it leaves what a kill after the
+# call before it leaves. It is neither a position nor counted in an ordinal.
+PACED_SYNC = re.compile(r"^fsync\(\d+<[^>]*/\.ckpt-wsnew-[^/>]+/tree/[^>]+>\s*\)")
 WRITABLE = re.compile(r"\bO_(?:WRONLY|RDWR|CREAT|TRUNC|APPEND|TMPFILE)\b")
 
 
@@ -479,7 +484,7 @@ class Controller:
             self.birth_is_thread.pop(pid, None)
             if child:
                 self.replay_deferred(int(child[1]))
-        if name not in CANDIDATES:
+        if name not in CANDIDATES or PACED_SYNC.match(body):
             return
         self.ordinals[pid, name] += 1
         position = self.record(pid, name, body)
@@ -671,7 +676,10 @@ def run(args):
         ordinal = target["ordinal"]
         if not 1 <= ordinal <= 65535:
             raise Failure(f"target ordinal outside strace when= range: {ordinal}")
-        command += ["-e", f"inject={target['syscall']}:signal=SIGSTOP:when={ordinal}"]
+        # Paced syncs before the target raise its native ordinal: stop at
+        # every fsync from there on, and resume those that are not the target.
+        onwards = "+" if target["syscall"] == "fsync" else ""
+        command += ["-e", f"inject={target['syscall']}:signal=SIGSTOP:when={ordinal}{onwards}"]
     command += ["--"]
     started = time.monotonic()
     controller = None

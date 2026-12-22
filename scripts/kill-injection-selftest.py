@@ -224,6 +224,41 @@ def exiting_leader_snapshot():
             raise AssertionError(f"unowned process accepted: {unowned}")
 
 
+# With argv[2], a paced sync that the counting run does not have.
+PACED = r"""
+import os, sys
+stage = sys.argv[1] + '/.ckpt-wsnew-ws-0123456789abcdef-34e7f360'
+os.makedirs(stage + '/tree')
+def put(path, sync):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+    os.write(fd, b'x')
+    if sync: os.fsync(fd)
+    os.close(fd)
+put(stage + '/tree/a', PACE)
+put(stage + '/tree/b', False)
+put(stage + '/index', True)
+put(stage + '/record', True)
+"""
+
+
+def paced_sync_is_no_position(directory):
+    counted, _ = invoke(directory, "paced-count", program=PACED.replace("PACE", "False"))
+    positions = counted["positions"]
+    assert [p["ordinal"] for p in positions if p["syscall"] == "fsync"] == [1, 2], positions
+    for pace in ("False", "True"):
+        for index, position in enumerate(positions):
+            result, world = invoke(directory, f"paced-{pace}-{index}",
+                                   request(position, positions, "caller"),
+                                   PACED.replace("PACE", pace))
+            assert key(result["killed"]) == key(position), (pace, position)
+            stage = world / ".ckpt-wsnew-ws-0123456789abcdef-34e7f360"
+            if key(position) == ("root", "fsync", 1):
+                assert (stage / "index").exists() and not (stage / "record").exists()
+    for path in ("/w/.ckpt-wsnew-ws-1-2/index", "/w/project/.checkpoints/tmp/lock-a.tmp",
+                 "/w/tree/src/a.txt"):
+        assert not driver.PACED_SYNC.match(f"fsync(19<{path}>) = 0"), path
+
+
 def main(directory):
     directory.mkdir(parents=True, exist_ok=True)
     exit_spec = importlib.util.spec_from_file_location(
@@ -233,6 +268,8 @@ def main(directory):
     exit_test.run()
     evidence = ["terminal anonymous trace tails require same-thread exit; incomplete traces and later activity refuse"]
     evidence.append(when_semantics(directory))
+    paced_sync_is_no_position(directory)
+    evidence.append("the time-paced sync of a staged file is no position; every other fsync is")
     exiting_leader_snapshot()
     evidence.append("a leader dying between the two /proc reads stays owned; a live untraced or foreign one is refused")
     late_stop_regression()
