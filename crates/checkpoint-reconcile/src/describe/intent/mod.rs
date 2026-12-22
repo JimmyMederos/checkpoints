@@ -16,6 +16,7 @@ pub(crate) use control::{inspect_control_at, open_control_at};
 
 pub const RESTORE_INTENT_FILE: &str = "restore-intent.json";
 pub const RECORD_TYPE: &str = "checkpoint-restore-intent";
+pub use ignore_rules::RECORD_TYPE_V2;
 
 /// Durable phases START AT rescued: there is no "planned" intent on
 /// disk — writing one would claim a rescue exists before it does.
@@ -158,7 +159,7 @@ pub struct Lineage {
     pub resolved_planned_paths: bool,
     /// The patterns of the `.ckptignore` that was in the directory when the
     /// restore began: the restore may replace the file, and `--continue` and
-    /// `--abort` leave alone what it named. Written only when there are any.
+    /// `--abort` leave alone what it named. See [`RECORD_TYPE_V2`].
     pub current_ignore: Vec<String>,
 }
 
@@ -220,12 +221,6 @@ impl Lineage {
         }
         if self.resolved_planned_paths {
             o.set("resolved_planned_paths", JsonValue::Bool(true));
-        }
-        if !self.current_ignore.is_empty() {
-            o.set(
-                "current_ignore",
-                JsonValue::Array(self.current_ignore.iter().map(|p| jstr(p)).collect()),
-            );
         }
         Ok(JsonValue::Object(o))
     }
@@ -355,7 +350,7 @@ impl Lineage {
                     return Err("intent.lineage.resolved_planned_paths is not a boolean".into())
                 }
             },
-            current_ignore: scope::parse_current_ignore(obj)?,
+            current_ignore: Vec::new(),
         })
     }
 }
@@ -379,7 +374,11 @@ impl RestoreIntent {
         let opt = |v: &Option<String>| v.as_deref().map(jstr).unwrap_or(JsonValue::Null);
         let arr = |v: &[String]| JsonValue::Array(v.iter().map(|s| jstr(s)).collect());
         let mut o = JsonObject::new();
-        o.set("record_type", jstr(RECORD_TYPE));
+        let current_ignore = ignore_rules::to_record(self);
+        o.set(
+            "record_type",
+            jstr(ignore_rules::record_type(current_ignore)),
+        );
         o.set("root", jstr(&self.root));
         o.set("root_id", jstr(&self.root_id));
         o.set("rescue_ref", jstr(&self.rescue_ref));
@@ -407,7 +406,9 @@ impl RestoreIntent {
             );
         }
         if let Some(lineage) = &self.lineage {
-            o.set("lineage", lineage.to_json()?);
+            let mut lineage = lineage.to_json()?;
+            ignore_rules::write(&mut lineage, current_ignore);
+            o.set("lineage", lineage);
         }
         Ok(JsonValue::Object(o))
     }
@@ -416,10 +417,7 @@ impl RestoreIntent {
         let obj = value
             .as_object()
             .ok_or_else(|| "intent is not a JSON object".to_string())?;
-        match obj.get("record_type").and_then(JsonValue::as_str) {
-            Some(RECORD_TYPE) => {}
-            other => return Err(format!("record_type is {other:?}, not {RECORD_TYPE:?}")),
-        }
+        let current_ignore = ignore_rules::read(obj)?;
         let phase = obj
             .get("phase")
             .and_then(JsonValue::as_str)
@@ -522,7 +520,10 @@ impl RestoreIntent {
             finished_at,
             lineage: match obj.get("lineage") {
                 None => None,
-                Some(v) => Some(Lineage::try_from(v)?),
+                Some(v) => Some(Lineage {
+                    current_ignore,
+                    ..Lineage::try_from(v)?
+                }),
             },
         })
     }
@@ -989,6 +990,7 @@ fn render_two_space(value: &JsonValue, indent: usize) -> String {
 }
 
 mod advice;
+mod ignore_rules;
 mod scope;
 pub use advice::{
     interrupted_restore_advice, interrupted_restore_advice_for_history, release_record_by_hand,

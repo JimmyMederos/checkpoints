@@ -991,7 +991,11 @@ Two things in the tree are not looked at, and never written or deleted:
     restore therefore deletes nothing and asks before it replaces anything.
   - `--continue` and `--abort` go by the file that was there when the restore began as
     well, also when the restore has replaced it. So a file that the stopped restore
-    created at a path it names is left there by `--abort`.
+    created at a path it names is left there by `--abort`, except below a path where a
+    file was before: there `--abort` removes what still is exactly what the restore
+    wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything
+    else is there. ckpt 0.1.1 and older refuse such a stopped restore; finish it with
+    the version that started it, or a newer one.
   - A `.ckptignore` that cannot be read or is not UTF-8 text might name anything:
     `restore/ignore-unreadable`, and nothing is changed.
   - The restore puts the checkpoint's own `.ckptignore` back (or removes it, if the

@@ -6,21 +6,6 @@ use checkpoint_fs::ntfs::fold_for_ntfs;
 
 use super::VERB_TAKE;
 
-/// `intent.lineage.current_ignore`; a record without it named nothing.
-pub(super) fn parse_current_ignore(obj: &JsonObject) -> Result<Vec<String>, String> {
-    let Some(value) = obj.get("current_ignore") else {
-        return Ok(Vec::new());
-    };
-    value
-        .as_array()
-        .and_then(|rows| {
-            rows.iter()
-                .map(|row| row.as_str().map(str::to_string))
-                .collect()
-        })
-        .ok_or_else(|| "intent.lineage.current_ignore is not an array of strings".to_string())
-}
-
 pub(super) fn parse_resolved_scope(
     obj: &JsonObject,
     scope: Option<&[String]>,

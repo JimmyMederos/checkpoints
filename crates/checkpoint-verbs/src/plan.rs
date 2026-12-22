@@ -399,6 +399,9 @@ pub(crate) fn plan_restore(
         .with_patterns(recorded)
         .patterns()
         .to_vec();
+    if let RestoreSelection::Recorded(run) = &selection {
+        policy.undo_written = run.undo_written.clone();
+    }
     // The way out by hand of the interrupted restore this run continues or
     // aborts, for a case-rule refusal below.
     let by_hand = match &selection {
@@ -493,7 +496,8 @@ pub(crate) fn plan_restore(
             &policy.current_ignore,
             apfs_names,
             policy.fold_destination_dirs,
-        ),
+        )
+        .and_written(&policy.undo_written),
     )?;
 
     if policy.apfs_names.is_none() && !policy.fold_boundaries {

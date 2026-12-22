@@ -343,6 +343,27 @@ fn file_matches(
     observed_hash.as_str() == hash
 }
 
+/// Is what is there exactly what `entry` says?
+fn holds(there: Option<&ObservedEntry>, entry: &ManifestEntry) -> bool {
+    match (there, entry) {
+        (
+            Some(ObservedEntry::File { size, hash, .. }),
+            ManifestEntry::File {
+                hash: claimed,
+                size: claimed_size,
+                ..
+            },
+        ) => file_matches(claimed.as_deref(), *claimed_size, *size, hash.as_ref()),
+        (
+            Some(ObservedEntry::Link { target, .. }),
+            ManifestEntry::Link {
+                target: claimed, ..
+            },
+        ) => target == claimed,
+        _ => false,
+    }
+}
+
 fn sort_effects(effects: &mut [Effect]) {
     effects.sort_by(|a, b| utf16_cmp(a.path(), b.path()).then(a.rank().cmp(&b.rank())));
 }
@@ -734,6 +755,11 @@ pub fn plan_reconcile_with_scoped_undo(
     let mut dest_paths: Vec<&str> = dest.entries.iter().map(|e| e.path()).collect();
     dest_paths.sort_by(|a, b| utf16_cmp(a, b));
     let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
+    let undo_written: HashMap<&str, &ManifestEntry> = policy
+        .undo_written
+        .iter()
+        .map(|entry| (entry.path(), entry))
+        .collect();
     let mut created_dirs: Option<std::collections::HashSet<String>> = None;
 
     for rel in dest_paths {
@@ -777,11 +803,15 @@ pub fn plan_reconcile_with_scoped_undo(
         // Check ancestor directories top-down the way the capture walker
         // prunes them, so the planner never deletes beneath an ignored
         // directory even independently of the matcher's tail. An ignored file
-        // where the manifest needs a directory has to go like any other.
+        // where the manifest needs a directory has to go like any other, and
+        // so has what a stopped restore wrote where the manifest has a file.
         if is_pruned_or_ignored(rel, &ignore, &mut ignored_dirs)
             && !created_dirs
                 .get_or_insert_with(|| created_dirs_of(&effects))
                 .contains(rel)
+            && !undo_written
+                .get(rel)
+                .is_some_and(|entry| holds(observed.get(rel).copied(), entry))
         {
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {

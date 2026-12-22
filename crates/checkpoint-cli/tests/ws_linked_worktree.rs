@@ -96,6 +96,17 @@ fn a_reclaim_refuses_a_tree_that_holds_a_linked_worktree() {
                 "{}",
                 saved.stdout
             );
+            if when == "before" {
+                // Everything else is saved, and still the answer is not "yes".
+                let status = sb.ckpt(&["ws", "status", tree.to_str().unwrap()]);
+                assert_eq!(status.code, 3, "{}{}", status.stdout, status.stderr);
+                assert!(!status.stdout.contains("yes: matches"), "{}", status.stdout);
+                assert!(
+                    status.stdout.contains("first .claude/worktrees/x"),
+                    "{}",
+                    status.stdout
+                );
+            }
             sb.ckpt(&reclaim)
         };
         assert_ne!(out.code, 0, "{when}: {}{}", out.stdout, out.stderr);

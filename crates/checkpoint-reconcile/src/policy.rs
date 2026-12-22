@@ -6,6 +6,7 @@
 //! so the plan itself never names an absolute path (a pinned
 //! property).
 
+use crate::manifest::ManifestEntry;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::apfs::{ApfsBoundary, ApfsBoundaryKey, ApfsBoundaryPolicy, ApfsNamePolicy};
 
@@ -91,6 +92,10 @@ pub struct ReconcilePolicy {
     /// directory the source needs is the exception. Empty where there is no
     /// tree the user works in (a fresh one, a comparison).
     pub current_ignore: Vec<String>,
+    /// For an abort: what the stopped restore wrote below a path where the
+    /// source has a file ([`crate::ignored::written_in_place_of_a_file`]). It
+    /// goes, ignored or not, while it still holds exactly that content.
+    pub undo_written: Vec<ManifestEntry>,
 }
 
 impl Default for ReconcilePolicy {
@@ -112,6 +117,7 @@ impl Default for ReconcilePolicy {
             store_prefix: None,
             floor_prefixes: Vec::new(),
             current_ignore: Vec::new(),
+            undo_written: Vec::new(),
         }
     }
 }

@@ -37,10 +37,14 @@ pub(super) fn observe_tree_through(
         if let Some(store) = store_root_real {
             boundary = boundary.with_store_root(store);
         }
-        let walked = authority.walk_observed_matching(&boundary, &IgnoreSet::none(), &|path| {
-            scope.is_none_or(|selectors| intersects_selection_for(selectors, path, apfs))
-                && ignored.looks_at(path)
-        })?;
+        // What may be somebody else's worktree is left alone like one: its
+        // files are neither read nor planned.
+        let walked = authority
+            .walk_observed_matching(&boundary, &IgnoreSet::none(), &|path| {
+                scope.is_none_or(|selectors| intersects_selection_for(selectors, path, apfs))
+                    && ignored.looks_at(path)
+            })?
+            .without_unclear_worktrees();
 
         let mut dest = TreeObservation {
             root_id: Some(root_identity(target_path)),
@@ -49,23 +53,7 @@ pub(super) fn observe_tree_through(
             ignored: ignored.into_left_out(),
             nested_worktrees: walked.nested_worktrees,
         };
-        // What may be somebody else's worktree is left alone like one: its
-        // files are neither read nor planned.
-        let unclear = walked.unclear_worktrees;
-        let may_be_foreign = |path: &str| {
-            let mut above = path;
-            while let Some((dir, _)) = above.rsplit_once('/') {
-                if unclear.iter().any(|worktree| worktree == dir) {
-                    return true;
-                }
-                above = dir;
-            }
-            false
-        };
         for entry in walked.entries {
-            if !unclear.is_empty() && may_be_foreign(&entry.path) {
-                continue;
-            }
             if scope.is_some_and(|selectors| !in_selection_for(selectors, &entry.path, apfs)) {
                 continue;
             }
@@ -93,15 +81,11 @@ pub(super) fn observe_tree_through(
             }
         }
         for skipped in walked.skipped {
-            if !unclear.is_empty() && may_be_foreign(&skipped.path) {
-                continue;
-            }
             dest.specials.push(SpecialEntry {
                 path: skipped.path,
                 kind: SpecialKind::from_capture_label(&skipped.kind),
             });
         }
-        dest.nested_worktrees.extend(unclear);
         Ok(dest)
     };
 

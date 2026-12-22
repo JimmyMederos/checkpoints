@@ -219,8 +219,8 @@ pub(crate) fn diff_tree_with_budget(
             (
                 "message",
                 JsonValue::from(format!(
-                    "{worktree} is a Git worktree of its own: the {paths} path(s) this \
-                     checkpoint holds there were not compared"
+                    "{worktree} is a Git worktree of its own (or its .git cannot be told from \
+                     one): the {paths} path(s) this checkpoint holds there were not compared"
                 )),
             ),
         ]));
@@ -510,7 +510,8 @@ fn observe_tree(
     let walked = walk_tree_matching(&rooted, &boundary, WalkBudgets::default(), &|path| {
         ignored.looks_at(path)
     })
-    .map_err(name_the_rules)?;
+    .map_err(name_the_rules)?
+    .without_unclear_worktrees();
 
     let mut dest = TreeObservation {
         root_id: Some(root_identity(root_path)),

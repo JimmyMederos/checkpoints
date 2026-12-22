@@ -25,11 +25,12 @@ use checkpoint_capture::{is_ignored, IgnoreSet};
 use checkpoint_format::CheckpointError;
 use checkpoint_fs::apfs::{widest_case_key, ApfsNamePolicy};
 
-use crate::manifest::TreeManifest;
+use crate::manifest::{ManifestEntry, TreeManifest};
 
 /// The traversal predicate of one observation, and what it left out.
 pub struct IgnoredPaths<'a> {
     source: &'a TreeManifest,
+    undo_written: &'a [ManifestEntry],
     ignore: IgnoreSet,
     fold: bool,
     /// Every path the checkpoint holds and every directory above one. Built
@@ -50,11 +51,18 @@ impl<'a> IgnoredPaths<'a> {
     ) -> Self {
         Self {
             source,
+            undo_written: &[],
             ignore: rules(source.ignore_patterns(), apfs).with_patterns(current),
             fold: fold || apfs.is_some(),
             held: OnceCell::new(),
             left_out: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Look at these as well ([`written_in_place_of_a_file`]).
+    pub fn and_written(mut self, undo_written: &'a [ManifestEntry]) -> Self {
+        self.undo_written = undo_written;
+        self
     }
 
     /// Does the walk look at `path`? Asked once per entry, top down: nothing
@@ -83,7 +91,7 @@ impl<'a> IgnoredPaths<'a> {
     fn held(&self) -> &HashSet<String> {
         self.held.get_or_init(|| {
             let mut held = HashSet::new();
-            for entry in self.source.entries() {
+            for entry in self.source.entries().iter().chain(self.undo_written) {
                 let mut path = entry.path();
                 // An ancestor already there has all of its own there too.
                 while held.insert(self.key(path)) {
@@ -96,6 +104,22 @@ impl<'a> IgnoredPaths<'a> {
             held
         })
     }
+}
+
+/// What a stopped restore of `target` wrote below a path where `rescue`, taken
+/// before it began, has a file or a link. No directory was there then, so
+/// nothing below it is older than that restore.
+pub fn written_in_place_of_a_file(
+    rescue: &TreeManifest,
+    target: &TreeManifest,
+) -> Vec<ManifestEntry> {
+    let replaces_a_file = |entry: &&ManifestEntry| {
+        let path = entry.path();
+        path.match_indices('/')
+            .any(|(at, _)| rescue.contains(&path[..at]))
+    };
+    let written = target.entries().iter().filter(replaces_a_file);
+    written.cloned().collect()
 }
 
 /// `patterns` as the destination compares names.
@@ -124,7 +148,6 @@ pub fn name_the_rules(mut error: CheckpointError) -> CheckpointError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::ManifestEntry;
 
     fn holding(paths: &[&str], patterns: &[&str]) -> TreeManifest {
         TreeManifest::new(

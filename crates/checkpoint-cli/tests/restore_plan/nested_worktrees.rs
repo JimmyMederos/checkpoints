@@ -267,6 +267,21 @@ fn a_directory_that_may_be_a_worktree_is_saved_but_never_restored_over() {
         world.write("odd/kept.txt", "edited\n");
         world.write("odd/new.txt", "new\n");
         world.write("a.txt", "changed\n");
+        // `diff` compares what a load would touch, and says what it left out.
+        let diff = world.ok(&["diff", "main", "--json"]);
+        assert_eq!(
+            find(&diff.doc(), "files_differing"),
+            Some(&JsonValue::Int(1)),
+            "{how}\n{}",
+            diff.text()
+        );
+        assert!(!diff.stdout.contains("odd/new.txt"), "{}", diff.text());
+        let diff = world.ok(&["diff", "main"]);
+        assert!(
+            diff.text().contains("odd is a Git worktree"),
+            "{}",
+            diff.text()
+        );
         let out = world.ok(&["load", "main", "--yes"]);
         assert_eq!(world.read("a.txt"), "a\n", "{how}");
         assert_eq!(world.read("odd/kept.txt"), "edited\n", "{}", out.text());

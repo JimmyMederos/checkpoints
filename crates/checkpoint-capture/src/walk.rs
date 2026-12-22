@@ -155,6 +155,27 @@ pub struct WalkOutput {
     pub mount_table_unreadable: Option<String>,
 }
 
+impl WalkOutput {
+    /// For a reader that must leave alone what may be somebody else's: what is
+    /// below an unclear worktree goes, and the directory counts as a linked
+    /// one.
+    pub fn without_unclear_worktrees(mut self) -> Self {
+        let unclear = std::mem::take(&mut self.unclear_worktrees);
+        if unclear.is_empty() {
+            return self;
+        }
+        let kept = |path: &str| {
+            !path
+                .match_indices('/')
+                .any(|(at, _)| unclear.iter().any(|worktree| worktree == &path[..at]))
+        };
+        self.entries.retain(|entry| kept(&entry.path));
+        self.skipped.retain(|row| kept(&row.path));
+        self.nested_worktrees.extend(unclear);
+        self
+    }
+}
+
 /// An outermost path the ignore set matched. The walk does not descend into
 /// it, so `kind` tells an observer whether there is anything beneath to
 /// account for (`Dir`) or the row is the whole story.

@@ -112,8 +112,12 @@ mod cases {
     /// The saved files-lane payload, read back through the store's own
     /// read model.
     fn files_payload(fixture: &Fixture) -> JsonValue {
-        let reader = checkpoint_history::store::StoreReader::new(&fixture.store.path);
-        let from = reader.resolve(Some(&fixture.record_id)).unwrap();
+        payload_of(&fixture.store.path, &fixture.record_id)
+    }
+
+    fn payload_of(store: &Path, record: &str) -> JsonValue {
+        let reader = checkpoint_history::store::StoreReader::new(store);
+        let from = reader.resolve(Some(record)).unwrap();
         let record_id = RecordId::new(from.id).unwrap();
         let record = reader.records.read(&record_id).unwrap();
         read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE).unwrap()
@@ -314,7 +318,7 @@ mod cases {
 
     /// A checkpoint can hold a path its own ignore rules cover (a rescue
     /// does). A restore writes there, so the plan sees what is there now and
-    /// the run stops before it changes anything the rescue would not hold.
+    /// the rescue holds it before it is replaced.
     /// What lies beside it is not looked at, readable or not.
     #[cfg(unix)]
     #[test]
@@ -404,14 +408,22 @@ mod cases {
         });
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         let held = std::fs::read(root.join("data/held")).unwrap();
-        match result {
-            Err(refused) => {
-                assert_eq!(refused.code, "restore/changed-after-rescue", "{refused:?}");
-                assert_eq!(held, b"in no checkpoint\n");
-            }
-            // Where the rescue was asked for the path by name (APFS).
-            Ok(_) => assert_eq!(held, b"saved\n"),
-        }
+        let executed = result.unwrap().executed.expect("a confirmed run");
+        assert_eq!(held, b"saved\n");
+        let rescue = executed.rescue_head.expect("a rescue head");
+        let rescue = crate::rescue_core::resolve_head_record_id(&publisher.paths().root, &rescue);
+        let rescued = payload_of(&publisher.paths().root, &rescue.unwrap());
+        let hash = checkpoint_format::sha256_hex(b"in no checkpoint\n");
+        let entries = TreeManifest::from_payload(&rescued).unwrap();
+        assert!(
+            entries.entries().iter().any(|entry| matches!(
+                entry,
+                checkpoint_reconcile::ManifestEntry::File { path, hash: Some(held), .. }
+                    if path == "data/held" && *held == hash
+            )),
+            "the rescue holds what was there"
+        );
+        assert!(!entries.contains("data/12:30"));
     }
 
     /// STORE ALIAS: the project and the store inside it are named

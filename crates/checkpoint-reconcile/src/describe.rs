@@ -19,7 +19,8 @@ pub use intent::{
     interrupted_restore_advice, interrupted_restore_advice_for_history, record_intent,
     record_intent_at, release_record_by_hand, unreadable_intent_advice, AnnouncedTotals,
     BlockedAdvice, Lineage, RescueNote, Resolution, RestoreInspection, RestoreIntent, RestorePhase,
-    RestoreTarget, RECORD_TYPE, RESTORE_INTENT_FILE, VERB_LOAD, VERB_RESTORE_FILES, VERB_TAKE,
+    RestoreTarget, RECORD_TYPE, RECORD_TYPE_V2, RESTORE_INTENT_FILE, VERB_LOAD, VERB_RESTORE_FILES,
+    VERB_TAKE,
 };
 pub use measurement::{measure_content, MeasurementFailure};
 pub(crate) use observation::skipped_write_paths;

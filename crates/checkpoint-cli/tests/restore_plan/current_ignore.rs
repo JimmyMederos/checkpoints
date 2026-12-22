@@ -360,3 +360,92 @@ fn an_abort_without_a_rescue_leaves_what_was_named_alone() {
     let out = w.ok(&["restore-files", "--abort", "--yes"]);
     assert_eq!(w.read(".env"), "TOKEN=mine", "{}", out.text());
 }
+
+/// ckpt 0.1.1 does not know the recorded rules, so a stopped restore that has
+/// them is of a type it refuses. A finished one is not: it stays in the store,
+/// and must not lock older versions out.
+#[test]
+fn only_a_stopped_restore_with_recorded_rules_has_the_new_record_type() {
+    let w = World::outgrown("record-type", &[("a.txt", "a")], NAMES);
+    let record_type = || {
+        let text = w.read(".checkpoints/restore/restore-intent.json");
+        let record = parse_json(&text).unwrap();
+        find(&record, "record_type")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string()
+    };
+    let seam = "restore:deletes-done-writes-pending";
+    w.crash(seam, &["load", "old", "--yes"]);
+    assert_eq!(record_type(), "checkpoint-restore-intent-v2");
+    w.ok(&["load", "--continue", "--yes"]);
+    assert_eq!(record_type(), "checkpoint-restore-intent");
+    // `old` has no `.ckptignore`, so there are no rules to record now.
+    w.crash(seam, &["load", "main", "--yes"]);
+    assert_eq!(record_type(), "checkpoint-restore-intent");
+    w.ok(&["load", "--continue", "--yes"]);
+    w.assert_mine_is_there("the end");
+}
+
+/// The stopped load put `conf/x` where the ignored file `conf` was. An abort
+/// takes that away again, and only that: with anything else in `conf` it
+/// refuses and changes nothing.
+#[test]
+fn an_abort_takes_away_what_the_load_wrote_where_an_ignored_file_was() {
+    let stopped = |tag: &str| {
+        let w = World::saved(tag, &[("a.txt", "a"), ("conf/x", "x"), ("conf/d/y", "y")]);
+        w.ok(&["fork", "main", "old", "--yes"]);
+        std::fs::remove_dir_all(w.at("conf")).unwrap();
+        w.write("conf", "mine");
+        w.write(".ckptignore", "/conf\n");
+        w.ok(&["save", "-m", "conf is a file"]);
+        w.crash(
+            "restore:writes-done-husks-pending",
+            &["load", "old", "--yes", "--confirm-unusual"],
+        );
+        assert_eq!(w.read("conf/d/y"), "y");
+        w
+    };
+    let abort = ["load", "--abort", "--yes", "--confirm-unusual"];
+
+    let w = stopped("abort-dir");
+    w.ok(&abort);
+    assert_eq!(w.read("conf"), "mine");
+    assert_eq!(w.read(".ckptignore"), "/conf\n");
+
+    for (path, text) in [
+        ("conf/mine", "new"),
+        ("conf/x", "edited"),
+        ("conf/d/y", "Y"),
+    ] {
+        let w = stopped("abort-dir-changed");
+        w.write(path, text);
+        let refused = w.run(&abort);
+        assert_eq!(refused.code, 1, "{path}\n{}", refused.text());
+        assert!(
+            refused.stderr.contains("restore/directory-in-the-way"),
+            "{path}\n{}",
+            refused.text()
+        );
+        assert_eq!(w.read(path), text);
+        assert!(w.at("conf/x").exists() && w.at("conf/d/y").exists());
+        std::fs::remove_dir_all(w.at("conf")).unwrap();
+        w.ok(&abort);
+        assert_eq!(w.read("conf"), "mine", "the way out");
+    }
+}
+
+/// An ignored file that was there before, with the bytes the checkpoint has,
+/// is in no rescue. An abort does not take it for something the load wrote.
+#[test]
+fn an_abort_leaves_an_ignored_file_that_was_there_before() {
+    let files = [("a.txt", "a"), (".env", "TOKEN=mine")];
+    let w = World::outgrown("abort-same", &files, NAMES);
+    w.crash(
+        "restore:writes-done-husks-pending",
+        &["load", "old", "--yes"],
+    );
+    let out = w.ok(&["load", "--abort", "--yes"]);
+    w.assert_mine_is_there(&out.text());
+    assert_eq!(w.read("a.txt"), "newer");
+}
