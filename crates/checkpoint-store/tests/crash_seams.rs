@@ -684,6 +684,12 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // `protect`'s are proven by checkpoint-cli's protect_crash.rs.
+    all.extend(
+        checkpoint_store::seam::PROTECT_CRASH_POINTS
+            .iter()
+            .map(|s| s.to_string()),
+    );
     // `ws forget`'s are proven by checkpoint-cli's
     // ws_copied_project/forget.rs through the
     // compiled binary.

@@ -25,8 +25,9 @@
 
 use std::io::Write;
 
+use checkpoint_format::config::StoreConfig;
 use checkpoint_format::error::refusal;
-use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::{
     self, public_record, Location, Plan, ReclaimOptions, ReclaimPlan, ReclaimReport, RescueState,
     ResumePlan, SaveOutcome, VcsReclaim,
@@ -83,17 +84,7 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
-    // Refused only when the workspace is, holds or sits inside the
-    // interrupted restore's directory, or its head is one the record relies
-    // on (HAZARDS H135, R7).
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
-        &opened.root,
-        "ws/interrupted-restore-present",
-        std::path::Path::new(&record.path),
-        reclaim::head_name(&record.workspace_id),
-    )?;
-    let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
-    let outcome = reclaim::save_workspace(&registry, &ident, &record)?;
+    let outcome = save_one(&registry, &opened.config, &record)?;
     emit(
         parsed,
         &saved_json(&outcome),
@@ -101,6 +92,25 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         stdout,
     )?;
     Ok(0)
+}
+
+/// `ws save` of one workspace; `ckpt protect` saves each with it.
+pub(crate) fn save_one(
+    registry: &Registry,
+    config: &StoreConfig,
+    record: &Record,
+) -> Result<SaveOutcome, CheckpointError> {
+    // Refused only when the workspace is, holds or sits inside the
+    // interrupted restore's directory, or its head is one the record relies
+    // on (HAZARDS H135, R7).
+    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        registry.store(),
+        "ws/interrupted-restore-present",
+        std::path::Path::new(&record.path),
+        reclaim::head_name(&record.workspace_id),
+    )?;
+    let ident = reclaim::identity_from(config.project_id(), config.root_id());
+    reclaim::save_workspace(registry, &ident, record)
 }
 
 /// The `ws save --json` document (schema 1):
@@ -971,6 +981,6 @@ pub(crate) fn state_note(store: &std::path::Path, record: &Record) -> Option<Str
                 .map_or(record.path.as_str(), |op| op.target.as_str()),
             reclaim::unfinished_restore(store, record)
         )),
-        _ => None,
+        _ => reclaim::if_removed(store, record),
     }
 }

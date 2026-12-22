@@ -683,6 +683,8 @@ impl Run<'_> {
             record.reclaim = None;
             record.last_seen_at = now.clone();
             record.restore = Some(done);
+            // Git's folder of it is a new one, without an id yet.
+            record.worktree = None;
             // What `ws new` left unflushed is not what is there now: a restore
             // writes the whole tree anew and places it only once it is flushed
             // (step 3, [`Run::stage`]), also the one an earlier run placed.

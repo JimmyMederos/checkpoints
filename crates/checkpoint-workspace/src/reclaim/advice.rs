@@ -336,6 +336,61 @@ pub fn save_command(store: &Path, selector: &str) -> String {
     command(store, "ws save", Some(selector), &[])
 }
 
+/// The command that brings back the files of a workspace whose folder is gone, as
+/// they were last saved, between backticks and with the store, for it is run from
+/// anywhere. `None`: nothing was saved of it.
+pub fn recover_command(store: &Path, record: &Record) -> Option<String> {
+    let head = record.rescue_head.as_deref()?;
+    let tree = Path::new(&record.path);
+    let name = tree.file_name().unwrap_or_default().to_string_lossy();
+    // The folder above can be gone with it: then beside the project.
+    let above = tree.parent().filter(|above| above.is_dir());
+    let above = above.or_else(|| store.parent()?.parent());
+    let into = above.unwrap_or(tree).join(format!("{name}-recovered"));
+    let into = quoted(&into.to_string_lossy());
+    Some(from_anywhere(store, "materialize", head, &into))
+}
+
+/// `verb` on `head` with `flag`, as a command that needs no folder to be run in.
+fn from_anywhere(store: &Path, verb: &str, head: &str, flag: &str) -> String {
+    use checkpoint_reconcile::restore_command::{render, with_recovery_store};
+    let said = || render(verb, Some(head), None, &[flag], Default::default());
+    let command = with_recovery_store(store, said);
+    command.code().unwrap_or_else(|| command.plain())
+}
+
+/// What to say of a workspace whose worktree Git no longer has; `None` in any
+/// other state. Its last save can have been made while the worktree was being
+/// deleted, so the saves before are named too.
+pub fn if_removed(store: &Path, record: &Record) -> Option<String> {
+    if record.state != crate::registry::STATE_REMOVED {
+        return None;
+    }
+    let at = record
+        .worktree
+        .as_ref()
+        .and_then(|w| w.removed_at.as_deref());
+    let gone = format!(
+        "Git no longer has this worktree (seen {})",
+        at.unwrap_or("?")
+    );
+    let Some((last, head)) = recover_command(store, record).zip(record.rescue_head.as_deref())
+    else {
+        return Some(format!("{gone}, and nothing was saved of it"));
+    };
+    Some(format!(
+        "{gone}: {last} brings its files back\nearlier saves of it: {}",
+        from_anywhere(store, "log", head, "--all")
+    ))
+}
+
+/// [`if_removed`] as the end of a refusal.
+pub(crate) fn and_if_removed(store: &Path, record: &Record) -> String {
+    if_removed(store, record).map_or(String::new(), |said| {
+        format!(". {}", said.replace('\n', "; "))
+    })
+}
+
 /// What releases the workspace `name`, as a command between backticks.
 pub fn release_command(store: &Path, name: &str) -> String {
     command(store, "ws release", Some(name), &[])

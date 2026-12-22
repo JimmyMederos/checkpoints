@@ -59,13 +59,9 @@ fn ctrl_c_during_wait_ends_what_was_left_and_records_the_end() {
     std::fs::write(&go, "").unwrap();
     let out = finished(runner);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    // Counted as the command returns: Windows may still list the command
-    // itself, which is ending, beside the one it left (#185). What is ended,
-    // below, is that one alone.
+    // The one left, and not the command, which has returned (#185).
     assert!(
-        ["waiting for 1 process(es)", "waiting for 2 process(es)"]
-            .iter()
-            .any(|line| out.stderr.contains(line)),
+        out.stderr.contains("waiting for 1 process(es)"),
         "{}",
         out.stderr
     );

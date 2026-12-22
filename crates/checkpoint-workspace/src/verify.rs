@@ -222,8 +222,10 @@ pub fn verify_tree(registry: &Registry, record: &Record) -> Result<VerifyOutcome
         return Err(fail(
             "ws/not-ready",
             format!(
-                "workspace {} is {}, not ready: only a ready workspace's tree can be verified",
-                record.name, record.state
+                "workspace {} is {}, not ready: only a ready workspace's tree can be verified{}",
+                record.name,
+                record.state,
+                crate::reclaim::advice::and_if_removed(registry.store(), record)
             ),
             record,
         ));

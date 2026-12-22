@@ -292,7 +292,6 @@ pub fn nested_worktree_notices(worktrees: &[String]) -> Vec<Notice> {
         total_skipped: worktrees.len(),
         rows: worktrees
             .iter()
-            .take(8)
             .map(|path| NoticeRow {
                 path: path.clone(),
                 kind: "linked-git-worktree".to_string(),

@@ -84,6 +84,60 @@ fn recorded_unexcluded() {
     assert_eq!(adopted(&sb, &tree), "already_registered");
 }
 
+/// A linked worktree at `alpha`, of a repository beside it.
+fn worktree(sb: &Sandbox) -> PathBuf {
+    let repo = sb.0.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "one"]);
+    let tree = sb.ws_dir().join("alpha");
+    let args = ["worktree", "add", "-q", "--detach", tree.to_str().unwrap()];
+    git(&repo, &args);
+    tree
+}
+
+/// The id in Git's folder of the worktree, and it is the marker's.
+fn agreed_id(tree: &Path) -> String {
+    let dir = git(tree, &["rev-parse", "--absolute-git-dir"]);
+    let id = std::fs::read_to_string(Path::new(dir.trim()).join("ckpt-id")).unwrap();
+    let id = id.lines().next().unwrap().to_string();
+    assert!(marker(tree).unwrap().contains(&id), "{id}");
+    id
+}
+
+#[cfg(target_os = "linux")]
+fn identified_unrecorded() {
+    let sb = Sandbox::new("k-adopt-identified");
+    let tree = worktree(&sb);
+    killed(&sb, "ws-adopt:identified-unrecorded", &tree);
+    assert_eq!(records(&sb), 0);
+    let nobodys = agreed_id(&tree);
+    assert_eq!(adopted(&sb, &tree), "registered");
+    assert_ne!(agreed_id(&tree), nobodys);
+}
+
+/// The worktree of a workspace is gone and another one is in its place.
+#[cfg(target_os = "linux")]
+fn old_settled_new_unrecorded() {
+    let sb = Sandbox::new("k-adopt-settled");
+    let tree = worktree(&sb);
+    let old = sb.adopt(&tree);
+    let repo = sb.0.join("repo");
+    git(&repo, &["worktree", "remove", tree.to_str().unwrap()]);
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", tree.to_str().unwrap()],
+    );
+    killed(&sb, "ws-adopt:old-settled-new-unrecorded", &tree);
+    assert_eq!(text(&sb.record(&old), &["state"]), "removed");
+    assert_eq!(records(&sb), 1);
+    let new = sb.adopt(&tree);
+    assert_ne!(new, old);
+    assert_eq!(agreed_id(&tree), new);
+    assert_eq!(text(&sb.record(&old), &["state"]), "removed");
+    assert_eq!(records(&sb), 2);
+}
+
 const CASES: &[(&str, fn())] = &[
     ("ws-adopt:marked-unrecorded", marked_unrecorded),
     (
@@ -91,9 +145,17 @@ const CASES: &[(&str, fn())] = &[
         marker_repaired_record_untouched,
     ),
     ("ws-adopt:recorded-unexcluded", recorded_unexcluded),
+    #[cfg(target_os = "linux")]
+    ("ws-adopt:identified-unrecorded", identified_unrecorded),
+    #[cfg(target_os = "linux")]
+    (
+        "ws-adopt:old-settled-new-unrecorded",
+        old_settled_new_unrecorded,
+    ),
 ];
 
-/// The executed names equal `WS_ADOPT_CRASH_POINTS` exactly.
+/// The executed names equal `WS_ADOPT_CRASH_POINTS` exactly. Windows does not
+/// tell one linked worktree from another yet, and reaches the first three.
 #[test]
 fn every_adopt_seam_is_killed_and_recovered() {
     if !ws_sandbox::git_available() {
@@ -105,5 +167,6 @@ fn every_adopt_seam_is_killed_and_recovered() {
         case();
         executed.push(*seam);
     }
-    assert_eq!(executed, checkpoint_store::seam::WS_ADOPT_CRASH_POINTS);
+    let points = checkpoint_store::seam::WS_ADOPT_CRASH_POINTS;
+    assert_eq!(executed, points[..if cfg!(windows) { 3 } else { 5 }]);
 }

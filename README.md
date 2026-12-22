@@ -129,6 +129,7 @@ ckpt ws reclaim --stale --dry-run --sudo-scan   # what a cleanup would free, and
 ckpt ws restore agent-1 --dry-run    # bring a reclaimed tree back (--yes to do it)
 
 ckpt ws adopt ../existing-tree --name agent-3   # register a tree made elsewhere
+ckpt protect                         # save every Git worktree of this project (Linux)
 ckpt ws list                         # every registered tree
 ```
 

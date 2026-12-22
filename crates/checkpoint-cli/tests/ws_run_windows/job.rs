@@ -47,7 +47,11 @@ fn wait_keeps_the_session_until_what_was_left_ends() {
     std::fs::write(stop_file(&grand), "").unwrap();
     let out = finished(runner);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(out.stderr.contains("waiting for"), "{}", out.stderr);
+    assert!(
+        out.stderr.contains("waiting for 1 process(es)"),
+        "{}",
+        out.stderr
+    );
     assert!(!out.stderr.contains("ending"), "{}", out.stderr);
     assert!(session_of(&w, "w1").is_none());
     assert!(released_at(&w, "w1").is_some());

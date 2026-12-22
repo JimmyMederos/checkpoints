@@ -454,6 +454,26 @@ fn the_folder_of_another_project_is_not_adopted() {
     assert_eq!(out.code_word(), "ws/other-store", "{}", out.stderr);
     assert!(p.bytes() == before);
     p.ok(&p.root, &adopt);
+
+    // `ckpt protect` leaves an id in Git's folder of it, and no marker.
+    #[cfg(target_os = "linux")]
+    {
+        fs::remove_file(tree.join(".checkpoint-workspace")).unwrap();
+        p.ok(&p.root, &["protect", "--run"]);
+        assert!(!tree.join(".checkpoint-workspace").exists());
+        let before = p.bytes();
+        for root in [&other, &copy] {
+            let out = p.run(root, &[], &adopt);
+            assert_eq!(out.code_word(), "ws/other-store", "{}", out.stderr);
+            assert!(p.bytes() == before);
+        }
+        // A run in the copy finds the first project's worktrees in the copied
+        // repository, and changes nothing of them.
+        let out = p.run(&copy, &[], &["protect", "--run"]);
+        assert_eq!(out.code, 1, "{}", out.stdout);
+        assert!(out.stdout.contains("NOT PROTECTED"), "{}", out.stdout);
+        assert!(p.bytes() == before);
+    }
 }
 
 /// The folder of a project whose store cannot be looked at now: to adopt it here

@@ -58,7 +58,7 @@ fn finished_workspaces_are_counted_not_listed_unless_all() {
     assert!(!short.stdout.contains("RECLAIMED"), "{}", short.stdout);
     assert!(
         short.stdout.lines().last().unwrap()
-            == "2 finished workspace(s) (reclaimed or recycled) hidden; --all shows them",
+            == "2 finished workspace(s) (reclaimed, recycled or removed) hidden; --all shows them",
         "{}",
         short.stdout
     );
