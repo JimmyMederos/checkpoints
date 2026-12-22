@@ -94,21 +94,29 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     Ok(0)
 }
 
+/// Before `tree` is saved onto the head of `workspace_id`: refused only when
+/// the workspace is, holds or sits inside an interrupted restore's directory,
+/// or its head is one the restore's record relies on (HAZARDS H135, R7).
+pub(crate) fn beside_a_restore(
+    registry: &Registry,
+    tree: &str,
+    workspace_id: &str,
+) -> Result<checkpoint_verbs::restore_guard::SharedRestoreGuard, CheckpointError> {
+    checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        registry.store(),
+        "ws/interrupted-restore-present",
+        std::path::Path::new(tree),
+        reclaim::head_name(workspace_id),
+    )
+}
+
 /// `ws save` of one workspace; `ckpt protect` saves each with it.
 pub(crate) fn save_one(
     registry: &Registry,
     config: &StoreConfig,
     record: &Record,
 ) -> Result<SaveOutcome, CheckpointError> {
-    // Refused only when the workspace is, holds or sits inside the
-    // interrupted restore's directory, or its head is one the record relies
-    // on (HAZARDS H135, R7).
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
-        registry.store(),
-        "ws/interrupted-restore-present",
-        std::path::Path::new(&record.path),
-        reclaim::head_name(&record.workspace_id),
-    )?;
+    let _restore_hold = beside_a_restore(registry, &record.path, &record.workspace_id)?;
     let ident = reclaim::identity_from(config.project_id(), config.root_id());
     reclaim::save_workspace(registry, &ident, record)
 }
