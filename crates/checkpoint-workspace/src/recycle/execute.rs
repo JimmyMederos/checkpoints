@@ -110,6 +110,7 @@ fn execute_inner(
         registry,
         ident: ident.clone(),
         store: store.clone(),
+        project: source.request.project_root.clone(),
         old: plan.old.clone(),
         new: new.clone(),
         tree_path: canonical,

@@ -19,13 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "test-seams")]
 use std::sync::OnceLock;
 
-/// Exhaustive production list; extend only with the capability that fires it.
-/// The one exhaustive production register: the verb-owned names
-/// (`checkpoint_store::verbs::VERB_CRASH_POINTS`, whose wrapper delegates
-/// to this leaf) are registered here too — the
-/// `checkpoint_store::verbs::crash_point` wrapper delegates to this function for any
-/// registered name, so arming/announce semantics stay byte-identical across
-/// the whole surface.
+/// The one exhaustive production list; extend only with the capability that
+/// fires it. The verb-owned names (`checkpoint_store::verbs::VERB_CRASH_POINTS`)
+/// are here too: that module's wrapper delegates to [`crash_point`].
 pub const CRASH_POINTS: &[&str] = &[
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
@@ -188,6 +184,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:config-renewed",
+    "ws-recycle:worktree-refs-dropped",
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
@@ -290,6 +288,8 @@ pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:config-renewed",
+    "ws-recycle:worktree-refs-dropped",
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",

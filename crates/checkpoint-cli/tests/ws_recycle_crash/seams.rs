@@ -16,12 +16,31 @@ const CASES: &[(&str, bool)] = &[
     ("ws-recycle:cleared-unplaced", false),
     ("ws-recycle:mid-place", false),
     ("ws-recycle:placed-git-unswitched", false),
+    ("ws-recycle:config-renewed", false),
+    ("ws-recycle:worktree-refs-dropped", false),
     ("ws-recycle:head-moved-index-unwritten", false),
     ("ws-recycle:switched-unmarked", false),
     ("ws-recycle:marked-records-unfinished", false),
     ("ws-recycle:rescue-stamped-records-unfinished", false),
     ("ws-recycle:old-recycled-new-unready", false),
 ];
+
+/// The previous agent's own Git state, in its worktree (HAZARDS H205).
+fn leave_worktree_state(w: &World, ws: &Path) {
+    w.git(&w.proj(), &["config", "extensions.worktreeConfig", "true"]);
+    w.git(ws, &["config", "--worktree", "user.email", "agent-1@old"]);
+    w.git(ws, &["update-ref", "refs/worktree/mine", "HEAD"]);
+}
+
+/// Its identity, if it has one of its own, and the refs only it has.
+fn worktree_state(w: &World, ws: &Path) -> (String, String) {
+    let email = w.git_out(ws, &["config", "--worktree", "--get", "user.email"]);
+    let refs = ["for-each-ref", "--format=%(refname)", "refs/worktree"];
+    (
+        email.stdout.trim().to_string(),
+        w.git(ws, &refs).trim().to_string(),
+    )
+}
 
 #[test]
 fn every_recycle_seam_is_killed_and_recovered() {
@@ -36,6 +55,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
             seam.trim_start_matches("ws-recycle:").replace(':', "-")
         ));
         let ws = w.ws("agent-1");
+        leave_worktree_state(&w, &ws);
         let before = snapshot(&ws);
         let built = identity(&ws.join("target/debug/app"));
         kill(&w, seam, &c2);
@@ -99,6 +119,7 @@ fn every_recycle_seam_is_killed_and_recovered() {
         assert_eq!(state_of(&w, "agent-2"), "ready", "{seam}");
         assert_eq!(state_of(&w, "agent-1"), "recycled", "{seam}");
         assert_exact(&w, &ws, &c2, seam);
+        assert_eq!(worktree_state(&w, &ws), Default::default(), "{seam}");
         assert_eq!(identity(&ws.join("target/debug/app")), built);
         assert!(!ws.join(".env").exists(), "{seam}");
         let parent = support::names(ws.parent().unwrap());
@@ -128,11 +149,14 @@ fn abandon_before_the_clearing_puts_everything_back() {
     ] {
         let (w, _c1, c2) = setup("abandon-early");
         let ws = w.ws("agent-1");
+        leave_worktree_state(&w, &ws);
+        let state = worktree_state(&w, &ws);
         let before = snapshot(&ws);
         kill(&w, seam, &c2);
         let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
         assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         assert_eq!(snapshot(&ws), before, "{seam}");
+        assert_eq!(worktree_state(&w, &ws), state, "{seam}");
         assert_eq!(state_of(&w, "agent-1"), "ready", "{seam}");
         assert_eq!(state_of(&w, "agent-2"), "absent", "{seam}");
         let released = w

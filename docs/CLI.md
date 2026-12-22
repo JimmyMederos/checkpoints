@@ -2253,7 +2253,7 @@ workspace IN PLACE, so its build output (`target/`, `node_modules/`, whatever
 `.ckptignore` names) is warm for the next agent. A plain `ckpt ws new <name>`
 does the same when the estimate below says it pays off. The protocol, its phases and
 crash seams are in `checkpoint_workspace::recycle`; the hazards are H150-H154
-in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
+and H205 in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
 Two flags rather than an optional value, because no flag takes an optional
 value (a bare `--recycle <x>` would read `<x>` as a second name):
 `--recycle` picks, `--recycle-from <workspace|slot>` names one (by name, id,
@@ -2271,7 +2271,9 @@ path, or a slot folder of `<project>.ws`).
   ckpt may be over soon, so ckpt looks again for up to two seconds), with nothing `ws reclaim` would refuse
   (unreadable paths, nested repositories, mounts, an operation in progress,
   commits only a detached HEAD holds, `ws/...`), no staged changes (the
-  index is replaced: `ws/recycle-staged`), and no path of the new commit
+  index is replaced: `ws/recycle-staged`), no ref of the worktree's own
+  (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`) that alone names
+  something (`ws/worktree-ref-commits`: make a branch for it), and no path of the new commit
   inside or above a carried-forward root (`ws/recycle-path-conflict`). Any
   other state refuses `ws/recycle-not-ready`. A commit the fast path of `ws
   new` would not write, judged with the tree's own configuration too
@@ -2362,6 +2364,13 @@ path, or a slot folder of `<project>.ws`).
   programs keep by the folder's path (Claude Code's
   `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
   the workspace and the store: it is listed (`tool_state`), never cleared.
+- **What Git keeps for the one worktree starts anew.** `config.worktree` (what
+  `git config --worktree` wrote: an identity, `core.hooksPath`) becomes what a
+  fresh `ws new` gives, and what the previous agent set there is in no rescue.
+  The worktree's own refs go, named in a note; a branch, tag or remote holds
+  what they named, or the tree was refused. So do sparse-checkout patterns,
+  `ORIG_HEAD`, `FETCH_HEAD` and a message left for the next commit. HEAD's
+  reflog stays: it can be the last name of a commit.
 - **Generated build configuration.** An ignored local `.cargo/config.toml`
   is rescued and cleared like other local settings. Keeping the slot path
   preserves path-keyed build output, but does not preserve the configuration

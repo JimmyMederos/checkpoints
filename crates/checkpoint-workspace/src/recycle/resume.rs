@@ -203,6 +203,7 @@ fn resume_run(
         registry,
         ident: ident.clone(),
         store: store.clone(),
+        project: request.project_root.clone(),
         old,
         new,
         tree_path,
@@ -558,6 +559,12 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
                 "keep them on a branch: {}",
                 branch_command(tree, &at)
             ));
+        }
+    }
+    // So with what a ref of this worktree alone names.
+    if let Some(admin) = registration_of(&tree.join(".git"), common) {
+        if let Err(err) = worktree_state_check(tree, &admin, "go on") {
+            first_steps.push(err.message);
         }
     }
     // Git-ignored files `git worktree remove` would delete without a word,

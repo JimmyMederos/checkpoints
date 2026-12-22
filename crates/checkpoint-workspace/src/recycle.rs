@@ -60,13 +60,16 @@
 //!    the new commit's (kept files by their proof stamp outside the racy
 //!    margin, placed ones by the inode, mtime and ctime they were placed
 //!    with, anything else by its content) and the carried roots must be
-//!    ignored by the new commit's rules; the last look at git (HEAD where
+//!    ignored by the new commit's rules, under the settings of a fresh
+//!    worktree, which the tree's Git directory gets first
+//!    (`...:config-renewed`); the last look at git (HEAD where
 //!    the recycle saw it, nothing staged, no detached commit, no operation
 //!    in progress) unless git shows this run already moved HEAD; the new
 //!    branch made at the commit after a durable `branch-made` step
-//!    (`update-ref`, never moving an existing ref), HEAD pointed at it after
-//!    a durable `head-moved` step, the index written from those stats
-//!    (`create::index`). The
+//!    (`update-ref`, never moving an existing ref), the refs only this
+//!    worktree had dropped (`...:worktree-refs-dropped`; `clean.rs`), HEAD
+//!    pointed at the branch after a durable `head-moved` step, the index
+//!    written from those stats (`create::index`). The
 //!    previous agent's branch is never touched (`...:switched-unmarked`).
 //! 7. *Mark* the tree as the new workspace (`...:marked-records-unfinished`),
 //!    then, under one store lock, the rescue head is stamped
@@ -120,6 +123,7 @@ use crate::restore::git::{q, registration_of, GitOutcome};
 use crate::staging;
 
 mod attach;
+mod clean;
 pub mod cost;
 mod eligible;
 mod execute;
@@ -139,7 +143,10 @@ pub use eligible::{plan, plan_from, preview, tool_state_notes};
 pub use execute::{execute, execute_or_stop, Stopped};
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
-use {eligible::*, execute::*, holders::*, staged::*, times::PlacingTime, util::*};
+use {
+    clean::worktree_state_check, eligible::*, execute::*, holders::*, staged::*,
+    times::PlacingTime, util::*,
+};
 
 /// Every staging container a recycle makes starts with this.
 pub const STAGING_PREFIX: &str = ".ckpt-recycle-";
@@ -165,6 +172,8 @@ type StagedId = (Option<u128>, i128, Option<i128>);
 /// `recycle.git_step` values (see [`RecycleInfo::git_step`]).
 const GIT_BRANCH_MADE: &str = "branch-made";
 const GIT_HEAD_MOVED: &str = "head-moved";
+/// The settings of one worktree, in its Git directory.
+const WORKTREE_CONFIG: &str = "config.worktree";
 
 /// Which released workspace to recycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +558,8 @@ struct Run<'r> {
     registry: &'r Registry,
     ident: StoreIdentity,
     store: PathBuf,
+    /// Where `ws new` was run for: a fresh worktree's settings come from it.
+    project: PathBuf,
     old: Record,
     new: Record,
     tree_path: PathBuf,

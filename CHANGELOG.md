@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **A recycled workspace starts with the Git state of a fresh one** (HAZARDS H205).
+  The previous agent's `git config --worktree` settings (an identity,
+  `core.hooksPath`), `refs/worktree/*`, sparse-checkout patterns and leftover commit
+  message no longer reach the next agent. A ref of the worktree's own that alone names
+  a commit refuses the recycle (`ws/worktree-ref-commits`), and so does a series of
+  cherry-picks still in progress.
 - **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
   `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
   `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.

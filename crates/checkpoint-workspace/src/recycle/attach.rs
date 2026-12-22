@@ -365,6 +365,8 @@ impl Run<'_> {
             }
         }
         if !moved {
+            self.drop_worktree_state(&admin)?;
+            crash_point("ws-recycle:worktree-refs-dropped");
             self.set_git_step(GIT_HEAD_MOVED)?;
         }
         let head = match &info.branch {
@@ -524,7 +526,7 @@ impl Run<'_> {
             })
             .unwrap_or_default();
         carried_roots_check(
-            &self.tree_path,
+            (&self.tree_path, &self.project),
             &common,
             &info.commit,
             &roots,
@@ -537,7 +539,7 @@ impl Run<'_> {
     /// before HEAD moves and the index is replaced: HEAD must be where the
     /// recycle saw it (a commit, a checkout or a reset since refuses, with
     /// everything kept), with nothing staged, no commit only a detached HEAD
-    /// holds, and no operation in progress.
+    /// or a ref of this worktree holds, and no operation in progress.
     pub(super) fn last_git_look(
         &self,
         tree: &Path,
@@ -601,7 +603,7 @@ impl Run<'_> {
                         ),
                     ));
                 }
-                Ok(())
+                worktree_state_check(tree, &facts.git_dir, &self.then_again())
             }
             _ => Err(fail(
                 "ws/cannot-tell",

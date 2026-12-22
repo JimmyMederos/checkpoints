@@ -507,6 +507,7 @@ pub(super) fn deep_check(
         ));
     }
     staged_check(tree)?;
+    worktree_state_check(tree, &git.git_dir, "run the recycle again")?;
     let roots: Vec<String> = status
         .classification
         .ignored_roots
@@ -530,7 +531,7 @@ pub(super) fn deep_check(
         windows::refuse_losses(tree, &status.policy, registry.store(), streams)?;
     }
     carried_roots_check(
-        tree,
+        (tree, &source.request.project_root),
         &source.common_dir,
         &source.commit,
         &roots,
@@ -632,7 +633,7 @@ pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
 /// asked after the placing can only stop a half-converted tree (review
 /// round 2, finding 3).
 pub(super) fn carried_roots_check(
-    tree: &Path,
+    (tree, project): (&Path, &Path),
     common: &Path,
     commit: &str,
     roots: &[String],
@@ -677,7 +678,7 @@ pub(super) fn carried_roots_check(
         }
     }
     drop(held);
-    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store, preview)? {
+    if let Some(root) = root_not_ignored_by(project, common, commit, roots, store, preview)? {
         return Err(fail(
             "ws/recycle-root-not-ignored",
             format!(
@@ -690,7 +691,7 @@ pub(super) fn carried_roots_check(
 }
 
 pub(super) fn root_not_ignored_by(
-    tree: &Path,
+    project: &Path,
     common: &Path,
     commit: &str,
     roots: &[String],
@@ -707,7 +708,7 @@ pub(super) fn root_not_ignored_by(
         )
     };
     let preview_scratch = preview
-        .map(|protected| crate::git::PreviewScratch::new(tree, protected))
+        .map(|protected| crate::git::PreviewScratch::new(project, protected))
         .transpose()
         .map_err(cannot)?;
     let scratch = match &preview_scratch {
@@ -758,10 +759,11 @@ pub(super) fn root_not_ignored_by(
             Err(e) if staging::is_gone(&e) => {}
             Err(e) => return Err(cannot(format!("{}: {e}", exclude.display()))),
         }
-        // The excludes file the tree itself uses (its repository's or its
-        // `config.worktree`'s `core.excludesFile`; else the user's default,
-        // which the scratch reads the same way).
-        let excludes = git_run(tree, &["config", "--path", "--get", "core.excludesFile"])
+        // The excludes file the new workspace will use: the project's
+        // `core.excludesFile` (its `config.worktree` is what a new worktree
+        // gets), not one that the previous agent set for its own; else the
+        // user's default, which the scratch reads the same way.
+        let excludes = git_run(project, &["config", "--path", "--get", "core.excludesFile"])
             .map(crate::create::git_text)
             .ok()
             .filter(|p| !p.is_empty());

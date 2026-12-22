@@ -347,6 +347,8 @@ impl Run<'_> {
                 commands: Vec::new(),
             }
         } else {
+            self.renew_worktree_config()?;
+            crash_point("ws-recycle:config-renewed");
             let entries = self.verify()?;
             let git = self.switch_git(&entries)?;
             crash_point("ws-recycle:switched-unmarked");

@@ -38,6 +38,8 @@ mod auto_policy;
 mod auto_route;
 #[path = "ws_recycle/auto_route_more.rs"]
 mod auto_route_more;
+#[path = "ws_recycle/clean_start.rs"]
+mod clean_start;
 #[path = "ws_recycle/exact.rs"]
 mod exact;
 #[cfg(target_os = "linux")]
