@@ -169,7 +169,16 @@ fn json_answers_match_the_corpus() {
 
         // heads — `store.listHeads({against: "main"})`.
         let outcome = run_cli_at(&store, now, &["heads", "--json"]);
-        check_answer(&doc, "list_heads", &outcome, &store);
+        if fixture == "truncated-record" {
+            // The one deliberate difference: the original refused the whole
+            // list when one head's checkpoint was damaged. A save tells the
+            // user to go on from another head then, so the list has to work.
+            assert!(expected_verdict(&doc, "list_heads").is_err());
+            assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+            assert!(outcome.stdout.contains("\"tip_state\": \"damaged\""));
+        } else {
+            check_answer(&doc, "list_heads", &outcome, &store);
+        }
 
         // log — windowed against the pinned clock.
         let outcome = run_cli_at(&store, now, &["log", "--json"]);

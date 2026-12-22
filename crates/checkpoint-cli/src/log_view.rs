@@ -109,7 +109,18 @@ pub(crate) fn log_lines(store: &StoreReader, result: &JsonValue, now_ms: f64) ->
         let short = field(entry, "short_serial")
             .and_then(JsonValue::as_str)
             .unwrap_or_else(|| id.get(..8).unwrap_or(id));
-        if field(entry, "state").and_then(JsonValue::as_str) != Some("present") {
+        let state = field(entry, "state").and_then(JsonValue::as_str);
+        if state == Some("damaged") {
+            lines.push(format!(
+                "{}  DAMAGED ({})",
+                id.get(..8).unwrap_or(id),
+                field(entry, "code")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("unreadable")
+            ));
+            continue;
+        }
+        if state != Some("present") {
             lines.push(format!(
                 "{}  PRUNED (bytes collected by retention)",
                 id.get(..8).unwrap_or(id)

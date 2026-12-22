@@ -80,8 +80,9 @@ pub fn overwrite_head<F: VerbClock>(
             .unwrap_or_default()
             .to_string();
 
-        let losing = records
-            .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
+        // Only counted, so damage in an old record does not refuse here.
+        let (losing, _) = records
+            .traverse_to_damage(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
         // Named for the head whose line it PRESERVES, as a save on a rewound
         // head names it: `overwrite side main` keeps side's old tip in

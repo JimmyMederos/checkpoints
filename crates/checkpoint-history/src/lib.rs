@@ -108,9 +108,7 @@ pub use reachability::{
     collect_roots, reachable_objects, total_bytes, CollectedRoots, ObjectKind, ReachableObject,
     ReachableSet, Root, RootKind, WalkOutcome, WalkStores, JOURNAL_SNAPSHOT_KEYS,
 };
-pub use records::{
-    assert_acyclic_chain, EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT,
-};
+pub use records::{EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT};
 pub use store::{Resolution, ResolutionKind, StoreReader};
 pub use store_fs::{StoreFs, StreamedLines};
 pub use window::{

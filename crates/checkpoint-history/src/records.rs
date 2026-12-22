@@ -9,14 +9,12 @@
 //! - `resolve`: full id or lowercase hex serial prefix; ambiguity REFUSES
 //!   with the sorted candidate list, never a best match;
 //! - `traverse`: bounded ancestry walk (default 100) with pruned-parent
-//!   reporting and complete/truncated honesty;
-//! - `assert_acyclic_chain`: per-path cycle detection; diamonds are legal.
+//!   reporting and complete/truncated honesty.
 //!
 //! `mint_serial` is read-only (it derives a display value from the id
 //! population) and is included so the display value is computed in one place;
 //! the WRITE path that consumes it belongs to the store crate.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use checkpoint_format::records::{decode_record, CheckpointRecord, MIN_SERIAL_LENGTH};
@@ -24,7 +22,7 @@ use checkpoint_format::{JsonObject, JsonValue, RecordId};
 use checkpoint_fs::{ByteBudget, EntryKind};
 
 use crate::error::{refusal, Error};
-use crate::js::{bad_id, checked_record_id, first_parent_js, js_map_key, js_strict_eq, js_string};
+use crate::js::{bad_id, checked_record_id, first_parent_js, js_string};
 use crate::store_fs::{eisdir, member_rel, split_root, StoreFs};
 use crate::text::utf16_cmp;
 
@@ -389,6 +387,19 @@ impl RecordStoreReader {
     /// its own entry and stops the walk; hitting the limit is `truncated`,
     /// and `complete` is honestly `complete && !truncated`.
     pub fn traverse(&self, id: &str, limit: Option<usize>) -> Result<TraverseResult, Error> {
+        match self.traverse_to_damage(id, limit)? {
+            (_, Some((_, error))) => Err(error),
+            (walk, None) => Ok(walk),
+        }
+    }
+
+    /// [`Self::traverse`], except that a damaged record ends the walk and is
+    /// returned (its id and what is wrong with it) with the entries before it.
+    pub fn traverse_to_damage(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+    ) -> Result<(TraverseResult, Option<(String, Error)>), Error> {
         let limit = limit.unwrap_or(TRAVERSE_LIMIT);
         let mut entries = Vec::new();
         let mut complete = true;
@@ -397,7 +408,18 @@ impl RecordStoreReader {
             if !crate::js::js_truthy(current) || entries.len() >= limit {
                 break;
             }
-            let entry = self.read_if_present_value(current)?;
+            let entry = match self.read_if_present_value(current) {
+                Ok(entry) => entry,
+                Err(error) if error.is_damaged_record() => {
+                    let walk = TraverseResult {
+                        entries,
+                        complete: false,
+                        truncated: false,
+                    };
+                    return Ok((walk, Some((js_string(current), error))));
+                }
+                Err(error) => return Err(error),
+            };
             let pruned = entry.state == EntryState::Pruned;
             let next = if pruned {
                 None
@@ -415,47 +437,12 @@ impl RecordStoreReader {
         }
         let cursor_left = cursor.as_ref().is_some_and(crate::js::js_truthy);
         let truncated = cursor_left && entries.len() >= limit;
-        Ok(TraverseResult {
+        let walk = TraverseResult {
             entries,
             complete: complete && !truncated,
             truncated,
-        })
-    }
-
-    /// The store-backed half of the cycle guard (`#assertAcyclic`): parents
-    /// come from `readIfPresent`, pruned records contribute no parents.
-    /// Proofs are scoped to this check: another mint must detect changes to
-    /// persisted ancestors, including corruption and restored pruned records.
-    pub fn assert_acyclic(&self, id: &str, parents: &[String]) -> Result<(), Error> {
-        let parents: Vec<JsonValue> = parents
-            .iter()
-            .map(|p| JsonValue::from(p.as_str()))
-            .collect();
-        assert_acyclic_chain(&JsonValue::from(id), &parents, |current| {
-            let entry = self.read_if_present_value(current)?;
-            Ok(match entry.state {
-                EntryState::Present => {
-                    match entry.record.as_ref().and_then(|r| r.value().get("parents")) {
-                        Some(JsonValue::Array(parents)) => Some(parents.clone()),
-                        // `record.parents` absent/null → no walk.
-                        None | Some(JsonValue::Null) => None,
-                        // A non-array, non-null `parents` makes the iteration
-                        // `for (const parent of …)` throw a raw TypeError
-                        // (ambiguity register #16: raw surfaces are unpinned);
-                        // spelled here with the mint-side refusal that carries
-                        // the same sentence.
-                        Some(other) => {
-                            return Err(refusal(
-                                "record/bad-parents",
-                                "parents must be an array",
-                                JsonObject::from([("parents", other.clone())]),
-                            ))
-                        }
-                    }
-                }
-                EntryState::Pruned => None,
-            })
-        })
+        };
+        Ok((walk, None))
     }
 }
 
@@ -465,102 +452,4 @@ pub struct TraverseResult {
     pub entries: Vec<ReadEntry>,
     pub complete: bool,
     pub truncated: bool,
-}
-
-/// Per-path cycle detection over a parent lookup.
-///
-/// A node reached twice is NOT a cycle — it is a shared ancestor, which a
-/// diamond produces legitimately. Only a node reached again ON THE SAME PATH
-/// is a loop. Nodes are ECMAScript values and compared with `===` semantics (ids are
-/// strings on every reachable path; the value generality keeps the
-/// function's contract).
-pub fn assert_acyclic_chain(
-    id: &JsonValue,
-    parents: &[JsonValue],
-    mut parents_of: impl FnMut(&JsonValue) -> Result<Option<Vec<JsonValue>>, Error>,
-) -> Result<(), Error> {
-    enum Visit {
-        Enter(JsonValue),
-        Exit(String),
-    }
-
-    let mut settled = HashSet::new();
-    let mut path = HashSet::new();
-    let mut stack = Vec::new();
-    for root in parents {
-        stack.push(Visit::Enter(root.clone()));
-        while let Some(visit) = stack.pop() {
-            let node = match visit {
-                Visit::Enter(node) => node,
-                Visit::Exit(key) => {
-                    path.remove(&key);
-                    settled.insert(key);
-                    continue;
-                }
-            };
-            let key = js_map_key(&node)?;
-            if js_strict_eq(&node, id) || path.contains(&key) {
-                // MUTANT:cycle-guard-disabled
-                return Err(refusal(
-                    "record/cycle",
-                    format!(
-                        "checkpoint {} would close a parent cycle at {}",
-                        js_string(id),
-                        js_string(&node)
-                    ),
-                    JsonObject::from([("id", id.clone()), ("at", node)]),
-                ));
-            }
-            if settled.contains(&key) {
-                continue;
-            }
-            path.insert(key.clone());
-            stack.push(Visit::Exit(key));
-            for parent in parents_of(&node)?.unwrap_or_default() {
-                stack.push(Visit::Enter(parent));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn s(v: &str) -> JsonValue {
-        JsonValue::from(v)
-    }
-
-    /// A diamond is NOT a cycle: B and C both parent A; D parents B and C.
-    #[test]
-    fn diamonds_are_legal() {
-        let parents_of = |node: &JsonValue| -> Result<Option<Vec<JsonValue>>, Error> {
-            Ok(match node.as_str().unwrap_or("") {
-                "b" | "c" => Some(vec![s("a")]),
-                _ => None,
-            })
-        };
-        assert!(assert_acyclic_chain(&s("d"), &[s("b"), s("c")], parents_of).is_ok());
-    }
-
-    #[test]
-    fn a_repeated_node_on_one_path_is_a_cycle() {
-        let parents_of = |node: &JsonValue| -> Result<Option<Vec<JsonValue>>, Error> {
-            Ok(match node.as_str().unwrap_or("") {
-                "b" => Some(vec![s("c")]),
-                "c" => Some(vec![s("b")]),
-                _ => None,
-            })
-        };
-        let err = assert_acyclic_chain(&s("x"), &[s("b")], parents_of).unwrap_err();
-        assert_eq!(err.code_string(), "record/cycle");
-    }
-
-    #[test]
-    fn minting_over_itself_is_a_cycle() {
-        let parents_of = |_: &JsonValue| -> Result<Option<Vec<JsonValue>>, Error> { Ok(None) };
-        let err = assert_acyclic_chain(&s("a"), &[s("a")], parents_of).unwrap_err();
-        assert_eq!(err.code_string(), "record/cycle");
-    }
 }

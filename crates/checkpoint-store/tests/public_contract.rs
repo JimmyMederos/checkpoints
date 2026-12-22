@@ -197,6 +197,8 @@ fn store_owned_refusal_snapshot_is_exact() {
         "pack/existing-unverified",
         "random/entropy-unavailable",
         "record/bad-id",
+        // matched (not raised): a refused save says how to go on without it
+        "record/missing",
         "record/multi-parent-unsupported",
         "record/timeline-reserved",
         "record/unknown-parent",

@@ -1,6 +1,8 @@
 //! A store whose config is damaged is a damaged store, not "no store here":
 //! each verb names the file and points away from `ckpt init`. Verify reports
 //! damage (exit 1), and the other verbs refuse to open the store (exit 3).
+//!
+//! Damage in the history is another thing: today's files can still be saved.
 #![cfg(unix)]
 
 use std::fs;
@@ -33,6 +35,37 @@ impl World {
 
     fn config(&self) -> PathBuf {
         self.proj().join(".checkpoints/store.json")
+    }
+
+    /// `ckpt` in the project, which must succeed; its output.
+    fn ok(&self, args: &[&str]) -> String {
+        let (code, stdout, stderr) = self.run(&self.proj(), args);
+        assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
+        stdout
+    }
+
+    /// Change `a.txt`, save it, and return the new checkpoint's id.
+    fn save(&self, content: &str) -> String {
+        fs::write(self.proj().join("a.txt"), content).unwrap();
+        self.ok(&["save"]);
+        self.tip()
+    }
+
+    fn tip(&self) -> String {
+        let shown = self.ok(&["show", "--json"]);
+        let value = checkpoint_format::parse_json(&shown).unwrap();
+        let record = value.as_object().unwrap().get("record").unwrap();
+        let id = record.as_object().unwrap().get("id").unwrap();
+        id.as_str().unwrap().to_string()
+    }
+
+    /// The record still parses and no longer is what its id says.
+    fn damage_record(&self, id: &str) {
+        let records = self.proj().join(".checkpoints/records");
+        let file = records.join(&id[..2]).join(format!("{id}.json"));
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.replace("\"ts\":\"2", "\"ts\":\"3")).unwrap();
+        assert_ne!(fs::read_to_string(&file).unwrap(), text);
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> (i32, String, String) {
@@ -165,4 +198,135 @@ fn a_store_that_does_not_exist_still_says_to_init() {
     let (code, _, stderr) = w.run(&empty, &["heads", "--store", "nowhere"]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("ckpt init"), "{stderr}");
+}
+
+#[test]
+fn a_damaged_old_record_stops_no_save_and_log_and_heads_show_it() {
+    let w = World::new("old-record");
+    let old = w.save("one\n");
+    w.save("two\n");
+    w.save("three\n");
+    w.ok(&["fork", "main", "other", "--yes"]);
+    w.damage_record(&old);
+
+    let new = w.save("four\n");
+    let log = w.ok(&["log"]);
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines[0].starts_with(&new[..8]), "{log}");
+    assert_eq!(
+        lines[3],
+        format!("{}  DAMAGED (record/id-mismatch)", &old[..8]),
+        "{log}"
+    );
+    assert!(log.contains("ckpt verify"), "{log}");
+    let json = w.ok(&["log", "--json"]);
+    assert!(json.contains("\"stop_reason\": \"damaged\""), "{json}");
+    assert!(json.contains("\"complete\": false"), "{json}");
+
+    let heads = w.ok(&["heads"]);
+    assert!(heads.contains("* main"), "{heads}");
+    assert!(heads.contains("size unknown"), "{heads}");
+    let (code, stdout, _) = w.run(&w.proj(), &["verify"]);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(stdout.contains(&old[..12]), "{stdout}");
+}
+
+/// Whichever old record is damaged, the next saves are made: on a head that
+/// was only saved onto, and on one that `undo` moved back.
+#[test]
+fn no_old_record_stops_a_save_also_on_a_rewound_head() {
+    for back in 1..=3 {
+        for rewind in [false, true] {
+            let w = World::new(&format!("old-{back}-{rewind}"));
+            let mut saves = vec![w.tip()];
+            for content in ["one\n", "two\n", "three\n", "four\n"] {
+                saves.push(w.save(content));
+            }
+            if rewind {
+                w.ok(&["undo"]);
+                saves.pop();
+            }
+            w.damage_record(&saves[saves.len() - 1 - back]);
+            w.save("five\n");
+            w.save("six\n");
+            let rescues = w.ok(&["heads", "--all"]).matches("pre-main-").count();
+            assert_eq!(rescues, usize::from(rewind), "back {back}");
+        }
+    }
+}
+
+/// `undo` moved the head off a checkpoint that is damaged now. Whether that
+/// was a rewind cannot be told from it, so the next save keeps it a name.
+#[test]
+fn a_damaged_checkpoint_that_undo_left_keeps_a_head() {
+    let w = World::new("left-behind");
+    w.save("one\n");
+    let left = w.save("two\n");
+    w.ok(&["undo"]);
+    w.damage_record(&left);
+    w.save("three\n");
+    w.save("four\n");
+    let heads = w.ok(&["heads", "--json"]);
+    assert_eq!(heads.matches("\"name\": \"pre-main-").count(), 1, "{heads}");
+    assert!(heads.contains(&left), "{heads}");
+}
+
+/// The commands between backticks in a message, without `ckpt`.
+fn commands(message: &str) -> Vec<Vec<String>> {
+    message
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter_map(|command| command.strip_prefix("ckpt "))
+        .map(|command| command.split(' ').map(str::to_string).collect())
+        .collect()
+}
+
+/// The current checkpoint itself is damaged: a save has no parent to name.
+/// It refuses, and the commands it prints save the files and keep the rest.
+#[test]
+fn a_damaged_current_checkpoint_refuses_with_commands_that_save_the_files() {
+    let w = World::new("tip-record");
+    let kept = w.save("one\n");
+    let tip = w.save("two\n");
+    w.damage_record(&tip);
+    fs::write(w.proj().join("a.txt"), "today\n").unwrap();
+    for args in [
+        &["save"][..],
+        &["save", "--root", ".", "--store", ".checkpoints"],
+    ] {
+        let (code, _, stderr) = w.run(&w.proj(), args);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("[record/id-mismatch]"), "{stderr}");
+        assert!(stderr.contains("Nothing was saved"), "{stderr}");
+    }
+    let (_, _, stderr) = w.run(&w.proj(), &["save"]);
+    let way_out = commands(&stderr);
+    assert_eq!(way_out.len(), 2, "{stderr}");
+    for command in &way_out {
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        w.ok(&args);
+    }
+    assert_eq!(fs::read(w.proj().join("a.txt")).unwrap(), b"today\n");
+    let log = w.ok(&["log"]);
+    assert!(log.lines().nth(1).unwrap().starts_with(&kept[..8]), "{log}");
+    // The damaged line keeps its head, and the list is not lost with it.
+    let heads = w.ok(&["heads"]);
+    let main = heads.lines().find(|line| line.contains(" main ")).unwrap();
+    assert!(main.contains("damaged"), "{heads}");
+}
+
+/// The same where nothing older can be read.
+#[test]
+fn a_damaged_only_checkpoint_refuses_with_commands_that_save_the_files() {
+    let w = World::new("only-record");
+    w.damage_record(&w.tip());
+    fs::write(w.proj().join("a.txt"), "today\n").unwrap();
+    let (code, _, stderr) = w.run(&w.proj(), &["save"]);
+    assert_eq!(code, 1, "{stderr}");
+    let way_out = commands(&stderr);
+    assert_eq!(way_out[0], ["delete", "main", "--force"], "{stderr}");
+    w.ok(&["delete", "main", "--force"]);
+    w.ok(&["save"]);
+    assert!(w.ok(&["log"]).contains("first save"));
 }
