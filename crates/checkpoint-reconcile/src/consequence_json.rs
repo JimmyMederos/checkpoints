@@ -121,6 +121,18 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
     let create_count = usize_int(a.creates.len())?;
     let relink_count = usize_int(a.relinks.len())?;
     let verified_count = usize_int(a.verified_count)?;
+    let mode_change_count = usize_int(a.mode_changes.len())?;
+    let mode_changes = a
+        .mode_changes
+        .iter()
+        .map(|row| {
+            JsonValue::Object(JsonObject::from([
+                ("path", JsonValue::from(row.path.as_str())),
+                ("from", JsonValue::Int(i64::from(row.from))),
+                ("to", JsonValue::Int(i64::from(row.to))),
+            ]))
+        })
+        .collect();
 
     // Typed non-ok rows — errors preserved WHOLE (code+message+detail).
     let mut gone = Vec::new();
@@ -204,6 +216,8 @@ pub fn announcement_json(a: &Announcement) -> Result<JsonValue, CheckpointError>
         ("create_count", create_count),
         ("create", strs(&a.creates)),
         ("verified_count", verified_count),
+        ("mode_change_count", mode_change_count),
+        ("mode_changes", JsonValue::Array(mode_changes)),
         ("relink_count", relink_count),
         ("relinks", strs(&a.relinks)),
         ("protected_by_boundary", pairs(&a.protected_by_boundary)),
@@ -314,6 +328,8 @@ pub fn frozen_announcement_json(
         ("create_count", get("create_count")),
         ("create", get("create")),
         ("verified_count", get("verified_count")),
+        ("mode_change_count", get("mode_change_count")),
+        ("mode_changes", get("mode_changes")),
         ("relink_count", get("relink_count")),
         ("blocked", get("blocked_writes")),
         (

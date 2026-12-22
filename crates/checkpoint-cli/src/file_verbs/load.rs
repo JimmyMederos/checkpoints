@@ -170,7 +170,10 @@ pub(super) fn render_load(
             lines.push(format!(
                 "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct",
                 count("deleted"), count("written"), count("announced_overwrites"),
-                count("announced_overwrite_bytes"), count("verified")
+                count("announced_overwrite_bytes"), count("verified") - count("mode_repaired")
+            ));
+            lines.extend(checkpoint_reconcile::announce::render_modes_set(
+                &outcome.mode_repaired,
             ));
             lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
                 &outcome.kept_dirs,

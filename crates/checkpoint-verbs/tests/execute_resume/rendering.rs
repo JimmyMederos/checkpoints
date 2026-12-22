@@ -165,7 +165,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     // second projection that drops a field would show up here as an
     // unchanged digest.
     use checkpoint_reconcile::announce::{
-        Announcement, BlockedWrite, DeleteRow, OverwriteRow, RefusalKind, RefusedWrite,
+        Announcement, BlockedWrite, DeleteRow, ModeChange, OverwriteRow, RefusalKind, RefusedWrite,
         RootOverride,
     };
     let err = || {
@@ -207,6 +207,11 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         creates: vec!["c".into()],
         relinks: vec!["l".into()],
         verified_count: 1,
+        mode_changes: vec![ModeChange {
+            path: "m".into(),
+            from: 0o644,
+            to: 0o755,
+        }],
         emptied_dirs: vec!["e".into()],
         kept_dirs: vec![("k".into(), 2)],
         gone_deletes: vec!["g".into()],
@@ -299,6 +304,11 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         ("verified_count", {
             let mut m = base();
             m.verified_count = 2;
+            m
+        }),
+        ("mode_changes", {
+            let mut m = base();
+            m.mode_changes[0].from = 0o600;
             m
         }),
         ("emptied_dirs", {

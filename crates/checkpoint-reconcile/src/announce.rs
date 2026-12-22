@@ -51,6 +51,15 @@ pub struct OverwriteRow {
     pub is_link: bool,
 }
 
+/// A file whose bytes are the checkpoint's and whose mode is not: the write
+/// pass sets the mode and leaves the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeChange {
+    pub path: String,
+    pub from: u32,
+    pub to: u32,
+}
+
 /// A typed manifest entry. Links and files are DIFFERENT KINDS, not a flag:
 /// a link has a target and no digest; a file has a digest, a size, and an
 /// observed mode. Parsing refuses anything else.
@@ -259,8 +268,9 @@ pub struct Announcement {
     /// link carries no user bytes, folding it into DESTROY would inflate
     /// the one number that has to be trustworthy).
     pub relinks: Vec<String>,
-    /// Files already byte-identical: untouched by the write pass.
+    /// Files already byte-identical, those in `mode_changes` included.
     pub verified_count: usize,
+    pub mode_changes: Vec<ModeChange>,
     /// Directories this restore empties (deepest-first removal order).
     pub emptied_dirs: Vec<String>,
     /// Directories that keep children (named with remaining count).
@@ -303,6 +313,11 @@ impl Announcement {
 
     pub fn overwrite_bytes(&self) -> u64 {
         self.overwrites.iter().map(|o| o.bytes_at_risk).sum()
+    }
+
+    /// Files the restore does not touch at all.
+    pub fn untouched_count(&self) -> usize {
+        self.verified_count.saturating_sub(self.mode_changes.len())
     }
 
     /// The RESOLVED delete set as plain relative paths.
@@ -670,11 +685,52 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             if *remaining == 1 { "y" } else { "ies" }
         ));
     }
+    lines.extend(render_mode_changes(&announcement.mode_changes));
     lines.push(format!(
         "Restoring {} new file(s), {} link(s); {} already match and will not be touched.",
         announcement.creates.len(),
         announcement.relinks.len(),
-        announcement.verified_count,
+        announcement.untouched_count(),
     ));
     lines
+}
+
+/// The files whose mode alone changes, as a plan announces them (none: no
+/// lines).
+pub fn render_mode_changes(changes: &[ModeChange]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if changes.is_empty() {
+        return lines;
+    }
+    lines.push(format!(
+        "CHANGE THE MODE of {} file(s) whose content already matches:",
+        changes.len()
+    ));
+    for row in changes.iter().take(10) {
+        lines.push(format!(
+            "  mode of {}: {:03o} -> {:03o}",
+            row.path, row.from, row.to
+        ));
+    }
+    if changes.len() > 10 {
+        lines.push(format!("  ...and {} more", changes.len() - 10));
+    }
+    lines
+}
+
+/// The same files on the result screen (`ExecuteOutcome::mode_repaired`).
+pub fn render_modes_set(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = paths.iter().take(10).map(String::as_str).collect();
+    let more = match paths.len() {
+        n if n > 10 => format!(" and {} more", n - 10),
+        _ => String::new(),
+    };
+    Some(format!(
+        "changed the mode of {} file(s): {}{more}",
+        paths.len(),
+        shown.join(", ")
+    ))
 }

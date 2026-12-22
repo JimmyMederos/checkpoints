@@ -211,6 +211,8 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         "create_count",
         "relink_count",
         "verified_count",
+        "mode_change_count",
+        "mode_changes",
     ] {
         assert!(
             announcement.get(key).is_some(),

@@ -596,7 +596,7 @@ pub fn take_from_store(
             },
             announcement.overwrite_count(),
             announcement.overwrite_bytes(),
-            taken.verified.len()
+            taken.verified.len() - taken.mode_repaired.len()
         ),
         // SAID ON THE RUN THAT DID IT, not only in the plan nobody re-reads.
         format!(
@@ -617,6 +617,9 @@ pub fn take_from_store(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    lines.extend(checkpoint_reconcile::announce::render_modes_set(
+        &taken.mode_repaired,
+    ));
     lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
         &taken.kept_dirs,
     ));

@@ -137,6 +137,8 @@ pub struct LoadOutcome {
     pub deleted: Vec<String>,
     pub written: Vec<String>,
     pub verified: Vec<String>,
+    /// The files among `verified` whose mode the run set.
+    pub mode_repaired: Vec<String>,
 }
 
 fn refuse(
@@ -501,6 +503,7 @@ where
                 deleted: vec![],
                 written: vec![],
                 verified: vec![],
+                mode_repaired: vec![],
             });
         }
         // The head move is held against a restore that would start under it
@@ -555,6 +558,7 @@ where
             deleted: vec![],
             written: vec![],
             verified: vec![],
+            mode_repaired: vec![],
         });
     }
 
@@ -653,6 +657,7 @@ where
             deleted: vec![],
             written: vec![],
             verified: vec![],
+            mode_repaired: vec![],
         });
     }
 
@@ -814,6 +819,7 @@ where
         deleted: executed.deleted,
         written: executed.written,
         verified: executed.verified,
+        mode_repaired: executed.mode_repaired,
     })
 }
 
@@ -957,10 +963,14 @@ pub fn load_sentence(
     } else {
         String::new()
     };
+    let mode_clause = match announcement.mode_changes.len() {
+        0 => String::new(),
+        n => format!(", and the mode of {n} file(s) will be set"),
+    };
     format!(
         "Loading save file \"{name}\"{leaving}. This RESTORES YOUR FILES to that \
          save point in {}: {deletes} file(s) will be DELETED ({} bytes) and \
-         {writes} written{overwrite_clause}. The tree you have right now is \
+         {writes} written{overwrite_clause}{mode_clause}. The tree you have right now is \
          rescued onto its own head BEFORE anything is deleted.",
         root.display(),
         announcement.total_bytes()
