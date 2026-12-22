@@ -378,25 +378,17 @@ fn store_rescue_mints_a_discoverable_head_and_main_never_moves() {
         config.root_id(),
         "rescue record must carry the store's root_id"
     );
-    // FILES LANE: manifest hash -> manifest JSON -> entry hash -> blob.
-    let lanes = record.lanes().expect("record has lanes");
-    let files_entry = lanes.get("files").expect("files lane present");
-    let manifest_hash = files_entry
-        .as_object()
-        .and_then(|o| o.get("manifest_hash"))
-        .and_then(|v| v.as_str())
-        .expect("files lane carries manifest_hash")
-        .to_string();
+    // FILES LANE: manifest -> entry hash -> blob.
     let blobs = checkpoint_cas::BlobReader::new(&layout);
-    let manifest_bytes = blobs
-        .read_bytes(&checkpoint_format::ContentHash::new(manifest_hash).unwrap())
-        .unwrap();
-    let manifest =
-        checkpoint_format::parse_json(&String::from_utf8(manifest_bytes).unwrap()).unwrap();
-    let entries = manifest
+    let payload = checkpoint_history::lanes::read_manifest(
+        &blobs,
+        &checkpoint_history::lanes::LaneRegistryReader::engine_lanes(),
+        &record,
+        "files",
+    )
+    .unwrap();
+    let entries = payload
         .as_object()
-        .and_then(|o| o.get("payload"))
-        .and_then(|v| v.as_object())
         .and_then(|o| o.get("entries"))
         .and_then(|v| v.as_array())
         .expect("files manifest payload entries");

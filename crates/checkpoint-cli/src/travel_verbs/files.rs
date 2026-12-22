@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_history::lanes::{read_manifest, FILES_LANE};
+use checkpoint_history::lanes::{open_lane, FILES_LANE};
 use checkpoint_history::store::StoreReader;
 use checkpoint_reconcile::restore_command::{render, with_recovery_store, Destination, Root};
 
@@ -55,8 +55,13 @@ fn copy_of(parsed: &ParsedArgs, store: &StoreReader, seq: i64) -> Result<Copy, S
     let copy = || {
         let id = store.records.resolve(serial).ok()?;
         let record = store.records.read_if_present(&id).ok()?.record?;
-        let files = read_manifest(&store.blobs, &store.registry, &record, FILES_LANE).ok()?;
-        let from = files.as_object()?.get("root_id")?.as_str()?.to_string();
+        let files = open_lane(&store.blobs, &store.registry, &record, FILES_LANE).ok()?;
+        let from = files
+            .payload
+            .as_object()?
+            .get("root_id")?
+            .as_str()?
+            .to_string();
         let root = [
             crate::store::default_tree_root(parsed).ok(),
             std::env::current_dir().ok(),

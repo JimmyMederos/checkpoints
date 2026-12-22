@@ -239,6 +239,22 @@ impl JournalReader {
     /// in the scan. The heads are the authority on store state, not this
     /// file, so a writer goes on past them.
     pub fn scan_past_damage(&self) -> Result<JournalScan, Error> {
+        let (mut rows, mut intact) = (Vec::new(), Vec::new());
+        let scan = self.scan_each(|line, row| {
+            intact.push(line);
+            rows.push(row);
+        })?;
+        Ok(JournalScan {
+            rows,
+            intact,
+            ..scan
+        })
+    }
+
+    /// [`Self::scan_past_damage`] for a caller that does not need all rows at
+    /// once: each intact line and its row go to `each`, and the scan that
+    /// comes back has none.
+    pub fn scan_each(&self, mut each: impl FnMut(String, JsonValue)) -> Result<JournalScan, Error> {
         let Some(streamed) = self.fs.stream_lines(JOURNAL_FILE, JOURNAL_LINE_BUDGET)? else {
             return Ok(JournalScan::default());
         };
@@ -247,6 +263,7 @@ impl JournalReader {
             ..JournalScan::default()
         };
         let total = streamed.lines.len();
+        let mut rows = 0;
         for (index, bytes) in streamed.lines.into_iter().enumerate() {
             // The law reads RAW BYTES (H127): a crash mid-append can cut a
             // row inside a multi-byte character, so the unterminated line
@@ -268,8 +285,8 @@ impl JournalReader {
                     if let Some(seq) = JournalRow::of(&row).seq().and_then(JsonValue::as_int) {
                         scan.highest_seq = scan.highest_seq.max(seq);
                     }
-                    scan.rows.push(row);
-                    scan.intact.push(line);
+                    rows += 1;
+                    each(line, row);
                 }
                 // The torn LAST line is not silenced, it is RETURNED.
                 Err((line, ..)) if scan.unterminated_tail && index + 1 == total => {
@@ -286,7 +303,7 @@ impl JournalReader {
                         refusal: refusal(),
                     });
                     damage.lines.push(index + 1);
-                    damage.rows_before = scan.rows.len();
+                    damage.rows_before = rows;
                 }
             }
         }

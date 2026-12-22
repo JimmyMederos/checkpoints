@@ -44,7 +44,8 @@ fn files_payload() -> JsonValue {
         "entries",
         JsonValue::Array(vec![JsonValue::Object(JsonObject::from([
             ("path", JsonValue::from("a.txt")),
-            ("digest", JsonValue::from("deadbeef")),
+            ("kind", JsonValue::from("link")),
+            ("target", JsonValue::from("to")),
         ]))]),
     )]))
 }
@@ -63,8 +64,8 @@ fn published_store_reads_back_through_history_and_cas() {
     // The manifest bytes we EXPECT on disk, written out by hand (canonical:
     // codec_version < lane < payload).
     let expected_manifest = concat!(
-        r#"{"codec_version":1,"lane":"files","#,
-        r#""payload":{"entries":[{"digest":"deadbeef","path":"a.txt"}]}}"#
+        r#"{"codec_version":2,"lane":"files","#,
+        r#""payload":{"files":[{"kind":"link","path":"a.txt","target":"to"}]}}"#
     );
 
     let receipt = save_prefix(
@@ -101,7 +102,7 @@ fn published_store_reads_back_through_history_and_cas() {
         .and_then(|entry| entry.get("codec_version"))
         .and_then(JsonValue::as_int)
         .unwrap();
-    assert_eq!(entry_codec, 1);
+    assert_eq!(entry_codec, 2);
 
     // History reader: strict decode verifies id AND integrity.
     let records = RecordStoreReader::new(root.0.join("records"));
@@ -111,7 +112,7 @@ fn published_store_reads_back_through_history_and_cas() {
     // Independent id check: sha256 over the hand-written canonical draft.
     let draft_canonical = format!(
         concat!(
-            r#"{{"lanes":{{"files":{{"codec_version":1,"manifest_hash":"{}"}}}},"#,
+            r#"{{"lanes":{{"files":{{"codec_version":2,"manifest_hash":"{}"}}}},"#,
             r#""parents":[],"producer":{{"app":"checkpoint","version":"0.0.0"}},"#,
             r#""project_id":"proj","root_id":"root","schema_version":"1.0","#,
             r#""timeline_id":"default","ts":"2026-08-17T20:53:20.000Z"}}"#
@@ -129,7 +130,7 @@ fn published_store_reads_back_through_history_and_cas() {
     assert_eq!(record.id().as_str(), expected_id);
     let lanes = record.lanes().unwrap();
     let lane_entry = lanes.get("files").and_then(JsonValue::as_object).unwrap();
-    assert_eq!(lane_entry.get("codec_version"), Some(&JsonValue::Int(1)));
+    assert_eq!(lane_entry.get("codec_version"), Some(&JsonValue::Int(2)));
     assert_eq!(
         lane_entry.get("manifest_hash").and_then(JsonValue::as_str),
         Some(manifest_hash.as_str())

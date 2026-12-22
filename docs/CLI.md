@@ -817,7 +817,11 @@ and `ckpt show`.
 - **`verify`** checks records, heads, `current-head.json`, the journal, every
   referenced object, and pack files, answering INTACT (exit 0), DAMAGED (exit 1),
   CANNOT TELL (exit 3), or UNKNOWN SCHEMA (exit 3) without modifying the store.
-  An unsupported head or record schema is listed as `unknown-schema`. Confirmed
+  An unsupported head or record schema, or a file list that a newer ckpt wrote, is
+  listed as `unknown-schema`. A damaged or missing part of a file list is one finding
+  however many checkpoints use it; `covers` says which files it lists ("the files from
+  `a` up to, not including, `b`"), and the next `save` of a directory that still has
+  those files, as they were, writes the part anew. Confirmed
   damage still sets the overall verdict to DAMAGED. For `current-head.json`,
   absence is fine; invalid UTF-8, malformed JSON, or a non-object / missing string
   `name` reports DAMAGED (`current-head-readable`, naming `current-head.json`);

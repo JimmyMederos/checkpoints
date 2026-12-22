@@ -11,12 +11,15 @@ use checkpoint_format::records::CheckpointRecord;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
+use crate::files_lane::OpenLane;
 use crate::js::js_field;
 use crate::text::utf16_cmp;
 use checkpoint_cas::BlobReader;
 
 pub const FILES_LANE: &str = "files";
-pub const FILES_CODEC_VERSION: i64 = 1;
+/// The codec a save writes. Codec 1, the whole list in the manifest, is read
+/// for ever and written no more (docs/STORE-FORMAT.md §13).
+pub const FILES_CODEC_VERSION: i64 = 2;
 pub const ENV_LANE: &str = "env";
 pub const ENV_CODEC_VERSION: i64 = 1;
 pub const STATE_LANE: &str = "state";
@@ -159,7 +162,19 @@ fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error
     )
 }
 
-/// Read and decode a lane payload out of a record.
+/// Read and decode a lane payload out of a record. A file list stored in
+/// parts is joined, so a caller sees one shape whatever codec wrote it.
+pub fn read_manifest(
+    blobs: &BlobReader,
+    registry: &LaneRegistryReader,
+    record: &CheckpointRecord,
+    lane_name: &str,
+) -> Result<JsonValue, Error> {
+    open_lane(blobs, registry, record, lane_name)?.join(blobs)
+}
+
+/// [`read_manifest`] without the parts of a file list: for a caller that wants
+/// the rest of the payload, or reads the lists of many records.
 ///
 /// - record carries no such lane → `lane/absent`;
 /// - unknown lane → `lane/unknown`;
@@ -167,12 +182,12 @@ fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error
 /// - manifest blob read/hash-verify via the CAS reader (its own codes);
 /// - malformed manifest JSON → the `json/*` spelling of a raw
 ///   `SyntaxError`.
-pub fn read_manifest(
+pub fn open_lane(
     blobs: &BlobReader,
     registry: &LaneRegistryReader,
     record: &CheckpointRecord,
     lane_name: &str,
-) -> Result<JsonValue, Error> {
+) -> Result<OpenLane, Error> {
     #[cfg(test)]
     crate::counted::note(crate::counted::Read::Manifest);
     let entry = record.lanes().and_then(|lanes| lanes.get(lane_name));
@@ -259,7 +274,17 @@ pub fn read_manifest(
         ));
     }
     let payload = js_field(&manifest, "payload").cloned();
-    decode_lane_payload(lane.name, payload)
+    if lane.name == FILES_LANE && codec_version >= 2 {
+        let (payload, list) = OpenLane::split(payload)?;
+        return Ok(OpenLane {
+            payload: decode_files_payload(Some(payload))?,
+            list: Some(list),
+        });
+    }
+    Ok(OpenLane {
+        payload: decode_lane_payload(lane.name, payload)?,
+        list: None,
+    })
 }
 
 /// `read_manifest` where ONLY an absent lane is an answer: `Ok(None)` for
@@ -854,7 +879,7 @@ mod tests {
     fn plan_restore_preserves_unknown_and_too_new_lanes_loudly() {
         let registry = LaneRegistryReader::engine_lanes();
         let record = record_with_lanes(JsonObject::from([
-            ("files", lane_entry(2)),     // codec too new
+            ("files", lane_entry(3)),     // codec too new
             ("holochain", lane_entry(1)), // unknown
         ]));
         let plan = plan_restore(&record, &registry).unwrap();

@@ -127,7 +127,7 @@ pub fn overwrite_head<F: VerbClock>(
         }
 
         // TWO head effects; the snapshot carries BOTH.
-        let journal = CommandJournal::for_history(publisher, now.clone())?;
+        let journal = CommandJournal::for_history(publisher, lock, now.clone())?;
         let before_state = head_state(heads_r, &[args.name, &rescue])?;
         let rescue_head = heads.create(
             &rescue,

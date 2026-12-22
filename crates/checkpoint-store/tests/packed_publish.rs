@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use checkpoint_cas::pack::PACK_MERGE_TRIGGER;
+use checkpoint_cas::pack::{encode_pack, ENTRY_HEADER_LEN, HEADER_LEN, PACK_MERGE_TRIGGER};
 use checkpoint_format::{sha256_hex, ContentHash};
 use checkpoint_store::{init_store, init_store_legacy_loose, Publisher};
 
@@ -454,6 +454,91 @@ fn merge_rehashes_and_leaves_a_corrupt_pack_alone() {
         unreadable <= 1,
         "only the damaged object is lost, got {unreadable}"
     );
+}
+
+/// The damaged copy goes in the merge once a good one is in the new pack.
+#[test]
+fn merge_takes_a_damaged_object_from_its_good_copy() {
+    let root = temp_store("merge-mended", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 0..1);
+    let first = pack_files(&root).remove(0);
+    let mut bytes = std::fs::read(&first).unwrap();
+    let victim = payload(1);
+    let at = bytes.windows(victim.len()).position(|w| w == victim);
+    bytes[at.unwrap()] ^= 0x7f;
+    std::fs::write(&first, bytes).unwrap();
+    // Loose, so that the damaged copy is the one the merge meets.
+    let id = hash(&victim);
+    let shard = root.join("objects").join(&id.as_str()[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(id.as_str()), &victim).unwrap();
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 1..PACK_MERGE_TRIGGER * 3);
+    assert!(!first.exists(), "the damaged pack was merged");
+    assert!(pack_files(&root).len() <= PACK_MERGE_TRIGGER);
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    for i in 0..PACK_MERGE_TRIGGER * 9 {
+        assert_eq!(fresh.read_bytes(&hash(&payload(i))).unwrap(), payload(i));
+    }
+}
+
+/// A pack is named after its index, which does not say that its bytes are
+/// damaged. Merged with the pack of the repair, it must not give its name to the
+/// new one, whichever of the two the merge looks at first.
+#[test]
+fn merge_gives_a_mended_pack_a_name_of_its_own() {
+    let (victim, other) = (payload(1), payload(2));
+    let put = |root: &Path, objects: &[(&[u8], u64)], damaged: bool| {
+        let (mut bytes, name) = encode_pack(objects);
+        if damaged {
+            bytes[(HEADER_LEN + ENTRY_HEADER_LEN) as usize] ^= 0x7f;
+        }
+        let path = root.join(format!("objects/pack/{name}.pack"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let one: &[(&[u8], u64)] = &[(&victim, 1_000)];
+    let two: &[(&[u8], u64)] = &[(&victim, 1_000), (&other, 1_000)];
+    for (objects, repair_first) in [(one, true), (one, false), (two, true), (two, false)] {
+        let case = format!("{} object(s), repair first: {repair_first}", objects.len());
+        let root = temp_store("merge-name", false);
+        let _c = Cleanup(root.clone());
+        let old = put(&root, objects, true);
+        let name = encode_pack(objects).1;
+        let is_so = |at: &u64| (encode_pack(&[(&victim, *at)]).1 < name) == repair_first;
+        let repaired_at = (2_000..).find(is_so).unwrap();
+        put(&root, &[(&victim, repaired_at)], false);
+        // Too large to be merged with these two.
+        for i in 0..PACK_MERGE_TRIGGER - 1 {
+            put(&root, &[(&vec![i as u8; 8192], 1_000)], false);
+        }
+        let publisher = Publisher::open(&root).unwrap();
+        let report =
+            checkpoint_store::with_lock(&root, "save", |lock| publisher.consolidate_packs(lock));
+        assert_eq!(report.expect(&case).merges, 1, "{case}");
+        assert!(!old.exists(), "{case}");
+        assert_eq!(pack_files(&root).len(), PACK_MERGE_TRIGGER, "{case}");
+        let set = publisher.blob_reader().unwrap().refresh_pack_set().unwrap();
+        let written = |object: &[u8]| {
+            let raw = checkpoint_format::Sha256::digest(object);
+            let mut entries = set.packs().iter().flat_map(|pack| &pack.index.entries);
+            entries
+                .find(|entry| entry.hash == raw)
+                .unwrap()
+                .written_at_ms
+        };
+        assert!(written(&victim) > repaired_at, "{case}");
+        for (object, at) in &objects[1..] {
+            assert_eq!(written(object), *at, "{case}: nothing was wrong with it");
+        }
+        let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+        for (object, _) in objects {
+            assert_eq!(fresh.read_bytes(&hash(object)).unwrap(), *object, "{case}");
+        }
+    }
 }
 
 #[test]

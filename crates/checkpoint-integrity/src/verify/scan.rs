@@ -6,7 +6,7 @@ use super::evidence::{
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{ContentHash, RecordId};
 use checkpoint_history::error::Error;
-use checkpoint_history::lanes::{lane_blob_refs, read_manifest, ENV_LANE};
+use checkpoint_history::lanes::{lane_blob_refs, open_lane, ENV_LANE};
 use checkpoint_history::store::StoreReader;
 
 use crate::jsval::field;
@@ -48,6 +48,7 @@ pub(super) fn verify_store(
     let live = Live::new(store, started);
     let mut recorder = Recorder::new();
     let mut referenced = Referenced::default();
+    let mut lists = super::list::Lists::default();
     let mut bytes_read: u64 = 0;
 
     // ===== Q1. EVERY RECORD, AND WHAT IT CLAIMS TO REFERENCE. =====
@@ -252,8 +253,24 @@ pub(super) fn verify_store(
                 continue;
             }
 
-            let payload = match read_manifest(&store.blobs, &store.registry, &entry, lane) {
-                Ok(payload) => payload,
+            let opened = open_lane(&store.blobs, &store.registry, &entry, lane).and_then(|open| {
+                if let Some(list) = open.list {
+                    lists.note(
+                        store,
+                        list,
+                        id,
+                        lane,
+                        read_data,
+                        &mut referenced,
+                        &mut recorder,
+                    )?;
+                    return Ok(None);
+                }
+                Ok(Some(open.payload))
+            });
+            let payload = match opened {
+                Ok(Some(payload)) => payload,
+                Ok(None) => continue,
                 Err(error) => {
                     recorder.record(
                         classify_error(&error),

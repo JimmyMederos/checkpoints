@@ -17,7 +17,7 @@
 //! - 256 MiB per-file cap checked against the FRESH handle stat before read
 //!   (`files/file-too-large`, detail `{path,size,limit,remedy}`) — a FILES
 //!   cap, never a global CAS cap.
-//! - envelope shape `{root_id, captured_at, ignore:{source,patterns},
+//! - envelope shape `{root_id, ignore:{source,patterns},
 //!   scope? (omitted entirely when whole-root), entries, skipped}` with
 //!   entries/skipped sorted by path.
 //!

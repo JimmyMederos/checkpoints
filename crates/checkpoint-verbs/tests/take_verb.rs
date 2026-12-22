@@ -600,19 +600,13 @@ fn corrupt_one_blob(w: &TwoLineWorld) {
     let mut hashes = Vec::new();
     collect_hashes(&lane_entry, &mut hashes);
     assert!(!hashes.is_empty(), "descriptor named no hashes");
-    // CAS layout: objects/<first2>/<hash>; find and flip one byte.
     for hash in &hashes {
-        let path = w
-            .store
-            .store_root
-            .join("objects")
-            .join(&hash[..2])
-            .join(hash);
-        if path.exists() {
-            let mut bytes = std::fs::read(&path).unwrap();
-            bytes[0] ^= 0xFF;
-            std::fs::write(&path, bytes).unwrap();
-            let _ = &blobs;
+        let hash = checkpoint_format::ContentHash::new(hash.clone()).unwrap();
+        if let Ok(bytes) = blobs.read_bytes(&hash) {
+            assert_eq!(
+                checkpoint_testdir::damage_stored(&w.store.store_root, &bytes),
+                1
+            );
             return;
         }
     }

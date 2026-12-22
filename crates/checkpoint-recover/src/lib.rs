@@ -137,6 +137,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cli;
+mod list;
 mod pack;
 pub mod receipt;
 pub mod recover;
@@ -157,6 +158,8 @@ pub struct RecoverError {
     /// output error), so callers can still print them before reporting the
     /// failure.
     pub warnings: Vec<String>,
+    /// Something is larger than a budget allows, which says nothing against it.
+    pub(crate) over_budget: bool,
 }
 
 impl RecoverError {
@@ -164,6 +167,14 @@ impl RecoverError {
         RecoverError {
             message: message.into(),
             warnings: Vec::new(),
+            over_budget: false,
+        }
+    }
+
+    pub(crate) fn over_budget(message: impl Into<String>) -> Self {
+        RecoverError {
+            over_budget: true,
+            ..RecoverError::new(message)
         }
     }
 

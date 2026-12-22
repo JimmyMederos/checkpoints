@@ -41,10 +41,10 @@ pub fn undo<F: VerbClock>(
     escalate: bool,
 ) -> Result<UndoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_history_lock(&root, publisher.rooted(), "undo", |_| {
+    with_history_lock(&root, publisher.rooted(), "undo", |lock| {
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
         let reader = StoreReader::from_authority(&root, publisher.rooted())?;
-        let journal = CommandJournal::for_history(publisher, now.clone())?;
+        let journal = CommandJournal::for_history(publisher, lock, now.clone())?;
 
         // ANTI-CRUTCH LAW: depth 1 is instant; a CONSECUTIVE undo
         // does not silently step further back — it hands over the journal so
@@ -157,10 +157,10 @@ pub struct RedoReceipt {
 /// snapshot and journal the redo row.
 pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
-    with_history_lock(&root, publisher.rooted(), "redo", |_| {
+    with_history_lock(&root, publisher.rooted(), "redo", |lock| {
         let heads = HeadStore::new(publisher).with_now_epoch_ms(now.clone());
         let reader = StoreReader::from_authority(&root, publisher.rooted())?;
-        let journal = CommandJournal::for_history(publisher, now.clone())?;
+        let journal = CommandJournal::for_history(publisher, lock, now.clone())?;
 
         let target = journal.redo_target()?;
         let target = match target {

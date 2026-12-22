@@ -20,6 +20,25 @@
 - **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
   --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
   and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
+- **A checkpoint stores only the part of its file list that changed.** Each save wrote the
+  whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
+  Saves, `gc` and `verify` take less time on large projects and long histories. A part of
+  the list that is missing or damaged costs the files in it, by name, and not the whole
+  checkpoint; the next save of the same files writes it anew. Old checkpoints are not
+  rewritten and are read as before.
+  **ckpt 0.1.1 and older cannot read checkpoints made by this version**: they refuse
+  (`lane/codec-too-new`), `gc` deletes nothing, and their `verify` calls such a store
+  damaged, which it is not. Update every machine that uses the store. The first save after
+  the update makes a checkpoint also when no file changed. In `verify --json` a finding
+  about the list has `covers` (the files it is about), and there are two new values:
+  `role: "list-part"` for what names a part, and `q: "list-part-reads"` for a part that is
+  not one or is in a wrong place. See
+  [docs/STORE-FORMAT.md](docs/STORE-FORMAT.md) §13.
+- **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
+  can be in a pack with something to collect; the collection refused then, each time, while
+  `verify` said intact. It takes the good copy now, as does the merge of small packs.
+- **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
+  changed line takes a third less time and half the memory.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

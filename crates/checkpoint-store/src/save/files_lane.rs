@@ -162,7 +162,6 @@ pub fn captured_files_lane_with_notices(
                 root_id: request.root_id.clone(),
                 max_file_bytes: request.max_file_bytes,
                 budgets: request.budgets,
-                captured_at: request.captured_at.clone(),
             },
             &mut PublishingSink { batch },
             &NoProbe,

@@ -69,7 +69,9 @@ fn short(finding: &JsonValue) -> String {
     let path = field(finding, "path").and_then(JsonValue::as_str);
     let lane = field(finding, "lane").and_then(JsonValue::as_str);
     let references = field(finding, "references").and_then(JsonValue::as_int);
-    let suffix = if let Some(path) = path {
+    let suffix = if let Some(covers) = field(finding, "covers").and_then(JsonValue::as_str) {
+        format!(" (file list: {covers})")
+    } else if let Some(path) = path {
         if references.is_some_and(|count| count > 1) {
             format!(
                 " {path} (+{} more path(s) with these exact bytes)",
@@ -196,6 +198,10 @@ pub(super) fn render_verify(verdict: &JsonValue) -> Vec<String> {
         );
     } else if state == VERIFY_DAMAGED {
         lines.push("A damaged object cannot be repaired from inside this store: restore from a copy, or take the checkpoints that still verify. Nothing was moved, deleted or quarantined by this run.".to_string());
+        let findings = field(verdict, "findings").and_then(JsonValue::as_array);
+        if findings.is_some_and(|rows| rows.iter().any(|row| field(row, "covers").is_some())) {
+            lines.push("A part of a file list is the exception: the next `ckpt save` of a directory that still has the files it lists, as they were, writes it anew for every checkpoint that uses it.".to_string());
+        }
     } else if state == VERIFY_UNKNOWN_SCHEMA {
         lines.push("Nothing above says this store is damaged. Part of it was written by a newer version of ckpt in a schema this one cannot read: use that newer version to verify it. Nothing was changed by this run.".to_string());
     } else {

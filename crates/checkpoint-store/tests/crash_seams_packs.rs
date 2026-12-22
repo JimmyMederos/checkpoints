@@ -388,7 +388,7 @@ fn dedup_save_fires_no_pack_seam() -> Result<(), String> {
     let (status, _) = run_journey(&root, &[]);
     assert!(status.success());
     let packs = pack_files(&root.store());
-    assert_eq!(packs.len(), 1);
+    assert_eq!(packs.len(), 2, "the contents, and the list");
     for seam in checkpoint_store::seam::PACK_CRASH_POINTS {
         let (status, stdout) = run_journey(&root, &armed(seam));
         assert!(
@@ -414,7 +414,7 @@ fn dedup_only_save_syncs_the_pack_directory() -> Result<(), String> {
     let root = TempRoot::new("dedup-pack-dir");
     let (status, _) = run_journey(&root, &[]);
     assert!(status.success());
-    assert_eq!(pack_files(&root.store()).len(), 1);
+    assert_eq!(pack_files(&root.store()).len(), 2);
     let (status, stdout) = run_journey(&root, &armed(seam));
     #[cfg(unix)]
     {
@@ -429,7 +429,7 @@ fn dedup_only_save_syncs_the_pack_directory() -> Result<(), String> {
     let _ = status;
     assert_eq!(stdout.trim(), format!("CRASH-POINT {seam}"));
     assert_eq!(record_count(&root.store()), 1, "no second record");
-    assert_eq!(pack_files(&root.store()).len(), 1, "no second pack");
+    assert_eq!(pack_files(&root.store()).len(), 2, "no new pack");
     Ok(())
 }
 
