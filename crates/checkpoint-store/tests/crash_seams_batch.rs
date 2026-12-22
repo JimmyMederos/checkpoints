@@ -3,7 +3,7 @@
 //! `Publisher::with_batch` (stage without fsync -> fsync all -> rename all ->
 //! fsync each touched shard once) and only THEN publishes the manifest and
 //! the record. Each case spawns this executable as a real save, kills it at
-//! one batch boundary (SIGABRT, no destructors), and asserts from the
+//! one batch boundary (SIGKILL, no destructors), and asserts from the
 //! wreckage, through read-side checks only:
 //!
 //! - the crash-safety law: NO record (and no manifest) exists at any batch
@@ -144,14 +144,14 @@ fn armed(seam: &str) -> [(&str, &str); 2] {
 
 static PROVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
+fn assert_killed_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6),
-            "probe must die by abort at {seam}, got {status}"
+            Some(9),
+            "probe must die by SIGKILL at {seam}, got {status}"
         );
     }
     #[cfg(not(unix))]
@@ -247,7 +247,7 @@ fn recover_and_verify(root: &TempRoot, seam: &str) {
 fn death_before_rename(seam: &'static str) -> Result<(), String> {
     let root = TempRoot::new("pre-rename");
     let (status, stdout) = run_probe(&root, &armed(seam));
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
     let store = root.store();
     assert_eq!(object_count(&store), 0, "{seam}: no object at any address");
     assert_eq!(
@@ -266,7 +266,7 @@ fn death_before_rename(seam: &'static str) -> Result<(), String> {
 fn death_after_rename(seam: &'static str) -> Result<(), String> {
     let root = TempRoot::new("post-rename");
     let (status, stdout) = run_probe(&root, &armed(seam));
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
     let store = root.store();
     assert_eq!(
         object_count(&store),
@@ -304,7 +304,7 @@ fn death_after_record() -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(6));
+        assert_eq!(status.signal(), Some(9));
     }
     #[cfg(not(unix))]
     let _ = status;
@@ -365,7 +365,7 @@ fn dedup_only_save_syncs_the_directories_it_relies_on() -> Result<(), String> {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6),
+            Some(9),
             "a dedup-only save must reach the directory barrier, got {status}"
         );
     }
@@ -416,6 +416,9 @@ fn executed_equals_declared() -> Result<(), String> {
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 && args[1] == "--journey-probe" {
         journey_probe(Path::new(&args[2]), Path::new(&args[3]));
