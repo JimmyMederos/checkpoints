@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::{CheckpointError, JsonObject};
 
-use super::tree_checks::InUse;
+use super::{advice::branch_command, tree_checks::InUse};
 use crate::git::{in_progress, run, GitError};
 
 /// The refusal codes that mean "could not find out", not "found a problem":
@@ -143,6 +143,8 @@ pub enum Storage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitReclaim {
     pub storage: Storage,
+    /// The tree.
+    pub root: PathBuf,
     /// `git_dir != common_dir`: a linked worktree.
     pub linked: bool,
     /// This worktree's git directory (absolute, resolved).
@@ -272,8 +274,9 @@ pub fn blockers(vcs: &VcsReclaim, keep_branch: bool) -> Vec<Blocker> {
                     format!(
                         "HEAD is detached with {} commit(s) that no branch, tag or remote holds; \
                          removing the worktree would make them unreachable and --keep-branch \
-                         has no branch to keep. Create a branch (`git branch <name>`) or push",
-                        git.unheld_head
+                         has no branch to keep. Create a branch ({}) or push",
+                        git.unheld_head,
+                        branch_command(&git.root, "")
                     ),
                 ));
             }
@@ -283,7 +286,8 @@ pub fn blockers(vcs: &VcsReclaim, keep_branch: bool) -> Vec<Blocker> {
                     format!(
                         "{name}, a ref that only this worktree has, names work that no branch, \
                          tag or remote holds; removing the worktree removes the ref. Create a \
-                         branch (`git branch <name> {name}`), or delete the ref"
+                         branch ({}), or delete the ref",
+                        branch_command(&git.root, name)
                     ),
                 ));
             }
@@ -599,6 +603,7 @@ fn probe_with(root: &Path, whole: bool) -> VcsReclaim {
             .is_some_and(|r| crate::restore::git::is_ckpt_lock(&r));
     VcsReclaim::Git(Box::new(GitReclaim {
         storage,
+        root: root.to_path_buf(),
         linked,
         in_progress: in_progress(&git_dir),
         git_dir,
@@ -652,6 +657,7 @@ mod tests {
     fn linked() -> GitReclaim {
         GitReclaim {
             storage: Storage::Outside,
+            root: "/ws/w".into(),
             linked: true,
             git_dir: "/repo/.git/worktrees/w".into(),
             common_dir: "/repo/.git".into(),

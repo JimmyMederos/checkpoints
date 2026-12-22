@@ -561,11 +561,14 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
             ));
         }
     }
-    // So with what a ref of this worktree alone names.
+    // So with what a ref of this worktree alone names, and what else a new
+    // worktree does not have.
     if let Some(admin) = registration_of(&tree.join(".git"), common) {
-        if let Err(err) = judge_worktree_state(tree, &admin, "go on") {
-            first_steps.push(err.message);
-        }
+        let refused = match look_at_worktree_state(tree, &admin, "go on") {
+            Ok((_, refused)) => refused,
+            Err(err) => vec![err],
+        };
+        first_steps.extend(refused.into_iter().map(|err| err.message));
     }
     // Git-ignored files `git worktree remove` would delete without a word,
     // beyond the carried build output (review round 3, finding 4).

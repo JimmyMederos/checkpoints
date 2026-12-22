@@ -1,8 +1,9 @@
 //! The Git directory of a recycled worktree is a fresh one's (HAZARDS H205).
 //!
 //! It is judged by what may stay ([`fate`]): what `git worktree add` makes,
-//! and HEAD's reflog, which can be the last name of a commit (one amended, or
-//! left on a detached HEAD) and which Git takes no setting from. Anything else
+//! and the reflogs of HEAD and its like, which can be the last name of a commit
+//! (one amended, or left on a detached HEAD) and which Git takes no setting
+//! from. Anything else
 //! would be the next agent's too. Either it is known to be safe to drop, or
 //! the tree is refused before anything is written, the entry named: a
 //! submodule's repository, a series of cherry-picks, another tool's folder.
@@ -27,6 +28,8 @@ use crate::register::gitio::read_small;
 #[derive(Debug, PartialEq)]
 enum Fate {
     Stays,
+    /// Somebody's `git worktree lock`.
+    Lock,
     /// A folder whose entries are judged one by one.
     Within,
     Drops,
@@ -35,24 +38,23 @@ enum Fate {
 
 /// The one list. `None`: not known, so the tree is not recycled.
 fn fate(path: &str, is_dir: bool) -> Option<Fate> {
-    // Its own files, `config.worktree` made anew and `index` replaced later. A
-    // `locked` that is not ckpt's was refused by the reclaim's plan.
-    const FRESH: [&str; 7] = [
-        "HEAD",
-        "commondir",
-        "gitdir",
-        "index",
-        "locked",
-        "logs/HEAD",
-        WORKTREE_CONFIG,
-    ];
-    // What Git leaves behind when it is done, and overwrites the next time:
-    // texts of messages, notes about a merge that is over, names of commits
-    // (HEAD's reflog has those that HEAD was at, a fetch brings its own
-    // again), none of which keeps an object from being pruned. And the paths
-    // a sparse checkout wrote, which are nothing without its settings.
-    const DROPS: [&str; 10] = [
+    // Its own files, `config.worktree` made anew and `index` replaced later.
+    const FRESH: [&str; 5] = ["HEAD", "commondir", "gitdir", "index", WORKTREE_CONFIG];
+    // What Git's commands leave behind when they are done or given up, and
+    // overwrite the next time: texts for an editor, notes about a merge that
+    // is over, names of commits (HEAD's reflog has those that HEAD was at, a
+    // fetch brings its own again), none of which keeps an object from being
+    // pruned. And the paths a sparse checkout wrote, which are nothing without
+    // its settings. What an operation needs to go on is not here.
+    const DROPS: [&str; 17] = [
+        "ADD_EDIT.patch",
+        "addp-hunk-edit.diff",
         "COMMIT_EDITMSG",
+        "EDIT_DESCRIPTION",
+        "NOTES_EDITMSG",
+        "REPLACE_EDITOBJ",
+        "TAG_EDITMSG",
+        "gc.log",
         "SQUASH_MSG",
         "MERGE_MSG",
         "MERGE_MODE",
@@ -70,12 +72,30 @@ fn fate(path: &str, is_dir: bool) -> Option<Fate> {
         })
     };
     // With `core.fsmonitor`, a fresh worktree's first `git status` starts its
-    // watcher, which goes on watching this folder.
-    if beneath(&["fsmonitor--daemon", "fsmonitor--daemon.ipc"]) {
+    // watcher, which goes on watching this folder. `git subtree` never clears
+    // its cache, and empties the part it is about to use.
+    if beneath(&[
+        "fsmonitor--daemon",
+        "fsmonitor--daemon.ipc",
+        "subtree-cache",
+    ]) {
         return Some(Fate::Stays);
     }
     if is_dir {
-        return beneath(&["refs", "logs", "info"]).then_some(Fate::Within);
+        // A merge of notes that is over leaves its folder, empty.
+        return beneath(&["refs", "logs", "info", "NOTES_MERGE_WORKTREE"]).then_some(Fate::Within);
+    }
+    if path == "locked" {
+        return Some(Fate::Lock);
+    }
+    // With `core.logAllRefUpdates=always`, the reflogs of `ORIG_HEAD` and its
+    // like. They stay as HEAD's does, and for its reason: Git keeps what they
+    // name, also when the ref itself is gone.
+    if path
+        .strip_prefix("logs/")
+        .is_some_and(|name| !name.contains('/'))
+    {
+        return Some(Fate::Stays);
     }
     // Part of a split index: the old one needs it until it is replaced, and
     // Git removes it when it has not been used for a while.
@@ -114,13 +134,59 @@ fn object_of(text: &str) -> Result<Option<&str>, ()> {
         .ok_or(())
 }
 
+/// Refuse the worktree at `tree` while somebody has it locked: the reason of
+/// the lock in its Git directory `admin` is not `own`.
+pub(super) fn refuse_a_lock(
+    tree: &Path,
+    admin: &Path,
+    own: Option<&str>,
+    again: &str,
+) -> Result<(), CheckpointError> {
+    if staging::gone(&admin.join("locked")) {
+        return Ok(());
+    }
+    let reason = crate::restore::git::lock_reason_of(admin);
+    if reason.is_some() && reason.as_deref() == own {
+        return Ok(());
+    }
+    Err(fail(
+        "ws/worktree-locked",
+        format!(
+            "the git worktree {} is locked (`git worktree lock`{}): it is not to be touched. If \
+             that is over, unlock it (`git worktree unlock`), then {again}",
+            tree.display(),
+            match reason.as_deref() {
+                None | Some("") => String::new(),
+                Some(why) => format!(", reason: {why}"),
+            }
+        ),
+    ))
+}
+
 /// Judge everything in the Git directory `admin` of the worktree at `tree`.
-/// `again`: what to do after a refusal has been seen to.
+/// `own_lock`: the reason of a lock that may be there. `again`: what to do
+/// after a refusal has been seen to.
 pub(super) fn judge_worktree_state(
     tree: &Path,
     admin: &Path,
+    own_lock: Option<&str>,
     again: &str,
 ) -> Result<Judged, CheckpointError> {
+    refuse_a_lock(tree, admin, own_lock, again)?;
+    let (judged, refused) = look_at_worktree_state(tree, admin, again)?;
+    match refused.into_iter().next() {
+        Some(first) => Err(first),
+        None => Ok(judged),
+    }
+}
+
+/// [`judge_worktree_state`] with every refusal there is, but for a lock of the
+/// worktree.
+pub(super) fn look_at_worktree_state(
+    tree: &Path,
+    admin: &Path,
+    again: &str,
+) -> Result<(Judged, Vec<CheckpointError>), CheckpointError> {
     let cannot = |why: String| {
         fail(
             "ws/cannot-tell",
@@ -152,6 +218,7 @@ pub(super) fn judge_worktree_state(
         )
     };
     let mut judged = Judged::default();
+    let mut refused = Vec::new();
     let mut folders = vec![String::new()];
     while let Some(folder) = folders.pop() {
         let listed = staging::listed(&admin.join(&folder)).map_err(|e| cannot(e.to_string()))?;
@@ -162,7 +229,8 @@ pub(super) fn judge_worktree_state(
                 _ => format!("{folder}/{shown}"),
             };
             if name.to_str().is_none() {
-                return Err(unknown(&path));
+                refused.push(unknown(&path));
+                continue;
             }
             let at = admin.join(&path);
             let kind = match std::fs::symlink_metadata(&at) {
@@ -171,18 +239,19 @@ pub(super) fn judge_worktree_state(
                 Err(err) => return Err(cannot(format!("{path}: {err}"))),
             };
             if !kind.is_dir() && path.ends_with(".lock") {
-                return Err(git_locked(&at, tree, again));
+                refused.push(git_locked(&at, tree, again));
+                continue;
             }
             match fate(&path, kind.is_dir()) {
                 // A link is none of Git's, and leads elsewhere.
-                _ if kind.is_symlink() => return Err(unknown(&path)),
-                None => return Err(unknown(&path)),
-                Some(Fate::Stays) => {}
+                _ if kind.is_symlink() => refused.push(unknown(&path)),
+                None => refused.push(unknown(&path)),
+                Some(Fate::Stays | Fate::Lock) => {}
                 Some(Fate::Within) => folders.push(path),
                 Some(Fate::Drops) => judged.files.push(path),
                 Some(Fate::OwnRef) => match read_small(&at).map_err(cannot)? {
                     Some(text) if object_of(&text).is_ok() => judged.refs.push((path, text)),
-                    Some(_) => return Err(unknown(&path)),
+                    Some(_) => refused.push(unknown(&path)),
                     None => {}
                 },
             }
@@ -197,7 +266,7 @@ pub(super) fn judge_worktree_state(
         let held = crate::reclaim::vcs::held(tree, object)
             .map_err(|err| cannot(format!("what {name} names: {}", err.reason())))?;
         if !held {
-            return Err(fail(
+            refused.push(fail(
                 "ws/worktree-ref-commits",
                 format!(
                     "{name}, a ref that only the worktree {} has, names work that no branch, tag \
@@ -209,7 +278,7 @@ pub(super) fn judge_worktree_state(
             ));
         }
     }
-    Ok(judged)
+    Ok((judged, refused))
 }
 
 /// Which settings of the worktree's `config.worktree` a recycle drops, if any,
@@ -317,7 +386,7 @@ impl Run<'_> {
                 ),
             )
         };
-        let judged = judge_worktree_state(&tree, admin, &self.then_again())?;
+        let judged = judge_worktree_state(&tree, admin, None, &self.then_again())?;
         checkpoint_store::seam::pause_point("ws-recycle:worktree-state-judged");
         for (name, text) in &judged.refs {
             drop_ref(admin, name, text).map_err(|e| failed(format!("{name}: {e}")))?;
@@ -325,7 +394,7 @@ impl Run<'_> {
         for name in &judged.files {
             remove_left(admin, name).map_err(|e| failed(format!("{name}: {e}")))?;
         }
-        let since = judge_worktree_state(&tree, admin, &self.then_again())?;
+        let since = judge_worktree_state(&tree, admin, None, &self.then_again())?;
         if since != Judged::default() {
             let names = since.refs.into_iter().map(|(name, _)| name);
             let names: Vec<String> = names.chain(since.files).collect();
@@ -398,6 +467,10 @@ mod tests {
         assert_eq!(told("ORIG_HEAD"), (Some(Fate::Drops), None));
         assert_eq!(told("refs/worktree/a/b").0, Some(Fate::OwnRef));
         assert_eq!(told("logs/refs"), (None, Some(Fate::Within)));
+        assert_eq!(told("logs/ORIG_HEAD").0, Some(Fate::Stays));
+        assert_eq!(told("logs/refs/worktree/a").0, None);
+        assert_eq!(told("NOTES_MERGE_WORKTREE/a").0, None);
+        assert_eq!(told("locked"), (Some(Fate::Lock), None));
         for unknown in ["modules", "sequencer", "BISECT_START", "refsx", "hooks"] {
             assert_eq!(told(unknown), (None, None), "{unknown}");
         }

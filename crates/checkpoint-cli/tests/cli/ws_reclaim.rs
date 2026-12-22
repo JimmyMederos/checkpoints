@@ -930,7 +930,23 @@ fn a_ref_of_the_worktrees_own_holding_commits_refuses() {
         commit
     );
 
-    git(&wt, &["branch", "keep-only", "refs/worktree/only"]);
+    // What it says to run works from the project's folder too.
+    let said = out.stderr.split('`').find(|c| c.starts_with("git "));
+    let said = said.unwrap_or_else(|| panic!("{}", out.stderr));
+    let said = said
+        .replace("<name>", "keep-only")
+        .replace("NAME", "keep-only");
+    let mut shell = if cfg!(windows) {
+        let mut shell = std::process::Command::new("powershell");
+        shell.args(["-NoProfile", "-Command"]);
+        shell
+    } else {
+        let mut shell = std::process::Command::new("sh");
+        shell.arg("-c");
+        shell
+    };
+    let ran = shell.arg(&said).current_dir(&main).status().unwrap();
+    assert!(ran.success(), "{said}");
     let out = sb.ckpt(&reclaim);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(git(&main, &["rev-parse", "keep-only"]).trim(), commit);

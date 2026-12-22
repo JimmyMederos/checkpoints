@@ -282,3 +282,31 @@ fn a_continue_in_a_tree_in_use_saves_nothing_first() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_exact(&w, &ws, &c2, "in use, then not");
 }
+
+/// `--abandon` names every reason to look at the tree before it is dropped: a
+/// lock file does not hide the ref that alone names a commit.
+#[test]
+fn an_abandon_names_an_unheld_ref_beside_a_lock_file() {
+    if !sudo_ok("an_abandon_names_an_unheld_ref_beside_a_lock_file") {
+        return;
+    }
+    let (w, _c1, c2) = setup("abandon-ref");
+    let ws = w.ws("agent-1");
+    kill(&w, "ws-recycle:placed-git-unswitched", &c2);
+    let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only"];
+    let commit = w.git(&ws, &commit);
+    w.git(&ws, &["update-ref", "refs/worktree/only", commit.trim()]);
+    let admin = w.git(&ws, &["rev-parse", "--absolute-git-dir"]);
+    write(Path::new(admin.trim()), "index.lock", "");
+    let out = ck(&w, &["ws", "new", "agent-2", "--abandon"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for said in [
+        "index.lock",
+        "refs/worktree/only",
+        "ckpt locked the worktree",
+    ] {
+        assert!(out.stdout.contains(said), "{said}: {}", out.stdout);
+    }
+    // The lock that this abandon put on it is not one to take off first.
+    assert!(!out.stdout.contains("is locked"), "{}", out.stdout);
+}

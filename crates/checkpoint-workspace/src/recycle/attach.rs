@@ -348,6 +348,7 @@ impl Run<'_> {
                     ),
                 ));
             }
+            refuse_a_lock(&tree, &admin, None, &self.then_again())?;
             if let crate::reclaim::VcsReclaim::Git(facts) =
                 crate::reclaim::vcs::probe_last_look(&tree)
             {
@@ -520,7 +521,8 @@ impl Run<'_> {
     /// before HEAD moves and the index is replaced: HEAD must be where the
     /// recycle saw it (a commit, a checkout or a reset since refuses, with
     /// everything kept), with nothing staged, no commit only a detached HEAD
-    /// or a ref of this worktree holds, and no operation in progress.
+    /// or a ref of this worktree holds, no operation in progress, and not
+    /// locked by anybody.
     pub(super) fn last_git_look(
         &self,
         tree: &Path,
@@ -584,7 +586,7 @@ impl Run<'_> {
                         ),
                     ));
                 }
-                judge_worktree_state(tree, &facts.git_dir, &self.then_again()).map(drop)
+                judge_worktree_state(tree, &facts.git_dir, None, &self.then_again()).map(drop)
             }
             _ => Err(fail(
                 "ws/cannot-tell",

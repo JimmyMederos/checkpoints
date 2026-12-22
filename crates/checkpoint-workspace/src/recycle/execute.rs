@@ -53,7 +53,16 @@ fn execute_inner(
     registry.gate(&[&plan.old.workspace_id])?;
     // A lock the old workspace's own run left (stopped between its ready
     // record and its unlock) goes before the recycle acts (review round 9).
-    let _ = crate::restore::git::clear_own_ready_lock(&plan.old);
+    crate::restore::git::clear_own_ready_lock(&plan.old).map_err(|why| {
+        fail(
+            "ws/worktree-locked",
+            format!(
+                "the lock that a stopped run of ckpt left on the git worktree {} could not be \
+                 removed ({why}); nothing was changed",
+                plan.old.path
+            ),
+        )
+    })?;
     let (new, mut info) = new_records(&plan)?;
     let _new_lock = registry.create_lock(&new.workspace_id)?;
     // 0. The new commit's checkpoint (an import touches only the store).

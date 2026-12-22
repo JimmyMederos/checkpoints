@@ -482,23 +482,6 @@ pub(super) fn git_locked(lock: &Path, tree: &Path, again: &str) -> CheckpointErr
     )
 }
 
-/// What makes a branch at `at` (nothing: at HEAD) in the worktree `tree`, as a
-/// command; the name is the owner's to choose.
-pub(super) fn branch_command(tree: &Path, at: &str) -> String {
-    let tree = advice::quoted(&tree.to_string_lossy());
-    let at = if at.is_empty() {
-        String::new()
-    } else {
-        format!(" {at}")
-    };
-    if cfg!(windows) {
-        // A `<placeholder>` is a redirection in PowerShell.
-        advice::code(&format!("git -C {tree} branch NAME{at}"))
-    } else {
-        format!("`git -C {tree} branch <name>{at}`")
-    }
-}
-
 /// The worktree (other than `tree`) that has `full` checked out, if any.
 /// A git that cannot list the worktrees counts as "it may be" (no safety
 /// question is answered by a failure: round 3, finding 2's audit).

@@ -544,7 +544,10 @@ pub(super) fn deep_check(
         ));
     }
     staged_check(tree)?;
-    judge_worktree_state(tree, &git.git_dir, "run the recycle again")?;
+    // A lock that a stopped run left on its own workspace goes before the
+    // recycle begins.
+    let own_lock = format!("ckpt {}", record.marker_nonce);
+    judge_worktree_state(tree, &git.git_dir, Some(&own_lock), "run the recycle again")?;
     // Which way the new commit's files are written was judged by the project's
     // settings (`plan_source`), which the tree gets. How the old ones were
     // written does not matter: a file is kept for its content.

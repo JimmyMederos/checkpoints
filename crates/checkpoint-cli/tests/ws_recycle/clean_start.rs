@@ -466,3 +466,150 @@ fn the_settings_that_are_dropped_are_named() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!out.stdout.contains("config.worktree"), "{}", out.stdout);
 }
+
+/// What everyday Git commands leave when they are done or given up does not
+/// stop a recycle, also with a reflog for every ref.
+#[test]
+fn what_git_leaves_behind_every_day_is_recycled() {
+    if !sudo_ok("what_git_leaves_behind_every_day_is_recycled") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-everyday");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let proj = w.proj();
+    w.git(&proj, &["config", "core.logAllRefUpdates", "always"]);
+    let admin = admin(&w, &ws);
+    // Given up in the editor (one of the environment's would be asked first),
+    // each of these leaves its text.
+    for given_up in [
+        "branch --edit-description",
+        "tag -a given-up",
+        "add -e",
+        "notes add",
+        "replace --edit HEAD",
+    ] {
+        let alias = format!("alias.given-up=!GIT_EDITOR=false git {given_up}");
+        assert_ne!(w.git_out(&ws, &["-c", &alias, "given-up"]).code, 0);
+    }
+    // A notes merge that was given up leaves its empty folder.
+    w.git(&ws, &["notes", "add", "-m", "one"]);
+    w.git(&ws, &["notes", "--ref=other", "add", "-m", "two"]);
+    assert_ne!(w.git_out(&ws, &["notes", "merge", "other"]).code, 0);
+    w.git(&ws, &["notes", "merge", "--abort"]);
+    // A merge, and a stash that is taken back.
+    let readme = "README.md";
+    let edited = fs::read(ws.join(readme)).unwrap();
+    w.git(&ws, &["stash", "push", "-q"]);
+    let merge = ["merge", "-q", "--no-ff", "-m", "merged", &c2];
+    w.git(&ws, &merge);
+    w.git(&ws, &["reset", "-q", "--hard", &c1]);
+    w.git(&ws, &["stash", "pop", "-q"]);
+    assert_eq!(fs::read(ws.join(readme)).unwrap(), edited);
+    // Only the reflog of ORIG_HEAD names this one.
+    let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "only"];
+    let commit = w.git(&ws, &commit);
+    for named in [commit.trim(), "HEAD"] {
+        w.git(&ws, &["update-ref", "ORIG_HEAD", named]);
+    }
+    // Of a `git gc` in the background, and of `git subtree split`.
+    write(&admin, "gc.log", "warning: too many loose objects\n");
+    write(&admin, "subtree-cache/4711/notree/a", "a\n");
+    for left in [
+        "EDIT_DESCRIPTION",
+        "TAG_EDITMSG",
+        "ADD_EDIT.patch",
+        "NOTES_EDITMSG",
+        "REPLACE_EDITOBJ",
+        "NOTES_MERGE_WORKTREE",
+        "logs/ORIG_HEAD",
+        "logs/AUTO_MERGE",
+    ] {
+        assert!(admin.join(left).exists(), "git left no {left}");
+    }
+    let out = recycle(&w, &c2, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c2);
+    for gone in [
+        "EDIT_DESCRIPTION",
+        "TAG_EDITMSG",
+        "ADD_EDIT.patch",
+        "gc.log",
+    ] {
+        assert!(!admin.join(gone).exists(), "{gone}");
+    }
+    w.git(&proj, &["gc", "-q", "--prune=now"]);
+    assert_eq!(w.git(&proj, &["cat-file", "-t", commit.trim()]), "commit\n");
+}
+
+/// A lock that somebody put on the worktree after the plan was made says that
+/// it is not to be touched. Before the clearing nothing changes; after it the
+/// run stops, and goes on when the lock is off.
+#[test]
+fn a_worktree_locked_after_the_plan_refuses() {
+    if !sudo_ok("a_worktree_locked_after_the_plan_refuses") {
+        return;
+    }
+    // A reason that begins as ckpt's own locks do is the user's all the same.
+    for reason in ["", "mine", "ckpt is not to touch this"] {
+        let (w, c1, c2) = world("clean-start-locked");
+        let ws = agent_day(&w, "agent-1", &c1);
+        let lock = ["worktree", "lock", "--reason", reason, ws.to_str().unwrap()];
+        let unlock = ["worktree", "unlock", ws.to_str().unwrap()];
+        let locked = admin(&w, &ws).join("locked");
+        let before = snapshot(&ws);
+        let out = paused_recycle(&w, &c2, || {
+            w.git(&w.proj(), &lock);
+        });
+        assert_eq!(out.code_word(), "ws/worktree-locked", "{}", out.stdout);
+        assert!(out.stderr.contains(reason), "{}", out.stderr);
+        assert_untouched(&w, &ws, &before, 1);
+        assert!(locked.exists());
+        // And one that was there before the plan.
+        let out = recycle(&w, &c2, &[]);
+        assert_eq!(out.code_word(), "ws/worktree-locked", "{}", out.stdout);
+        assert_untouched(&w, &ws, &before, 1);
+        w.git(&w.proj(), &unlock);
+
+        let at = "ws-recycle:worktree-state-judged";
+        let out = paused_at(at, &w, &c2, || {
+            w.git(&w.proj(), &lock);
+        });
+        assert_eq!(out.code_word(), "ws/worktree-locked", "{}", out.stdout);
+        let args = ["ws", "new", "agent-2", "--continue", "--sudo-scan"];
+        let out = ck(&w, &args);
+        assert_eq!(out.code_word(), "ws/worktree-locked", "{}", out.stdout);
+        assert!(locked.exists());
+        w.git(&w.proj(), &unlock);
+        let out = ck(&w, &args);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_exact(&w, &ws, &c2);
+        assert!(!locked.exists());
+    }
+}
+
+/// The lock that a stopped `ws new` left on its own ready workspace is ckpt's:
+/// it goes first, and if it cannot be removed nothing else is done.
+#[cfg(unix)]
+#[test]
+fn ckpts_own_lock_goes_or_the_recycle_does_not_begin() {
+    use std::os::unix::fs::PermissionsExt;
+    if !sudo_ok("ckpts_own_lock_goes_or_the_recycle_does_not_begin") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-own-lock");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let admin = admin(&w, &ws);
+    let record = record_by_name(&w, "agent-1");
+    let own = format!("ckpt {}\n", text(&record, &["marker_nonce"]));
+    write(&admin, "locked", &own);
+    let before = snapshot(&ws);
+    let mode = |bits| fs::set_permissions(&admin, fs::Permissions::from_mode(bits)).unwrap();
+    mode(0o555);
+    let out = recycle(&w, &c2, &[]);
+    mode(0o755);
+    assert_eq!(out.code_word(), "ws/worktree-locked", "{}", out.stderr);
+    assert_untouched(&w, &ws, &before, 1);
+    let out = recycle(&w, &c2, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!admin.join("locked").exists());
+}

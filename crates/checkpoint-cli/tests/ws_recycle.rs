@@ -247,6 +247,8 @@ fn paused_at(at: &str, w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
     let pause = w.base.join("pause");
     fs::create_dir_all(&pause).unwrap();
     let (signal, release) = (pause.join("signal"), pause.join("release"));
+    // Those of an earlier pause in this world.
+    let _ = (fs::remove_file(&signal), fs::remove_file(&release));
     let mut command = w.ckpt_command(&[
         "ws",
         "new",

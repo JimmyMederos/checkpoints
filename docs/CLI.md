@@ -2267,7 +2267,8 @@ path, or a slot folder of `<project>.ws`).
   with no running `ws run` session (`ws/session-active`), its tree and marker
   in place (`ws/marker-mismatch`, `ws/tree-missing`, ...), a linked worktree
   of the project's repository (`ws/recycle-not-linked`; never the project's
-  own tree, `ws/recycle-project-tree`), that no process of yours uses (the
+  own tree, `ws/recycle-project-tree`) that nobody has locked (`git worktree
+  lock`: `ws/worktree-locked`, also when the lock comes after the plan), that no process of yours uses (the
   holder scan of `ws reclaim --stale`: `ws/recycle-in-use`; a process it
   cannot inspect makes it `ws/cannot-tell`, exit 3, unless `--sudo-scan`
   reads those through `sudo -n`; one that began less than ten seconds before
@@ -2378,8 +2379,9 @@ path, or a slot folder of `<project>.ws`).
   note in the plan and the report (`notes` in `--json`) names the settings
   that go, not their values. The worktree's own refs go, named in a note; a
   branch, tag or remote holds what they named, or the tree was refused. So do
-  sparse-checkout patterns, `ORIG_HEAD`, `FETCH_HEAD` and a message left for the
-  next commit. HEAD's reflog stays: it can be the last name of a commit.
+  sparse-checkout patterns, `ORIG_HEAD`, `FETCH_HEAD` and texts that Git's
+  commands left for an editor. The reflogs of HEAD and of `ORIG_HEAD` and its
+  like stay: they can be the last name of a commit.
 - **Generated build configuration.** An ignored local `.cargo/config.toml`
   is rescued and cleared like other local settings. Keeping the slot path
   preserves path-keyed build output, but does not preserve the configuration

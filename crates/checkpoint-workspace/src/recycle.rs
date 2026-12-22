@@ -112,7 +112,7 @@ use crate::create::{index, Method, NewPlan, NewRequest};
 use crate::git::{run as git_run, run_writing};
 use crate::observe::{observe_files, Walked};
 use crate::policy::ResolvedPolicy;
-use crate::reclaim::{advice, Blocker, StoreIdentity};
+use crate::reclaim::{advice, advice::branch_command, Blocker, StoreIdentity};
 use crate::registry::{
     now_iso, read_marker_at, CreateInfo, GitRecord, ReclaimInfo, Record, RecycleInfo, RecycledFrom,
     Registry, BACKEND_RECYCLED, CREATE_DONE, CREATE_INTENT, MARKER_FILE, PHASE_DONE,
@@ -144,8 +144,13 @@ pub use execute::{execute, execute_or_stop, Stopped};
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
 use {
-    clean::judge_worktree_state, eligible::*, execute::*, holders::*, staged::*,
-    times::PlacingTime, util::*,
+    clean::{judge_worktree_state, look_at_worktree_state, refuse_a_lock},
+    eligible::*,
+    execute::*,
+    holders::*,
+    staged::*,
+    times::PlacingTime,
+    util::*,
 };
 
 /// Every staging container a recycle makes starts with this.
