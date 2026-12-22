@@ -81,7 +81,10 @@ fn every_refusal_code_named_in_the_cli_page_exists_in_the_source() {
     let source = all_source();
     let mut missing = Vec::new();
     for token in backticked(&cli_doc()) {
-        if is_code(&token) && !source.contains(&format!("\"{token}\"")) {
+        // A code is a string of its own, or opens a message (`"code: ..."`).
+        let defined =
+            source.contains(&format!("\"{token}\"")) || source.contains(&format!("\"{token}: "));
+        if is_code(&token) && !defined {
             missing.push(token);
         }
     }

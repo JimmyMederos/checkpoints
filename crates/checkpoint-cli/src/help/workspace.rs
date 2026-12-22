@@ -13,8 +13,8 @@ git facts and whether the workspace's save head already holds the tree. An
 unmanaged tree compares the current project head.
 <path> defaults to here. The store defaults to the root's valid workspace
 marker, then <path>/.checkpoints. Marker and registry identity must agree
-for a registered tree. Checkpoints skips stat cache updates and disables Git's
-optional index refresh. Configured Git clean or process filters may run and
+for a registered tree. Checkpoints writes nothing and disables Git's optional
+index refresh. Configured Git clean or process filters may run and
 write when Git rechecks files.
 On macOS, Checkpoints skips and reports mounted volumes inside the tree,
 including under ignored paths.";

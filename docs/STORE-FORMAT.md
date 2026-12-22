@@ -73,7 +73,7 @@ wherever `--store` points).
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
 | `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
-| `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`) and `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
+| `cache/` | Derived and non-authoritative: `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. `cache/stat-*.bin` is a stat table older versions wrote; nothing reads it, and it may be deleted. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
 Rules:
@@ -99,11 +99,9 @@ Rules:
   Test for the removal-marker name contract:
   `fs/tests/public_contract.rs :: removal_marker_name_contract_is_exact`.
 - L5. A name at the store root that is not in the list above is an **unknown
-  member**: reported by salvage as evidence, never damage and never an error.
-  Tests: `salvage/tests/unknown_members.rs :: strays_in_the_store_root_are_reported_and_are_not_damage`,
-  `every_member_the_engine_writes_at_the_root_is_known`;
-  `cli/tests/store_root_members.rs :: a_store_the_engine_has_used_has_no_unknown_members_and_a_stray_is_reported`
-  (closes H41).
+  member**: left alone, never damage and never an error. Test:
+  `cli/tests/store_root_members.rs ::
+  a_used_store_has_only_the_documented_members_and_a_stray_is_harmless`.
 
 Tests for L2-L4: `format/src/heads.rs :: name_rule_refuses_with_exact_code_and_detail`,
 `head_filename_maps_slash_and_json_suffix`, `ids.rs :: refuses_everything_else_with_exact_codes`,
@@ -196,12 +194,11 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
   `record/integrity-mismatch`. Tests: `format/src/records.rs ::
   minted_record_verifies_and_decodes`, `content_tamper_fails_id_check`,
   `derived_key_tamper_fails_integrity_check`, `derived_keys_exclusion_is_exact`;
-  `salvage/tests/hostile.rs :: tampered_record_fails_id_and_serial_tamper_fails_integrity`.
+  `recover/tests/damaged_records.rs :: ref_and_list_verify_record_id_and_integrity_hashes`.
 - R3a. A read is bound to the id it was asked for: a record that verifies on
   its own but is filed under another id (`records/<hh>/<X>.json` holding
-  record Y) is `record/misfiled`, which verify reports DAMAGED. Salvage
-  re-files such a record under its verified id. Tests: `history/tests/hostile.rs
-  :: a_record_filed_under_another_id_is_refused_not_served`;
+  record Y) is `record/misfiled`, which verify reports DAMAGED. Tests:
+  `history/tests/hostile.rs :: a_record_filed_under_another_id_is_refused_not_served`;
   `integrity/tests/verify/evidence.rs :: a_record_filed_under_another_records_id_is_damaged_not_intact`.
 - R4. Hashes verify over the **parsed** object, not the file bytes: a record
   file with non-canonical whitespace or key order still verifies if its content
@@ -218,8 +215,7 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 - C1. `integrity = sha256(canonical(config - {integrity}))`.
 - C2. Verified only when `config.integrity` is a string; a mismatch is
   `store/config-tampered`. Tests: `format/src/config.rs :: tampered_config_refuses`,
-  `absent_integrity_is_not_checked`; `salvage/tests/hostile.rs ::
-  tampered_config_is_damaged_and_never_restamped`.
+  `absent_integrity_is_not_checked`.
 - C3. The hash is **unkeyed**: tamper-evident against accident, not resistant
   to a writer who recomputes it. That is an honest limit, not a bug.
 - C4. An absent or non-string `integrity` on a store **with** records is
@@ -354,13 +350,13 @@ retired ones.
   `an_append_goes_on_past_damage_and_keeps_every_byte_of_it`,
   `undo_and_redo_never_reach_back_past_damage`;
   `integrity/tests/verify/evidence.rs :: a_torn_last_journal_line_is_tolerated_an_interior_tear_is_not`;
-  `salvage/src/journal.rs :: blank_lines_drop_anywhere`, `torn_interior_line_is_damage`;
+  `history/tests/store_behavior.rs :: blank_journal_lines_drop_anywhere`;
   `history/tests/hostile.rs :: symlinked_journal_is_refused_not_swallowed_as_torn_tail`.
   Unknown-kind pass-through is **[no test]**.
 - V10. **Head files whose embedded `name` disagrees with the filename.** Heads
   are not self-validating on read; a reader MUST NOT add a name-versus-filename
-  cross-check that refuses a store the original engine opens. The mismatch is
-  reported by salvage and never refused. The recovery-relevant field is
+  cross-check that refuses a store the original engine opens. The
+  recovery-relevant field is
   `checkpoint_id`. **[no test]** for the mismatch case.
 - V11. **Pruned (retired) ancestors**: reading one yields state `pruned`, and
   walks report `complete: false`. **Format-locked.** Tests:
@@ -508,17 +504,11 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `integrity/tests/verify/evidence.rs ::
   sealed_values_are_said_once_and_called_neither_damaged_nor_intact`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
-  / cannot-tell with reasons, never to a confident answer. In
-  `checkpoint-salvage`, a referenced blob that fails authentication
-  (`State::Damaged`) also flips `reachability.complete` to `false` (recording
-  `object-unreadable` with `code: "cas/corrupt-object"` while keeping the blob
-  marked in `reachability.objects`), because reconstruction excludes damaged
-  blobs. Tests:
+  / cannot-tell with reasons, never to a confident answer. Tests:
   `history/tests/reachability_malformed.rs :: every_silently_shortened_head_target_class_is_cannot_tell`,
   `every_silently_shortened_parent_class_blocks_a_compound_walk`;
   `integrity/tests/verify/evidence.rs :: an_unreadable_lane_manifest_is_cannot_tell_on_both_legs`;
-  `salvage/tests/hostile.rs :: corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named`,
-  `unreferenced_damaged_blob_keeps_reachability_complete`.
+  `corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named`.
 - `prove` classifies an object its rehearsal could not read the way `verify`
   does: an errno from the list above, or our own size budget, is
   `prove/restore-cannot-tell` (exit 3), never "not proved"; a corrupt or
@@ -528,7 +518,7 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `cli/tests/cli.rs :: prove_exits_three_when_an_object_cannot_be_read`.
 - A budget breach on read is cannot-tell-class: a statement about our limit, not
   about the bytes. Tests: `integrity/tests/verify/evidence.rs :: an_oversized_head_is_cannot_tell_never_damaged`;
-  `salvage/tests/budgets.rs :: record_over_calibrated_default_is_cannot_tell_naming_the_override`.
+  `a_truncated_record_is_damaged_and_an_oversized_one_is_cannot_tell`.
 - A pack that is present but cannot be loaded makes "not found" cannot-tell,
   never absent. For the pack itself (`pack-readable`), `UnreadablePackCause`
   classifies `Io` (open, read, or metadata errors) and `Unsupported` (a newer
@@ -568,8 +558,8 @@ Any PRESENT member that fails a checkable invariant:
   `store/config-unreadable`; the CONTROL FLOW at each site (typed refusal,
   degrade, or error) is contract-locked, and the wording of a parser message is
   an implementation detail. Tests: `format/src/config.rs ::
-  unreadable_config_refuses_with_cause`; `salvage/tests/hostile.rs ::
-  truncated_record_is_damaged_not_served`, `corrupt_and_truncated_blobs_are_damaged_with_the_actual_hash_named`.
+  unreadable_config_refuses_with_cause`; `integrity/tests/verify/evidence.rs ::
+  a_truncated_record_is_damaged_and_an_oversized_one_is_cannot_tell`.
 
 ### 7.3 NOT-A-STORE
 
@@ -864,7 +854,7 @@ footer   (fixed 56 bytes, at EOF)
 ```
 
 - `entry_offset` points at the entry's codec byte. The entry header repeats the
-  hash and length so salvage can walk a pack whose index is damaged.
+  hash and length so that a pack whose index is damaged can still be walked.
 - `written_at_ms` is when the object first entered the store. GC's grace window
   uses it instead of file mtime. Merging keeps the **oldest** `written_at_ms`
   among duplicates; it never resets.
@@ -935,7 +925,7 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   `parallel_saves_and_collections_lose_nothing_and_keep_the_pack_set_small`
   (H22); `store/src/publish/packs.rs :: plan_skips_peers_that_are_too_large_to_be_geometric`.
 
-### 11.5 GC, verify, salvage, recover on packs
+### 11.5 GC, verify, recover on packs
 
 - GC inventory requires every file in `objects/pack/` to be `<64 hex>.pack`, a
   regular file whose index loads from the witnessed inode; anything else makes
@@ -977,11 +967,6 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
   `Malformed` and `NotRegular` -> DAMAGED). The report carries a `packs` key
   only for a store with packs: `{count, objects, unreadable[], unknown[]}`.
   Tests: `store/tests/verify_packs.rs`.
-- Salvage (`checkpoint-salvage::pack`, independent of `checkpoint-cas`): uses
-  the index when it loads, otherwise walks entries from the header and keeps
-  every entry whose bytes re-hash to the header hash, reporting the pack as
-  damaged (`cas/pack-index-damaged`). Test: `salvage/tests/packs.rs ::
-  a_torn_index_is_damage_but_the_entries_are_walked_and_kept`.
 - Recover (`checkpoint-recover::pack`, independent of both): consulted only on a
   loose miss or loose re-hash failure; strict index only; a corrupt packed copy
   is `BLOB CORRUPT`, never served. Tests: `recover/tests/packs.rs`.

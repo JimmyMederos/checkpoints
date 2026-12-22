@@ -172,6 +172,9 @@
   touched, and what this store has saved of the workspace stays, with the command
   that gets the files. A project's own workspaces are refused, also after it was
   moved. The `ws/other-store` refusal and `ws list` name the command.
+- `save` and `ws` commands no longer write `cache/stat-*.bin` into the store. Nothing read
+  the content of files from it, and saves are no slower without it. A file that is
+  still there is ignored; you may delete it.
 - **More commands in messages can be pasted as they are** (Linux and macOS, as on
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a

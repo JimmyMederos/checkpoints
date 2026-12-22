@@ -43,7 +43,7 @@ pub mod payload;
 mod pipeline;
 mod size_report;
 pub mod stable_read;
-pub mod stat_cache;
+pub mod stat;
 pub mod walk;
 
 pub use ignore::{
@@ -51,18 +51,15 @@ pub use ignore::{
     IgnoreSet, IGNORE_FILE,
 };
 pub use payload::{
-    capture_files, capture_files_cached, capture_notices, is_legacy_root_identity, iso8601_utc,
-    legacy_root_identity, normalize_scope_selectors, root_identity, CaptureOutcome, CaptureRequest,
-    CaptureSink, MemorySink, Notice, NoticeRow, ROOT_ID_PREFIX,
+    capture_files, capture_notices, is_legacy_root_identity, iso8601_utc, legacy_root_identity,
+    normalize_scope_selectors, root_identity, CaptureOutcome, CaptureRequest, CaptureSink,
+    MemorySink, Notice, NoticeRow, ROOT_ID_PREFIX,
 };
 pub use size_report::{size_report, SizeCategory, SizeReport, SizeReportRequest, SizeSuggestion};
 pub use stable_read::{
     read_for_capture, RaceProbe, MAX_CAPTURE_FILE_BYTES, MAX_STABILITY_ATTEMPTS,
 };
-pub use stat_cache::{
-    cache_file_for, hash_files_cached, hash_files_cached_stamped, StatCache, StatCacheOptions,
-    StatStamp, DEFAULT_RACY_MARGIN,
-};
+pub use stat::{hash_files, StatStamp};
 pub use walk::{
     observe_tree, walk_tree, walk_tree_strict, Boundary, ObserveOptions, ObservedWalk, PrunedRow,
     SkippedRow, UnreadableRow, WalkBudgets, WalkEntryKind, WalkOutput, WalkedEntry,

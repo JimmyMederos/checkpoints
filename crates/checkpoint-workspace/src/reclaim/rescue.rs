@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use checkpoint_capture::payload::CaptureRequest;
-use checkpoint_capture::stat_cache::default_threads;
+use checkpoint_capture::stat::default_threads;
 use checkpoint_capture::Boundary;
 use checkpoint_cas::BlobReader;
 use checkpoint_format::error::refusal;
@@ -522,15 +522,7 @@ fn check_tree_inner(
         }
         _ => None,
     };
-    let (saved, unreadable) = saved::check(
-        loaded,
-        &store_root,
-        &root,
-        &rooted,
-        &walked.entries,
-        &policy,
-        0,
-    );
+    let (saved, unreadable) = saved::check(loaded, &rooted, &walked.entries, &policy, 0);
     let saved = if unreadable.is_empty() {
         saved
     } else {
