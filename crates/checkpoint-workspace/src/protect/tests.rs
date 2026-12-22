@@ -29,23 +29,15 @@ fn a_listing_is_read_with_any_name_and_every_word_about_it() {
     assert_eq!(linked_ones(b"").unwrap_err().code, "protect/git-failed");
 }
 
-/// A notice names eight of what a save has not.
+/// The first eight of what a save has not, and how many more there are.
 #[test]
 fn what_a_save_has_not_is_named_or_counted() {
-    let world = World::new("left-out");
-    let tree = &world.one();
-    let nested = |n: usize| {
-        let path = tree.join(format!("in/{n}"));
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join(".git"), "").unwrap();
-        Listed {
-            path: Some(path),
-            ..Listed::default()
-        }
+    let listed = Listed {
+        path: Some(PathBuf::from("/w/in/0")),
+        ..Listed::default()
     };
-    let listed: Vec<Listed> = (0..10).map(nested).collect();
-    let said = |code: &str, total_skipped: usize| {
-        let named = (0..8).map(|n| (format!("in/{n}"), "nested worktree".to_string()));
+    let said = |code: &str, rows: usize, total_skipped: usize| {
+        let named = (0..rows).map(|n| (format!("in/{n}"), "it".to_string()));
         let notice = reclaim::SaveNotice {
             code: code.to_string(),
             level: "info".to_string(),
@@ -60,12 +52,16 @@ fn what_a_save_has_not_is_named_or_counted() {
             notices: vec![notice],
             store_notices: Vec::new(),
         };
-        left_out(tree, &listed, &IgnoreSet::none(), &saved)
+        left_out(Path::new("/w"), std::slice::from_ref(&listed), &saved)
     };
     let nested = "files/nested-worktree-skipped";
-    assert_eq!(said(nested, 10), Vec::<String>::new(), "each has a row");
-    assert_eq!(said(nested, 11), [format!("1 more [{nested}]")]);
-    let sockets = said("files/special-skipped", 10);
+    assert_eq!(said(nested, 1, 1), Vec::<String>::new(), "it has a row");
+    let many = said(nested, 12, 12);
+    assert!(
+        many[0].contains("in/8") && many[0].contains("3 more"),
+        "{many:?}"
+    );
+    let sockets = said("files/special-skipped", 8, 10);
     assert!(sockets[0].contains("in/7") && sockets[0].contains("2 more"));
 }
 
@@ -285,59 +281,32 @@ fn a_worktree_that_goes_before_its_save_is_an_ordinary_result() {
 }
 
 /// HAZARDS H214: `git worktree remove` deletes file by file, and a save can
-/// look in between.
+/// look in between. The one before it is a save of the same head.
 #[test]
 fn a_save_of_a_half_deleted_worktree_does_not_hide_the_whole_one() {
     let world = World::new("half");
     let (dir, one) = (world.project().dir, world.one());
-    let done = world.run(&|| {}, &|| {});
-    assert_eq!(done.rows[0].state, RowState::Protected);
-    let whole = done.rows[0].checkpoint.clone().unwrap();
-
+    let whole = world.run(&|| {}, &|| {}).rows[0].checkpoint.clone();
     let half = || fs::remove_file(one.join(".env")).unwrap();
     let rest = || drop(git(&dir, &["worktree", "remove", "--force", "../one"]));
     fs::write(one.join("note"), "x").unwrap();
     let done = world.run(&half, &rest);
-    assert_eq!(
-        done.rows[0].state,
-        RowState::NotProtected,
-        "{:?}",
-        done.rows
-    );
+    let row = &done.rows[0];
+    assert_eq!(row.state, RowState::NotProtected, "{:?}", done.rows);
+    assert_ne!(row.checkpoint, whole);
     let removed = match done.removed.first() {
         Some(record) => record.clone(),
         None => world.run(&|| {}, &|| {}).removed[0].clone(),
     };
-    let info = removed.worktree.clone().unwrap();
-    assert_eq!(info.fuller_save.as_deref(), Some(whole.as_str()));
-    let commands = reclaim::recover_commands(&dir.join(".checkpoints"), &removed);
-    assert_eq!(commands.len(), 2, "{commands:?}");
-    assert!(commands[1].contains(&whole), "{commands:?}");
-}
-
-/// Which save has more is then not known, and that is said.
-#[test]
-fn a_save_that_cannot_be_compared_is_named() {
-    let world = World::new("unread");
-    let (dir, one) = (world.project().dir, world.one());
-    let first = world.run(&|| {}, &|| {}).rows[0]
-        .checkpoint
-        .clone()
-        .unwrap();
-    fs::write(one.join("note"), "x").unwrap();
-    world.run(&|| {}, &|| {});
     let store = dir.join(".checkpoints");
-    let record = store
-        .join("records")
-        .join(&first[..2])
-        .join(format!("{first}.json"));
-    fs::remove_file(record).unwrap();
-    git(&dir, &["worktree", "remove", "--force", "../one"]);
-    let removed = world.run(&|| {}, &|| {}).removed[0].clone();
     let said = reclaim::if_removed(&store, &removed).unwrap();
-    assert!(said.contains("brings its files back"), "{said}");
-    let unread = format!("not known: {first} cannot be read");
-    assert!(said.contains(&unread), "{said}");
+    let head = removed.rescue_head.as_deref().unwrap();
+    let (last, before) = said.split_once('\n').unwrap();
+    assert!(
+        last.contains("materialize") && last.contains(head),
+        "{said}"
+    );
+    assert!(before.contains("log") && before.contains(head), "{said}");
 }
 
 #[test]

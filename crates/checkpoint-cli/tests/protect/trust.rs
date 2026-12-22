@@ -5,6 +5,7 @@ use super::*;
 
 use ws_sandbox::snapshot;
 
+/// Whatever is below the id is not read.
 fn forge(tree: &Path, id: &str, store: &str) {
     fs::write(git_dir(tree).join("ckpt-id"), format!("{id}\n{store}\n")).unwrap();
 }
@@ -44,9 +45,6 @@ fn an_id_leads_to_no_store_that_does_not_know_the_worktree() {
             };
             assert!(out.stderr.contains(code), "{args:?}: {}", out.stderr);
             assert!(!out.stderr.contains("app/.checkpoints:"), "{}", out.stderr);
-            if code == "cli/no-project" {
-                assert!(out.stderr.contains("copy"), "{args:?}: {}", out.stderr);
-            }
         }
         let doc = forged.set_up();
         assert_eq!(state(&doc, "one"), "protected");
@@ -126,4 +124,109 @@ fn a_worktree_that_may_be_another_stores_is_not_claimed() {
     }
     drop(guard);
     assert_eq!(state(&world.run(0), "one"), "protected");
+}
+
+/// The record of `id` in the store of `from`, as a hostile store can have it.
+fn plant(from: &World, id: &str, into: &World, name: &str) {
+    let record = fs::read_to_string(from.record_file(id)).unwrap();
+    let store = |world: &World| format!("\"store\":\"{}\"", world.store().display());
+    let record = record.replace(&store(from), &store(into));
+    let record = record.replace("\"name\":\"one\"", &format!("\"name\":\"{name}\""));
+    fs::write(into.record_file(id), record).unwrap();
+}
+
+/// A project that somebody else packed can have any record: one that is called
+/// `.`, say, and leads to a worktree of another project here.
+#[test]
+fn a_planted_record_of_another_projects_worktree_saves_nothing_of_it() {
+    let victim = World::new("target");
+    let its = id(&victim.set_up(), "one");
+    let secret = "only-the-victim-has-this\n";
+    fs::write(victim.at("one").join(".env"), secret).unwrap();
+    for name in [".", "..", "a/b", "tool"] {
+        let evil = World::new("planted");
+        evil.set_up();
+        plant(&victim, &its, &evil, name);
+        for given in [name, victim.at("one").to_str().unwrap(), &its] {
+            let out = evil.ckpt_in(&evil.at("one"), &["ws", "save", given]);
+            let said = format!("{}{}", out.stdout, out.stderr);
+            assert!(
+                !said.contains(victim.at("one").to_str().unwrap()) || out.code != 0,
+                "{name} {given}: {said}"
+            );
+        }
+        assert!(
+            !evil
+                .store()
+                .join("heads")
+                .join(format!("{its}.json"))
+                .exists(),
+            "{name}"
+        );
+    }
+    // A folder has a path, whatever the names are.
+    let out = victim.ckpt_in(&victim.at("one"), &["ws", "save", "."]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+}
+
+/// Another folder of Git's is another worktree, also when the first one is gone.
+#[test]
+fn a_copied_id_is_no_move_when_the_first_worktree_is_gone() {
+    let world = World::new("sibling");
+    let one = id(&world.set_up(), "one");
+    let two = world.add("two");
+    forge(&two, &one, world.store().to_str().unwrap());
+    world.remove("one");
+    let run = world.run(0);
+    assert_ne!(id(&run, "two"), one);
+    let removed = get(&run, &["removed"]).as_array().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(text(&removed[0], &["workspace", "workspace_id"]), one);
+}
+
+/// The store is the one of the project's own folder, as Git leads there.
+#[test]
+fn a_store_on_the_way_is_not_the_one_of_a_worktree() {
+    let world = World::new("rogue");
+    let one = id(&world.set_up(), "one");
+    assert_eq!(
+        fs::read_to_string(git_dir(&world.at("one")).join("ckpt-id")).unwrap(),
+        format!("{one}\n")
+    );
+    let sub = world.at("one").join("sub");
+    fs::create_dir(&sub).unwrap();
+    let own = world.store();
+    for rogue in [world.0 .0.clone(), world.at("one")] {
+        let out = world.ckpt_in(&rogue, &["init", "--store", ".checkpoints"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        for args in [
+            &["ws", "list", "--json"][..],
+            &["protect", "status", "--json"],
+        ] {
+            let out = world.ckpt_in(&sub, args);
+            let said = format!("{}{}", out.stdout, out.stderr);
+            assert!(
+                said.contains(&format!("\"store\": \"{}\"", own.display())),
+                "{args:?}: {said}"
+            );
+        }
+        fs::remove_dir_all(rogue.join(".checkpoints")).unwrap();
+    }
+}
+
+#[test]
+fn a_project_that_was_moved_goes_on_with_its_worktrees() {
+    let world = World::new("moved-project");
+    let one = id(&world.set_up(), "one");
+    let app = world.at("elsewhere");
+    fs::rename(world.app(), &app).unwrap();
+    git(
+        &app,
+        &["worktree", "repair", world.at("one").to_str().unwrap()],
+    );
+    let out = world.ckpt_in(&app, &["protect", "--run", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(id(&json(&out), "one"), one);
+    let out = world.ckpt_in(&world.at("one"), &["ws", "save", "."]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }

@@ -17,7 +17,7 @@
 //!   "worktrees": [ { "path", "state": "protected" | "not_protected" | "left_alone",
 //!       "reason", "name", "workspace_id", "checkpoint", "saved_at",
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
-//!   "removed": [ { "workspace": { <registry record> }, "recover": [ "ckpt ..." ] } ],
+//!   "removed": [ { "workspace": { <registry record> }, "recover": "ckpt ..." | null } ],
 //!   "registered": n, "saved": n,              // by this run
 //!   "protected": n, "not_protected": n, "left_alone": n }
 //! ```
@@ -35,7 +35,7 @@ use checkpoint_workspace::registry::{git_ignores, is_history, Record, Registry, 
 use checkpoint_workspace::starter;
 
 use crate::args::{FlagValue, ParsedArgs};
-use crate::emit::{bytes, emit};
+use crate::emit::emit;
 use crate::log_view::age;
 use crate::store::{
     explicit_store_root, has_default_name, now_ms, resolve_store, CliError, OpenedStore,
@@ -46,8 +46,6 @@ use crate::ws_registry_verbs::{public_record, recover_json};
 const SCHEMA: i64 = 1;
 /// Of how many removed worktrees `status` shows what brings them back.
 const REMOVED_SHOWN: usize = 5;
-/// From here on the plan says of a folder that much will be saved of it.
-const MUCH: f64 = 1024.0 * 1024.0 * 1024.0;
 
 fn refused(code: &'static str, message: String) -> CliError {
     refusal(code, message, JsonObject::new()).into()
@@ -124,29 +122,29 @@ fn as_command(parsed: &ParsedArgs, store: &Path, root: &Path) -> ParsedArgs {
     args
 }
 
-/// The store and the project of the repository that `at` is in, or that `--store`
-/// names. A store above `at` that is another repository's (of a submodule's
-/// parent, say) is not it.
+/// The folder of the main worktree of the repository `common`, which `at` is in.
+/// `None`: Git has none, or for a linked worktree of a submodule does not say it.
+fn main_folder(at: &Path, common: &Path, is_linked: bool) -> Option<PathBuf> {
+    if !is_linked {
+        return protect::top(at);
+    }
+    let main = protect::top(common.parent()?)?;
+    same_path(&main.join(".git"), common).then_some(main)
+}
+
+/// The store in the main folder of the repository that `at` is in, or the one that
+/// `--store` names, and its project.
 fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>, CliError> {
-    let here = protect::repository(at)?.map(|(common, _)| common);
+    let here = protect::repository(at)?;
+    let store = if parsed.flag("store").is_some() {
+        Some(explicit_store_root(parsed)?)
+    } else {
+        let (common, is_linked) = here.as_ref().ok_or_else(|| no_git(at))?;
+        main_folder(at, common, *is_linked).map(|main| main.join(DEFAULT_STORE_DIR))
+    };
     // Of a run that was stopped there can be the empty folder.
     let is_store = |dir: &PathBuf| std::fs::read_dir(dir).is_ok_and(|mut all| all.next().is_some());
-    let store = if parsed.flag("store").is_some() {
-        Some(explicit_store_root(parsed)?).filter(is_store)
-    } else {
-        let Some(common) = &here else {
-            return Err(no_git(at));
-        };
-        let whose = |store: &PathBuf| store.parent().and_then(|dir| protect::repository(dir).ok());
-        let above = at.ancestors().chain(common.parent());
-        let mut stores = above
-            .map(|dir| dir.join(DEFAULT_STORE_DIR))
-            .filter(is_store);
-        stores.find(
-            |store| matches!(whose(store), Some(Some((theirs, _))) if same_path(&theirs, common)),
-        )
-    };
-    let Some(store) = store else {
+    let Some(store) = store.filter(is_store) else {
         return Ok(None);
     };
     let dir = store.parent().filter(|_| has_default_name(&store));
@@ -154,8 +152,8 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
         return Err(store_elsewhere(&store));
     };
     // One beside a bare repository is in none: then what `at` is in was meant.
-    let theirs = protect::repository(&dir)?.map(|(common, _)| common);
-    let common = theirs.or(here).ok_or_else(|| no_git(&dir))?;
+    let theirs = protect::repository(&dir)?.or(here);
+    let (common, _) = theirs.ok_or_else(|| no_git(&dir))?;
     let opened = resolve_store(&as_command(parsed, &store, &dir))?;
     Ok(Some((opened, Project { dir, common })))
 }
@@ -236,9 +234,8 @@ fn set_up(
     }
     if !saved {
         plan.push(format!(
-            "save {} once, with files that Git ignores, such as .env: {}",
-            project.dir.display(),
-            how_much(&project, std::slice::from_ref(&project.dir))
+            "save {} once, with files that Git ignores, such as .env",
+            project.dir.display()
         ));
     }
     let listed = protect::worktrees(&project)?;
@@ -247,18 +244,7 @@ fn set_up(
          in Git's own folder of it. Nothing is written in the worktree itself",
         listed.len()
     ));
-    let records = Registry::open(&store).list()?.records;
-    let is_saved = |tree: &PathBuf| {
-        let mut saved = records.iter().filter(|r| r.rescue_head.is_some());
-        saved.any(|r| !is_history(&r.state) && same_path(Path::new(&r.path), tree))
-    };
-    let unsaved = listed.into_iter().filter_map(|at| at.path);
-    let unsaved: Vec<PathBuf> = unsaved.filter(|tree| !is_saved(tree)).collect();
-    plan.push(format!(
-        "save each of them, with files that Git ignores. Not saved yet: {}, {}",
-        unsaved.len(),
-        how_much(&project, &unsaved)
-    ));
+    plan.push("save each in which something changed, with files that Git ignores".to_string());
     if !parsed.flag_bool("json") {
         writeln!(stdout, "ckpt protect, for {}, will", project.dir.display())?;
         for step in &plan {
@@ -295,33 +281,6 @@ fn set_up(
     Ok((opened, project, changes))
 }
 
-/// How much the first save of each of `trees` has, together, and which have
-/// [`MUCH`]. What two of them both have is in the store once.
-fn how_much(project: &Project, trees: &[PathBuf]) -> String {
-    let (mut all, mut large, mut unknown) = (0.0, String::new(), 0);
-    for tree in trees {
-        let Ok(size) = protect::size_of(&project.dir, tree) else {
-            unknown += 1;
-            continue;
-        };
-        all += size.bytes;
-        if size.bytes >= MUCH {
-            let (at, most) = size.most.unwrap_or_default();
-            large += &format!(
-                "\n      {} has {}, {} of it in {at}: what .ckptignore names is not saved",
-                tree.display(),
-                bytes(size.bytes),
-                bytes(most)
-            );
-        }
-    }
-    let unknown = match unknown {
-        0 => String::new(),
-        n => format!(" (and {n} that could not be looked at)"),
-    };
-    format!("{} at most{unknown}{large}", bytes(all))
-}
-
 /// The lines that another command of ckpt's says.
 fn said(run: impl FnOnce(&mut Vec<u8>) -> Result<i32, CliError>) -> Result<Vec<String>, CliError> {
     let mut out = Vec::new();
@@ -340,12 +299,7 @@ fn new_project(parsed: &ParsedArgs, cwd: &Path) -> Result<Project, CliError> {
         dir: dir.to_path_buf(),
         common: common.clone(),
     };
-    let top = if is_linked {
-        common.parent().and_then(protect::top)
-    } else {
-        protect::top(&cwd)
-    };
-    let Some(top) = top else {
+    let Some(top) = main_folder(&cwd, &common, is_linked) else {
         return Err(bare_repository(&project(&cwd)));
     };
     if crate::discover::home_dirs()
@@ -592,7 +546,8 @@ fn commit_line(row: &Row) -> Option<String> {
 
 fn removed_lines(store: &Path, record: &Record) -> Vec<String> {
     let mut lines = vec![format!("  removed        {}", record.path)];
-    lines.extend(if_removed(store, record).map(|said| format!("      {said}")));
+    let said = if_removed(store, record).unwrap_or_default();
+    lines.extend(said.lines().map(|line| format!("      {line}")));
     lines
 }
 

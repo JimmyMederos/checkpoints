@@ -12,9 +12,9 @@ pub(super) const PROTECT: Verb = Verb {
         "ckpt protect status [--store <dir>] [--json]",
     ],
     about: "\
-Run once in the project's folder. It says what it will change and how much it
-will save, makes a store that only your account can open if there is none,
-saves the project if it was never saved, and does one run.
+Run once in the project's folder. It says what it will change, makes a store
+that only your account can open if there is none, saves the project if it was
+never saved, and does one run.
 A run asks Git for its linked worktrees, registers each new one as `ckpt ws
 adopt` does, follows one that was moved, and saves each in which something
 changed, files that Git ignores (.env) included, but no build output. One that

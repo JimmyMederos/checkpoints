@@ -284,15 +284,7 @@ pub(super) fn of_another_store(
     // As on the other systems: not there is not the same as not to be told.
     match Registry::open(store).ask(&other, &marker.workspace_id) {
         owner::Named::This => return Ok(()),
-        owner::Named::Unknown(why) => {
-            return Err(owner::unknown_tree(
-                marker,
-                tree,
-                &tree.join(MARKER_FILE),
-                &other,
-                &why,
-            ))
-        }
+        owner::Named::Unknown(why) => return Err(owner::unknown_tree(marker, tree, &other, &why)),
         _ => {}
     }
     let asked = other.clone();
@@ -303,13 +295,7 @@ pub(super) fn of_another_store(
     });
     let Some(looked) = looked else {
         let why = "it did not answer in time";
-        return Err(owner::unknown_tree(
-            marker,
-            tree,
-            &tree.join(MARKER_FILE),
-            &other,
-            why,
-        ));
+        return Err(owner::unknown_tree(marker, tree, &other, why));
     };
     let (real, listing) = looked.map_err(|err: String| {
         gone(format!("{}, which cannot be read ({err})", other.display()))

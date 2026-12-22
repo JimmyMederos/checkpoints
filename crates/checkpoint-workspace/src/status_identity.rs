@@ -79,6 +79,12 @@ pub fn says_workspace(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join(MARKER_FILE)).is_ok() || by_id(dir).is_some()
 }
 
+/// The registered worktree that `dir` is in, by the id in Git's folder of it.
+pub fn worktree_around(dir: &Path) -> Option<PathBuf> {
+    let around = dir.ancestors().find(|dir| by_id(dir).is_some());
+    around.map(Path::to_path_buf)
+}
+
 /// Locate the store named by a valid workspace marker at `root`, if present.
 /// This only discovers a candidate: [`crate::workspace_status`] also checks
 /// its registry before comparing any saved data. Never follows a marker link.

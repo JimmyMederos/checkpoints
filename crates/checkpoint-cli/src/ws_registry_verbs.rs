@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::{
-    forget_command, recover_commands, selector as named, status_command, verify_command,
+    forget_command, recover_command, selector as named, status_command, verify_command,
 };
 use checkpoint_workspace::registry::{
     liveness, AdoptKind, AdoptOutcome, AdoptRequest, Listing, Liveness, MarkerState, PathState,
@@ -460,7 +460,7 @@ fn add_statuses(rows: &mut [Row], store: &std::path::Path) {
 ///               | "creating" | "reclaiming" | "reclaimed" | "quarantined"
 ///               | "held" | "restoring" | "recycling" | "recycled"
 ///               | "preserved" | "damaged" | "removed",
-///       "recover": [ "ckpt materialize ..." ],  // only of a removed one
+///       "recover": "ckpt materialize ..." | null,  // only of a removed one
 ///       "other_store": null | "<store dir>",  // the project it is of, when
 ///                                // that is another one than this store's
 ///       "torn_risk": null | "restarted" | "restart_unknown",  // see `ws verify`
@@ -545,11 +545,12 @@ pub(crate) fn list_json(store: &std::path::Path, listing: &Listing, rows: &[Row]
     ]))
 }
 
-/// The commands that bring back the files of a workspace that Git removed.
+/// The command that brings back the files of a workspace that Git removed.
 pub(crate) fn recover_json(store: &std::path::Path, record: &Record) -> JsonValue {
-    let commands = recover_commands(store, record).into_iter();
-    let plain = commands.map(|command| JsonValue::from(command.trim_matches('`')));
-    JsonValue::Array(plain.collect())
+    let command = recover_command(store, record);
+    command.map_or(JsonValue::Null, |command| {
+        JsonValue::from(command.trim_matches('`'))
+    })
 }
 
 /// A record the lifecycle is done with: reclaimed (the tree deleted, its

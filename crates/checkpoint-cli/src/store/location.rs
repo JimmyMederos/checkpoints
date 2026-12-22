@@ -3,6 +3,7 @@
 use super::{CliError, DEFAULT_STORE_DIR};
 use crate::args::ParsedArgs;
 use crate::discover::{self, NotFound, Origin, Search, StoreLocation};
+use checkpoint_workspace::worktree_around;
 use std::path::{Component, PathBuf};
 
 /// `path.resolve(store ?? ".checkpoints")` — lexical only (no symlink
@@ -91,13 +92,15 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
 /// project. The marker counts only when the walk passed it before reaching a
 /// store (a marker beside the store is the project directory's own), and only
 /// for the `ws` verbs: `ckpt save` there is refused, not redirected. The walk
-/// that met the marker kept its usual limits (filesystem boundary, home). A
+/// that met the marker kept its usual limits (filesystem boundary, home). In a
+/// worktree that the project knows by its id, no store on the way counts. A
 /// marker that cannot be parsed refuses rather than being skipped.
 fn marker_store(flags: &ParsedArgs, search: &Search) -> Result<Option<StoreLocation>, CliError> {
     if flags.command != "ws" {
         return Ok(None);
     }
-    let Some(tree) = search.workspace() else {
+    let known = worktree_around(&std::env::current_dir()?);
+    let Some(tree) = known.as_ref().or_else(|| search.workspace()) else {
         return Ok(None);
     };
     Ok(

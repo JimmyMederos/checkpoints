@@ -1075,12 +1075,11 @@ vcs_rev | null}, policy_hash | null, backend: "adopted", state, created_at,
 last_seen_at, rescue_head?, released_at?, session?, marker_nonce, reclaim?,
 restore?, store?, worktree?}`.
 
-`worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null,
-fuller_save | null, unread_save | null}`. `git_dir` is Git's own folder of it, whose file `ckpt-id` has the
-workspace's id on its first line and the store on its second. State `removed` is history,
-like `reclaimed`: Git no longer has the worktree (`removed_at`). `fuller_save` is the
-checkpoint before the last one, when that has files that the last one has not;
-`unread_save` is a checkpoint that could not be read, so that this is not known.
+`worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null}`.
+`git_dir` is Git's own folder of it, whose file `ckpt-id` has the workspace's id and
+nothing else. State `removed` is history, like `reclaimed`: Git no longer has the worktree
+(`removed_at`). A `name` that reads as a path (`.`, `..`, or with `/` or `\`) makes the
+record damaged.
 `workspaces/protect.json` is what the runs of `ckpt protect` saw, by workspace. It can be
 deleted: the next run then saves every worktree again.
 

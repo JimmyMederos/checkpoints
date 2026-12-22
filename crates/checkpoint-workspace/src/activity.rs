@@ -191,8 +191,9 @@ fn walk(tree: &Path, left_out: Option<&IgnoreSet>, activity: &mut Activity) {
                 continue;
             }
         };
+        // Never the tree itself, whose name here `.*` matches, nor the rules.
         let is_left_out = left_out.is_some_and(|set| is_ignored(&shown, set))
-            && shown != checkpoint_capture::IGNORE_FILE;
+            && ![".", checkpoint_capture::IGNORE_FILE].contains(&shown.as_str());
         if is_left_out && !meta.is_dir() {
             continue;
         }

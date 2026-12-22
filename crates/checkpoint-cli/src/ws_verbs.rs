@@ -25,9 +25,12 @@ use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::lexical_resolve;
 use checkpoint_workspace::registry::is_linked;
 use checkpoint_workspace::saved::Saved;
-use checkpoint_workspace::{workspace_status, workspace_store, Vcs, WorkspaceStatus};
+use checkpoint_workspace::{
+    workspace_status, workspace_store, worktree_around, Vcs, WorkspaceStatus,
+};
 
 use crate::args::ParsedArgs;
+use crate::discover::Search;
 use crate::emit::{bytes, emit};
 use crate::store::{resolve_store_root, CliError, DEFAULT_STORE_DIR};
 
@@ -271,14 +274,22 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     let mut nested = None;
     let root = match parsed.positional.get(1) {
         Some(raw) => lexical_resolve(&cwd.join(raw)),
-        // In a folder of a workspace, that workspace, but for a worktree in it.
+        // In a folder of a workspace, that workspace, but for a worktree in it, or
+        // in the project, that nobody registered.
         None => {
             let search = crate::discover::search(&cwd, &crate::discover::home_dirs()).ok();
-            let tree = search.as_ref().and_then(|search| search.workspace());
-            let tree = tree.unwrap_or(&cwd);
-            let mut below = cwd.ancestors().take_while(|dir| dir != tree);
-            nested = below.find(|dir| is_linked(dir));
-            lexical_resolve(nested.unwrap_or(tree))
+            let holder = match &search {
+                Some(Search::Found(found)) => Some(&found.holder),
+                _ => None,
+            };
+            let tree = worktree_around(&cwd);
+            let tree = tree.or_else(|| search.as_ref()?.workspace().cloned());
+            let within = tree.as_ref().or(holder);
+            let mut below = cwd.ancestors();
+            nested = below.find(|dir| is_linked(dir)).filter(|dir| {
+                within.is_none_or(|within| *dir != within && dir.starts_with(within))
+            });
+            lexical_resolve(nested.or(tree.as_deref()).unwrap_or(&cwd))
         }
     };
     refuse_unless_a_directory(&root)?;
@@ -289,7 +300,7 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     };
     let status = workspace_status(&root, &store)?;
     let mut lines = status_lines(&status, &store);
-    if nested.is_some() {
+    if nested.is_some() && status.saved == Saved::NoStore {
         lines.push(row(
             "workspace",
             "not registered: `ckpt ws adopt .` in its folder does that".into(),

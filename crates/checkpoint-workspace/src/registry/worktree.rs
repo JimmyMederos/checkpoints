@@ -3,7 +3,7 @@
 //! A path does not say it: when a worktree was removed, another one can be made
 //! in its place, and `git worktree move` takes one elsewhere. So the workspace's
 //! id is written into Git's own folder of the worktree
-//! (`<repository>/worktrees/<name>/ckpt-id`), and below it the store. Git does
+//! (`<repository>/worktrees/<name>/ckpt-id`). Git does
 //! not look at it, leaves it where it is when the worktree moves, and deletes it
 //! with the worktree; `git clean -fdx` does not reach it, as it does the marker
 //! in the tree.
@@ -13,15 +13,15 @@
 //! that an older ckpt registered, or that `ws new` made, gets its id. Any other
 //! is a new one.
 //!
-//! Anybody can have written the file, and a copy of a repository has it too: it
-//! is a hint, and the registry of the store that it names decides ([`by_id`]).
+//! Anybody can have written the file, and a copy of a repository has it too. It
+//! names no store: that is the one in the folder of the repository's main
+//! worktree, and its registry decides ([`by_id`]).
 
 use super::*;
 
 use checkpoint_fs::ntfs::{real_path, same_path};
 
 use crate::register::gitio::read_small;
-use crate::saved::load_manifest;
 use checkpoint_history::StoreReader;
 
 /// The name of the file with the id, in Git's folder of the worktree.
@@ -34,11 +34,6 @@ pub struct WorktreeInfo {
     pub git_dir: Option<String>,
     /// When it was seen that Git no longer has it ([`STATE_REMOVED`]).
     pub removed_at: Option<String>,
-    /// The save before the last one, when the last one has not all of its files:
-    /// it can have been made while the worktree was being deleted.
-    pub fuller_save: Option<String>,
-    /// A save that could not be read, so that this was not compared.
-    pub unread_save: Option<String>,
 }
 
 impl WorktreeInfo {
@@ -46,8 +41,6 @@ impl WorktreeInfo {
         JsonValue::Object(JsonObject::from([
             ("git_dir", records::opt(&self.git_dir)),
             ("removed_at", records::opt(&self.removed_at)),
-            ("fuller_save", records::opt(&self.fuller_save)),
-            ("unread_save", records::opt(&self.unread_save)),
         ]))
     }
 
@@ -57,8 +50,6 @@ impl WorktreeInfo {
         Some(WorktreeInfo {
             git_dir: text("git_dir"),
             removed_at: text("removed_at"),
-            fuller_save: text("fuller_save"),
-            unread_save: text("unread_save"),
         })
     }
 }
@@ -72,8 +63,6 @@ pub(crate) struct Linked {
     /// The repository's own Git folder.
     pub common: PathBuf,
     pub id: Option<String>,
-    /// The store that has the workspace of that id.
-    pub store: Option<PathBuf>,
 }
 
 /// The linked worktree at `tree`. `None`: it is none, or Git would not find it
@@ -95,7 +84,7 @@ pub(crate) fn linked(tree: &Path) -> Result<Option<Linked>, CheckpointError> {
     let Some((git_dir, common)) = found() else {
         return Ok(None);
     };
-    let named = read_id(&git_dir).map_err(|why| {
+    let id = read_id(&git_dir).map_err(|why| {
         refusal(
             "ws/cannot-tell",
             format!(
@@ -105,35 +94,35 @@ pub(crate) fn linked(tree: &Path) -> Result<Option<Linked>, CheckpointError> {
             detail([("path", JsonValue::from(tree.to_string_lossy().as_ref()))]),
         )
     })?;
-    let (id, store) = named.map_or((None, None), |(id, store)| (Some(id), store));
     Ok(Some(Linked {
         dotgit,
         git_dir,
         common,
         id,
-        store,
     }))
 }
 
 /// The workspace that the worktree at `tree` is by its id, and the store that has
-/// it. `None`, as if there were no id, unless the store's registry has the
+/// it. `None`, as if there were no id, unless the store of the repository has the
 /// workspace with this very folder of Git's: then it is this worktree, also where
 /// Git has moved it.
 pub(crate) fn by_id(tree: &Path) -> Option<(PathBuf, Record)> {
     let git = linked(tree).ok()??;
-    let store = git.store.clone().filter(|store| store.is_absolute())?;
-    let (at, id) = (store.clone(), git.id.clone()?);
-    let record = owner::in_time(move || Registry::open(at).read(&id))??;
+    let store = git.store()?;
+    let record = Registry::open(&store).read(git.id.as_deref()?)?;
     let is_it = !is_history(&record.state) && git.is_folder_of(&record);
     is_it.then_some((store, record))
 }
 
-/// The file with the id of the worktree at `tree`, where that is of no use: the
-/// repository is a copy, say.
-pub fn unknown_id(tree: &Path) -> Option<PathBuf> {
-    let git = linked(tree).ok()??;
-    let file = git.git_dir.join(ID_FILE);
-    (git.id.is_some() && by_id(tree).is_none()).then_some(file)
+/// The id of the workspace that the worktree at `tree` says it is, by Git's folder
+/// of it or by its marker.
+pub(crate) fn id_said_by(tree: &Path) -> Option<String> {
+    let of_git = linked(tree).ok()??.id;
+    let marker = || match read_marker(&PlatformRootedDir::open(tree).ok()?) {
+        Ok(MarkerRead::Valid(marker)) => Some(marker.workspace_id),
+        _ => None,
+    };
+    of_git.or_else(marker)
 }
 
 /// `path` as the registry has paths: Git can have written one with links in it.
@@ -148,15 +137,13 @@ pub fn is_linked(dir: &Path) -> bool {
     !matches!(linked(dir), Ok(None))
 }
 
-/// The id that Git's folder `git_dir` of a worktree has, and the store it names.
-/// `Err`: there is something that says neither, which is not the same as nothing.
-fn read_id(git_dir: &Path) -> Result<Option<(String, Option<PathBuf>)>, String> {
+/// The id that Git's folder `git_dir` of a worktree has. `Err`: there is something
+/// else, which is not the same as nothing.
+fn read_id(git_dir: &Path) -> Result<Option<String>, String> {
     let file = git_dir.join(ID_FILE);
     let named = |text: String| {
-        let mut lines = text.lines().map(str::to_owned);
-        let id = lines.next()?;
-        is_record_file(&format!("{id}.json"))?;
-        Some((id, lines.next().map(PathBuf::from)))
+        let id = text.lines().next()?;
+        is_record_file(&format!("{id}.json")).map(str::to_owned)
     };
     match read_small(&file)? {
         None if crate::staging::gone(&file) => Ok(None),
@@ -179,11 +166,10 @@ pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, CheckpointErr
         return Ok(None);
     };
     let found = || {
-        if read_id(git_dir)?.is_none_or(|(id, _)| id != record.workspace_id) {
+        if read_id(git_dir)?.is_none_or(|id| id != record.workspace_id) {
             return Ok(None);
         }
         let dotgit = crate::restore::git::gitdir_of(git_dir);
-        let dotgit = dotgit.map(|dotgit| checkpoint_fs::lexical_resolve(&dotgit));
         let tree = dotgit.as_deref().and_then(Path::parent);
         tree.map(|tree| Some(resolved(tree)))
             .ok_or_else(|| format!("{} does not say it", git_dir.display()))
@@ -204,6 +190,14 @@ pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, CheckpointErr
 }
 
 impl Linked {
+    /// The store of the repository's project: the one in the folder of its main
+    /// worktree. `None`: a bare repository or a submodule, whose Git folder says
+    /// nothing of one.
+    pub(super) fn store(&self) -> Option<PathBuf> {
+        let main = self.common.parent()?;
+        (self.common.file_name()? == ".git").then(|| main.join(".checkpoints"))
+    }
+
     /// Is `record` known to be this worktree?
     pub(crate) fn is_known_as(&self, record: &Record) -> bool {
         self.id.as_deref() == Some(&record.workspace_id) && self.is_folder_of(record)
@@ -214,16 +208,21 @@ impl Linked {
         known.is_some_and(|known| same_path(Path::new(known), &self.git_dir))
     }
 
+    /// Has `record`, with the id that this worktree has, its own folder of Git's
+    /// somewhere else? Then the id was copied. But a project that was moved takes
+    /// Git's folders with it, by the names that they had.
+    pub(super) fn is_copy_of(&self, record: &Record) -> Result<bool, CheckpointError> {
+        let known = record.worktree.as_ref().and_then(|w| w.git_dir.as_deref());
+        let same_name = |known| Path::new(known).file_name() == self.git_dir.file_name();
+        Ok(!self.is_folder_of(record)
+            && (!known.is_none_or(same_name) || place_of(record)?.is_some()))
+    }
+
     /// Give the worktree the id of `record`, which says so from now on. The id
     /// first: a record that says there is one, where none is, reads as a
     /// worktree that is gone.
-    pub(super) fn identify(
-        &self,
-        record: &mut Record,
-        store: &Path,
-    ) -> Result<(), CheckpointError> {
-        let named = self.store.as_deref() == Some(store);
-        if !named || self.id.as_deref() != Some(&record.workspace_id) {
+    pub(super) fn identify(&self, record: &mut Record) -> Result<(), CheckpointError> {
+        if self.id.as_deref() != Some(&record.workspace_id) {
             let dir = PlatformRootedDir::open(&self.git_dir)?;
             // Git deletes this folder last, and would fail for a file that comes
             // while it does. Then the tree is gone by now.
@@ -234,12 +233,12 @@ impl Linked {
                     JsonObject::new(),
                 ));
             }
-            let text = format!("{}\n{}\n", record.workspace_id, store.display());
+            let text = format!("{}\n", record.workspace_id);
             dir.durable_write(ID_FILE, text.as_bytes(), PublishOptions::DURABLE)?;
         }
         record.worktree = Some(WorktreeInfo {
             git_dir: Some(self.git_dir.to_string_lossy().into_owned()),
-            ..WorktreeInfo::default()
+            removed_at: None,
         });
         Ok(())
     }
@@ -263,41 +262,7 @@ impl Registry {
         if record.rescue_head.is_none() && reader.heads.exists(&head).unwrap_or(true) {
             record.rescue_head = Some(head);
         }
-        let compared = fuller_save(&reader, record);
-        let known = record.worktree.take().unwrap_or_default();
         record.state = STATE_REMOVED.to_string();
-        record.worktree = Some(WorktreeInfo {
-            removed_at: Some(now_iso()),
-            unread_save: compared.as_ref().err().cloned(),
-            fuller_save: compared.unwrap_or_default(),
-            ..known
-        });
+        record.worktree.get_or_insert_default().removed_at = Some(now_iso());
     }
-}
-
-/// The save before the last one of `record`, when it has files that the last one
-/// has not. `Err`: the save that cannot be read, so that this is not known.
-fn fuller_save(reader: &StoreReader, record: &Record) -> Result<Option<String>, String> {
-    let Some(head) = record.rescue_head.as_deref() else {
-        return Ok(None);
-    };
-    let last = reader.resolve(Some(head)).map_err(|_| head.to_owned())?.id;
-    // The first save of a workspace can have one of another head before it.
-    if record.base_checkpoint.as_deref() == Some(&last) {
-        return Ok(None);
-    }
-    let unread = || last.clone();
-    let id = checkpoint_format::RecordId::new(&last).map_err(|_| unread())?;
-    let read = reader.records.read(&id).map_err(|_| unread())?;
-    let parents = read.parents().ok_or_else(unread)?;
-    let Some(before) = parents.first().and_then(JsonValue::as_str) else {
-        return Ok(None);
-    };
-    let then = load_manifest(reader, before).map_err(|_| before.to_owned())?;
-    let Ok(now) = load_manifest(reader, &last) else {
-        return Ok(Some(before.to_owned()));
-    };
-    let now: BTreeSet<&str> = now.entries().iter().map(|entry| entry.path()).collect();
-    let lost = then.entries().iter().any(|e| !now.contains(e.path()));
-    Ok(lost.then(|| before.to_owned()))
 }

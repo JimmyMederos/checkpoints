@@ -194,12 +194,13 @@ fn a_nested_worktree_of_another_repository_is_named_beside_many_own_ones() {
             .collect::<Vec<_>>()
     };
     let said = left_out(&world.set_up());
-    assert_eq!(said, ["1 more [files/nested-worktree-skipped]"]);
+    let named = "zz (linked-git-worktree) [files/nested-worktree-skipped]";
+    assert_eq!(said, [named]);
     // One that is away is not among those that the save met.
     fs::remove_dir_all(world.at("one/in3")).unwrap();
     fs::remove_dir_all(&ignored).unwrap();
     let said = left_out(&world.run(1));
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said, [named]);
 }
 
 #[test]
@@ -218,36 +219,116 @@ fn status_in_a_nested_worktree_that_nobody_registered_is_about_that_one() {
     world.run(0);
     let out = world.ckpt_in(&sub, &["ws", "status"]);
     assert!(!out.stdout.contains("not registered"), "{}", out.stdout);
+    // Below the project's own folder too.
+    let sub = world.add("app/in").join("sub");
+    fs::create_dir(&sub).unwrap();
+    let out = world.ckpt_in(&sub, &["ws", "status"]);
+    let first = out.stdout.lines().next().unwrap();
+    assert!(first.ends_with("app/in"), "{}", out.stdout);
+    assert!(out.stdout.contains("not registered"), "{}", out.stdout);
 }
 
-/// HAZARDS H214.
+/// `.*` matches the name that a look has for the worktree itself.
 #[test]
-fn each_save_of_a_removed_worktree_comes_back_into_its_own_folder() {
+fn no_rule_hides_the_whole_worktree() {
+    for rule in [".*", "."] {
+        let world = World::new("dots");
+        fs::write(world.at("one").join(".ckptignore"), format!("{rule}\n")).unwrap();
+        world.set_up();
+        assert_eq!(state(&world.status(0), "one"), "protected");
+        // No other entry of the folder: that would change the folder's own time.
+        fs::write(world.at("one").join("a.txt"), "changed").unwrap();
+        assert_eq!(state(&world.status(1), "one"), "not_protected", "{rule}");
+    }
+}
+
+/// `status` looks at what a reclaim could take, beside another look.
+#[test]
+fn two_looks_at_a_released_worktree_do_not_shut_each_other_out() {
+    let world = World::new("looks");
+    let one = id(&world.set_up(), "one");
+    assert_eq!(world.ckpt(&["ws", "release", "one"]).code, 0);
+    let lock = world
+        .store()
+        .join(format!("workspaces/.reclaim-{one}.lock"));
+    let lock = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(lock)
+        .unwrap();
+    lock.lock_shared().unwrap();
+    assert_eq!(state(&world.status(0), "one"), "protected");
+    lock.unlock().unwrap();
+    lock.lock().unwrap();
+    assert_eq!(state(&world.status(0), "one"), "left_alone");
+}
+
+#[test]
+fn a_back_link_over_a_link_and_its_parent_leads_where_the_system_goes() {
+    let world = World::new("dotdot");
+    fs::create_dir_all(world.at("real/deep")).unwrap();
+    std::os::unix::fs::symlink(world.at("real/deep"), world.at("link")).unwrap();
+    let two = world.add("real/two");
+    let over = world.at("link").join("../two/.git");
+    fs::write(
+        git_dir(&two).join("gitdir"),
+        format!("{}\n", over.display()),
+    )
+    .unwrap();
+    let two = id(&world.set_up(), "two");
+    assert!(!two.is_empty());
+}
+
+#[test]
+fn a_preserved_workspace_has_no_claim_on_a_new_worktree_at_its_path() {
+    let world = World::new("kept");
+    let old = id(&world.set_up(), "one");
+    edit_record(
+        &world,
+        &old,
+        "\"state\":\"ready\"",
+        "\"state\":\"preserved\"",
+    );
+    let at = world.at("one");
+    let adopt = ["ws", "adopt", at.to_str().unwrap(), "--json"];
+    let out = world.ckpt(&adopt);
+    assert!(out.stdout.contains("ws/preserved"), "{}", out.stdout);
+    world.remove("one");
+    world.add("one");
+    let out = world.ckpt(&adopt);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_ne!(text(&json(&out), &["workspace", "workspace_id"]), old);
+}
+
+/// HAZARDS H214: the last save can be of a worktree that was being deleted.
+#[test]
+fn a_removed_worktree_is_shown_with_its_earlier_saves() {
     let world = World::new("both");
     let one = world.at("one");
-    fs::write(one.join("late"), "x").unwrap();
     world.set_up();
+    let whole = text(row(&world.status(0), "one"), &["checkpoint"]).to_string();
     fs::remove_file(one.join(".env")).unwrap();
-    let first = text(row(&world.run(0), "one"), &["checkpoint"]).to_string();
+    world.run(0);
     git(
         &world.app(),
         &["worktree", "remove", "--force", one.to_str().unwrap()],
     );
-    let run = world.run(0);
-    let removed = &get(&run, &["removed"]).as_array().unwrap()[0];
-    let commands = get(removed, &["recover"]).as_array().unwrap();
-    assert_eq!(commands.len(), 2);
-    for command in commands {
-        let done = Command::new("sh")
-            .args(["-c", command.as_str().unwrap()])
-            .env("PATH", path_with(Path::new(BIN).parent().unwrap()))
-            .output()
-            .unwrap();
-        assert!(done.status.success(), "{command:?}: {done:?}");
-    }
-    assert!(!world.at("one-recovered").join(".env").exists());
-    assert!(world.at("one-recovered-before").join(".env").exists());
-    assert!(!first.is_empty());
+    let out = world.ckpt(&["protect", "--run"]).stdout;
+    let line = out
+        .lines()
+        .find(|line| line.contains("earlier saves of it"));
+    let line = line.unwrap_or_else(|| panic!("{out}"));
+    let command = line.split('`').nth(1).unwrap();
+    let done = Command::new("sh")
+        .args(["-c", command])
+        .env("PATH", path_with(Path::new(BIN).parent().unwrap()))
+        .output()
+        .unwrap();
+    let listed = String::from_utf8_lossy(&done.stdout).into_owned();
+    assert!(
+        done.status.success() && listed.contains(&whole[..8]),
+        "{command}: {done:?}"
+    );
 }
 
 #[test]

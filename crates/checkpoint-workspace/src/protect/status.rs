@@ -78,19 +78,19 @@ impl Row {
         self
     }
 
-    pub(super) fn refused(mut self, why: &str) -> Row {
+    pub(super) fn refused(mut self, why: &str) -> Box<Row> {
         self.state = RowState::NotProtected;
         self.reason = Some(why.to_owned());
-        self
+        Box::new(self)
     }
 
-    pub(super) fn left_alone(mut self, why: &str) -> Row {
+    pub(super) fn left_alone(mut self, why: &str) -> Box<Row> {
         self.state = RowState::LeftAlone;
         self.reason = Some(why.to_owned());
-        self
+        Box::new(self)
     }
 
-    pub(super) fn failed(self, tree: &Path, err: &CheckpointError) -> Row {
+    pub(super) fn failed(self, tree: &Path, err: &CheckpointError) -> Box<Row> {
         if staging::gone(tree) {
             return self.refused("it went away while ckpt looked at it");
         }

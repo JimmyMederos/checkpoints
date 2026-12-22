@@ -291,20 +291,11 @@ impl Registry {
         if let (MarkerRead::Valid(marker), Some(named)) = (&marker, &named) {
             let known = |r: &Record| r.workspace_id == marker.workspace_id;
             let known = listing.records.iter().any(known);
-            self.refuse_anothers_tree(marker, named, tree_text, known, None)?;
+            self.refuse_anothers_tree(marker, named, tree_text, known)?;
         }
         // So does the id of a worktree, which has no marker perhaps.
-        let with_id = linked.as_ref().and_then(|git| {
-            let named = git.store.clone().filter(|store| store.is_absolute());
-            git.id.clone().zip(named).map(|named| (git, named))
-        });
-        if let Some((git, (id, named))) = with_id {
-            let known = listing.records.iter().any(|r| r.workspace_id == id);
-            let as_marker = Marker {
-                workspace_id: id,
-                marker_nonce: String::new(),
-            };
-            self.refuse_anothers_tree(&as_marker, &named, tree_text, known, Some(git))?;
+        if let Some((store, theirs)) = worktree::by_id(Path::new(tree_text)) {
+            self.refuse_anothers_tree(&Marker::of(&theirs), &store, tree_text, false)?;
         }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
@@ -324,12 +315,12 @@ impl Registry {
             true => self.refuse_anothers(r),
             false => self.refuse_unless_ours(r),
         };
-        let is_new = !mark || listing.records.iter().any(is_known);
+        let is_new = |r: &Record| !mark || linked.is_some() && worktree::had_id(r);
         if let Some(retained) = listing.records.iter().find(|record| {
             // Git makes a worktree at a path that is free: the preserved one is not
             // there any more, unless the tree says that it is that one.
             record.state == STATE_PRESERVED
-                && (!is_new && same_place(&record.path, tree_text)
+                && (!is_new(record) && same_place(&record.path, tree_text)
                     || has_id_of(record)
                     || matches!(&marker, MarkerRead::Valid(m)
                         if m.workspace_id == record.workspace_id
@@ -438,12 +429,9 @@ impl Registry {
             None => at_path,
             Some(git) => {
                 let by_id = listing.records.iter().find(|r| is_known(r));
-                // Its own folder has the id too: this one is a copy.
-                let copied = match by_id.filter(|r| !git.is_folder_of(r)) {
-                    Some(r) => worktree::place_of(r)?.map(|_| r.workspace_id.clone()),
-                    None => None,
-                };
-                copy_of = copied;
+                if let Some(r) = by_id {
+                    copy_of = git.is_copy_of(r)?.then(|| r.workspace_id.clone());
+                }
                 let by_id = by_id.filter(|_| copy_of.is_none());
                 by_id.or(at_path.filter(|r| marked_as(r) && !worktree::had_id(r)))
             }
@@ -463,18 +451,12 @@ impl Registry {
             // So where it names none, and the record one that cannot be looked at.
             let named_here = named.as_deref().is_some_and(|named| self.is_at(named));
             let unchanged = agrees && !moved && named_here;
-            let id_agrees = |git: &worktree::Linked| {
-                git.is_known_as(existing) && git.store.as_deref().is_some_and(|at| self.is_at(at))
-            };
-            if unchanged && linked.as_ref().is_none_or(id_agrees) {
+            let id_agrees = linked.as_ref().is_none_or(|git| git.is_known_as(existing));
+            if unchanged && id_agrees {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
             }
             if mark && (!agrees || !named_here) {
-                let bytes = Marker {
-                    workspace_id: existing.workspace_id.clone(),
-                    marker_nonce: existing.marker_nonce.clone(),
-                }
-                .to_bytes(store_real)?;
+                let bytes = Marker::of(existing).to_bytes(store_real)?;
                 tree.mark(&bytes)?;
                 crash_point("ws-adopt:marker-repaired-record-untouched");
             }
@@ -559,7 +541,7 @@ impl Registry {
         let Some(git) = linked else {
             return Ok(());
         };
-        git.identify(record, &self.store)?;
+        git.identify(record)?;
         crash_point("ws-adopt:identified-unrecorded");
         if let Some(gone) = gone {
             let mut gone = gone.clone();
@@ -652,12 +634,7 @@ impl Registry {
         // which a later adopt treats as foreign and replaces. The other
         // order would leave a record whose tree can never agree with it.
         if mark {
-            let marker_bytes = Marker {
-                workspace_id: record.workspace_id.clone(),
-                marker_nonce: record.marker_nonce.clone(),
-            }
-            .to_bytes(store_real)?;
-            tree.mark(&marker_bytes)?;
+            tree.mark(&Marker::of(&record).to_bytes(store_real)?)?;
             crash_point("ws-adopt:marked-unrecorded");
         }
         #[cfg(windows)]

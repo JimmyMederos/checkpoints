@@ -17,8 +17,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use checkpoint_capture::ignore::{is_ignored, IgnoreSet};
-use checkpoint_capture::{size_report, SizeReportRequest};
+use checkpoint_capture::IgnoreSet;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{
     canonical_bytes, iso_ms_utc, parse_iso_ms_utc, parse_json_bytes, sha256_hex, CheckpointError,
@@ -31,9 +30,9 @@ use checkpoint_store::seam::crash_point;
 
 use crate::activity::{self, Activity};
 use crate::git::{failure_line, run_raw};
-use crate::policy::{self, PolicySource};
+use crate::policy;
 use crate::reclaim::head_name;
-use crate::registry::worktree::{had_id, is_linked, linked, place_of, resolved};
+use crate::registry::worktree::{had_id, id_said_by, linked, place_of, resolved};
 use crate::registry::{
     is_history, liveness, AdoptKind, AdoptRequest, Record, Registry, MARKER_FILE, REGISTRY_DIR,
     STATE_CREATING, STATE_READY, STATE_RECLAIMING, STATE_RECYCLING, STATE_REMOVED, STATE_RESTORING,
@@ -171,36 +170,6 @@ fn parse(out: &[u8]) -> Vec<Listed> {
     all
 }
 
-/// How much there is to save in a folder, and in which of its folders most is.
-pub struct Size {
-    pub bytes: f64,
-    pub most: Option<(String, f64)>,
-}
-
-/// What the first save of `tree`, a folder of `project` or a worktree of it,
-/// will have. It is asked before there is a store, which can only be said of a
-/// `tree` with the rules that it has once the project was saved.
-pub fn size_of(project: &Path, tree: &Path) -> Result<Size, CheckpointError> {
-    let store = |dir: &Path| dir.join(".checkpoints");
-    let mut rules = policy::resolve(tree, &store(tree))?;
-    let of_project = project.join(checkpoint_capture::IGNORE_FILE);
-    if rules.source != PolicySource::Tree && !staging::gone(&of_project) {
-        rules = policy::resolve(project, &store(project))?;
-    }
-    let request = SizeReportRequest {
-        store_root: Some(store(project)),
-        ignore: Some(rules.ignore),
-        limit: 1.0,
-        ..SizeReportRequest::default()
-    };
-    let report = size_report(tree, &PlatformRootedDir::open(tree)?, request)?;
-    let most = report.directories.first();
-    Ok(Size {
-        bytes: report.total_bytes.get(),
-        most: most.map(|row| (row.path.clone(), row.bytes.get())),
-    })
-}
-
 /// `ws save` of a workspace.
 pub type Save<'a> = &'a dyn Fn(&Record) -> Result<crate::reclaim::SaveOutcome, CheckpointError>;
 
@@ -253,7 +222,7 @@ impl Run<'_> {
         asked.sort_by_cached_key(|at| at.path.as_ref().is_some_and(is_last));
         for at in asked {
             let row = self.one(at, &listed, &mut records, &mut seen, &mut done);
-            done.rows.push(row);
+            done.rows.push(row.unwrap_or_else(|row| *row));
         }
         let order = |row: &Row| listed.iter().position(|at| at.shown == row.path); // real-path: as Git wrote both
         done.rows.sort_by_cached_key(order);
@@ -292,11 +261,35 @@ impl Run<'_> {
         Ok(done)
     }
 
-    /// No reclaim of `record` can begin while this is held, and none is at work.
-    fn hold(&self, record: &Record) -> Result<std::fs::File, CheckpointError> {
-        self.registry.reclaim_lock(&record.workspace_id)
+    /// Keep reclaims away from those of `records` that are `asked`, for as long as
+    /// `held` lives, and read each as the last reclaim left it. `Err`: one is at work.
+    fn hold(
+        &self,
+        records: &mut [Record],
+        asked: impl Fn(&Record) -> bool,
+        held: &mut Vec<(String, std::fs::File)>,
+        row: &Row,
+    ) -> Result<(), Box<Row>> {
+        for record in records.iter_mut().filter(|r| asked(r)) {
+            let id = record.workspace_id.clone();
+            let lock = match self.save {
+                _ if held.iter().any(|(has, _)| *has == id) => continue,
+                Some(_) => self.registry.reclaim_lock(&id),
+                None if record.released_at.is_some() => self.registry.look_lock(&id),
+                None => continue,
+            };
+            let lock = lock.map_err(|err| {
+                let mut row = row.clone();
+                row.is_of(self.registry, record);
+                row.left_alone(&err.message)
+            })?;
+            held.push((id.clone(), lock));
+            *record = self.registry.read(&id).unwrap_or(record.clone());
+        }
+        Ok(())
     }
 
+    /// `Err` is a row too, of one that this went no further with.
     fn one(
         &self,
         at: &Listed,
@@ -304,65 +297,42 @@ impl Run<'_> {
         records: &mut [Record],
         seen: &mut Seen,
         done: &mut Done,
-    ) -> Row {
+    ) -> Result<Row, Box<Row>> {
         let now = SystemTime::now();
         let mut row = Row::new(&at.shown);
         let Some(tree) = &at.path else {
-            return row.refused("its path is not UTF-8, which the registry cannot hold");
+            return Err(row.refused("its path is not UTF-8, which the registry cannot hold"));
         };
         // Before anything in the tree is opened: a reclaim would take that for a
         // sign that the worktree is in use again.
         let mut held = Vec::new();
-        for record in records.iter_mut().filter(|r| is_here(r, tree)) {
-            if self.save.is_none() && record.released_at.is_none() {
-                continue;
-            }
-            match self.hold(record) {
-                Ok(lock) => held.push((record.workspace_id.clone(), lock)),
-                Err(err) => {
-                    row.is_of(self.registry, record);
-                    return row.left_alone(&err.message);
-                }
-            }
-            // As the reclaim left it that was at work until now.
-            *record = self
-                .registry
-                .read(&record.workspace_id)
-                .unwrap_or(record.clone());
-        }
+        self.hold(records, |r| is_here(r, tree), &mut held, &row)?;
         if let Some(record) = records.iter().find(|r| is_at_work_on(r, tree)) {
             row.is_of(self.registry, record);
-            return row.left_alone(&format!("it is {}, see `ckpt ws list`", record.state));
+            return Err(row.left_alone(&format!("it is {}, see `ckpt ws list`", record.state)));
         }
         // Git writes this while `git worktree add` runs.
         if at.locked.as_deref() == Some("initializing") {
-            return row.refused("Git is still making it, or was stopped while it did");
+            return Err(row.refused("Git is still making it, or was stopped while it did"));
         }
         if staging::gone(tree) {
-            return row.refused(&not_there(at));
+            return Err(row.refused(&not_there(at)));
         }
-        let registered = match self.registered(tree, records, done) {
-            Ok(record) => record,
-            Err(err) => return row.failed(tree, &err),
-        };
+        // One that was moved here: its record is about to be changed.
+        let said = id_said_by(tree);
+        let is_said = |r: &Record| said.as_ref() == Some(&r.workspace_id);
+        self.hold(records, is_said, &mut held, &row)?;
+        let registered = self.registered(tree, records, done);
+        let mut registered = registered.map_err(|err| row.clone().failed(tree, &err))?;
+        // And one that is new.
+        let new = std::slice::from_mut(&mut registered);
+        self.hold(new, |_| true, &mut held, &row)?;
         row.is_of(self.registry, &registered);
-        // One that was new, or was moved here.
-        let is_held = held.iter().any(|(id, _)| *id == registered.workspace_id);
-        let _held = match self
-            .save
-            .filter(|_| !is_held)
-            .map(|_| self.hold(&registered))
-        {
-            Some(Err(err)) => return row.left_alone(&err.message),
-            lock => lock,
-        };
         // What a save leaves out can be something else each time, also where
         // nothing changed in the worktree: by the project's `.ckptignore`, or by
         // what Git tracks and ignores.
-        let left_out_now = match policy::resolve(tree, self.registry.store()) {
-            Ok(policy) => policy.ignore,
-            Err(err) => return row.failed(tree, &err),
-        };
+        let policy = policy::resolve(tree, self.registry.store());
+        let left_out_now = policy.map_err(|err| row.clone().failed(tree, &err))?.ignore;
         let look = activity::look(tree, &left_out_now);
         let saw = seen.saves.get(&registered.workspace_id);
         if let Some(saw) = saw.filter(|saw| row.checkpoint.as_ref() == Some(&saw.checkpoint)) {
@@ -376,24 +346,25 @@ impl Run<'_> {
         };
         let Some(save) = self.save else {
             return match unsaved {
-                Some(why) => row.refused(&format!("{why}; `ckpt protect --run` saves it")),
-                None => row.protected(),
+                Some(why) => Err(row.refused(&format!("{why}; `ckpt protect --run` saves it"))),
+                None => Ok(row.protected()),
             };
         };
         if unsaved.is_none() && saw.is_some_and(|saw| !is_save_due(&saw.saved_at, &look, now)) {
-            return row.protected();
+            return Ok(row.protected());
         }
         match save(&registered) {
-            Err(err) => row.failed(tree, &err),
+            Err(err) => Err(row.failed(tree, &err)),
             // Of one that was being deleted, only a part may have been saved.
             Ok(_) if !self.still_is(tree, &registered) => {
                 row.is_of(self.registry, &registered);
-                row.refused("it went away, or was changed for another, while it was being saved")
+                Err(row
+                    .refused("it went away, or was changed for another, while it was being saved"))
             }
             Ok(saved) => {
                 done.saved += usize::from(!saved.receipt.unchanged);
                 let ignored = &saved.policy.ignore;
-                row.left_out = left_out(tree, listed, ignored, &saved.receipt);
+                row.left_out = left_out(tree, listed, &saved.receipt);
                 row.checkpoint = Some(saved.receipt.checkpoint_id.clone());
                 row.saved_at = Some(iso(now));
                 // The look was before the save: what changed meanwhile is seen by
@@ -407,7 +378,7 @@ impl Run<'_> {
                     rules: rules(ignored),
                 };
                 seen.saves.insert(registered.workspace_id, saw);
-                row.protected()
+                Ok(row.protected())
             }
         }
     }
@@ -431,12 +402,7 @@ impl Run<'_> {
         let known = |r: &&Record| r.state == STATE_READY && git.is_known_as(r);
         if let Some(record) = records.iter().find(known) {
             self.registry.refuse_unless_ours(record)?;
-            let named_here = git
-                .store
-                .as_deref()
-                .is_some_and(|at| self.registry.is_at(at));
-            let there = same_path(Path::new(&record.path), tree) && liveness(record).is_ok();
-            if named_here && there {
+            if same_path(Path::new(&record.path), tree) && liveness(record).is_ok() {
                 return Ok(record.clone());
             }
         }
@@ -485,19 +451,19 @@ impl Run<'_> {
                 // It was moved, and that was not followed: its row says why.
                 Ok(Some(_)) => continue,
                 Err(err) => {
-                    done.rows.push(row.refused(&err.message));
+                    done.rows.push(*row.refused(&err.message));
                     continue;
                 }
             }
             if !staging::gone(Path::new(&record.path)) {
-                done.rows.push(row.refused(
+                done.rows.push(*row.refused(
                     "Git no longer has this worktree, but its folder is still there: `ckpt ws \
                      save` with its name saves it",
                 ));
                 continue;
             }
             if self.save.is_none() {
-                done.rows.push(row.refused(
+                done.rows.push(*row.refused(
                     "Git no longer has it: it was removed since the last run, and what changed \
                      between its save and that is not known",
                 ));
@@ -506,7 +472,11 @@ impl Run<'_> {
             if !had_id(&record) && !settled {
                 continue;
             }
-            // Changed meanwhile, or another project's: not for this run to say.
+            // A reclaim has it, or it changed meanwhile, or it is another project's:
+            // not for this run to say.
+            let Ok(_lock) = self.registry.reclaim_lock(&record.workspace_id) else {
+                continue;
+            };
             let _ = self
                 .registry
                 .update("protect", &record.workspace_id, |now| {
@@ -567,40 +537,30 @@ fn is_at_work_on(record: &Record, tree: &Path) -> bool {
     }
 }
 
-/// What a save says it has not, but for the worktrees that have a row of their
-/// own.
-fn left_out(
-    tree: &Path,
-    listed: &[Listed],
-    ignored: &IgnoreSet,
-    saved: &crate::reclaim::SaveReceipt,
-) -> Vec<String> {
-    // Those that the save met: it goes into none, nor into what it leaves out.
-    let is_met = |at: &&Path| {
-        let Some(rel) = at.strip_prefix(tree).ok().and_then(Path::to_str) else {
-            return false;
-        };
-        let above = || at.ancestors().skip(1).take_while(|dir| *dir != tree);
-        !rel.is_empty()
-            && !is_ignored(rel, ignored)
-            && !staging::gone(&at.join(".git"))
-            && !above().any(is_linked)
+/// What a save says it has not: of each kind the first eight, and a count. A
+/// worktree in it that has a row of its own is not one.
+fn left_out(tree: &Path, listed: &[Listed], saved: &crate::reclaim::SaveReceipt) -> Vec<String> {
+    let has_row = |path: &str| {
+        let mut listed = listed.iter().filter_map(|at| at.path.as_deref());
+        listed.any(|at| same_path(at, &tree.join(path)))
     };
-    let listed = listed.iter().filter_map(|at| at.path.as_deref());
-    let own: Vec<&Path> = listed.filter(is_met).collect();
     let mut all = Vec::new();
     for notice in &saved.notices {
+        // Of these the notice names every one.
         let nested = notice.code == "files/nested-worktree-skipped";
-        let has_row = |path: &str| nested && own.iter().any(|at| same_path(at, &tree.join(path)));
-        let rows = notice.rows.iter().filter(|(path, _)| !has_row(path));
-        let mut what: Vec<String> = rows
+        let mut rows = notice.rows.clone();
+        rows.retain(|(path, _)| !nested || !has_row(path));
+        let total = if nested {
+            rows.len()
+        } else {
+            notice.total_skipped
+        };
+        let named = rows.iter().take(8);
+        let mut what: Vec<String> = named
             .map(|(path, kind)| format!("{path} ({kind})"))
             .collect();
-        // A notice names only the first few.
-        let own = if nested { own.len() } else { 0 };
-        let more = notice.total_skipped.saturating_sub(own + what.len());
-        if more > 0 {
-            what.push(format!("{more} more"));
+        if total > what.len() {
+            what.push(format!("{} more", total - what.len()));
         }
         if !what.is_empty() {
             all.push(format!("{} [{}]", what.join(", "), notice.code));

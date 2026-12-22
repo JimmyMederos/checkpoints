@@ -642,11 +642,14 @@ working directory to the nearest directory that holds a `.checkpoints`.
   `ws` commands use the store that marker names, as `ws status` always has.
   `ws status` without a path is of that workspace also in a folder of it. A
   worktree that `ckpt protect` registered has no marker, and the id in Git's
-  folder of it (`ckpt-id`) is one, for every rule here. It counts only where the
-  store that it names has the workspace with that very folder of Git's; in a copy of
-  the repository it is as if there were none, and `cli/no-project` says so. In a
-  worktree inside a workspace that is not registered itself, `ws status` is of that
-  worktree, and says so.
+  folder of it (`ckpt-id`) is one, for every rule here. It names no store: that is
+  the `.checkpoints` in the folder of the repository's main worktree, whatever store
+  lies in the worktree or on the way. The id counts only where that store has the
+  workspace with this very folder of Git's; else it is as if there were none. In a
+  worktree that is not registered itself, inside a workspace or below the project's
+  own folder, `ws status` is of that worktree, and says so.
+- **A workspace argument that is `.` or `..`, or has a separator in it, is a path,**
+  never a name. A record whose name reads as one is damaged.
   A marker that cannot be parsed is refused (`ws/status-identity`), not
   skipped. Other commands are not redirected. Where they find no store above the
   tree they are refused `cli/workspace-tree` (`save`: `save/workspace-tree`),
@@ -730,7 +733,7 @@ the path, rather than writing a checkpoint that is silently short:
 whose `.git` is a file that names `<repository>/worktrees/<id>` (what
 `git worktree add .claude/worktrees/x` makes) is another checkout with work of its
 own. `save` says how many it left out, in one line and as the notice
-`files/nested-worktree-skipped` (`total_skipped`, and up to eight `rows`). Each
+`files/nested-worktree-skipped` (`total_skipped`, and `rows` with each). Each
 is saved on its own: by [`ckpt protect`](#every-worktree-of-a-project-ckpt-protect), or
 with `ckpt ws adopt <path>` once, then `ckpt ws save <path>`. `ws status` of a
 tree with one in it says "cannot tell" (exit 3) where it would say "saved". Nested clones
@@ -1429,8 +1432,8 @@ one-word summary shown in text listings and UI views):
   `preserved`, `damaged`, or `removed`.
 
 A `removed` workspace is one whose Git worktree is gone (see [`ckpt
-protect`](#every-worktree-of-a-project-ckpt-protect)); `recover` has the commands
-that bring its files back. `live.marker` is `by_id` for a worktree that `ckpt
+protect`](#every-worktree-of-a-project-ckpt-protect)); `recover` has the command
+that brings its files back, or `null`. `live.marker` is `by_id` for a worktree that `ckpt
 protect` registered: it has no marker, and the id in Git's folder of it is the
 record's. That is `ok` for every command but those that delete or reuse a tree.
 
@@ -1720,9 +1723,8 @@ ckpt protect status                what is protected, and what is not
 ```
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
-change, and how much the first saves have (each folder over 1 GiB by name), and then does
-it: a store if there is none; the line that hides the store from Git; and one `ckpt save`
-of the project if it was never saved, without the build output that is detected. (A later
+change, and then does it: a store if there is none; the line that hides the store from
+Git; and one `ckpt save` of the project if it was never saved, without the build output that is detected. (A later
 `ckpt save` detects none: name it in `.ckptignore`.) Again is harmless. A new store has mode 0700 from the
 first moment. The mode of one that is there is never changed: if it lets other accounts in,
 that is said, with the command that closes it. The store is the `.checkpoints` of the
@@ -1731,7 +1733,7 @@ linked worktree (`protect/not-the-project`), in a home folder (`protect/home`), 
 (`protect/no-git`), and in a bare repository (`protect/bare`), where `ckpt init` and
 `ckpt save` in the folder above the worktrees do the same, and then `ckpt protect --run
 --store <that store>`. In a worktree of a bare repository or of a submodule `--store` is
-needed each time: the store is found from the project's folder, never by `ckpt-id`.
+needed each time. Everywhere else the store is the one in the folder of the main worktree.
 
 **What is saved** is everything but what [the workspace's policy](#which-ckptignore-a-workspace-uses)
 names: `target/`, `node_modules/` and a virtual environment that Git ignores are
@@ -1748,10 +1750,11 @@ build output too.
   (`.git/worktrees/<name>/`). `ws reclaim` and `ws new --recycle` want the marker as well:
   `ckpt ws adopt <path>` writes it.
 - A moved one is followed. One made at the path of an old one is a new workspace, and never
-  goes on with the old one's saves.
+  goes on with the old one's saves. Nor does one that has only a copy of an id: another
+  folder of Git's is another worktree, also when the first one is gone.
 - One that Git no longer has becomes `removed`, with the `ckpt materialize` command that
-  brings its files back. If the last save has fewer files than the one before, both
-  commands are shown: a save can have been made while the worktree was being deleted. One
+  brings its files back, and a `ckpt log` that lists its earlier saves: the last can have
+  been made while the worktree was being deleted, and then has only a part of it. One
   that Git still has, but whose folder is not there (deleted by hand, on a disk that is
   not attached), is not `removed`.
 - One that may be the workspace of another store, which cannot be looked at now, is not
@@ -1770,14 +1773,17 @@ What could not be saved is `NOT PROTECTED` with the reason (exit 1), and the oth
 saved all the same. A released worktree is saved too: it may be reclaimed, but what changes
 in it is not to be lost, and the release stands. One that a reclaim or another `ckpt ws`
 command is at work on is left to that one, and a reclaim that meets a run at a worktree
-refuses `ws/busy`. A damaged `ckpt-id` is "cannot be told", and only of its own worktree. A second run at
+refuses `ws/busy`. `ws reclaim --stale` skips one that a run saved after it was judged
+(`ws/stale-changed`). A damaged `ckpt-id` is "cannot be told", and only of its own worktree. A second run at
 the same time refuses `protect/busy`. No Git hook and no lock on a worktree is used, and
 nothing is deleted.
 
 **`status`** makes the same look, now, and saves nothing. It says of each worktree
 `protected`, with nothing changed since its last save, or `NOT PROTECTED`: what changed last,
 or why that cannot be told. What a look can miss (above) it can miss too, until the daily
-save. It also says what a save has not (sockets, other disks), and when a detached HEAD has commits
+save. It waits for no other `status` and stops none; a reclaim that begins while `status`
+looks at a released worktree refuses `ws/busy`. It also says what a save has not (sockets,
+other disks, worktrees in it that are not protected themselves), and when a detached HEAD has commits
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
 

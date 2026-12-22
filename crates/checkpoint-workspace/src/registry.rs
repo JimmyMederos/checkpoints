@@ -103,7 +103,7 @@ pub use owner::Owner;
 pub use session::{Session, SessionEnd};
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
-pub use worktree::{is_linked, unknown_id, WorktreeInfo};
+pub use worktree::{is_linked, WorktreeInfo};
 
 use records::*;
 
@@ -761,6 +761,13 @@ pub struct Marker {
 }
 
 impl Marker {
+    fn of(record: &Record) -> Marker {
+        Marker {
+            workspace_id: record.workspace_id.clone(),
+            marker_nonce: record.marker_nonce.clone(),
+        }
+    }
+
     fn to_bytes(&self, store: &Path) -> Result<Vec<u8>, CheckpointError> {
         let mut bytes = canonical_bytes(&JsonValue::Object(JsonObject::from([
             ("schema", JsonValue::Int(REGISTRY_SCHEMA)),
@@ -893,16 +900,22 @@ fn reads_as_a_flag(name: &str) -> bool {
     name == "-m" || name.starts_with("--")
 }
 
+/// `.`, `..` and what has a separator is a path wherever a workspace is given,
+/// and never a name.
+fn reads_as_a_path(name: &str) -> bool {
+    name == "." || name == ".." || name.contains(['/', '\\'])
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME_BYTES
-        || name
-            .chars()
-            .any(|c| c.is_control() || c == '/' || c == '\\');
+        || reads_as_a_path(name)
+        || name.chars().any(char::is_control);
     if bad {
         return Err(refusal(
             "ws/bad-name",
-            "a workspace name is 1-128 characters with no slashes or control characters",
+            "a workspace name is 1-128 characters with no slashes or control characters, and not \
+             `.` or `..`",
             detail([("name", JsonValue::from(name))]),
         ));
     }

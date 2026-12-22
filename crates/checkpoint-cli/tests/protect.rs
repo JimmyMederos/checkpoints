@@ -178,7 +178,6 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     ] {
         assert!(plan.contains(said), "{said}: {plan}");
     }
-    assert!(plan.contains("Not saved yet: 1, 18 B at most"), "{plan}");
     assert!(done.contains("1 worktree(s): 1 protected"), "{done}");
     assert!(done.contains("nothing repeats this"), "{done}");
     let run = world.ckpt(&["protect", "--run"]).stdout;
@@ -320,8 +319,7 @@ fn a_removed_worktree_comes_back_with_its_env() {
     let removed = &get(&run, &["removed"]).as_array().unwrap()[0];
     assert_eq!(text(removed, &["workspace", "workspace_id"]), one);
     assert_eq!(text(removed, &["workspace", "state"]), "removed");
-    let command = get(removed, &["recover"]).as_array().unwrap()[0].clone();
-    let command = command.as_str().unwrap();
+    let command = text(removed, &["recover"]);
     // Wherever the state is shown.
     let named = ["ws", "save", &one];
     for args in [&["protect", "status"][..], &["ws", "list", "--all"], &named] {
@@ -332,8 +330,7 @@ fn a_removed_worktree_comes_back_with_its_env() {
     let listed = world.doc(&["ws", "list"], 0);
     let listed = &get(&listed, &["workspaces"]).as_array().unwrap()[0];
     assert_eq!(text(listed, &["health"]), "removed");
-    let recover = get(listed, &["recover"]).as_array().unwrap();
-    assert_eq!(recover[0].as_str(), Some(command));
+    assert_eq!(text(listed, &["recover"]), command);
 
     let done = Command::new("sh")
         .args(["-c", command])
@@ -721,7 +718,6 @@ fn build_output_is_not_saved_where_no_file_names_it() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!app.join(".ckptignore").exists());
     assert!(out.stdout.contains("/rs/target"), "{}", out.stdout);
-    assert!(!out.stdout.contains("MB"), "{}", out.stdout);
     let one_id = id(&world.status(0), "one");
     for (head, name) in [("main", "back-app"), (&one_id, "back-one")] {
         let back = world.at(name);
@@ -743,8 +739,7 @@ fn the_ckptignore_of_the_main_folder_alone_counts_in_every_worktree() {
     fs::write(app.join(".ckptignore"), "/big\n").unwrap();
     fs::write(app.join(".git/info/exclude"), "/big\n").unwrap();
     fs::write(one.join("big"), vec![b'x'; 3_000_000]).unwrap();
-    let out = world.ckpt(&["protect"]);
-    assert!(!out.stdout.contains("MB"), "{}", out.stdout);
+    assert_eq!(world.ckpt(&["protect"]).code, 0);
     let one_id = id(&world.status(0), "one");
     let back = world.at("back");
     let out = world.ckpt(&["materialize", &one_id, back.to_str().unwrap()]);

@@ -160,7 +160,7 @@ impl Registry {
         let by_name: Vec<&Record> = listing
             .records
             .iter()
-            .filter(|r| r.name == selector)
+            .filter(|r| r.name == selector && !reads_as_a_path(selector))
             .collect();
         let live: Vec<&Record> = by_name
             .iter()
@@ -352,22 +352,13 @@ impl Registry {
     /// the store lock: the reclaim takes that one in short turns while it
     /// works. `ws/stale-busy` when another run holds it.
     pub fn stale_run_lock(&self) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
+        self.take_lock(".stale-run.lock", false, |why| {
             refusal(
                 "ws/stale-busy",
                 format!("another stale reclaim or move-back is running on this store ({why}); nothing was done"),
                 JsonObject::new(),
             )
-        };
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = super::reclaim_lock::open_lock(&dir.join(".stale-run.lock"))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
+        })
     }
 
     /// The bytes of a marker naming `workspace_id` with `nonce`, for a tree

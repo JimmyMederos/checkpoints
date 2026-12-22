@@ -312,6 +312,17 @@ fn protected_and_released(sb: &Sandbox) -> (String, std::path::PathBuf) {
     git(&project, &["commit", "-q", "-m", "one"]);
     let at = tree.to_str().unwrap();
     git(&project, &["worktree", "add", "-q", at, "-b", "alpha"]);
+    // A stale reclaim takes no commit that is nowhere else.
+    let origin = sb.0.join("origin");
+    git(
+        &project,
+        &["init", "-q", "--bare", origin.to_str().unwrap()],
+    );
+    git(
+        &project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&project, &["push", "-q", "origin", "main"]);
     let id = sb.adopt(&tree);
     let run = sb.ckpt(&["protect", "--run"]);
     assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
@@ -384,4 +395,63 @@ fn a_reclaim_while_a_protect_run_saves_is_busy_and_the_release_stands() {
     let record = sb.record(&id);
     assert_eq!(text(&record, &["state"]), "ready");
     assert_eq!(text(&record, &["released_at"]), released);
+}
+
+/// The record of a worktree that Git moved is not changed under a reclaim.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_protect_run_does_not_follow_a_moved_worktree_that_a_reclaim_has() {
+    let sb = Sandbox::new("protect-moved");
+    let (id, tree) = protected_and_released(&sb);
+    let away = sb.ws_dir().join("away");
+    reclaim_paused_at(&sb, "alpha", PAUSE_LOCKED, || {
+        let paths = [tree.to_str().unwrap(), away.to_str().unwrap()];
+        ws_sandbox::git(&sb.project(), &["worktree", "move", paths[0], paths[1]]);
+        let before = sb.record(&id);
+        let (state, why) = row_of_alpha(&sb.ckpt(&["protect", "--run", "--json"]));
+        assert_eq!(state, "left_alone", "{why}");
+        assert_eq!(sb.record(&id), before);
+    });
+    let (state, why) = row_of_alpha(&sb.ckpt(&["protect", "--run", "--json"]));
+    assert_eq!(state, "protected", "{why}");
+}
+
+/// Judged as it was: what was saved of it since says that somebody worked in it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stale_run_skips_what_a_protect_run_saved_after_it_was_judged() {
+    if !sudo_ok("a_stale_run_skips_what_a_protect_run_saved_after_it_was_judged") {
+        return;
+    }
+    let sb = Sandbox::new("protect-judged");
+    let (_, first) = protected_and_released(&sb);
+    let second = sb.ws_dir().join("beta");
+    let at = second.to_str().unwrap();
+    ws_sandbox::git(&sb.project(), &["worktree", "add", "-q", at, "-b", "beta"]);
+    let beta = sb.adopt(&second);
+    assert_eq!(sb.ckpt(&["protect", "--run"]).code, 0);
+    assert_eq!(sb.ckpt(&["ws", "release", "beta"]).code, 0);
+    let args = [
+        "ws",
+        "reclaim",
+        "--stale",
+        "--yes",
+        "--idle",
+        "0s",
+        "--sudo-scan",
+        "--json",
+    ];
+    // While the run is at the first one, the second is judged already.
+    let out = ckpt_paused_at(&sb, &args, PAUSE_BEFORE_RENAME, || {
+        fs::write(second.join("late"), "x").unwrap();
+        let run = sb.ckpt(&["protect", "--run", "--path", at]);
+        assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    });
+    let doc = json(&out);
+    let rows = get(&doc, &["actions"]).as_array().unwrap();
+    let row = rows.iter().find(|a| text(a, &["workspace"]) == "beta");
+    let row = row.unwrap_or_else(|| panic!("beta was judged a candidate: {}", out.stdout));
+    assert_eq!(text(row, &["code"]), "ws/stale-changed", "{}", out.stdout);
+    assert_eq!(text(&sb.record(&beta), &["state"]), "ready");
+    assert!(second.join("late").exists() && !first.exists());
 }

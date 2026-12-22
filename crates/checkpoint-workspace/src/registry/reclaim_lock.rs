@@ -18,29 +18,27 @@ impl Registry {
     /// each transition a compare-and-swap under the store lock, and a reclaim
     /// of a `reclaimed` workspace only reports it.
     pub fn reclaim_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| reclaim_busy(workspace_id, &why);
-        if is_record_file(&format!("{workspace_id}.json")) != Some(workspace_id) {
+        self.lock_for(workspace_id, false)
+    }
+
+    /// For a look at `workspace_id` beside others, while no reclaim has it.
+    pub(crate) fn look_lock(&self, workspace_id: &str) -> Result<std::fs::File, CheckpointError> {
+        self.lock_for(workspace_id, true)
+    }
+
+    fn lock_for(&self, id: &str, shared: bool) -> Result<std::fs::File, CheckpointError> {
+        let busy = |why: String| reclaim_busy(id, &why);
+        if is_record_file(&format!("{id}.json")) != Some(id) {
             return Err(busy("not a workspace id".to_string()));
         }
-        std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = open_lock(&dir.join(format!(".reclaim-{workspace_id}.lock")))
-            .map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
-            Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),
-        }
+        self.take_lock(&format!(".reclaim-{id}.lock"), shared, busy)
     }
-}
 
-impl Registry {
     /// The lock that one `ckpt protect` holds from its first look to the end of
     /// its run. The system lets go of it when the process dies. `protect/busy`:
     /// another run has it.
     pub fn protect_lock(&self) -> Result<std::fs::File, CheckpointError> {
-        let dir = self.store.join(REGISTRY_DIR);
-        let busy = |why: String| {
+        self.take_lock(".protect.lock", false, |why| {
             refusal(
                 "protect/busy",
                 format!(
@@ -49,10 +47,24 @@ impl Registry {
                 ),
                 JsonObject::new(),
             )
-        };
+        })
+    }
+
+    /// Take the lock file `name` beside the records, or say `busy`, at once.
+    pub(super) fn take_lock(
+        &self,
+        name: &str,
+        shared: bool,
+        busy: impl Fn(String) -> CheckpointError,
+    ) -> Result<std::fs::File, CheckpointError> {
+        let dir = self.store.join(REGISTRY_DIR);
         std::fs::create_dir_all(&dir).map_err(|err| busy(err.to_string()))?;
-        let file = open_lock(&dir.join(".protect.lock")).map_err(|err| busy(err.to_string()))?;
-        match file.try_lock() {
+        let file = open_lock(&dir.join(name)).map_err(|err| busy(err.to_string()))?;
+        let taken = match shared {
+            true => file.try_lock_shared(),
+            false => file.try_lock(),
+        };
+        match taken {
             Ok(()) => Ok(file),
             Err(std::fs::TryLockError::WouldBlock) => Err(busy("its lock is held".to_string())),
             Err(std::fs::TryLockError::Error(err)) => Err(busy(err.to_string())),

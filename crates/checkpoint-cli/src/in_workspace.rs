@@ -12,7 +12,7 @@ use checkpoint_reconcile::restore_command::{
     fenced, render, with_recovery_store, Destination, Root,
 };
 use checkpoint_workspace::reclaim::{save_command, selector, status_command};
-use checkpoint_workspace::registry::{unknown_id, Record};
+use checkpoint_workspace::registry::Record;
 use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
@@ -47,19 +47,11 @@ pub(crate) fn refusal_in(flags: &ParsedArgs, tree: Option<&Path>) -> Option<CliE
 /// The refusal for a search that found nothing.
 fn no_store(not_found: &NotFound) -> CliError {
     let NotFound { start, stopped, .. } = not_found;
-    let copied = start.ancestors().find_map(unknown_id);
-    let copied = copied.map_or(String::new(), |file| {
-        format!(
-            ". {} is from another project's store, which does not have this worktree: this looks \
-             like a copy of that project, so nothing was looked for there",
-            file.display()
-        )
-    });
     refusal(
         "cli/no-project",
         format!(
             "no store found in {} or the directories above it (the search stopped at {}) \
-             — run `ckpt init --project <id>` in the project directory first, or pass --store <dir>{copied}",
+             — run `ckpt init --project <id>` in the project directory first, or pass --store <dir>",
             start.display(),
             stopped.describe()
         ),
