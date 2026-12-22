@@ -220,3 +220,46 @@ fn a_missing_part_an_unknown_part_and_an_unknown_codec_are_three_answers() {
         }
     }
 }
+
+/// One checkpoint has a sound part in a wrong place. `gc` believes this walk:
+/// it must refuse, or mark all that the sound checkpoint needs, whichever of
+/// the two comes first and also when the reads are shared.
+#[test]
+fn a_part_misplaced_by_one_checkpoint_never_shortens_the_mark_of_another() {
+    let dir = temp_store("parts-place");
+    let paths = paths_of(&dir);
+    let (lane, parts) = write_files_v2(&paths, &files(&paths, 700, None));
+    let good = record(&paths, &[], lane);
+    let all = marked(StoreReader::new(&dir).reachable(&[root(&good.id)]).unwrap());
+
+    for part in &parts {
+        // Its first path is wrong here; or the one after it comes too soon.
+        let bytes = StoreReader::new(&dir)
+            .blobs
+            .read_bytes(&checkpoint_format::ContentHash::new(part.as_str()).unwrap())
+            .unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let at = text.find("dir/file-").unwrap();
+        let first = &text[at..at + "dir/file-0000.txt".len()];
+        for rows in [
+            format!(r#"[{{"first":"a","hash":"{part}"}}]"#),
+            format!(
+                r#"[{{"first":"{first}","hash":"{part}"}},{{"first":"{first}x","hash":"{part}"}}]"#
+            ),
+        ] {
+            let mut payload = files_payload(&[]).into_object().unwrap();
+            payload.remove("entries");
+            payload.set("parts", checkpoint_format::parse_json(&rows).unwrap());
+            let lane = write_manifest(&paths, FILES_LANE, 2, JsonValue::Object(payload));
+            let bad = record(&paths, &[], lane);
+            let store = StoreReader::new(&dir);
+            for ids in [[&good.id, &bad.id], [&bad.id, &good.id]] {
+                let roots = ids.map(|id| root(id));
+                let marked = store.reachable(&roots).unwrap();
+                assert!(matches!(marked, WalkOutcome::CannotTell { .. }), "{rows}");
+            }
+            let again = marked(store.reachable(&[root(&good.id)]).unwrap());
+            assert_eq!(again, all);
+        }
+    }
+}

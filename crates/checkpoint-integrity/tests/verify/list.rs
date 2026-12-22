@@ -104,3 +104,36 @@ fn an_unknown_part_is_damage_and_an_unknown_codec_is_a_newer_ckpt() {
     assert_eq!(trouble.len(), 1, "{trouble:?}");
     assert_eq!(trouble[0].1, "lane-manifest-decodes");
 }
+
+/// A list that has a part in a wrong place says nothing about that part. The
+/// checkpoint that has it right is still looked at in full.
+#[test]
+fn a_part_misplaced_in_one_checkpoint_does_not_hide_damage_in_another() {
+    let row = |path: &str, hash: &str| {
+        format!(r#"{{"hash":"{hash}","kind":"file","mode":420,"path":"{path}","size":1}}"#)
+    };
+    // `verify` goes by record id: both orders are met among these.
+    for at in 0..8 {
+        let store = fixture_copy("diff-and-fork", &format!("list-place-{at}"));
+        let gone = checkpoint_format::sha256_hex(format!("gone {at}").as_bytes());
+        let kept = put(&store, b"k");
+        let files = format!(r#"{{"files":[{},{}]}}"#, row("a", &gone), row("b", &kept));
+        let part = put(&store, files.as_bytes());
+        for first in ["a", "0"] {
+            let payload = format!(
+                r#"{{"ignore":{{"patterns":["{at}"]}},"parts":[{{"first":"{first}","hash":"{part}"}}]}}"#
+            );
+            set_lane_of_tip(&store, "files", 2, &payload);
+        }
+        let verdict = verify(&store, true);
+        let of = |id: &str| {
+            let is = |row: &&JsonValue| {
+                field(row, "id").and_then(JsonValue::as_str) == Some(id)
+                    && field(row, "state").and_then(JsonValue::as_str) != Some(VERIFY_INTACT)
+            };
+            findings(&verdict).iter().filter(is).count()
+        };
+        assert_eq!(of(&gone), 1, "the missing content is found");
+        assert_eq!(of(&part), 1, "and the wrong place");
+    }
+}

@@ -115,3 +115,76 @@ fn a_newer_codec_is_refused_as_that_and_writes_nothing() {
     assert!(said.contains("not damaged"), "{said}");
     assert!(!out.exists());
 }
+
+/// A checkpoint whose list has these top rows, as (first, part).
+fn hostile(store: &Path, more: &str, rows: &[(&str, &str)]) -> String {
+    let rows = rows_of_parts(rows);
+    let manifest = format!(r#"{{"codec_version":2,"payload":{{{more}"parts":{rows}}}}}"#);
+    let manifest = put_blob(store, manifest.as_bytes());
+    mint_record_with_codec(store, &manifest, 2)
+}
+
+fn rows_of_parts(rows: &[(&str, &str)]) -> String {
+    let row = |(first, hash): &(&str, &str)| format!(r#"{{"first":"{first}","hash":"{hash}"}}"#);
+    format!("[{}]", rows.iter().map(row).collect::<Vec<_>>().join(","))
+}
+
+fn put_files(store: &Path, paths: &[&str]) -> String {
+    let hash = put_blob(store, b"content");
+    let row =
+        |path: &&str| format!(r#"{{"hash":"{hash}","kind":"file","path":"{path}","size":7}}"#);
+    let rows: Vec<_> = paths.iter().map(row).collect();
+    put_blob(
+        store,
+        format!(r#"{{"files":[{}]}}"#, rows.join(",")).as_bytes(),
+    )
+}
+
+/// The same part twice on each of 20 levels, in a store of a few kilobytes: a
+/// million ways to its files.
+#[test]
+fn a_part_named_twice_on_every_level_is_read_once_and_ends() {
+    let dir = TempDir::new("list-shared");
+    let store = dir.path().join(".checkpoints");
+    let mut part = put_files(&store, &["a", "b"]);
+    for level in 0..20 {
+        let second = format!("c{level:02}");
+        let rows = rows_of_parts(&[("a", &part), (&second, &part)]);
+        part = put_blob(&store, format!(r#"{{"parts":{rows}}}"#).as_bytes());
+    }
+    let id = hostile(&store, "", &[("a", &part)]);
+    let out = dir.path().join("out");
+    let outcome = run(&store, &id, &out);
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(outcome.receipt.entries, 2);
+    assert_eq!(outcome.receipt.bad.len(), 20, "each wrong place once");
+}
+
+#[test]
+fn no_file_is_written_from_a_part_that_is_reported_lost() {
+    let dir = TempDir::new("list-outside");
+    let store = dir.path().join(".checkpoints");
+    let ax = put_files(&store, &["a", "x"]);
+    let m = put_files(&store, &["m"]);
+    let id = hostile(&store, "", &[("a", &ax), ("m", &m)]);
+    let out = dir.path().join("out");
+    let outcome = run(&store, &id, &out);
+    assert_eq!((outcome.exit_code, outcome.receipt.entries), (1, 1));
+    assert!(outcome.receipt.bad[0].path.contains("\"a\""));
+    assert!(out.join("m").exists());
+    assert!(!out.join("a").exists() && !out.join("x").exists());
+}
+
+/// ckpt refuses such a payload, and so does this program.
+#[test]
+fn a_list_in_parts_beside_entries_is_refused() {
+    let dir = TempDir::new("list-entries");
+    let store = dir.path().join(".checkpoints");
+    let a = put_files(&store, &["a"]);
+    let id = hostile(&store, r#""entries":[],"#, &[("a", &a)]);
+    let out = dir.path().join("out");
+    let policy = BudgetPolicy::new();
+    let error = recover(&store, &id, Some(&out), false, &policy, false).unwrap_err();
+    assert!(error.to_string().contains("\"entries\""), "{error}");
+    assert!(!out.exists());
+}

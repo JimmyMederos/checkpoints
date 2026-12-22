@@ -4,8 +4,13 @@
 
 - **Checkpoints whose file list is stored in parts can be read** by every command, by
   `verify`, `gc` and by `checkpoint-recover`. A part that is missing or damaged costs the
-  files it lists and is reported with them, not the whole checkpoint. See
-  [docs/STORE-FORMAT.md](docs/STORE-FORMAT.md) §13.
+  files it lists and is reported with them, not the whole checkpoint. In `verify --json`
+  such a finding has `covers` (the files it is about), and there are two new values:
+  `role: "list-part"` for what names a part, and `q: "list-part-reads"` for a part that is
+  not one or is in a wrong place. See [docs/STORE-FORMAT.md](docs/STORE-FORMAT.md) §13.
+- **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
+  can be in a pack with something to collect; the collection refused then, each time, while
+  `verify` said intact. It takes the good copy now, as does the merge of small packs.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

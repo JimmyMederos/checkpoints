@@ -71,7 +71,7 @@ impl ListVisit<CheckpointError> for Noted<'_> {
         Ok(())
     }
 
-    fn again(&mut self, part: &PartRef) -> Result<(), CheckpointError> {
+    fn again(&mut self, part: &PartRef, _: &Covers, _: bool) -> Result<(), CheckpointError> {
         self.note_part(part);
         Ok(())
     }

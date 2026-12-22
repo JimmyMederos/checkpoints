@@ -6,9 +6,13 @@
 
 use checkpoint_cas::BlobReader;
 use checkpoint_format::files_list::{Covers, KnownParts, List, ListVisit, ListWalk, PartRef};
-use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
+use checkpoint_format::{CheckpointError, ContentHash, JsonValue};
+use checkpoint_fs::budget::BudgetPolicy;
+use checkpoint_fs::error::budget_exceeded;
+use checkpoint_fs::ByteBudget;
 
-use crate::error::{refusal, Error};
+use crate::error::Error;
+use crate::store_fs::with_override_hint;
 
 /// What a lane's manifest itself holds.
 #[derive(Debug, Clone)]
@@ -24,13 +28,6 @@ impl OpenLane {
     /// that codec 1 has, without its rows.
     pub(crate) fn split(payload: Option<JsonValue>) -> Result<(JsonValue, List), Error> {
         let mut payload = payload.and_then(JsonValue::into_object).unwrap_or_default();
-        if payload.contains_key("entries") {
-            return Err(refusal(
-                "files/unknown-part",
-                "a file list of codec 2 has no \"entries\"",
-                JsonObject::new(),
-            ));
-        }
         let list = List::take_from(&mut payload)?;
         payload.set("entries", JsonValue::Array(Vec::new()));
         Ok((JsonValue::Object(payload), list))
@@ -38,22 +35,64 @@ impl OpenLane {
 
     /// The payload with every row in it, whatever codec it was stored in.
     pub fn join(self, blobs: &BlobReader) -> Result<JsonValue, Error> {
-        let Some(list) = self.list else {
+        if self.list.is_none() {
             return Ok(self.payload);
-        };
-        let mut rows = Rows(Vec::new());
-        ListWalk::new(|part: &ContentHash| blobs.read_bytes(part)).walk(list, &mut rows)?;
-        let mut payload = self.payload.into_object().unwrap_or_default();
-        payload.set("entries", JsonValue::Array(rows.0));
+        }
+        let mut payload = self.payload.clone().into_object().unwrap_or_default();
+        let mut rows = Vec::new();
+        self.each_row(blobs, &mut KnownParts::default(), &mut |row| rows.push(row))?;
+        payload.set("entries", JsonValue::Array(rows));
         Ok(JsonValue::Object(payload))
+    }
+
+    /// Every row of a files lane, but those in parts that are `known`, which
+    /// were told from an earlier list.
+    pub fn each_row(
+        self,
+        blobs: &BlobReader,
+        known: &mut KnownParts,
+        each: &mut dyn FnMut(JsonValue),
+    ) -> Result<(), Error> {
+        let Some(list) = self.list else {
+            let entries = self
+                .payload
+                .into_object()
+                .and_then(|mut payload| payload.remove("entries"));
+            if let Some(JsonValue::Array(rows)) = entries {
+                rows.into_iter().for_each(each);
+            }
+            return Ok(());
+        };
+        // The budget that `checkpoint-recover` has too.
+        let budget = BudgetPolicy::from_env()?.apply(ByteBudget::FILES_MANIFEST);
+        let fetch = within(budget, |part| blobs.read_bytes(part));
+        ListWalk::new(fetch, known).walk(list, &mut EachRow(each))?;
+        Ok(())
     }
 }
 
-struct Rows(Vec<JsonValue>);
+/// `fetch` until the parts of a list, all together, are more than `budget`.
+fn within(
+    budget: ByteBudget,
+    mut fetch: impl FnMut(&ContentHash) -> Result<Vec<u8>, CheckpointError>,
+) -> impl FnMut(&ContentHash) -> Result<Vec<u8>, CheckpointError> {
+    let mut read = 0_u64;
+    move |part| {
+        let bytes = fetch(part)?;
+        read = read.saturating_add(bytes.len() as u64);
+        if read > budget.bytes {
+            let over = budget_exceeded("the file list", budget.role, read, budget.bytes);
+            return Err(with_override_hint(over));
+        }
+        Ok(bytes)
+    }
+}
 
-impl ListVisit<CheckpointError> for Rows {
+struct EachRow<'a>(&'a mut dyn FnMut(JsonValue));
+
+impl ListVisit<CheckpointError> for EachRow<'_> {
     fn files(&mut self, rows: Vec<JsonValue>) -> Result<(), CheckpointError> {
-        self.0.extend(rows);
+        rows.into_iter().for_each(&mut *self.0);
         Ok(())
     }
     fn broken(
@@ -79,5 +118,45 @@ pub fn list_walk<'a>(
     blobs: &'a BlobReader,
     known: &'a mut KnownParts,
 ) -> ListWalk<'a, impl FnMut(&ContentHash) -> Result<Vec<u8>, CheckpointError> + 'a> {
-    ListWalk::over_many(|part: &ContentHash| blobs.read_bytes(part), known)
+    ListWalk::new(|part: &ContentHash| blobs.read_bytes(part), known)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use checkpoint_format::files_list::write_list;
+    use checkpoint_format::{parse_json, sha256_hex, JsonObject};
+    use std::collections::HashMap;
+
+    #[test]
+    fn the_parts_of_a_list_have_one_budget_together() {
+        let row = |at| {
+            parse_json(&format!(
+                r#"{{"kind":"link","path":"f{at:03}","target":"t"}}"#
+            ))
+        };
+        let rows: Vec<JsonValue> = (0..200).map(|at| row(at).unwrap()).collect();
+        let mut stored = HashMap::new();
+        let (key, top) = write_list(&rows, &mut |bytes| {
+            let hash = ContentHash::new(sha256_hex(bytes))?;
+            stored.insert(hash.to_string(), bytes.to_vec());
+            Ok(hash)
+        })
+        .unwrap();
+        let list = List::take_from(&mut JsonObject::from([(key, top)])).unwrap();
+        let bytes: usize = stored.values().map(Vec::len).sum();
+        for (budget, holds) in [(bytes, true), (bytes - 1, false)] {
+            let budget = ByteBudget::custom("files-manifest", budget as u64);
+            let mut found = 0;
+            let mut known = KnownParts::default();
+            let fetch = within(budget, |part| Ok(stored[part.as_str()].clone()));
+            let walked = ListWalk::new(fetch, &mut known)
+                .walk(list.clone(), &mut EachRow(&mut |_| found += 1));
+            assert_eq!((walked.is_ok(), found == rows.len()), (holds, holds));
+            if let Err(error) = walked {
+                assert_eq!(error.code, "fs/budget-exceeded");
+                assert!(error.detail.contains_key("override"), "{error:?}");
+            }
+        }
+    }
 }

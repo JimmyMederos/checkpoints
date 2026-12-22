@@ -1170,11 +1170,12 @@ rest of the payload. The code is `format/src/files_list.rs`.
 
 - **Row.** A file `{hash, kind: "file", mode, path, size}` or a link
   `{kind: "link", path, target}`, as in codec 1. `path` is the whole path from the
-  root, with `/`. A reader ignores further keys of a row.
+  root, with `/`. `mode` is left out where the system has none (Windows), so the
+  same files can have another id there. A reader ignores further keys of a row.
 - **Part.** The canonical bytes of an object with exactly one key: `files`, a list
   of rows, or `parts`, a list of `{first, hash}`. `hash` is the address of a
-  lower part, and `first` the path of the first row in or below it. A part has at
-  least one row.
+  lower part, and `first` the path of the first row in or below it; a `{first, hash}`
+  with any other key is refused. A part has at least one row.
 - **Payload.** The payload of the manifest has exactly one of the same two keys,
   `files` or `parts`, beside its other keys (`ignore`). `files` may be empty there.
   It never has the key `entries`: a program that knows only codec 1 looks for that key
@@ -1229,8 +1230,20 @@ without the limit such a list is one part, and that part can be too large to rea
   rows becomes at most ceil(n / 2) rows, because every part but the last has 2 rows
   or more, and 2^22 rows are down to 8 after 19 levels. The other 5 are room.
 
-A reader refuses a list beyond either limit. It does not check where the cuts are: a
+- A reader takes no more than **256 MiB** of parts for one list, the `files-manifest`
+  budget (raised with `CHECKPOINT_RS_BUDGET_OVERRIDES`); `verify` and `gc`, which keep
+  no list in memory, have no such limit.
+
+A reader refuses a list beyond a limit. It does not check where the cuts are: a
 part of another size reads like any other.
+
+It does check that a part is in its **place**: its first path is the `first` it is named
+with, its last path is less than the `first` of the part after it (at the end of a part,
+of the part after that one), and it is not too deep. A part is held to its place, and the
+rows so far to their limit, before anything in it is used or a part below it is read. So
+what is read rises over the whole list, also behind a broken part, and no part is
+gone into twice. A part in a wrong place says nothing about the part: another checkpoint
+can have the same one in its right place.
 
 ### 13.5 What a reader says
 

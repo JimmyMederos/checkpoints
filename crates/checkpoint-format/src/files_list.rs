@@ -10,6 +10,7 @@
 //! This module knows the bytes and nothing about where they are kept: the
 //! caller stores and fetches the objects ([`write_list`], [`ListWalk`]).
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
@@ -72,22 +73,29 @@ pub enum List {
 }
 
 impl List {
-    /// Take the list out of a payload. Exactly one of the two keys must be there.
+    /// Take the list out of a payload, whose other keys stay. Exactly one of
+    /// the two keys must be there, and nothing that codec 1 reads. Its rows
+    /// are whole and their paths rise.
     pub fn take_from(payload: &mut JsonObject) -> Result<List, CheckpointError> {
-        match (payload.remove(FILES), payload.remove(PARTS)) {
-            (Some(JsonValue::Array(rows)), None) => {
-                rows.iter().try_for_each(|row| row_path(row).map(drop))?;
-                Ok(List::Files(rows))
-            }
-            (None, Some(JsonValue::Array(rows))) => rows
-                .into_iter()
-                .map(part_ref)
-                .collect::<Result<_, _>>()
-                .map(List::Parts),
-            (Some(_), Some(_)) => Err(unknown_part("it has both \"files\" and \"parts\"")),
-            (None, None) => Err(unknown_part("it has neither \"files\" nor \"parts\"")),
-            _ => Err(unknown_part("its rows are not a list")),
+        if payload.contains_key("entries") {
+            return Err(unknown_part("it has \"entries\", as only codec 1 has"));
         }
+        let list = match (payload.remove(FILES), payload.remove(PARTS)) {
+            (Some(JsonValue::Array(rows)), None) => List::Files(rows),
+            (None, Some(JsonValue::Array(rows))) => {
+                List::Parts(rows.into_iter().map(part_ref).collect::<Result<_, _>>()?)
+            }
+            (Some(_), Some(_)) => return Err(unknown_part("it has both \"files\" and \"parts\"")),
+            (None, None) => return Err(unknown_part("it has neither \"files\" nor \"parts\"")),
+            _ => return Err(unknown_part("its rows are not a list")),
+        };
+        let paths = match &list {
+            List::Files(rows) => rows.iter().map(row_path).collect::<Result<Vec<_>, _>>()?,
+            List::Parts(parts) if parts.is_empty() => return Err(bad_list("a part is empty")),
+            List::Parts(parts) => parts.iter().map(|part| part.first.as_str()).collect(),
+        };
+        check_rising(&paths)?;
+        Ok(list)
     }
 
     fn from_part(bytes: &[u8]) -> Result<List, CheckpointError> {
@@ -95,11 +103,13 @@ impl List {
             .into_object()
             .ok_or_else(|| unknown_part("it is not an object"))?;
         let list = List::take_from(&mut object)?;
-        let extra = object.keys().next().map(str::to_string);
-        match extra {
-            Some(key) => Err(unknown_part(format!("it has the key {key:?}"))),
-            None => Ok(list),
+        if let Some(key) = object.keys().next() {
+            return Err(unknown_part(format!("it has the key {key:?}")));
         }
+        if list == List::Files(Vec::new()) {
+            return Err(bad_list("a part is empty"));
+        }
+        Ok(list)
     }
 }
 
@@ -125,15 +135,16 @@ fn row_path(row: &JsonValue) -> Result<&str, CheckpointError> {
 }
 
 fn part_ref(row: JsonValue) -> Result<PartRef, CheckpointError> {
-    let mut text = row.into_object().unwrap_or_default();
-    let mut text = |key| match text.remove(key) {
+    let mut row = row.into_object().unwrap_or_default();
+    let mut text = |key| match row.remove(key) {
         Some(JsonValue::Str(text)) => Ok(text),
         _ => Err(unknown_part(format!("a row of parts has no {key:?}"))),
     };
-    Ok(PartRef {
-        first: text("first")?,
-        hash: ContentHash::new(text("hash")?)?,
-    })
+    let (first, hash) = (text("first")?, ContentHash::new(text("hash")?)?);
+    if let Some(key) = row.keys().next() {
+        return Err(unknown_part(format!("a row of parts has the key {key:?}")));
+    }
+    Ok(PartRef { first, hash })
 }
 
 /// Whether the hash of `path` puts a cut before it on `level`.
@@ -167,14 +178,11 @@ fn write_list_cut_by(
     }
     let paths = files.iter().map(row_path).collect::<Result<Vec<_>, _>>()?;
     check_rising(&paths)?;
-    if files.len() <= TOP_ROWS {
-        return Ok((FILES, JsonValue::Array(files.to_vec())));
-    }
-    // One level at a time: (first path, the row's canonical text).
-    let mut rows = Vec::with_capacity(files.len());
-    for (path, row) in paths.into_iter().zip(files) {
-        rows.push((path, canonicalize(row)?));
-    }
+    // One level at a time: (first path, row).
+    let mut rows: Vec<(&str, Cow<JsonValue>)> = paths
+        .into_iter()
+        .zip(files.iter().map(Cow::Borrowed))
+        .collect();
     let mut key = FILES;
     let mut level = 0;
     while rows.len() > TOP_ROWS {
@@ -187,8 +195,8 @@ fn write_list_cut_by(
                 || (held >= MIN_PART && cuts(rows[at].0, level));
             if cut {
                 let first = rows[from].0;
-                let hash = store(&part_bytes(key, &rows[from..at]))?;
-                above.push((first, canonicalize(&parts_row(first, &hash))?));
+                let hash = store(&part_bytes(key, &rows[from..at])?)?;
+                above.push((first, Cow::Owned(parts_row(first, &hash))));
                 from = at;
             }
         }
@@ -196,8 +204,8 @@ fn write_list_cut_by(
         key = PARTS;
         level += 1;
     }
-    let rows = rows.iter().map(|(_, row)| crate::parse_json(row));
-    Ok((key, JsonValue::Array(rows.collect::<Result<_, _>>()?)))
+    let rows = rows.into_iter().map(|(_, row)| row.into_owned());
+    Ok((key, JsonValue::Array(rows.collect())))
 }
 
 fn parts_row(first: &str, hash: &ContentHash) -> JsonValue {
@@ -208,16 +216,16 @@ fn parts_row(first: &str, hash: &ContentHash) -> JsonValue {
 }
 
 /// The canonical bytes of `{key: rows}`.
-fn part_bytes(key: &str, rows: &[(&str, String)]) -> Vec<u8> {
+fn part_bytes(key: &str, rows: &[(&str, Cow<JsonValue>)]) -> Result<Vec<u8>, CheckpointError> {
     let mut text = format!("{{\"{key}\":[");
     for (at, (_, row)) in rows.iter().enumerate() {
         if at > 0 {
             text.push(',');
         }
-        text.push_str(row);
+        text.push_str(&canonicalize(row)?);
     }
     text.push_str("]}");
-    text.into_bytes()
+    Ok(text.into_bytes())
 }
 
 fn check_rising(paths: &[&str]) -> Result<(), CheckpointError> {
@@ -280,49 +288,108 @@ pub trait ListVisit<E> {
     fn leave(&mut self, _part: &PartRef) -> Result<(), E> {
         Ok(())
     }
-    /// A part that this walk was in before; it is not read again.
-    fn again(&mut self, _part: &PartRef) -> Result<(), E> {
+    /// A part known from before, which is not read again. `broken` was told
+    /// of it, or of something below it, if it is not `sound`.
+    fn again(&mut self, _part: &PartRef, _covers: &Covers, _sound: bool) -> Result<(), E> {
         Ok(())
     }
-    /// A part that cannot be read, or is none. `Err` ends the walk; `Ok` goes
-    /// on behind it, and what it covers has NOT been told.
+    /// A part that cannot be read, is none, or does not belong in this place.
+    /// `Err` ends the walk; `Ok` goes on behind it, and nothing of what it
+    /// covers was told here.
     fn broken(&mut self, _part: &PartRef, covers: &Covers, error: E) -> Result<(), E>;
 }
 
-/// What is known of a part once it was read.
+/// What was read of a part: true in every list that has it.
 #[derive(Clone)]
-struct Read {
+struct Seen {
     first: String,
+    /// The last path that is known to be in it: at the end that of its last
+    /// file, before that of its own last row.
     last: String,
     rows: usize,
     levels: usize,
+    /// Everything below it was told, and all of it is sound.
+    whole: bool,
 }
 
-/// The parts that a walk over many lists was in, so that what the lists share
-/// is read once. `None`: something in it was broken.
+impl Seen {
+    fn of(list: &List) -> Seen {
+        let (ends, files) = match list {
+            List::Files(rows) => {
+                let ends = [rows.first(), rows.last()];
+                (
+                    ends.map(|row| row.and_then(|row| row_path(row).ok())),
+                    Some(rows.len()),
+                )
+            }
+            List::Parts(parts) => {
+                let ends = [parts.first(), parts.last()];
+                (ends.map(|part| part.map(|part| part.first.as_str())), None)
+            }
+        };
+        let [first, last] = ends.map(|path| path.unwrap_or_default().to_string());
+        Seen {
+            first,
+            last,
+            rows: files.unwrap_or(0),
+            levels: 0,
+            whole: files.is_some(),
+        }
+    }
+
+    /// Why the part cannot be where a list has it, on `level`. That says
+    /// nothing about the part, which another list may have in its place.
+    fn misplaced(&self, part: &PartRef, covers: &Covers, level: usize) -> Option<String> {
+        let ends_before = |until: &String| path_order(&self.last, until) == Ordering::Less;
+        if self.first != part.first {
+            let (found, said) = (&self.first, &part.first);
+            Some(format!("a part begins with {found:?}, not with {said:?}"))
+        } else if !covers.until.as_ref().is_none_or(ends_before) {
+            Some(format!("{:?} is in the wrong part", self.last))
+        } else if level + self.levels > MAX_LEVELS {
+            Some(format!("more than {MAX_LEVELS} levels of parts"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Why a part was not told to its end.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Flaw {
+    /// It, or something below it, is broken: so it is in every list.
+    Itself,
+    /// Something is not in its place, which another list can have right.
+    Place,
+}
+
+/// The parts that a walk was in, so that each is read once, also over many
+/// lists. `None`: broken in itself, and the visitor went on behind it.
 #[derive(Default)]
-pub struct KnownParts(HashMap<ContentHash, Option<Read>>);
+pub struct KnownParts(HashMap<ContentHash, Option<Seen>>);
 
 /// Reads lists, and refuses any that [`write_list`] could not have made but
-/// for the place of its cuts. Paths rise over the whole list, so no part can
-/// be in it twice and the work is bounded by the bytes that are there.
+/// for the place of its cuts. A part is held to its place, and the list to its
+/// length, before anything of it is told or entered. So the paths that are
+/// told rise over the whole list, also behind a broken part, and no part is
+/// entered twice in one list.
 pub struct ListWalk<'a, F> {
     fetch: F,
-    known: Option<&'a mut KnownParts>,
+    known: &'a mut KnownParts,
+    /// The rows that the list has so far.
+    rows: usize,
+    max_rows: usize,
 }
 
 impl<'a, F> ListWalk<'a, F> {
-    /// A walk that reads every part of every list. `fetch` returns bytes that
-    /// were checked against their id.
-    pub fn new(fetch: F) -> Self {
-        ListWalk { fetch, known: None }
-    }
-
-    /// A walk that does not go again into the parts in `known`.
-    pub fn over_many(fetch: F, known: &'a mut KnownParts) -> Self {
+    /// `fetch` returns bytes that were checked against their id. The walk
+    /// does not go again into the parts in `known`.
+    pub fn new(fetch: F, known: &'a mut KnownParts) -> Self {
         ListWalk {
             fetch,
-            known: Some(known),
+            known,
+            rows: 0,
+            max_rows: MAX_ROWS,
         }
     }
 
@@ -331,64 +398,59 @@ impl<'a, F> ListWalk<'a, F> {
         F: FnMut(&ContentHash) -> Result<Vec<u8>, R>,
         E: From<CheckpointError> + From<R>,
     {
-        check_shape(&list, None)?;
-        let below = self.below(list, None, 0, visit)?;
-        if below.is_some_and(|read| read.rows > MAX_ROWS) {
-            return Err(bad_list(format!("more than {MAX_ROWS} rows")).into());
+        self.rows = 0;
+        self.tell(list, None, 0, visit).map(drop)
+    }
+
+    fn count(&mut self, rows: usize) -> Result<(), CheckpointError> {
+        self.rows = self.rows.saturating_add(rows);
+        if self.rows > self.max_rows {
+            return Err(bad_list(format!("more than {} rows", self.max_rows)));
         }
         Ok(())
     }
 
-    /// The rows of a list that passed [`check_shape`], and all below them.
-    /// `None` when some part below was broken.
-    fn below<E, R>(
+    /// Tell a list that is in its place, and all below it.
+    fn tell<E, R>(
         &mut self,
         list: List,
         until: Option<&str>,
         level: usize,
         visit: &mut dyn ListVisit<E>,
-    ) -> Result<Option<Read>, E>
+    ) -> Result<Result<Seen, Flaw>, E>
     where
         F: FnMut(&ContentHash) -> Result<Vec<u8>, R>,
         E: From<CheckpointError> + From<R>,
     {
+        let seen = Seen::of(&list);
         let parts = match list {
             List::Files(rows) => {
-                let path =
-                    |row: Option<&JsonValue>| row.map_or(Ok(""), row_path).map(str::to_string);
-                let read = Read {
-                    first: path(rows.first())?,
-                    last: path(rows.last())?,
-                    rows: rows.len(),
-                    levels: 0,
-                };
+                self.count(rows.len())?;
                 visit.files(rows)?;
-                return Ok(Some(read));
+                return Ok(Ok(seen));
             }
             List::Parts(parts) => parts,
         };
-        let mut all = Some(Read {
-            first: parts[0].first.clone(),
-            last: String::new(),
-            rows: 0,
-            levels: 0,
+        let mut all = Ok(Seen {
+            whole: true,
+            ..seen
         });
         for (at, part) in parts.iter().enumerate() {
+            let next = parts.get(at + 1).map(|next| next.first.as_str());
             let covers = Covers {
                 first: part.first.clone(),
-                until: parts
-                    .get(at + 1)
-                    .map(|next| next.first.as_str())
-                    .or(until)
-                    .map(str::to_string),
+                until: next.or(until).map(str::to_string),
             };
-            let read = self.part(part, &covers, level + 1, visit)?;
-            all = all.zip(read).map(|(all, read)| Read {
-                first: all.first,
-                last: read.last,
-                rows: all.rows.saturating_add(read.rows),
-                levels: all.levels.max(read.levels + 1),
-            });
+            all = match (all, self.part(part, &covers, level + 1, visit)?) {
+                (Ok(all), Ok(read)) => Ok(Seen {
+                    last: read.last,
+                    rows: all.rows + read.rows,
+                    levels: all.levels.max(read.levels + 1),
+                    ..all
+                }),
+                (Err(all), Err(flaw)) => Err(all.max(flaw)),
+                (Err(flaw), _) | (_, Err(flaw)) => Err(flaw),
+            };
         }
         Ok(all)
     }
@@ -399,84 +461,74 @@ impl<'a, F> ListWalk<'a, F> {
         covers: &Covers,
         level: usize,
         visit: &mut dyn ListVisit<E>,
-    ) -> Result<Option<Read>, E>
+    ) -> Result<Result<Seen, Flaw>, E>
     where
         F: FnMut(&ContentHash) -> Result<Vec<u8>, R>,
         E: From<CheckpointError> + From<R>,
     {
-        let known = self
-            .known
-            .as_ref()
-            .and_then(|known| known.0.get(&part.hash));
-        let read = match known.cloned() {
-            Some(read) => {
-                visit.again(part)?;
-                read
+        match self.known.0.get(&part.hash) {
+            Some(None) => {
+                visit.again(part, covers, false)?;
+                return Ok(Err(Flaw::Itself));
             }
-            None => {
-                visit.enter(part, covers)?;
-                let read = match self.open::<E, R>(part, level) {
-                    Ok(list) => self.below(list, covers.until.as_deref(), level, visit)?,
-                    Err(error) => {
-                        visit.broken(part, covers, error)?;
-                        None
-                    }
-                };
-                visit.leave(part)?;
-                if let Some(known) = &mut self.known {
-                    known.0.insert(part.hash.clone(), read.clone());
+            Some(Some(seen)) => {
+                if let Some(why) = seen.misplaced(part, covers, level) {
+                    visit.broken(part, covers, bad_list(why).into())?;
+                    return Ok(Err(Flaw::Place));
                 }
-                read
+                if seen.whole {
+                    let seen = seen.clone();
+                    self.count(seen.rows)?;
+                    visit.again(part, covers, true)?;
+                    return Ok(Ok(seen));
+                }
             }
+            None => {}
+        }
+        visit.enter(part, covers)?;
+        let found = self.enter(part, covers, level, visit)?;
+        visit.leave(part)?;
+        // Not kept if the walk ends at it: the next one has to say it again.
+        match &found {
+            Ok(seen) => self.known.0.insert(part.hash.clone(), Some(seen.clone())),
+            Err(Flaw::Itself) => self.known.0.insert(part.hash.clone(), None),
+            Err(Flaw::Place) => None,
         };
-        let Some(read) = read else {
-            return Ok(None);
-        };
-        // Its place in this list, which a part known from another one can miss.
-        let ends_before = |until: &String| path_order(&read.last, until) == Ordering::Less;
-        let why = if read.first != part.first {
-            format!(
-                "a part begins with {:?}, not with {:?}",
-                read.first, part.first
-            )
-        } else if !covers.until.as_ref().is_none_or(ends_before) {
-            format!("{:?} is in the wrong part", read.last)
-        } else if level + read.levels > MAX_LEVELS {
-            format!("more than {MAX_LEVELS} levels of parts")
-        } else {
-            return Ok(Some(read));
-        };
-        visit.broken(part, covers, bad_list(why).into())?;
-        Ok(None)
+        Ok(found)
     }
 
-    fn open<E, R>(&mut self, part: &PartRef, level: usize) -> Result<List, E>
+    fn enter<E, R>(
+        &mut self,
+        part: &PartRef,
+        covers: &Covers,
+        level: usize,
+        visit: &mut dyn ListVisit<E>,
+    ) -> Result<Result<Seen, Flaw>, E>
     where
         F: FnMut(&ContentHash) -> Result<Vec<u8>, R>,
         E: From<CheckpointError> + From<R>,
     {
-        if level > MAX_LEVELS {
-            return Err(bad_list(format!("more than {MAX_LEVELS} levels of parts")).into());
+        let bytes = (self.fetch)(&part.hash).map_err(E::from);
+        let list = match bytes.and_then(|bytes| Ok(List::from_part(&bytes)?)) {
+            Ok(list) => list,
+            Err(error) => {
+                visit.broken(part, covers, error)?;
+                return Ok(Err(Flaw::Itself));
+            }
+        };
+        let seen = Seen::of(&list);
+        let misplaced = seen.misplaced(part, covers, level);
+        // Enough to know it by, should it be named in a wrong place again.
+        let opened = Seen {
+            whole: false,
+            ..seen
+        };
+        self.known.0.insert(part.hash.clone(), Some(opened));
+        if let Some(why) = misplaced {
+            visit.broken(part, covers, bad_list(why).into())?;
+            return Ok(Err(Flaw::Place));
         }
-        let list = List::from_part(&(self.fetch)(&part.hash)?)?;
-        check_shape(&list, Some(&part.first))?;
-        Ok(list)
-    }
-}
-
-/// Paths that rise, and, in a part, a first row that is what its `first` says.
-fn check_shape(list: &List, first: Option<&str>) -> Result<(), CheckpointError> {
-    let paths = match list {
-        List::Files(rows) => rows.iter().map(row_path).collect::<Result<Vec<_>, _>>()?,
-        List::Parts(parts) => parts.iter().map(|part| part.first.as_str()).collect(),
-    };
-    check_rising(&paths)?;
-    match (first, paths.first(), list) {
-        (Some(_), None, _) | (None, None, List::Parts(_)) => Err(bad_list("a part is empty")),
-        (Some(first), Some(found), _) if first != *found => Err(bad_list(format!(
-            "a part begins with {found:?}, not with {first:?}"
-        ))),
-        _ => Ok(()),
+        self.tell(list, covers.until.as_deref(), level, visit)
     }
 }
 

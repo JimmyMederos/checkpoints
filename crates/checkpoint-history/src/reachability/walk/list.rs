@@ -59,6 +59,15 @@ impl Marker<'_> {
         Ok(at)
     }
 
+    /// What `covers` names is not known.
+    fn gap(&mut self, covers: &Covers) {
+        let gap = format!("{covers} of record {}", self.record);
+        if let Some(side) = &mut self.lenient {
+            side.unwalked.push(gap.clone());
+        }
+        self.told.unwalked.push(gap);
+    }
+
     fn name(&mut self, at: usize) {
         match self.open.last_mut() {
             Some((_, below)) => below.push(at),
@@ -91,19 +100,20 @@ impl ListVisit<Stop> for Marker<'_> {
         Ok(())
     }
 
-    fn again(&mut self, part: &PartRef) -> Result<(), Stop> {
+    fn again(&mut self, part: &PartRef, covers: &Covers, sound: bool) -> Result<(), Stop> {
         let at = self.blob(&part.hash)?;
         self.name(at);
+        if !sound {
+            self.gap(covers);
+        }
         Ok(())
     }
 
     fn broken(&mut self, part: &PartRef, covers: &Covers, error: Stop) -> Result<(), Stop> {
-        match (error, &mut self.lenient) {
+        match (error, &self.lenient) {
             // Reached, missing, and listed as that; what is below is unknown.
-            (Stop::List(error), Some(side)) if error.code == "cas/missing-object" => {
-                let gap = format!("{covers} of record {}", self.record);
-                side.unwalked.push(gap.clone());
-                self.told.unwalked.push(gap);
+            (Stop::List(error), Some(_)) if error.code == "cas/missing-object" => {
+                self.gap(covers);
                 Ok(())
             }
             (Stop::List(error), _) => Err(Stop::List(covers.name(part, error))),

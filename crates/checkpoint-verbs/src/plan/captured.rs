@@ -4,45 +4,13 @@
 use std::collections::BTreeSet;
 
 use checkpoint_cas::BlobReader;
-use checkpoint_format::files_list::{Covers, KnownParts, ListVisit, PartRef};
+use checkpoint_format::files_list::KnownParts;
 use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
-use checkpoint_history::files_lane::list_walk;
 use checkpoint_history::lanes::{open_lane, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::Error as HistoryError;
 use checkpoint_reconcile::announce::CapturedPaths;
 use checkpoint_store::Publisher;
-
-#[derive(Default)]
-struct Paths(BTreeSet<String>);
-
-impl Paths {
-    fn add(&mut self, rows: &[JsonValue]) {
-        for row in rows {
-            let path = row.as_object().and_then(|row| row.get("path"));
-            if let Some(path) = path.and_then(JsonValue::as_str) {
-                if !self.0.contains(path) {
-                    self.0.insert(path.to_string());
-                }
-            }
-        }
-    }
-}
-
-impl ListVisit<CheckpointError> for Paths {
-    fn files(&mut self, rows: Vec<JsonValue>) -> Result<(), CheckpointError> {
-        self.add(&rows);
-        Ok(())
-    }
-    fn broken(
-        &mut self,
-        part: &PartRef,
-        covers: &Covers,
-        error: CheckpointError,
-    ) -> Result<(), CheckpointError> {
-        Err(covers.name(part, error))
-    }
-}
 
 /// Every path any checkpoint ever held in the named lane
 /// A record without the lane
@@ -78,7 +46,13 @@ pub(crate) fn captured_store_paths(
     let blobs = BlobReader::new(paths);
     let registry = LaneRegistryReader::engine_lanes();
     let records = RecordStoreReader::new(&paths.records_dir);
-    let mut paths = Paths::default();
+    let mut paths = BTreeSet::new();
+    let mut note = |row: JsonValue| {
+        let path = row.into_object().and_then(|mut row| row.remove("path"));
+        if let Some(JsonValue::Str(path)) = path {
+            paths.insert(path);
+        }
+    };
     // What the checkpoints share of their lists is read once.
     let mut parts = KnownParts::default();
 
@@ -86,20 +60,8 @@ pub(crate) fn captured_store_paths(
         for id in records.list_ids()? {
             let record_id = RecordId::new(id)?;
             let record = records.read(&record_id)?;
-            let read = open_lane(&blobs, &registry, &record, FILES_LANE).and_then(|open| {
-                let rows = open
-                    .payload
-                    .as_object()
-                    .and_then(|o| o.get("entries"))
-                    .and_then(JsonValue::as_array);
-                paths.add(rows.unwrap_or_default());
-                match open.list {
-                    Some(list) => list_walk(&blobs, &mut parts)
-                        .walk(list, &mut paths)
-                        .map_err(HistoryError::from),
-                    None => Ok(()),
-                }
-            });
+            let read = open_lane(&blobs, &registry, &record, FILES_LANE)
+                .and_then(|open| open.each_row(&blobs, &mut parts, &mut note));
             match read {
                 Ok(()) => {}
                 Err(err) => {
@@ -118,7 +80,7 @@ pub(crate) fn captured_store_paths(
     };
 
     Ok(match run() {
-        Ok(()) => CapturedPaths::Enumerated(paths.0),
+        Ok(()) => CapturedPaths::Enumerated(paths),
         Err(err) => CapturedPaths::CannotTell {
             reason: history_reason(&err),
         },

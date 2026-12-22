@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-use checkpoint_format::files_list::{Covers, List, ListVisit, ListWalk, PartRef};
+use checkpoint_format::files_list::{Covers, KnownParts, List, ListVisit, ListWalk, PartRef};
 use checkpoint_format::{CheckpointError, ContentHash, JsonObject, JsonValue};
 use checkpoint_fs::budget::{override_hint, BudgetPolicy};
 use checkpoint_fs::ByteBudget;
@@ -76,7 +76,7 @@ pub(crate) fn read(
         over_budget: &|| spent.get() > budget.bytes,
     };
     let list = List::take_from(&mut payload.clone())?;
-    ListWalk::new(fetch).walk(list, &mut found)?;
+    ListWalk::new(fetch, &mut KnownParts::default()).walk(list, &mut found)?;
     Ok(found.list)
 }
 
@@ -91,6 +91,14 @@ impl ListVisit<RecoverError> for Found<'_> {
         Ok(())
     }
 
+    fn again(&mut self, part: &PartRef, covers: &Covers, sound: bool) -> Result<(), RecoverError> {
+        if !sound {
+            let error = format!("part {} is lost, as said above", part.hash);
+            self.list.lost.push(lost(covers, &error));
+        }
+        Ok(())
+    }
+
     fn broken(
         &mut self,
         _part: &PartRef,
@@ -100,11 +108,15 @@ impl ListVisit<RecoverError> for Found<'_> {
         if (self.over_budget)() {
             return Err(error);
         }
-        self.list.lost.push(BadEntry {
-            path: covers.to_string(),
-            error: format!("this part of the file list is lost: {}", error.message),
-        });
+        self.list.lost.push(lost(covers, &error.message));
         Ok(())
+    }
+}
+
+fn lost(covers: &Covers, why: &str) -> BadEntry {
+    BadEntry {
+        path: covers.to_string(),
+        error: format!("this part of the file list is lost: {why}"),
     }
 }
 

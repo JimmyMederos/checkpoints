@@ -126,7 +126,6 @@ fn history_protocol_code_vocabulary_is_exact() {
         "files/empty-scope",
         "files/no-ignore-set",
         "files/scope-escapes-root",
-        "files/unknown-part",
         "fs/budget-exceeded",
         "fs/budget-override-invalid",
         "gc/incomplete-mark",

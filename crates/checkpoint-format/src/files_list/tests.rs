@@ -51,9 +51,21 @@ impl Stored {
         List::take_from(&mut JsonObject::from([(key, rows)])).unwrap()
     }
 
+    /// Walk `list`, going on behind what is broken.
+    fn tell(&self, list: List, known: &mut KnownParts, told: &mut Told) {
+        told.go_on = true;
+        ListWalk::new(|hash: &ContentHash| self.get(hash), known)
+            .walk(list, told)
+            .unwrap();
+    }
+
     fn read(&self, list: List) -> Result<Vec<JsonValue>, CheckpointError> {
         let mut told = Told::default();
-        ListWalk::new(|hash: &ContentHash| self.get(hash)).walk(list, &mut told)?;
+        ListWalk::new(
+            |hash: &ContentHash| self.get(hash),
+            &mut KnownParts::default(),
+        )
+        .walk(list, &mut told)?;
         Ok(told.files)
     }
 }
@@ -77,8 +89,11 @@ impl ListVisit<CheckpointError> for Told {
         self.entered += 1;
         Ok(())
     }
-    fn again(&mut self, _: &PartRef) -> Result<(), CheckpointError> {
+    fn again(&mut self, _: &PartRef, covers: &Covers, sound: bool) -> Result<(), CheckpointError> {
         self.again += 1;
+        if !sound {
+            self.broken.push((covers.to_string(), "as before"));
+        }
         Ok(())
     }
     fn broken(
@@ -114,8 +129,8 @@ fn levels(stored: &Stored, list: &List) -> usize {
     }
 }
 
-fn parts(text: &str) -> List {
-    List::take_from(&mut parse_json(text).unwrap().into_object().unwrap()).unwrap()
+fn parts(text: &str) -> Result<List, CheckpointError> {
+    List::take_from(&mut parse_json(text).unwrap().into_object().unwrap())
 }
 
 /// FROZEN: computed by another program from docs/STORE-FORMAT.md §13 alone.
@@ -240,19 +255,156 @@ fn the_writer_refuses_what_a_reader_would() {
     assert_eq!(write(&[JsonValue::Null]), "files/unknown-part");
 }
 
+fn put_files(stored: &mut Stored, paths: &[&str]) -> ContentHash {
+    let rows: Vec<_> = paths
+        .iter()
+        .map(|path| (*path, Cow::Owned(row(path))))
+        .collect();
+    stored.put(&part_bytes(FILES, &rows).unwrap())
+}
+
+fn put_parts(stored: &mut Stored, rows: &[(&str, &ContentHash)]) -> ContentHash {
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|(first, hash)| (*first, Cow::Owned(parts_row(first, hash))))
+        .collect();
+    stored.put(&part_bytes(PARTS, &rows).unwrap())
+}
+
+fn top(rows: &[(&str, &ContentHash)]) -> List {
+    let part = |(first, hash): &(&str, &ContentHash)| PartRef {
+        first: first.to_string(),
+        hash: (*hash).clone(),
+    };
+    List::Parts(rows.iter().map(part).collect())
+}
+
 fn chain(stored: &mut Stored, levels: usize) -> List {
-    let mut hash = stored.put(&part_bytes(
-        FILES,
-        &[("a", canonicalize(&row("a")).unwrap())],
-    ));
+    let mut hash = put_files(stored, &["a"]);
     for _ in 1..levels {
-        let above = canonicalize(&parts_row("a", &hash)).unwrap();
-        hash = stored.put(&part_bytes(PARTS, &[("a", above)]));
+        hash = put_parts(stored, &[("a", &hash)]);
     }
-    List::Parts(vec![PartRef {
-        first: "a".to_string(),
-        hash,
-    }])
+    top(&[("a", &hash)])
+}
+
+fn told_paths(told: &Told) -> Vec<&str> {
+    told.files
+        .iter()
+        .map(|row| row_path(row).unwrap())
+        .collect()
+}
+
+/// What one list has wrong about a part is no fact about the part: a list
+/// that has it right is told in full, whichever is walked first.
+#[test]
+fn a_part_out_of_its_place_in_one_list_is_told_in_the_next() {
+    let mut stored = Stored::default();
+    let gone = ContentHash::new("0".repeat(64)).unwrap();
+    let ab = put_files(&mut stored, &["a", "b"]);
+    let cd = put_files(&mut stored, &["c", "d"]);
+    let low = put_parts(&mut stored, &[("a", &ab), ("c", &cd)]);
+    let deep = put_parts(&mut stored, &[("a", &low)]);
+    let good = [("a", &deep)];
+    let mut deepest = deep.clone();
+    for _ in 0..MAX_LEVELS {
+        deepest = put_parts(&mut stored, &[("a", &deepest)]);
+    }
+    for (why, bad) in [
+        ("first", vec![("0", &deep)]),
+        ("until", vec![("a", &deep), ("b", &gone)]),
+        ("until, further down", vec![("a", &deep), ("cc", &gone)]),
+        ("level", vec![("a", &deepest)]),
+    ] {
+        let mut known = KnownParts::default();
+        let mut first = Told::default();
+        stored.tell(top(&bad), &mut known, &mut first);
+        assert_eq!(first.broken[0].1, "files/bad-list", "{why}");
+        let mut told = Told::default();
+        stored.tell(top(&good), &mut known, &mut told);
+        assert_eq!(told.broken, [], "{why}");
+        // Each file of the good list was told, now or before.
+        let all = [told_paths(&first), told_paths(&told)].concat();
+        for path in ["a", "b", "c", "d"] {
+            assert!(all.contains(&path), "{why}: {path} was never told");
+        }
+    }
+
+    // What is broken in itself is so for every list, and is said for each.
+    let broken = put_parts(&mut stored, &[("a", &ab), ("c", &gone)]);
+    let mut known = KnownParts::default();
+    for code in ["cas/missing-object", "as before"] {
+        let mut told = Told::default();
+        stored.tell(top(&[("a", &broken)]), &mut known, &mut told);
+        assert_eq!(told.broken.len(), 1);
+        assert_eq!(told.broken[0].1, code);
+    }
+}
+
+/// Twice the same part on each level: 2^22 ways to its files, and one right one.
+#[test]
+fn a_part_named_twice_on_every_level_is_entered_once() {
+    let mut stored = Stored::default();
+    let gone = ContentHash::new("0".repeat(64)).unwrap();
+    let mut hash = put_files(&mut stored, &["a", "b"]);
+    for level in 1..MAX_LEVELS - 1 {
+        hash = put_parts(
+            &mut stored,
+            &[("a", &hash), (&format!("c{level:02}"), &hash)],
+        );
+    }
+    for list in [top(&[("a", &hash)]), top(&[("a", &hash), ("d", &gone)])] {
+        let mut told = Told::default();
+        stored.tell(list, &mut KnownParts::default(), &mut told);
+        assert_eq!(told_paths(&told), ["a", "b"]);
+        assert!(told.entered <= MAX_LEVELS, "{}", told.entered);
+        assert!(told.broken.len() <= MAX_LEVELS, "{}", told.broken.len());
+    }
+}
+
+#[test]
+fn nothing_is_told_from_outside_the_place_of_its_part() {
+    let mut stored = Stored::default();
+    let gone = ContentHash::new("0".repeat(64)).unwrap();
+    let ax = put_files(&mut stored, &["a", "x"]);
+    let above = put_parts(&mut stored, &[("a", &ax)]);
+    for (bad, left) in [
+        (vec![("a", &ax), ("m", &gone), ("y", &ax)], vec![]),
+        (vec![("a", &above), ("m", &gone)], vec![]),
+        (vec![("0", &ax), ("m", &gone)], vec![]),
+        (vec![("a", &above), ("y", &gone)], vec!["a", "x"]),
+    ] {
+        let mut told = Told::default();
+        stored.tell(top(&bad), &mut KnownParts::default(), &mut told);
+        assert_eq!(told_paths(&told), left);
+        assert_eq!(told.broken.len(), bad.len() - usize::from(!left.is_empty()));
+    }
+}
+
+#[test]
+fn the_row_limit_counts_behind_a_broken_part_and_in_known_ones() {
+    let mut stored = Stored::default();
+    let gone = ContentHash::new("0".repeat(64)).unwrap();
+    let ab = put_files(&mut stored, &["a", "b"]);
+    let cd = put_files(&mut stored, &["c", "d"]);
+    let ef = put_files(&mut stored, &["e", "f"]);
+    let list = top(&[("a", &ab), ("bb", &gone), ("c", &cd), ("e", &ef)]);
+    let mut known = KnownParts::default();
+    for run in ["new", "known"] {
+        for (max_rows, holds) in [(6, true), (5, false)] {
+            let mut told = Told {
+                go_on: true,
+                ..Told::default()
+            };
+            let mut walk = ListWalk::new(|hash: &ContentHash| stored.get(hash), &mut known);
+            walk.max_rows = max_rows;
+            let walked = walk.walk(list.clone(), &mut told);
+            assert!(told.files.len() <= max_rows);
+            assert_eq!(walked.is_ok(), holds, "{run} {max_rows}");
+            if let Err(error) = walked {
+                assert_eq!(error.code, "files/bad-list");
+            }
+        }
+    }
 }
 
 #[test]
@@ -270,7 +422,7 @@ fn the_level_limit_holds_exactly_also_for_a_part_known_from_another_list() {
     );
 
     let mut known = KnownParts::default();
-    let mut walk = ListWalk::over_many(|hash: &ContentHash| stored.get(hash), &mut known);
+    let mut walk = ListWalk::new(|hash: &ContentHash| stored.get(hash), &mut known);
     walk.walk(deepest.clone(), &mut Told::default()).unwrap();
     let List::Parts(more) = more else {
         unreachable!()
@@ -297,8 +449,14 @@ fn a_list_that_breaks_a_rule_is_refused() {
             .collect();
         parts(&format!(r#"{{"parts":[{}]}}"#, rows.join(",")))
     };
+    fn code<T>(read: Result<T, CheckpointError>) -> &'static str {
+        read.map(drop).unwrap_err().code
+    }
     assert_eq!(
-        stored.read(part(&[("a", &ab), ("c", &cz)])).unwrap().len(),
+        stored
+            .read(part(&[("a", &ab), ("c", &cz)]).unwrap())
+            .unwrap()
+            .len(),
         4
     );
     for (why, rows) in [
@@ -312,15 +470,19 @@ fn a_list_that_breaks_a_rule_is_refused() {
         ("a part of no parts", vec![("a", &no_parts)]),
         ("no part at all", vec![]),
     ] {
-        let error = stored.read(part(&rows)).unwrap_err();
-        assert_eq!(error.code, "files/bad-list", "{why}");
+        let list = part(&rows);
+        let read = |list: List| stored.read(list);
+        assert_eq!(code(list.and_then(read)), "files/bad-list", "{why}");
         // The same where the parts are known from a good list.
         let mut known = KnownParts::default();
-        let mut walk = ListWalk::over_many(|hash: &ContentHash| stored.get(hash), &mut known);
-        walk.walk(part(&[("a", &ab), ("c", &cz)]), &mut Told::default())
-            .unwrap();
-        let error = walk.walk(part(&rows), &mut Told::default()).unwrap_err();
-        assert_eq!(error.code, "files/bad-list", "known: {why}");
+        let mut walk = ListWalk::new(|hash: &ContentHash| stored.get(hash), &mut known);
+        walk.walk(
+            part(&[("a", &ab), ("c", &cz)]).unwrap(),
+            &mut Told::default(),
+        )
+        .unwrap();
+        let walked = part(&rows).and_then(|list| walk.walk(list, &mut Told::default()));
+        assert_eq!(code(walked), "files/bad-list", "known: {why}");
     }
 }
 
@@ -331,6 +493,11 @@ fn anything_codec_2_does_not_have_is_an_unknown_part() {
         "[]".to_string(),
         "{}".to_string(),
         r#"{"entries":[]}"#.to_string(),
+        r#"{"entries":[],"files":[]}"#.to_string(),
+        format!(
+            r#"{{"parts":[{{"first":"a","hash":"{0}","more":1}}]}}"#,
+            "0".repeat(64)
+        ),
         r#"{"files":{}}"#.to_string(),
         format!(r#"{{"files":[{file}],"parts":[]}}"#),
         format!(r#"{{"files":[{file}],"note":1}}"#),
@@ -366,13 +533,8 @@ fn a_broken_part_is_named_with_its_files_and_the_rest_is_told() {
         stored.read(list.clone()).unwrap_err().code,
         "cas/missing-object"
     );
-    let mut told = Told {
-        go_on: true,
-        ..Told::default()
-    };
-    ListWalk::new(|hash: &ContentHash| stored.get(hash))
-        .walk(list, &mut told)
-        .unwrap();
+    let mut told = Told::default();
+    stored.tell(list, &mut KnownParts::default(), &mut told);
     let covers = format!(
         "the files from {:?} up to, not including, {end:?}",
         gone.first
@@ -397,7 +559,7 @@ fn a_walk_over_many_lists_reads_a_shared_part_once() {
     files.push(row("g"));
     let two = stored.write(&files, &hash_cuts);
     let mut known = KnownParts::default();
-    let mut walk = ListWalk::over_many(|hash: &ContentHash| stored.get(hash), &mut known);
+    let mut walk = ListWalk::new(|hash: &ContentHash| stored.get(hash), &mut known);
     let mut first = Told::default();
     walk.walk(one.clone(), &mut first).unwrap();
     let mut second = Told::default();
