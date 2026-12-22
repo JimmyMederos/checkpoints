@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Damage in the history no longer stops saves** (HAZARDS H210, H211). One damaged old
+  record, or one damaged line in `journal.jsonl`, made every later `ckpt save` refuse.
+  Now the save is made and the damage is shown: by `verify`, `log`, `heads`, `journal`,
+  and a notice on each command that adds to a damaged journal. Nothing is taken out of
+  the journal, `undo` does not go back past the damaged line, and `gc` still refuses.
+  If the current checkpoint itself is damaged, `save` still refuses, and prints the
+  commands that save the files and keep the older history. See
+  [docs/CLI.md](docs/CLI.md#ckpt-save).
+- **`ckpt save` and `ckpt heads` do not slow down with the history and the heads**: a
+  save no longer reads all older records, and `heads` reads each file list once, not
+  once per head (20,000 files, 13 saves, 10 heads: 6.8 s to 1.0 s, same numbers).
+  `ckpt log` uses less time and memory on large trees.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,
