@@ -119,14 +119,13 @@ pub fn heads_lines(listing: &JsonValue) -> Vec<String> {
             Some(JsonValue::Int(retained)) => {
                 let exclusive = field(head, "exclusive_bytes")
                     .and_then(JsonValue::as_int)
-                    .unwrap_or(0);
+                    .map_or("unknown".to_string(), |own| bytes(own as f64));
                 format!(
-                    "  {} retained ({} only here)",
+                    "  {} retained ({exclusive} only here)",
                     bytes(*retained as f64),
-                    bytes(exclusive as f64)
                 )
             }
-            _ => String::new(),
+            _ => "  size unknown (see `ckpt verify`)".to_string(),
         };
         let current = field(head, "current")
             .and_then(JsonValue::as_bool)
@@ -177,6 +176,12 @@ fn log_stop_lines(result: &JsonValue) -> Vec<String> {
         Some("pruned") => vec![
             String::new(),
             "history is INCOMPLETE past the pruned point above".to_string(),
+        ],
+        Some("damaged") => vec![
+            String::new(),
+            "history cannot be followed past the damaged checkpoint above; the newer ones are \
+             unaffected (`ckpt verify` lists everything that is damaged)"
+                .to_string(),
         ],
         Some("limit") => vec![
             String::new(),
@@ -325,6 +330,15 @@ pub fn journal_lines(view: &JsonValue) -> Vec<String> {
             "content, but may no longer be named by any head — `ckpt fork <id> <name> --yes` gives it one."
                 .to_string(),
         );
+    }
+    if let Some(damaged) = field(view, "damaged_lines").and_then(JsonValue::as_array) {
+        let numbers: Vec<String> = damaged.iter().map(tpl).collect();
+        lines.push(String::new());
+        lines.push(format!(
+            "INCOMPLETE: line {} of the journal file cannot be read, and what it said is not in \
+             this list (`ckpt verify` says what is wrong)",
+            numbers.join(", ")
+        ));
     }
     if let Some(window) = field(view, "window") {
         lines.extend(render_hide_window(&window_from_json(window)));

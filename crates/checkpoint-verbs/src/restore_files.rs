@@ -92,6 +92,8 @@ pub struct RestoreFilesOutcome {
     /// Strays inside the scope that the checkpoint does not hold and a scoped
     /// restore does not delete (empty for a whole-tree restore).
     pub left_alone: Vec<String>,
+    /// What the store said while the rescue was saved.
+    pub notices: Vec<JsonObject>,
 }
 
 /// Rebuild the typed ignore set from the lane payload's `{source, patterns}`
@@ -284,6 +286,7 @@ pub fn restore_files_from_store(
         scoped,
         executed,
         left_alone: planned.left_alone.clone(),
+        notices: Vec::new(),
     };
     if request.dry_run || !request.yes {
         return Ok(outcome(None));
@@ -343,7 +346,10 @@ pub fn restore_files_from_store(
         request.thresholds,
         &ctx,
     )?;
-    Ok(outcome(Some(executed)))
+    Ok(RestoreFilesOutcome {
+        notices: rescue.notices_and(Vec::new()),
+        ..outcome(Some(executed))
+    })
 }
 
 /// The files payload the plan is built from: the checkpoint's own, or, for an

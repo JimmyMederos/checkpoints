@@ -17,8 +17,8 @@ fn nullable(value: Option<&str>) -> JsonValue {
 
 fn notice_json(notice: &Notice) -> JsonValue {
     JsonValue::Object(JsonObject::from([
-        ("level", JsonValue::from(notice.level)),
-        ("code", JsonValue::from(notice.code)),
+        ("level", JsonValue::from(notice.level.as_str())),
+        ("code", JsonValue::from(notice.code.as_str())),
         ("message", JsonValue::from(notice.message.as_str())),
     ]))
 }

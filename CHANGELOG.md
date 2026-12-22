@@ -2,30 +2,19 @@
 
 ## Unreleased
 
-- **Git worktrees inside the project are left alone** (HAZARDS H208). `save` no longer
-  stores the files of a worktree such as `.claude/worktrees/x`, and says how many it
-  left out; save each on its own with `ckpt ws adopt` and `ckpt ws save`. `load`,
-  `restore-files`, `take` and `diff` do not read, write or delete there, also when an
-  older checkpoint holds files of one, and say what they left alone. `ws status` does
-  not call a workspace saved while there is one in it.
-- **`--yes` is enough to delete files that no checkpoint held**: the rescue saves them
-  first. `--confirm-unusual` is still asked for when a restore deletes more than 100
-  files or 50 MiB, more than 10 files that are over half of the tree, unsaved files in
-  another project's directory, or something it cannot judge.
-- **`load`, `restore-files`, `take` and `diff` do not look into what the checkpoint's
-  ignore rules cover.** An unreadable directory or an odd name there no longer stops
-  them, and gigabytes of build output are no longer read. `protected_by_ignore` and
-  `ignored_at_capture` now count an ignored directory as one path.
-- **`load`, `restore-files` and `take` also leave alone what today's `.ckptignore`
-  names** (HAZARDS H209), so loading a checkpoint from before `.env` was ignored no
-  longer deletes it. The plan says how many paths that are. Where the checkpoint has a
-  file at such a path, it is rescued and replaced only with `--confirm-unusual`. A
-  `.ckptignore` that cannot be read stops the restore before it changes anything. If
-  such a restore is stopped half way, ckpt 0.1.1 and older refuse to finish it or undo
-  it (its record has a new type); use this version or a newer one.
-- **Files whose mode alone changes are announced**, in the plan, on the receipt and in
-  `--json` (`mode_changes`, `mode_change_count`), for `restore-files` as well.
-- **`materialize` keeps setuid and setgid**: the mode is set after the content.
+- **Damage in the history no longer stops saves** (HAZARDS H210, H211). One damaged old
+  record, or one damaged line in `journal.jsonl`, made every later `ckpt save` refuse.
+  Now the save is made and the damage is shown: by `verify`, `log`, `heads`, `journal`,
+  and a notice on each command that adds to a damaged journal. Nothing is taken out of
+  the journal, `undo` does not go back past the damaged line, and `gc` still refuses,
+  now before it closes old safety heads.
+  If the current checkpoint itself is damaged, `save` still refuses, and prints the
+  commands that save the files and keep the older history. See
+  [docs/CLI.md](docs/CLI.md#ckpt-save).
+- **`ckpt save` and `ckpt heads` do not slow down with the history and the heads**: a
+  save no longer reads all older records, and `heads` reads each file list once, not
+  once per head (20,000 files, 13 saves, 10 heads: 6.8 s to 1.0 s, same numbers).
+  `ckpt log` uses less time and memory on large trees.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,
@@ -76,6 +65,30 @@
   - `--json` reports the barriers the recycle issued (`barriers`).
   - On Linux the carried build output is looked at by name, so its size is not
     measured (`carried.bytes` is `null`).
+- **Git worktrees inside the project are left alone** (HAZARDS H208). `save` no longer
+  stores the files of a worktree such as `.claude/worktrees/x`, and says how many it
+  left out; save each on its own with `ckpt ws adopt` and `ckpt ws save`. `load`,
+  `restore-files`, `take` and `diff` do not read, write or delete there, also when an
+  older checkpoint holds files of one, and say what they left alone. `ws status` does
+  not call a workspace saved while there is one in it.
+- **`--yes` is enough to delete files that no checkpoint held**: the rescue saves them
+  first. `--confirm-unusual` is still asked for when a restore deletes more than 100
+  files or 50 MiB, more than 10 files that are over half of the tree, unsaved files in
+  another project's directory, or something it cannot judge.
+- **`load`, `restore-files`, `take` and `diff` do not look into what the checkpoint's
+  ignore rules cover.** An unreadable directory or an odd name there no longer stops
+  them, and gigabytes of build output are no longer read. `protected_by_ignore` and
+  `ignored_at_capture` now count an ignored directory as one path.
+- **`load`, `restore-files` and `take` also leave alone what today's `.ckptignore`
+  names** (HAZARDS H209), so loading a checkpoint from before `.env` was ignored no
+  longer deletes it. The plan says how many paths that are. Where the checkpoint has a
+  file at such a path, it is rescued and replaced only with `--confirm-unusual`. A
+  `.ckptignore` that cannot be read stops the restore before it changes anything. If
+  such a restore is stopped half way, ckpt 0.1.1 and older refuse to finish it or undo
+  it (its record has a new type); use this version or a newer one.
+- **Files whose mode alone changes are announced**, in the plan, on the receipt and in
+  `--json` (`mode_changes`, `mode_change_count`), for `restore-files` as well.
+- **`materialize` keeps setuid and setgid**: the mode is set after the content.
 - **A file that somebody put into the hidden folder of a stopped recycle, or changed
   there, is no longer deleted** (HAZARDS H201, every system). `ws new --continue`
   refuses (`ws/recycle-staging-changed`) while it would have to write that folder

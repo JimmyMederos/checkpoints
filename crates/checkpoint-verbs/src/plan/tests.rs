@@ -414,7 +414,7 @@ mod cases {
         let rescue = crate::rescue_core::resolve_head_record_id(&publisher.paths().root, &rescue);
         let rescued = payload_of(&publisher.paths().root, &rescue.unwrap());
         let hash = checkpoint_format::sha256_hex(b"in no checkpoint\n");
-        let entries = TreeManifest::from_payload(&rescued).unwrap();
+        let entries = checkpoint_reconcile::manifest::TreeManifest::from_payload(&rescued).unwrap();
         assert!(
             entries.entries().iter().any(|entry| matches!(
                 entry,

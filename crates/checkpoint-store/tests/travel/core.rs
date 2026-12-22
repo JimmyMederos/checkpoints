@@ -547,3 +547,55 @@ fn recreate_preserves_original_timestamps_and_fields() {
     );
     assert_eq!(main, deleted.deleted);
 }
+
+/// A damaged journal line: saves go on, say so, and undo stops at the line.
+#[test]
+fn saves_go_on_past_a_damaged_journal_line_and_undo_stops_at_it() {
+    let store = Store::new("damaged-line");
+    save(&store, "a", "t1");
+    save(&store, "b", "t2");
+    let journal = store.root.join("journal.jsonl");
+    let text = std::fs::read_to_string(&journal).unwrap();
+    let (first, second) = text.split_once('\n').unwrap();
+    let damaged = format!("{}\n{second}", &first[..first.len() - 4]);
+    std::fs::write(&journal, &damaged).unwrap();
+    // Damage after the last row too, so that the boundary is a known tip.
+    let damaged = format!("{damaged}not a row\n");
+    std::fs::write(&journal, &damaged).unwrap();
+
+    let tip = |store: &Store| {
+        let head = store.read_head_json("main").unwrap();
+        head.get("checkpoint_id").cloned().unwrap()
+    };
+    let before = tip(&store);
+    let third = save(&store, "c", "t3");
+    let notice = third
+        .notices
+        .iter()
+        .find(|notice| notice.get("code") == Some(&JsonValue::from("journal/damaged-line")))
+        .expect("the save says that the journal is damaged");
+    assert_eq!(notice.get("level"), Some(&JsonValue::from("loud")));
+    assert_eq!(
+        notice.get("lines"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Int(1),
+            JsonValue::Int(3)
+        ]))
+    );
+    assert!(store.journal_bytes().starts_with(damaged.as_bytes()));
+
+    let undone = undo(&store.publisher(), || FIXED_MS, false).unwrap();
+    assert!(!undone.notices.is_empty());
+    assert_eq!(tip(&store), before);
+    let bytes = store.journal_bytes();
+    let error = undo(&store.publisher(), || FIXED_MS, true).unwrap_err();
+    assert_eq!(error.code, "journal/torn-interior");
+    assert_eq!(tip(&store), before);
+    assert_eq!(store.journal_bytes(), bytes);
+    redo(&store.publisher(), || FIXED_MS).unwrap();
+    assert_eq!(
+        tip(&store).as_str(),
+        Some(third.record.id().as_str()),
+        "redo takes back the undo that was done after the damage"
+    );
+}

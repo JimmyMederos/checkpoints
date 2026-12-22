@@ -40,6 +40,21 @@ impl Error {
         }
     }
 
+    /// The bytes of a record were read and are not that record: they do not
+    /// parse, verify, or belong under that id. A record that is absent, that
+    /// could not be read, or that a newer ckpt wrote is not damage.
+    pub fn is_damaged_record(&self) -> bool {
+        match self {
+            Error::Checkpoint(err) => {
+                !matches!(
+                    err.code,
+                    "record/missing" | "record/unknown-schema-major" | "json/too-deep"
+                ) && (err.code.starts_with("record/") || err.code.starts_with("json/"))
+            }
+            Error::Io(_) => false,
+        }
+    }
+
     /// Losslessly flatten this lane error for a caller that speaks only the
     /// shared checkpoint error surface. Typed errors pass through; raw I/O
     /// retains its errno detail under the caller's explicit operation name.

@@ -157,9 +157,8 @@ pub struct Lineage {
     /// destination spellings (exact written leaf inside resolved parent).
     /// Written only when true; absent on older intents.
     pub resolved_planned_paths: bool,
-    /// The patterns of the `.ckptignore` that was in the directory when the
-    /// restore began: the restore may replace the file, and `--continue` and
-    /// `--abort` leave alone what it named. See [`RECORD_TYPE_V2`].
+    /// The patterns of the `.ckptignore` there when the restore began, which
+    /// `--continue` and `--abort` keep to. See [`RECORD_TYPE_V2`].
     pub current_ignore: Vec<String>,
 }
 

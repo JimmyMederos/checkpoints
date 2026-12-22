@@ -6,7 +6,7 @@ use checkpoint_format::{ContentHash, JsonObject, JsonValue};
 use crate::error::Error;
 use crate::js::js_field;
 use crate::lanes::{lane_blob_refs, read_manifest};
-use crate::records::{EntryState, ReadEntry};
+use crate::records::EntryState;
 
 use super::{
     cannot_tell, LenientSide, ObjectKind, ReachableObject, ReachableSet, Root, WalkOutcome,
@@ -37,10 +37,31 @@ struct Expansion {
     unwalked: Vec<String>,
 }
 
+/// What one root label reached, as positions in [`SharedReads::objects`].
 #[derive(Default)]
-struct LabelMarks {
-    records: HashSet<usize>,
-    objects: HashSet<usize>,
+pub(crate) struct LabelMarks {
+    pub(crate) records: HashSet<usize>,
+    pub(crate) objects: HashSet<usize>,
+}
+
+/// Everything the walk has read: each record, manifest and object size once,
+/// however many roots reach it. A walk started with the reads of an earlier
+/// one goes on from them. Only a record that was read completely is kept, so
+/// a later walk meets a failure where it would have met it alone.
+#[derive(Default)]
+pub(crate) struct SharedReads {
+    pub(crate) objects: Vec<ReachableObject>,
+    /// `${kind}:${id}` -> position in `objects` (insertion order lives in
+    /// `objects`; the map makes each note O(1), not a scan of everything
+    /// marked so far).
+    object_index: HashMap<String, usize>,
+    expansions: HashMap<String, Expansion>,
+}
+
+/// What a completed walk marked: by root label, and the records it read.
+pub(crate) struct Marked {
+    pub(crate) labels: HashMap<String, LabelMarks>,
+    records_read: i64,
 }
 
 pub(super) fn reachable_objects_with(
@@ -48,23 +69,28 @@ pub(super) fn reachable_objects_with(
     roots: &[Root],
     lenient: Option<&mut LenientSide>,
 ) -> Result<WalkOutcome<ReachableSet>, Error> {
-    walk(stores, roots, lenient, |id| {
-        stores.records.read_if_present_value(id)
+    let mut reads = SharedReads::default();
+    Ok(match walk(stores, roots, lenient, &mut reads)? {
+        WalkOutcome::Complete(marked) => WalkOutcome::Complete(ReachableSet {
+            objects: reads.objects,
+            records: marked.records_read,
+            roots: roots.to_vec(),
+        }),
+        WalkOutcome::CannotTell { reason, detail } => WalkOutcome::CannotTell { reason, detail },
     })
 }
 
-fn walk(
+pub(crate) fn walk(
     stores: &WalkStores,
     roots: &[Root],
     mut lenient: Option<&mut LenientSide>,
-    mut read_record: impl FnMut(&JsonValue) -> Result<ReadEntry, Error>,
-) -> Result<WalkOutcome<ReachableSet>, Error> {
-    let mut objects: Vec<ReachableObject> = Vec::new();
-    // `${kind}:${id}` -> position in `objects` (insertion order lives in
-    // `objects`; the map makes each note O(1), not a scan of everything
-    // marked so far).
-    let mut object_index = HashMap::<String, usize>::new();
-    let mut expansions = HashMap::<String, Expansion>::new();
+    reads: &mut SharedReads,
+) -> Result<WalkOutcome<Marked>, Error> {
+    let SharedReads {
+        objects,
+        object_index,
+        expansions,
+    } = reads;
     let mut labels = HashMap::<String, LabelMarks>::new();
     let mut record_count: i64 = 0;
 
@@ -79,6 +105,8 @@ fn walk(
     /// spelling (read back out of
     /// `cas/object-unreadable`'s detail, as `js_error_code` does).
     fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
+        #[cfg(test)]
+        crate::counted::note(crate::counted::Read::Size);
         match blobs.size(hash) {
             Ok(len) => Ok(len),
             Err(err) if err.code == "cas/missing-object" => Err("ENOENT".to_string()),
@@ -123,7 +151,7 @@ fn walk(
                         });
                         None
                     }
-                    Err(code) => Some(cannot_tell::<ReachableSet>(
+                    Err(code) => Some(cannot_tell::<Marked>(
                         "object-unreadable",
                         JsonObject::from([
                             ("kind", JsonValue::from(kind.as_str())),
@@ -175,8 +203,13 @@ fn walk(
             }
             continue;
         }
+        // An earlier walk can have noted this record and then failed in it.
+        let record_at = object_index
+            .get(&format!("{}:{id}", ObjectKind::Record.as_str()))
+            .copied()
+            .unwrap_or(objects.len());
         let mut expansion = Expansion {
-            record_at: objects.len(),
+            record_at,
             ..Expansion::default()
         };
         marks.records.insert(expansion.record_at);
@@ -184,7 +217,10 @@ fn walk(
         // The root's id is UNVALIDATED BY DESIGN (a hand-crafted head can
         // name a non-hex id); the walk hits the `record/bad-id` gate
         // downstream — hence the raw-value read.
-        let entry = match read_record(&JsonValue::from(id.as_str())) {
+        let entry = match stores
+            .records
+            .read_if_present_value(&JsonValue::from(id.as_str()))
+        {
             Ok(entry) => entry,
             Err(err) => {
                 // THE REFUSAL IS THE ANSWER.
@@ -396,16 +432,16 @@ fn walk(
         expansions.insert(id, expansion);
     }
 
-    Ok(WalkOutcome::Complete(ReachableSet {
-        objects,
-        records: record_count,
-        roots: roots.to_vec(),
+    Ok(WalkOutcome::Complete(Marked {
+        labels,
+        records_read: record_count,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::counted;
     use crate::reachability::RootKind;
     use crate::test_fixtures::{mint_record, paths_of, temp_store};
     use crate::StoreReader;
@@ -436,7 +472,6 @@ mod tests {
             })
             .collect();
         let store = StoreReader::new(&root);
-        let mut reads = 0;
         let stores = WalkStores {
             records: &store.records,
             heads: &store.heads,
@@ -445,22 +480,19 @@ mod tests {
             registry: &store.registry,
             records_dir: paths.records_dir,
         };
-        let outcome = walk(&stores, &roots, None, |id| {
-            reads += 1;
-            store.records.read_if_present_value(id)
-        })
-        .unwrap();
+        let (outcome, reads) = counted::during(|| reachable_objects_with(&stores, &roots, None));
+        let outcome = outcome.unwrap();
+        let reads = reads.records;
         let WalkOutcome::Complete(set) = outcome else {
             panic!("walk must be complete");
         };
         let mut independent_reads = 0;
         for root in &roots {
-            let outcome = walk(&stores, std::slice::from_ref(root), None, |id| {
-                independent_reads += 1;
-                store.records.read_if_present_value(id)
-            })
-            .unwrap();
-            assert!(outcome.is_complete());
+            let (outcome, reads) = counted::during(|| {
+                reachable_objects_with(&stores, std::slice::from_ref(root), None)
+            });
+            assert!(outcome.unwrap().is_complete());
+            independent_reads += reads.records;
         }
         assert_eq!(independent_reads, RECORDS * ROOTS);
         assert_eq!(reads, RECORDS);

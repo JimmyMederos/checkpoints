@@ -75,6 +75,7 @@ fn payload(outcome: &TakeOutcome) -> Result<JsonValue, checkpoint_format::Checkp
         );
     }
     value.set("lines", strings(&outcome.lines));
+    crate::emit::set_notices(&mut value, &outcome.notices);
     Ok(JsonValue::Object(value))
 }
 

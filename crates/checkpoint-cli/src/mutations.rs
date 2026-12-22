@@ -370,20 +370,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         );
         notice_rows.push(JsonValue::Object(row));
     }
-    notice_rows.extend(
-        receipt
-            .notices
-            .iter()
-            .filter(|notice| {
-                let code = notice.get("code").and_then(JsonValue::as_str);
-                matches!(
-                    code,
-                    Some("save/journal-repaired" | "save/journal-repair-uncertain")
-                )
-            })
-            .cloned()
-            .map(JsonValue::Object),
-    );
+    notice_rows.extend(receipt.notices.iter().cloned().map(JsonValue::Object));
 
     let mut payload = JsonObject::from([
         ("record", JsonValue::Object(record.value().clone())),
@@ -692,30 +679,32 @@ fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
         }
     };
     let record_id = checkpoint_format::RecordId::new(&resolved.id)?;
-    let tip = opened
-        .store
-        .records
-        .read_if_present(&record_id)
-        .map_err(flatten)?;
-    let Some(record) = tip.record else {
-        return Err(refusal(
-            "record/missing",
-            format!(
-                "the current head's checkpoint {} is absent, so the directory to save cannot \
-                 be confirmed; pass --root <dir> together with --store <dir>",
-                resolved.id.chars().take(8).collect::<String>()
-            ),
-            JsonObject::new(),
+    let record = opened.store.records.read(&record_id).map_err(|error| {
+        checkpoint_store::save::unreadable_tip(
+            &opened.store.heads,
+            &opened.store.records,
+            resolved.head.as_deref().unwrap_or(DEFAULT_HEAD),
+            error,
         )
-        .into());
-    };
+    })?;
     let payload = read_manifest(
         &opened.store.blobs,
         &opened.store.registry,
         &record,
         FILES_LANE,
     )
-    .map_err(flatten)?;
+    .map_err(|error| {
+        // The record itself is fine, so a save onto it works once the
+        // directory does not have to be confirmed from the damaged list.
+        let mut error = flatten(error);
+        error.message = format!(
+            "{}. The file list of the current head's checkpoint cannot be read, so the directory \
+             to save cannot be confirmed from it. Nothing was saved; to state it yourself, pass \
+             --root <dir> together with --store <dir>",
+            error.message
+        );
+        error
+    })?;
     Ok(payload
         .as_object()
         .and_then(|object| object.get("root_id"))

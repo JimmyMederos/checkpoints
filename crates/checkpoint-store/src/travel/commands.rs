@@ -162,7 +162,7 @@ pub fn undo<F: VerbClock>(
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
         let tips = resurrection_tips(&receipt.applied);
-        let notices = resurrection_notices(&reader, &receipt)?;
+        let mut notices = resurrection_notices(&reader, &receipt)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -185,7 +185,7 @@ pub fn undo<F: VerbClock>(
             JsonValue::from(format!("undo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        journal.append(&entry)?;
+        notices.extend(journal.append_noting_damage(&entry)?.1);
 
         Ok(UndoReceipt {
             reversed: describe_entry(Some(&JsonValue::Object(target)), now() as f64),
@@ -336,7 +336,7 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
         let tips = resurrection_tips(&receipt.applied);
-        let notices = resurrection_notices(&reader, &receipt)?;
+        let mut notices = resurrection_notices(&reader, &receipt)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));
@@ -347,7 +347,7 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             JsonValue::from(format!("redo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        journal.append(&entry)?;
+        notices.extend(journal.append_noting_damage(&entry)?.1);
 
         Ok(RedoReceipt {
             reapplied: describe_entry(Some(&target), now() as f64),

@@ -10,7 +10,7 @@ use checkpoint_fs::{rooted::AppendParentSync, ByteBudget, PlatformRootedDir, Pub
 use checkpoint_history::heads::HeadStoreReader;
 
 use crate::heads::HeadStore;
-use crate::journal::CommandJournal;
+use crate::journal::{damage_notice, CommandJournal};
 use crate::verbs::head_state;
 use crate::Publisher;
 
@@ -28,7 +28,10 @@ pub(super) fn stage(
     let receipt = JsonObject::from([
         ("entry", JsonValue::Object(entry.clone())),
         ("request", request.clone()),
-        ("journal_tail", tail_digest(journal.last()?.as_ref())?),
+        (
+            "journal_tail",
+            tail_digest(journal.scan_past_damage()?.rows.last())?,
+        ),
     ]);
     root.durable_write(
         rel,
@@ -45,8 +48,8 @@ pub(super) fn finish(
     entry: &JsonObject,
     name: &str,
     tip: &str,
-) -> Result<(), CheckpointError> {
-    journal.append_synced(entry).map_err(|mut error| {
+) -> Result<Option<JsonObject>, CheckpointError> {
+    let (_, damage) = journal.append_synced(entry).map_err(|mut error| {
         let op = error.detail.get("op").and_then(JsonValue::as_str);
         let why = if error.detail.get("path").and_then(JsonValue::as_str) == Some(crate::JOURNAL_FILE)
             && matches!(op, Some("sync dir" | "sync append-file parent"))
@@ -60,7 +63,7 @@ pub(super) fn finish(
     })?;
     // A surviving intent is harmless. A retry recognizes the completed row.
     let _ = root.remove_entry(rel);
-    Ok(())
+    Ok(damage)
 }
 
 #[derive(Default)]
@@ -92,14 +95,16 @@ pub(super) fn recover(
         if !skip_unchanged {
             return Ok(None);
         }
-        if !journal
-            .entries()?
-            .iter()
-            .any(|row| records_tip(row, name, live))
-        {
-            return Ok(uncertain());
-        }
-        Ok(Some(Recovery::default()))
+        let scan = journal.scan_past_damage()?;
+        let mut found = if scan.rows.iter().any(|row| records_tip(row, name, live)) {
+            Recovery::default()
+        } else {
+            uncertain().unwrap_or_default()
+        };
+        found
+            .notices
+            .extend(scan.damage.as_ref().map(damage_notice));
+        Ok(Some(found))
     };
     let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
         return no_intent();
@@ -156,7 +161,8 @@ pub(super) fn recover(
         )
     };
     let request = receipt.get("request").cloned();
-    let rows = journal.entries()?;
+    let scan = journal.scan_past_damage()?;
+    let rows = scan.rows;
     if tail_digest(rows.last())? != *anchor {
         // A completed row can coexist with its intent after a failed parent
         // sync or a crash before cleanup. Require it to follow the anchor
@@ -188,7 +194,7 @@ pub(super) fn recover(
             let _ = root.remove_entry(rel);
             return Ok(Some(Recovery {
                 request,
-                notices: Vec::new(),
+                notices: scan.damage.iter().map(damage_notice).collect(),
             }));
         }
         return Ok(uncertain());
@@ -207,14 +213,13 @@ pub(super) fn recover(
         }
         heads.set_current(name)?;
     }
-    finish(root, rel, journal, entry, name, tip)?;
-    Ok(Some(Recovery {
-        request,
-        notices: vec![notice(
-            "save/journal-repaired",
-            format!("repaired the save journal for head {name:?} at {tip}."),
-        )],
-    }))
+    let damage = finish(root, rel, journal, entry, name, tip)?;
+    let mut notices = vec![notice(
+        "save/journal-repaired",
+        format!("repaired the save journal for head {name:?} at {tip}."),
+    )];
+    notices.extend(damage);
+    Ok(Some(Recovery { request, notices }))
 }
 
 /// True when the file found at `name`'s intent path is really spelled for a

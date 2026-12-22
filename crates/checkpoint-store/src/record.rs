@@ -12,10 +12,9 @@
 //!    ts, parents, timeline_id, lanes}` → `id = sha256(canonical(draft))`;
 //! 4. identical content already stored returns the existing read,
 //!    idempotently;
-//! 5. acyclicity over the parent chain BEFORE the write (`record/cycle`) —
-//!    reused verbatim from `checkpoint-history`'s tested walk;
+//! 5. the direct parent must verify, not only be present, BEFORE the write;
 //! 6. `short_serial`: ≥ 8 hex chars, extended while colliding among
-//!    SAME-SHARD sibling ids only (also reused read-pure from history);
+//!    SAME-SHARD sibling ids only (reused read-pure from history);
 //! 7. `integrity = sha256(canonical(record − ["integrity"]))`;
 //! 8. full durable write of `records/<hh>/<id>.json`.
 //!
@@ -25,10 +24,10 @@
 //! [`checkpoint_format::records`] and by callers that hold raw values.
 //! Every other refusal is reachable and pinned below.
 //!
-//! The cycle guard cannot fire through honest mints: an id hashes OVER its
-//! parents array, so a genuine cycle needs a SHA-256 fixed point (see the
-//! comment at the guard). The reuse of history's guard keeps the
-//! edited-store/corrupt-backup posture without duplicating its tests.
+//! Nothing older than the direct parent is opened. An id is a hash over its
+//! record's parents, so a new record cannot close a cycle; and damage in an
+//! old record is `verify`'s to report, never a reason to leave the files of
+//! today unsaved. A mint therefore costs the same however long the history.
 //!
 //! # Fresh-write receipt proof (`PublishOptions.expected_content`)
 //!
@@ -186,7 +185,7 @@ pub struct MintedRecord {
 }
 
 /// The records half of the store writer: composes the read-pure history
-/// readers (shard scans, serial minting, cycle guard) with this crate's
+/// readers (shard scans, serial minting) with this crate's
 /// durable publication.
 pub struct RecordWriter<'a> {
     publisher: &'a Publisher,
@@ -201,9 +200,8 @@ impl<'a> RecordWriter<'a> {
         }
     }
 
-    /// Mint and write a checkpoint record. Parents are validated, content-addressed,
-    /// checked for cycles, serialized uniquely, stamped, and durably written
-    /// — in exactly that order.
+    /// Mint and write a checkpoint record. The parent is validated, the record
+    /// content-addressed, serialized uniquely, stamped, and durably written.
     pub fn mint(&self, args: &MintArgs<'_>) -> Result<MintedRecord, CheckpointError> {
         // §1: timeline_id is RESERVED — constant in v1. Checked first
         // (`MUTANT:timeline-id-unenforced` guards this line).
@@ -265,11 +263,12 @@ impl<'a> RecordWriter<'a> {
             });
         }
 
-        // Cycle guard BEFORE the write (it can only fire on a SHA-256 fixed
-        // point given content addressing, but it keeps the edited-store posture).
-        self.reader
-            .assert_acyclic(id.as_str(), &args.parents)
-            .map_err(flatten)?;
+        // The parent must be the record its id names, not only a file there.
+        for parent in &args.parents {
+            self.reader
+                .read(&checkpoint_format::RecordId::new(parent.clone())?)
+                .map_err(flatten)?;
+        }
 
         // Short serial: unique among SAME-SHARD siblings only (mintSerial).
         let short_serial = self.reader.mint_serial(id.as_str()).map_err(flatten)?;
