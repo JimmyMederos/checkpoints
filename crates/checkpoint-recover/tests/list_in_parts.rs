@@ -188,3 +188,29 @@ fn a_list_in_parts_beside_entries_is_refused() {
     assert!(error.to_string().contains("\"entries\""), "{error}");
     assert!(!out.exists());
 }
+
+/// A part that is too large to read is not lost: the program refuses, says how to
+/// raise the limit, and writes nothing.
+#[test]
+fn a_part_beyond_the_limit_is_refused_and_not_called_lost() {
+    let dir = TempDir::new("list-large");
+    let store = dir.path().join(".checkpoints");
+    let large = sha256_hex(b"stands for a large part");
+    let b = put_files(&store, &["b"]);
+    let id = hostile(&store, "", &[("a", &large), ("b", &b)]);
+    let file = object(&store, &large);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(file).unwrap();
+    // The second is less than the limit by itself, but not with the list before it.
+    let limit = checkpoint_fs::ByteBudget::FILES_MANIFEST.bytes;
+    for size in [limit + 1, limit] {
+        file.set_len(size).unwrap(); // takes no space
+        let out = dir.path().join("out");
+        let policy = BudgetPolicy::new();
+        let error = recover(&store, &id, Some(&out), false, &policy, false).unwrap_err();
+        let said = error.to_string();
+        assert!(said.contains("files-manifest"), "{size}: {said}");
+        assert!(said.contains("CHECKPOINT_RS_BUDGET_OVERRIDES"), "{said}");
+        assert!(!out.exists(), "{size}");
+    }
+}
