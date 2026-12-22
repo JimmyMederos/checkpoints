@@ -40,7 +40,8 @@ impl Registry {
         // Else the clock was wrong at one of these times.
         let is_before = |at: &String| parse_iso_ms_utc(at).is_some_and(|at| at <= removed_at);
         let (store, own) = (Path::new(record.store.as_deref()?), self.real());
-        let git = own.with_file_name(".git");
+        // `protect`, which says how long they are kept, takes no other store.
+        let git = crate::policy::store_project_dir(&own)?.join(".git");
         let of_git = Path::new(worktree.git_dir.as_deref()?).parent()?;
         let is_plain = record.state == STATE_REMOVED
             && now_ms - removed_at as f64 > days as f64 * 86_400_000.0
@@ -112,11 +113,16 @@ fn is_nowhere(record: &Record, git: &Path) -> bool {
         id.is_ok_and(is_another)
     };
     let there = || worktree::linked(tree).ok().flatten();
-    let names = crate::staging::listed(&worktrees);
+    let is_folder = |path: &Path| std::fs::symlink_metadata(path).map(|there| there.is_dir());
+    let names = match is_folder(&worktrees) {
+        Ok(true) => crate::staging::listed(&worktrees).ok().flatten(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        _ => None,
+    };
     tree.is_absolute()
-        && git.is_dir()
+        && is_folder(git).is_ok_and(|is| is)
         && owner::not_attached(tree, &owner::Mounts::default()).is_none()
-        && names.is_ok_and(|names| names.into_iter().flatten().all(has_another))
+        && names.is_some_and(|names| names.into_iter().all(has_another))
         && (crate::staging::gone(tree) || is_another(there().and_then(|git| git.id)))
 }
 
@@ -136,10 +142,11 @@ fn expiry(reader: &StoreReader, all: &[JsonValue], record: Record) -> Option<Exp
         if name != id && of != Some(id) {
             continue;
         }
+        let is_unset = |key| matches!(head.get(key), None | Some(JsonValue::Bool(false)));
         // A save that was stopped has not said yet whose the head is.
         let is_its = of.unwrap_or(name) == id
             && text("forked_from")?.is_none()
-            && matches!(head.get("rescue"), None | Some(JsonValue::Bool(false)))
+            && ["rescue", "promoted"].into_iter().all(is_unset)
             && is_before(&text("created_at")??)
             && is_before(&text("updated_at")??);
         let saved = text("checkpoint_id")??;

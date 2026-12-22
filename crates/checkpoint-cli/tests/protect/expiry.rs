@@ -41,6 +41,31 @@ impl World {
             .collect()
     }
 
+    /// A `gc --yes` on day 91 that has come to the pause point `at`, and what lets it
+    /// go on: that returns whether it ended well, and what it said.
+    fn gc_paused(&self, id: &str, at: &str) -> impl FnOnce() -> (bool, String) {
+        let signal = self.at(&format!("signal-{}", at.replace(':', "-")));
+        let args = ["--yes", "--json", "--lock-timeout", "1"];
+        let mut gc = self.gc_command(id, 91, &args);
+        gc.env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1");
+        gc.env("CHECKPOINT_PAUSE_AT", at);
+        gc.env("CHECKPOINT_PAUSE_SIGNAL", &signal);
+        gc.env("CHECKPOINT_PAUSE_RELEASE", signal.with_extension("go"));
+        gc.stdout(std::process::Stdio::piped());
+        gc.stderr(std::process::Stdio::piped());
+        let child = gc.spawn().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(25);
+        while !signal.exists() {
+            assert!(std::time::Instant::now() < until, "{at}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        move || {
+            fs::write(signal.with_extension("go"), "").unwrap();
+            let out = child.wait_with_output().unwrap();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap())
+        }
+    }
+
     fn has_head(&self, name: &str) -> bool {
         self.store()
             .join("heads")
@@ -238,6 +263,32 @@ fn a_worktree_that_came_back_goes_on_and_never_expires() {
     assert!(world.has_head(&one) && world.can_bring_back(&one));
 }
 
+/// While `gc` reads the whole store, after it has asked.
+#[test]
+fn a_worktree_that_comes_back_during_a_gc_keeps_them() {
+    let world = World::new("back-in-gc");
+    let one = id(&world.set_up(), "one");
+    let tree = world.at("one");
+    let kept = world.at("kept");
+    copy(&tree, &kept);
+    world.remove("one");
+    // Of this one everything still holds.
+    world.add("two");
+    let two = id(&world.run(0), "two");
+    world.remove("two");
+    world.run(0);
+    let go_on = world.gc_paused(&two, "gc:marked-before-plan");
+    assert!(world.has_head(&one) && world.has_head(&two));
+    copy(&kept, &tree);
+    let (ok, said) = go_on();
+    let doc = checkpoint_format::parse_json(&said).unwrap();
+    let gone = get(&doc, &["removed_worktrees"]).as_array().unwrap();
+    assert!(ok && gone.len() == 1, "{said}");
+    assert_eq!(text(&gone[0], &["workspace", "workspace_id"]), two);
+    assert!(world.has_head(&one) && world.can_bring_back(&one));
+    assert!(world.record_file(&one).exists() && !world.has_head(&two));
+}
+
 #[test]
 fn a_time_that_cannot_be_told_keeps_them() {
     let (world, one) = removed("clock");
@@ -292,6 +343,14 @@ fn a_copied_or_moved_project_and_a_copied_store_let_nothing_go() {
         assert!(store.join(format!("workspaces/{one}.json")).exists());
     };
     keeps(&backup);
+    // In the project's folder, but with a name that `protect` does not take.
+    let other = world.app().join("my-store");
+    copy(&backup, &other);
+    let record = other.join(format!("workspaces/{one}.json"));
+    let path = format!("\"{}\"", other.display());
+    let of_other = set("store", &path)(&fs::read_to_string(&record).unwrap());
+    fs::write(&record, of_other).unwrap();
+    keeps(&other);
     keeps(&copied.join(".checkpoints"));
     fs::remove_dir_all(world.app()).unwrap();
     keeps(&copied.join(".checkpoints"));
@@ -316,8 +375,25 @@ fn a_record_of_another_place_keeps_them() {
     // A submodule's worktree.
     let of_module = put(".git/worktrees/", ".git/modules/sub/worktrees/");
     world.keeps_with(&one, &record, &of_module);
-    fs::rename(world.app().join(".git"), world.at("git")).unwrap();
-    world.keeps_with(&one, &record, &put("\"schema\":1", "\"schema\": 1"));
+    // Git's folders are something else, or are elsewhere.
+    let keeps = || world.keeps_with(&one, &record, &put("\"schema\":1", "\"schema\": 1"));
+    let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+    let (git, worktrees) = (world.app().join(".git"), world.app().join(".git/worktrees"));
+    assert!(!worktrees.exists());
+    fs::write(&worktrees, "").unwrap();
+    keeps();
+    fs::remove_file(&worktrees).unwrap();
+    fs::create_dir(world.at("empty")).unwrap();
+    link(&world.at("empty"), &worktrees);
+    keeps();
+    fs::remove_file(&worktrees).unwrap();
+    fs::rename(&git, world.at("git")).unwrap();
+    keeps();
+    link(&world.at("git"), &git);
+    keeps();
+    fs::remove_file(&git).unwrap();
+    fs::rename(world.at("git"), &git).unwrap();
+    assert_eq!(world.gc(&one, 91, &["--yes"]).len(), 1);
 }
 
 /// Git's folder of a worktree has another name than before, or no id: it can be this one.
@@ -373,6 +449,9 @@ fn a_head_that_somebody_touched_since_keeps_them() {
         }
     }
     world.keeps_with(&one, &head, &set("forked_from", "\"main\""));
+    for bad in ["null", "0", "\"\"", "true"] {
+        world.keeps_with(&one, &head, &set("promoted", bad));
+    }
     for key in ["workspace", "forked_from", "created_at", "updated_at"] {
         world.keeps_with(&one, &head, &set(key, "7"));
     }
@@ -477,31 +556,9 @@ fn a_damaged_setting_refuses_also_when_no_worktree_is_removed() {
 #[test]
 fn a_record_that_waits_for_the_next_gc_is_no_error() {
     let (world, one) = removed("lock-taken");
-    let paused = |at: &str| {
-        let signal = world.at(&format!("signal-{}", at.replace(':', "-")));
-        let args = ["--yes", "--json", "--lock-timeout", "1"];
-        let mut gc = world.gc_command(&one, 91, &args);
-        gc.env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1");
-        gc.env("CHECKPOINT_PAUSE_AT", at);
-        gc.env("CHECKPOINT_PAUSE_SIGNAL", &signal);
-        gc.env("CHECKPOINT_PAUSE_RELEASE", signal.with_extension("go"));
-        gc.stdout(std::process::Stdio::piped());
-        gc.stderr(std::process::Stdio::piped());
-        let child = gc.spawn().unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(25);
-        while !signal.exists() {
-            assert!(std::time::Instant::now() < until, "{at}");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        move || {
-            fs::write(signal.with_extension("go"), "").unwrap();
-            let out = child.wait_with_output().unwrap();
-            (out.status.success(), String::from_utf8(out.stdout).unwrap())
-        }
-    };
-    let first = paused("ws-expiry:heads-gone-before-records");
+    let first = world.gc_paused(&one, "ws-expiry:heads-gone-before-records");
     assert!(!world.has_head(&one));
-    let second = paused("gc:lock-bound-before-mark");
+    let second = world.gc_paused(&one, "gc:lock-bound-before-mark");
     let (ok, receipt) = first();
     assert!(ok && receipt.contains(&one), "{receipt}");
     assert!(world.record_file(&one).exists());

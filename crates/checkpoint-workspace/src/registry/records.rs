@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// The id that the file `name` is the record of.
+pub(crate) fn is_record_file(name: &str) -> Option<&str> {
+    name.strip_suffix(".json").filter(|id| is_workspace_id(id))
+}
+
+pub(crate) fn is_workspace_id(name: &str) -> bool {
+    let digits = name.strip_prefix("ws-").unwrap_or_default();
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl RecycleInfo {
     /// The checkpoint the rescue ended at.
     pub fn rescue_tip(&self) -> Option<&str> {

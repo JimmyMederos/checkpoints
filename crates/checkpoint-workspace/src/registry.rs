@@ -108,6 +108,7 @@ pub use streams::{StreamRecord, StreamsFound};
 pub use worktree::{is_linked, WorktreeInfo};
 
 use records::*;
+pub(crate) use records::{is_record_file, is_workspace_id};
 
 /// Registry directory inside the store.
 pub const REGISTRY_DIR: &str = "workspaces";
@@ -874,15 +875,6 @@ pub(crate) fn now_iso() -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub(crate) fn is_record_file(name: &str) -> Option<&str> {
-    name.strip_suffix(".json").filter(|id| is_workspace_id(id))
-}
-
-pub(crate) fn is_workspace_id(name: &str) -> bool {
-    name.strip_prefix("ws-")
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Canonical absolute path of an existing tree (symlinks resolved).

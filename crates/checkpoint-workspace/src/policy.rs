@@ -449,7 +449,7 @@ fn fix_dir(tree: &Path, store: &Path) -> PathBuf {
 
 /// `<project>` for a store at `<project>/.checkpoints` (on Windows in any
 /// letter case: it is the same folder).
-fn store_project_dir(store: &Path) -> Option<PathBuf> {
+pub(crate) fn store_project_dir(store: &Path) -> Option<PathBuf> {
     let store = lexical_resolve(store);
     if !checkpoint_fs::ntfs::same_path(Path::new(store.file_name()?), Path::new(STORE_DIR)) {
         return None;

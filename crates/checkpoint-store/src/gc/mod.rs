@@ -316,8 +316,8 @@ fn preview(
 }
 
 /// The names of heads that are no rescues and that the caller lets go of, at the time
-/// given (epoch milliseconds): those of one list go together or not at all. Asked
-/// under the store lock by a run that deletes.
+/// given (epoch milliseconds): those of one list go together or not at all. A run
+/// that deletes asks under the store lock, and once more just before it closes them.
 pub type Expired<'a> = &'a dyn Fn(f64) -> Result<Vec<Vec<String>>, CheckpointError>;
 
 /// Plan or execute one collection through the canonical store owner.
@@ -376,14 +376,15 @@ pub fn garbage_collect_with(
         config.removed_worktree_days(&root_text)?;
         let pins = crate::broker_pins::gc_snapshot(&request.root, &authority, &config)?;
         let store = StoreReader::from_authority(&request.root, &authority)?;
-        let rescue_plan = rescue::plan_with_pins(
+        let let_go = expired(now)?;
+        let mut rescue_plan = rescue::plan_with_pins(
             &authority,
             &store,
             limit,
             days,
             now,
             &pins.checkpoint_ids,
-            &expired(now)?,
+            &let_go,
         )
         .map_err(rescue_cannot_assess)?;
         let pending = receipts::pending_runs(&authority)?;
@@ -411,6 +412,11 @@ pub fn garbage_collect_with(
         // RESCUE HEADS ARE CLOSED BEFORE THE MARK so the mark sees the heads
         // that actually exist (see the `rescue` module doc for why).
         rescue::reconcile_pending(&authority, &pending, now)?;
+        // Asked again: the mark took its time, in which a worktree can have come back,
+        // and the end of an interrupted run can have changed its heads.
+        if !let_go.is_empty() {
+            rescue_plan.still_let_go(&let_go, &expired(now)?);
+        }
         let rescue_outcome = rescue::close(&authority, &store, &run, &rescue_plan, now)?;
         let MarkPlan {
             marked,

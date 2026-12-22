@@ -131,6 +131,15 @@ impl RescuePlan {
     pub(crate) fn closing(&self) -> Vec<String> {
         self.close.iter().map(|row| row.name.clone()).collect()
     }
+
+    /// Of the heads that the caller lets go of, close only those of a list that was
+    /// in `planned` and is in `now` with the same heads.
+    pub(crate) fn still_let_go(&mut self, planned: &[Vec<String>], now: &[Vec<String>]) {
+        let same = now.iter().filter(|heads| planned.contains(heads));
+        let same: Vec<&String> = same.flatten().collect();
+        self.close
+            .retain(|row| row.kind != CloseKind::Expired || same.contains(&&row.name));
+    }
 }
 
 pub(crate) struct Skipped {
