@@ -25,8 +25,7 @@ pub struct ForkArgs<'a> {
     pub set_current: bool,
     /// Fork is a HEAVY verb (it has a confirmation ceremony):
     /// unconfirmed forks refuse
-    /// `ceremony/confirmation-required` carrying the consequence. The
-    /// capture notices are measured before ceremony and returned on success.
+    /// `ceremony/confirmation-required` carrying the consequence.
     pub confirm: bool,
     /// Stamp the new head as a rescue head (restore/load/take rescue
     /// forks) so GC retention can bound it.

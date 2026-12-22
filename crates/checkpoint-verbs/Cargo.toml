@@ -24,7 +24,6 @@ checkpoint-cas = { path = "../checkpoint-cas" }
 checkpoint-format = { path = "../checkpoint-format" }
 checkpoint-fs = { path = "../checkpoint-fs" }
 checkpoint-history = { path = "../checkpoint-history" }
-checkpoint-integrity = { path = "../checkpoint-integrity" }
 checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 checkpoint-store = { path = "../checkpoint-store" }
 
@@ -66,6 +65,7 @@ harness = false
 
 [dev-dependencies]
 checkpoint-testdir = { path = "../checkpoint-testdir" }
+checkpoint-integrity = { path = "../checkpoint-integrity" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }
 checkpoint-reconcile = { path = "../checkpoint-reconcile", features = ["test-seams"] }
 checkpoint-store = { path = "../checkpoint-store", features = ["test-seams"] }

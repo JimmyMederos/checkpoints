@@ -10,11 +10,10 @@ use crate::publish::Publisher;
 use crate::record::flatten;
 use crate::verbs::{head_state, VerbClock};
 
-use super::apply::{apply_head_state, resurrection_tips, ApplyReceipt};
+use super::apply::{apply_head_state, ApplyReceipt};
 use super::plan::js_truthy;
 
-/// What [`undo`] hands back — `{reversed, target_seq,
-/// command, receipt}` plus the `resurrection_tips` slot.
+/// What [`undo`] hands back.
 #[derive(Debug, Clone)]
 pub struct UndoReceipt {
     /// `describeEntry(target)` rendering — `<summary> (<age>) ago`.
@@ -22,7 +21,6 @@ pub struct UndoReceipt {
     pub target_seq: i64,
     pub command: String,
     pub receipt: ApplyReceipt,
-    pub resurrection_tips: Vec<String>,
 }
 
 /// `undo({escalate})`: reverse the LAST STORE COMMAND only —
@@ -106,7 +104,6 @@ pub fn undo<F: VerbClock>(
         })?;
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
-        let tips = resurrection_tips(&receipt.applied);
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -136,19 +133,16 @@ pub fn undo<F: VerbClock>(
             target_seq: seq,
             command,
             receipt,
-            resurrection_tips: tips,
         })
     })
 }
 
-/// What [`redo`] hands back — `{reapplied, target_seq,
-/// receipt}` plus the `resurrection_tips` slot (module doc).
+/// What [`redo`] hands back.
 #[derive(Debug, Clone)]
 pub struct RedoReceipt {
     pub reapplied: String,
     pub target_seq: i64,
     pub receipt: ApplyReceipt,
-    pub resurrection_tips: Vec<String>,
 }
 
 /// `redo()`: re-apply the most recently undone command. Under the
@@ -277,7 +271,6 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             })?;
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
-        let tips = resurrection_tips(&receipt.applied);
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));
@@ -294,7 +287,6 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             reapplied: describe_entry(Some(&target), now() as f64),
             target_seq: seq,
             receipt,
-            resurrection_tips: tips,
         })
     })
 }
