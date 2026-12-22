@@ -467,34 +467,16 @@ fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Resul
         specials: Vec::with_capacity(walked.skipped.len()),
     };
     let mut unreadable: HashMap<String, String> = HashMap::new();
-    // Hash every file in one pass on a bounded pool of threads. The store's
-    // historical stat table never skips content reads: matching metadata
-    // cannot establish that current bytes still match a saved digest.
-    // No stat cache: diff hashes every file anyway (the cache never skips a
-    // content read), and a diff writes nothing, the store's cache included.
-    let root_id = root_identity(root_path);
+    // Hash every file in one pass on a bounded pool of threads: matching
+    // metadata cannot establish that current bytes still match a saved digest.
     let file_paths: Vec<String> = walked
         .entries
         .iter()
         .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
         .map(|entry| entry.path.clone())
         .collect();
-    let file_stamps: Vec<Option<checkpoint_capture::StatStamp>> = walked
-        .entries
-        .iter()
-        .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
-        .map(|entry| entry.stamp)
-        .collect();
-    let mut hashed = checkpoint_capture::hash_files_cached_stamped(
-        root_path,
-        &rooted,
-        &file_paths,
-        Some(&file_stamps),
-        ByteBudget::FILES_CONTENT,
-        &root_id,
-        None,
-    )
-    .into_iter();
+    let mut hashed =
+        checkpoint_capture::hash_files(&rooted, &file_paths, ByteBudget::FILES_CONTENT).into_iter();
     for entry in walked.entries {
         match entry.kind {
             // Links are recorded AS LINKS and never followed — their identity

@@ -5,10 +5,9 @@
 //! compares the project data with the registered workspace's own head (or
 //! the store's current project head for an unmanaged tree), and returns the
 //! facts. File comparisons read current bytes even when stat metadata matches.
-//! Ordinary status leaves the store's historical stat cache alone. The Git
+//! Nothing is written to the store. The Git
 //! probe disables optional index refreshes. Configured Git clean or process
-//! filters may run and write when Git rechecks files. Named-head and fixed-policy entry
-//! points retain the shared comparison API's cache bookkeeping.
+//! filters may run and write when Git rechecks files.
 //!
 //! # `--json` document (schema 1, stable)
 //!
@@ -331,7 +330,6 @@ fn saved_json(saved: &Saved) -> JsonValue {
 /// Typed refusals: the root cannot be opened as a directory, or the walk
 /// exceeded its budget (`files/walk-budget-exceeded`). An unreadable path or
 /// ignore file is not a refusal; it is the `cannot_tell` verdict, named.
-/// Historical stat hints are neither loaded nor maintained by this entry point.
 /// Registered trees must have an agreeing marker and ready registry record;
 /// identity disagreement refuses instead of falling back to the project head.
 /// An adopted tree with no workspace save reports `no_head`.
@@ -341,14 +339,13 @@ pub fn workspace_status(
 ) -> Result<WorkspaceStatus, CheckpointError> {
     let record = crate::status_identity::registered(root, store_root)?;
     let head = record.as_ref().map(|record| record.workspace_id.as_str());
-    let mut status = workspace_status_impl(root, store_root, head, None, false, true)?;
+    let mut status = workspace_status_impl(root, store_root, head, None, true)?;
     status.torn_risk = record.as_ref().and_then(crate::registry::Record::torn_risk);
     Ok(status)
 }
 
 /// [`workspace_status`] comparing with the store's head named `head` (a
 /// workspace's own save line) instead of the current one.
-/// Retains historical stat-cache bookkeeping, even for the current unnamed head.
 pub fn workspace_status_against(
     root: &Path,
     store_root: &Path,
@@ -367,7 +364,7 @@ pub fn workspace_status_under(
     head: Option<&str>,
     fixed: Option<&ResolvedPolicy>,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    workspace_status_impl(root, store_root, head, fixed, true, true)
+    workspace_status_impl(root, store_root, head, fixed, true)
 }
 
 /// [`workspace_status_against`] counting the files beneath the ignored roots
@@ -379,7 +376,7 @@ pub fn workspace_status_names(
     store_root: &Path,
     head: Option<&str>,
 ) -> Result<WorkspaceStatus, CheckpointError> {
-    workspace_status_impl(root, store_root, head, None, true, false)
+    workspace_status_impl(root, store_root, head, None, false)
 }
 
 fn workspace_status_impl(
@@ -387,7 +384,6 @@ fn workspace_status_impl(
     store_root: &Path,
     head: Option<&str>,
     fixed: Option<&ResolvedPolicy>,
-    use_stat_cache: bool,
     sizes: bool,
 ) -> Result<WorkspaceStatus, CheckpointError> {
     let root = lexical_resolve(root);
@@ -463,10 +459,8 @@ fn workspace_status_impl(
         });
     }
 
-    let (saved, unreadable_files) = saved::check_with_stat_cache(
+    let (saved, unreadable_files) = saved::check(
         loaded,
-        use_stat_cache.then_some(store_root.as_path()),
-        &root,
         &rooted,
         &walked.entries,
         &policy,

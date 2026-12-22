@@ -26,7 +26,6 @@ use sha2::Digest;
 pub use crate::ignore::in_selection;
 use crate::ignore::{read_ignore, IgnoreSet};
 use crate::stable_read::{read_buffered_reserved, RaceProbe, MAX_CAPTURE_FILE_BYTES};
-use crate::stat_cache::{StatCache, StatCacheOptions};
 use crate::utf16_code_unit_cmp;
 use crate::walk::{Boundary, WalkBudgets, WalkEntryKind};
 
@@ -343,7 +342,7 @@ where
     S: CaptureSink,
     P: RaceProbe + Sync,
 {
-    capture_files_cached(root_path, root, request, sink, probe, None)
+    capture_files_inner(root_path, root, request, sink, probe, CaptureWalk::Save)
 }
 
 /// Capture a rescue using the destination's restore comparison when supplied.
@@ -367,7 +366,6 @@ where
         request,
         sink,
         probe,
-        None,
         CaptureWalk::Restore(apfs, resolved_selectors),
     )
 }
@@ -387,35 +385,6 @@ fn pipeline_threads() -> usize {
         .clamp(1, 16)
 }
 
-/// [`capture_files`] with optional stat-cache recording. Every selected file
-/// goes through the stable-read protocol on a bounded pool of OS threads:
-/// unchanged metadata cannot prove unchanged bytes (including dirty mmap
-/// pages). The sink receives the current bytes and digest for verified dedup.
-/// The cache is rewritten best-effort when its recorded rows change.
-pub fn capture_files_cached<D, S, P>(
-    root_path: &Path,
-    root: &RootedDir<D>,
-    request: CaptureRequest,
-    sink: &mut S,
-    probe: &P,
-    cache: Option<&StatCacheOptions>,
-) -> Result<CaptureOutcome, CheckpointError>
-where
-    D: DirHandle + Sync,
-    S: CaptureSink,
-    P: RaceProbe + Sync,
-{
-    capture_files_inner(
-        root_path,
-        root,
-        request,
-        sink,
-        probe,
-        cache,
-        CaptureWalk::Save,
-    )
-}
-
 enum CaptureWalk<'a> {
     Save,
     Restore(
@@ -430,7 +399,6 @@ fn capture_files_inner<D, S, P>(
     request: CaptureRequest,
     sink: &mut S,
     probe: &P,
-    cache: Option<&StatCacheOptions>,
     walk: CaptureWalk<'_>,
 ) -> Result<CaptureOutcome, CheckpointError>
 where
@@ -486,18 +454,12 @@ where
             .collect(),
     };
 
-    // Cached metadata is historical evidence only. Every selected file is
-    // read; the old table only avoids rewriting identical cache rows.
-    let cache_identity = root_identity(root_path);
-    let old_cache = cache.map(|options| StatCache::load(options, &cache_identity));
     let file_entries: Vec<&str> = selected
         .iter()
         .filter(|entry| matches!(entry.kind, WalkEntryKind::File { .. }))
         .map(|entry| entry.path.as_str())
         .collect();
     let max_bytes = request.max_file_bytes;
-    let mut next_cache = cache.map(|options| StatCache::empty(options.racy_margin));
-    let mut cache_dirty = false;
     // One slot per selected file, in file_entries order: (hash, size).
     let mut resolved: Vec<Option<(String, u64)>> = vec![None; file_entries.len()];
     // Walk-time sizes only steer admission. Actual allocation is separately
@@ -544,14 +506,6 @@ where
             // A presence/size hint cannot replace this call. Capture already
             // hashed these exact bytes, so pass that digest to the sink.
             let hash = sink.blob_prehashed(&buffered.bytes, &buffered.hash)?;
-            if let (Some(next), Some(learned)) = (next_cache.as_mut(), buffered.learned) {
-                // The cache value is our own streamed digest; it is only
-                // recorded when the sink's address agrees with it.
-                if hash == buffered.hash {
-                    cache_dirty |=
-                        next.remember_verified(file_entries[index], learned, old_cache.as_ref());
-                }
-            }
             resolved[index] = Some((hash, size));
             Ok(())
         },
@@ -588,18 +542,12 @@ where
                 // `mode` is included ONLY when the platform observed one —
                 // an entry either carries a claim or carries none
                 // NEVER folded into the hash;
-                // NO mtime anywhere. The mode comes from the WALK's lstat,
-                // never from the cache.
+                // NO mtime anywhere. The mode comes from the WALK's lstat.
                 if let Some(mode) = mode {
                     row.set("mode", JsonValue::from(*mode as i64));
                 }
                 entry_rows.push((entry.path.clone(), row));
             }
-        }
-    }
-    if let (Some(options), Some(next), Some(old)) = (cache, &next_cache, &old_cache) {
-        if cache_dirty || next.len() != old.len() {
-            let _ = next.store(options, &cache_identity);
         }
     }
     entry_rows.sort_by(|a, b| utf16_code_unit_cmp(&a.0, &b.0));

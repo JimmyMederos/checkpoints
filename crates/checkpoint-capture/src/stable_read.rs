@@ -120,7 +120,7 @@ use checkpoint_fs::RootedDir;
 
 use crate::ignore::IGNORE_FILE;
 use crate::payload::CaptureSink;
-use crate::stat_cache::{Learned, StatStamp};
+use crate::stat::StatStamp;
 
 /// The largest file this lane will read into memory: 256 MiB. It bounds ONE
 /// file's allocation, it is a FILES-lane
@@ -161,14 +161,11 @@ pub struct CapturedFile {
 
 /// One stably read file kept in memory, not yet handed to any sink: the
 /// parallel capture's unit of work. `hash` is the sha256 hex of `bytes`
-/// computed while reading; `learned` is the stat-cache row this read earned
-/// (present only when the handle's full stat tuple was identical before and
-/// after the read).
+/// computed while reading.
 #[derive(Debug)]
 pub struct BufferedFile {
     pub bytes: Vec<u8>,
     pub hash: String,
-    pub learned: Option<Learned>,
 }
 
 /// What the two handle observations must agree on. dev+ino on Unix (the
@@ -286,7 +283,6 @@ where
             Err(e) => return Err(e),
         };
 
-        let read_at = crate::stat_cache::now_ns();
         probe.on_observed(rel);
 
         // Observation 1: the handle we are about to read (C4 — never a
@@ -404,8 +400,6 @@ where
         drop(file);
 
         if second_ok {
-            // Both observations agree on the full tuple, so the round earns
-            // its stat-cache row too.
             let hash = hasher
                 .map(|h| {
                     const DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -417,14 +411,9 @@ where
                     hex
                 })
                 .unwrap_or_default();
-            let learned = match first_tuple {
-                Some(tuple) if want_hash => Learned::new(tuple, read_at, &hash),
-                _ => None,
-            };
             return Ok(Some(BufferedFile {
                 bytes: buffer,
                 hash,
-                learned,
             }));
         }
         drop(buffer);

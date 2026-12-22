@@ -73,7 +73,7 @@ wherever `--store` points).
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
 | `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
-| `cache/` | Derived and non-authoritative: the stat cache (`cache/stat-<root identity>.bin`) and `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. |
+| `cache/` | Derived and non-authoritative: `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. `cache/stat-*.bin` is a stat table older versions wrote; nothing reads it, and it may be deleted. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
 Rules:

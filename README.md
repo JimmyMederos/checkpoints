@@ -195,7 +195,7 @@ limitations, such as the instant before an unlink (H76, H101).
 | `checkpoint-fs` | rooted, no-follow, bounded filesystem access |
 | `checkpoint-cas` | verified content-addressed reads and pack files |
 | `checkpoint-history` | records, heads, journal and graph |
-| `checkpoint-capture` | tree capture, ignore rules, stat cache |
+| `checkpoint-capture` | tree capture, ignore rules |
 | `checkpoint-reconcile` | tree planner and restore executor |
 | `checkpoint-store` | the single write authority: save, heads, lock, gc, upgrade |
 | `checkpoint-integrity` | verify and prove |
