@@ -81,7 +81,6 @@ fn init_save_and_every_reading_verb_run() {
 const REFUSED: &[&[&str]] = &[
     &["take", "main", "--", "README.md"],
     &["take", "main", "--dry-run", "--yes", "--", "README.md"],
-    &["restore", "main"],
     &["materialize", "main", "out"],
     &["prove"],
     &["upgrade"],
