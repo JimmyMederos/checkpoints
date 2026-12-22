@@ -174,7 +174,8 @@ pub(super) fn run_paused(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Bounds a hang only: a loaded Windows runner took over 10 s to get here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !signal.exists() {
         assert!(
             std::time::Instant::now() < deadline,

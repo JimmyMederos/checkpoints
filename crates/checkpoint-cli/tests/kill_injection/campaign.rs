@@ -219,6 +219,16 @@ pub fn controls() {
     );
 }
 
+/// How many positions a counting run of `kind` has at least. A harness that
+/// overlooks a call would otherwise just never kill there.
+fn fewest_positions(kind: Kind) -> usize {
+    match kind {
+        Kind::NewFast => 192,
+        Kind::NewSlow => 190,
+        _ => 1,
+    }
+}
+
 pub fn run() {
     if let Err(reason) = trace::available() {
         eprintln!("{reason}");
@@ -260,11 +270,14 @@ pub fn run() {
             "{kind:?} counting run failed: {}{}",
             counted.stdout, counted.stderr
         );
-        assert!(
-            !counted.positions.is_empty(),
-            "empty mutation inventory for {kind:?}"
-        );
         assert_fixture_path(&counting_world);
+        let fewest = fewest_positions(kind);
+        assert!(
+            counted.positions.len() >= fewest,
+            "{kind:?} has {} positions to kill at, fewer than {fewest}: the harness no longer \
+             sees some, or the product makes fewer calls (then lower the number)",
+            counted.positions.len()
+        );
         let selected = scope.positions(&counted.positions);
         assert!(
             !selected.is_empty(),

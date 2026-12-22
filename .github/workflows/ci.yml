@@ -10,10 +10,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same pull request supersedes a running one. Runs on
-# main are never cancelled, so every commit on main gets a full result.
+# A newer push to the same pull request supersedes a running one. Any other run
+# has a group to itself: in a shared one, a run on main waits for the one before
+# it, and the next push cancels the one that waits. So every commit on main
+# gets a full result, however long a job there waits for a machine.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -56,7 +58,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # macOS is linted in the macos-arm64 job below.
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -300,45 +303,6 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # macOS compiles every target and runs the tests that need no particular
-  # volume on the runner's own disk. The tests of the descriptor backend, the
-  # store and the macOS CLI scope run on purpose-made APFS volumes in the job
-  # below (test-macos-apfs), including checkpoint-fs's rooted replacement and
-  # removal unit tests.
-  test-macos:
-    name: test (macos, build + backend-independent tests)
-    runs-on: macos-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: test
-      - run: cargo build --locked --workspace --all-targets
-      - name: Tests that do not need the filesystem backend
-        env:
-          # Skip markers are printed by passing tests (#75).
-          RUST_TEST_NOCAPTURE: "1"
-        run: |
-          # Run every command so one failure does not hide the others.
-          set -o pipefail
-          status=0
-          cargo test --locked --no-fail-fast -p checkpoint-format 2>&1 | tee test.log || status=1
-          cargo test --locked --no-fail-fast --lib \
-            -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
-            -p checkpoint-capture \
-            -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
-            --skip rooted::tree::removal::tests:: \
-            2>&1 | tee -a test.log || status=1
-          cargo test --locked -p checkpoint-reconcile --lib \
-            execute::apfs::tests:: 2>&1 | tee -a test.log || status=1
-          exit $status
-      - name: Fail if any test skipped
-        run: scripts/check-test-log.sh no-skips test.log
-
   # The descriptor backend (crates/checkpoint-fs/src/std_impl.rs) on native
   # APFS, case-insensitive and case-sensitive, on Apple silicon and Intel
   # (macOS 15 is the supported floor), with the store and the CLI verbs
@@ -352,7 +316,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        # Apple silicon runs the same steps in the macos-arm64 job below.
+        runner: [macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -366,10 +331,10 @@ jobs:
       # --tests builds every staged CLI target, including macos_history_scope.
       - name: Build staged APFS suites
         # checkpoint-cli --tests includes macos_ws_registry.
-        run: cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
+        run: &build-apfs-suites cargo build --locked -p checkpoint-fs -p checkpoint-capture -p checkpoint-cas -p checkpoint-store -p checkpoint-reconcile -p checkpoint-verbs -p checkpoint-recover -p checkpoint-salvage -p checkpoint-cli --tests
       - name: APFS volumes (case-insensitive, case-sensitive)
         id: apfs-volumes
-        run: |
+        run: &make-apfs-volumes |
           set -euo pipefail
           create_image() {
             local image=$1 fs=$2 volume=$3 output attempt
@@ -409,3 +374,147 @@ jobs:
       - name: Staged suites on the case-sensitive volume
         if: ${{ !cancelled() && steps.apfs-volumes.outcome == 'success' }}
         run: scripts/macos-staged-tests.sh /Volumes/ckpt-s/t sensitive
+
+  # Everything macOS checks on Apple silicon, on one machine, because GitHub
+  # has few of them: a job that waits for one can wait for hours. Three parts,
+  # which the job `macos-arm64-report` below reports as three checks:
+  #
+  #   clippy  the lints;
+  #   build   every target compiles, and the tests that need no particular
+  #           volume run on the runner's own disk;
+  #   apfs    the descriptor backend, the store and the macOS CLI scope on
+  #           purpose-made APFS volumes, as in test-macos-apfs above, including
+  #           checkpoint-fs's rooted replacement and removal unit tests.
+  #
+  # A part starts whatever became of the parts before it, and its steps stop at
+  # the first that fails (but both volumes are tested). Its output is `success` only when its last step ran
+  # and passed. No step may use `continue-on-error`: this job must fail when a
+  # part does, or "Re-run failed jobs" would run the report alone again.
+  macos-arm64:
+    name: macos arm64 (clippy, build, apfs)
+    runs-on: macos-15
+    # The three took 20 minutes in the median and at most 28 as separate jobs.
+    # The limits on the steps before `apfs` leave it its time when one hangs.
+    timeout-minutes: 60
+    outputs:
+      clippy: ${{ steps.clippy.outcome }}
+      build: ${{ steps.build-no-skips.outcome }}
+      apfs: ${{ steps.apfs-insensitive.outcome == 'success' && steps.apfs-sensitive.outcome == 'success' && 'success' || 'failure' }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &toolchain
+        run: rustup toolchain install
+      - &cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        id: ready
+        with:
+          key: macos
+
+      - &clippy
+        name: "clippy: lints"
+        id: clippy
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - &build
+        name: "build: every target"
+        id: build
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        run: cargo build --locked --workspace --all-targets
+      - &build-tests
+        name: "build: tests that do not need the filesystem backend"
+        id: build-tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          # Skip markers are printed by passing tests (#75).
+          RUST_TEST_NOCAPTURE: "1"
+        run: |
+          # Run every command so one failure does not hide the others.
+          set -o pipefail
+          status=0
+          cargo test --locked --no-fail-fast -p checkpoint-format 2>&1 | tee test.log || status=1
+          cargo test --locked --no-fail-fast --lib \
+            -p checkpoint-integrity -p checkpoint-diff -p checkpoint-fs \
+            -p checkpoint-capture \
+            -- --skip rooted::legacy_tests:: --skip rooted::replace_tests:: \
+            --skip rooted::tree::removal::tests:: \
+            2>&1 | tee -a test.log || status=1
+          cargo test --locked -p checkpoint-reconcile --lib \
+            execute::apfs::tests:: 2>&1 | tee -a test.log || status=1
+          exit $status
+      - &build-no-skips
+        name: "build: fail if any test skipped"
+        id: build-no-skips
+        if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
+        run: scripts/check-test-log.sh no-skips test.log
+
+      - name: "apfs: build staged suites"
+        id: apfs-build
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: *build-apfs-suites
+      - name: "apfs: volumes (case-insensitive, case-sensitive)"
+        id: apfs-volumes
+        if: ${{ !cancelled() && steps.apfs-build.outcome == 'success' }}
+        run: *make-apfs-volumes
+      - name: "apfs: staged suites on the case-insensitive volume"
+        id: apfs-insensitive
+        if: ${{ !cancelled() && steps.apfs-volumes.outcome == 'success' }}
+        run: scripts/macos-staged-tests.sh /Volumes/ckpt-i/t insensitive
+      - name: "apfs: staged suites on the case-sensitive volume"
+        id: apfs-sensitive
+        if: ${{ !cancelled() && steps.apfs-volumes.outcome == 'success' }}
+        run: scripts/macos-staged-tests.sh /Volumes/ckpt-s/t sensitive
+
+  # The newest macOS: the parts `clippy` and `build` of the job above, step for
+  # step, on GitHub's current image. After a merge only, to leave the machines
+  # to pull requests; it is no required check, so look at it when main is red.
+  macos-latest:
+    name: macos-latest, main only (clippy, build)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - *clippy
+      - *build
+      - *build-tests
+      - *build-no-skips
+
+  # One required check for each part of macos-arm64. Branch protection knows
+  # them by these names. Only the word `success` passes: a part that failed,
+  # was cancelled or skipped, or never got a machine has another word or none.
+  # `always()` matters: a job skipped because the one it needs failed would
+  # count as passed.
+  macos-arm64-report:
+    name: ${{ matrix.check }}
+    needs: macos-arm64
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: clippy, check: "clippy (macos-latest)" }
+          - { part: build, check: "test (macos, build + backend-independent tests)" }
+          - { part: apfs, check: "test (macos-15, descriptor backend on APFS)" }
+    steps:
+      - name: Part ${{ matrix.part }} of the macos-arm64 job passed
+        env:
+          PART: ${{ matrix.part }}
+          OUTCOME: ${{ needs.macos-arm64.outputs[matrix.part] }}
+          JOB: ${{ needs.macos-arm64.result }}
+        run: |
+          echo "part $PART: ${OUTCOME:-no outcome}; the whole job: $JOB"
+          if [ "$OUTCOME" != success ]; then
+            echo "::error::part $PART of the macos-arm64 job did not pass (${OUTCOME:-no outcome}); see that job's steps named '$PART: ...'"
+            exit 1
+          fi
