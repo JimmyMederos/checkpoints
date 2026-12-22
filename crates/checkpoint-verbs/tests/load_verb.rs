@@ -5,8 +5,6 @@
 //! BEFORE the tree is touched, idempotent re-load.
 
 mod common;
-#[path = "wave3_load_notices.rs"]
-mod wave3_load_notices;
 #[path = "wave3_malformed_heads.rs"]
 mod wave3_malformed_heads;
 
@@ -187,7 +185,6 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         "root",
         "announcement",
         "assessment",
-        "capture_notices",
     ] {
         assert!(consequence.get(key).is_some(), "consequence missing {key}");
     }

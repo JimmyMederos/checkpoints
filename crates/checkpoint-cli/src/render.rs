@@ -381,14 +381,6 @@ pub fn show_lines(result: &JsonValue) -> Vec<String> {
     if let Some(message) = field(&record, "message").and_then(JsonValue::as_str) {
         lines.extend(message_lines(message));
     }
-    let capture = field(result, "capture");
-    if let Some(capture) = capture.filter(|c| !c.is_null()) {
-        lines.push(format!(
-            "env capture {} taken {}",
-            tpl_undefined(field(capture, "capture_id")),
-            tpl_undefined(field(capture, "captured_at"))
-        ));
-    }
     for notice in field(result, "restore_plan")
         .and_then(|p| field(p, "notices"))
         .and_then(JsonValue::as_array)
@@ -400,13 +392,6 @@ pub fn show_lines(result: &JsonValue) -> Vec<String> {
             if loud { "!!" } else { "--" },
             tpl_undefined(field(notice, "message"))
         ));
-    }
-    for notice in capture
-        .and_then(|c| field(c, "notices"))
-        .and_then(JsonValue::as_array)
-        .unwrap_or(&[])
-    {
-        lines.push(format!("!! {}", tpl_undefined(field(notice, "message"))));
     }
     lines
 }

@@ -76,52 +76,16 @@ struct Report {
     message: String,
     detail: JsonObject,
     exit: i32,
-    loud_notices: Vec<String>,
 }
 
 fn describe(err: &CliError) -> Report {
     match err.checkpoint() {
-        Some(error) => {
-            // A ceremony states its consequence BEFORE the yes — anything
-            // alarming about the checkpoint being pointed at belongs on the
-            // same screen as the refusal.
-            let loud_notices = error
-                .detail
-                .get("consequence")
-                .and_then(JsonValue::as_object)
-                .and_then(|c| c.get("capture_notices"))
-                .and_then(JsonValue::as_array)
-                .map(|notices| {
-                    notices
-                        .iter()
-                        .map(|notice| {
-                            let field = |key| {
-                                notice
-                                    .as_object()
-                                    .and_then(|n| n.get(key))
-                                    .and_then(JsonValue::as_str)
-                            };
-                            format!(
-                                "{} {}",
-                                if field("level") == Some("loud") {
-                                    "!!"
-                                } else {
-                                    "--"
-                                },
-                                field("message").unwrap_or("")
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Report {
-                code: error.code.to_string(),
-                message: error.message.clone(),
-                detail: error.detail.clone(),
-                exit: exit_code_for(error.code),
-                loud_notices,
-            }
-        }
+        Some(error) => Report {
+            code: error.code.to_string(),
+            message: error.message.clone(),
+            detail: error.detail.clone(),
+            exit: exit_code_for(error.code),
+        },
         // A raw failure (I/O from the history nucleus): its message only, no
         // stack, as before.
         None => Report {
@@ -129,7 +93,6 @@ fn describe(err: &CliError) -> Report {
             message: format!("{err:?}"),
             detail: JsonObject::new(),
             exit: 1,
-            loud_notices: Vec::new(),
         },
     }
 }
@@ -305,9 +268,6 @@ fn write_text(
         }
     }
     let _ = writeln!(stderr, "REFUSED [{}] {}", report.code, report.message);
-    for notice in &report.loud_notices {
-        let _ = writeln!(stderr, "{notice}");
-    }
     if let Some(hint) = hint(report, json) {
         let _ = writeln!(stderr, "hint: {hint}");
     }

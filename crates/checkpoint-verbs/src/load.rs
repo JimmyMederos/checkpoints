@@ -147,31 +147,6 @@ fn refuse(
     error::refusal(code, message, detail)
 }
 
-fn notice_from_row(row: JsonObject) -> Notice {
-    let level = match row.get("level").and_then(JsonValue::as_str) {
-        Some("loud") => "loud",
-        Some("notice") => "notice",
-        other => unreachable!("capture provenance returned unknown notice level: {other:?}"),
-    };
-    let code = match row.get("code").and_then(JsonValue::as_str) {
-        Some("env/capture-unreadable") => "env/capture-unreadable",
-        Some("env/evidence-pruned") => "env/evidence-pruned",
-        Some("env/capture-shared-ambiguous-order") => "env/capture-shared-ambiguous-order",
-        Some("env/capture-reused") => "env/capture-reused",
-        other => unreachable!("capture provenance returned unknown notice code: {other:?}"),
-    };
-    let message = row
-        .get("message")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Notice {
-        level,
-        code,
-        message,
-    }
-}
-
 fn notice_value(notice: &Notice) -> JsonValue {
     JsonValue::Object(JsonObject::from([
         ("level", JsonValue::from(notice.level)),
@@ -538,12 +513,7 @@ where
             files_state,
             files: pointer_context,
             current: Some(moved.current),
-            notices: moved
-                .notices
-                .into_iter()
-                .map(notice_from_row)
-                .chain(notice)
-                .collect(),
+            notices: notice.into_iter().collect(),
             sentence: None,
             lines: vec![],
             announcement: None,
@@ -798,7 +768,7 @@ where
         files_state: "restored",
         files: files_context,
         current: Some(moved.current),
-        notices: moved.notices.into_iter().map(notice_from_row).collect(),
+        notices: vec![],
         sentence: Some(sentence),
         lines: vec![checkpoint_reconcile::rescue_sentence(
             "pre-load",

@@ -48,12 +48,7 @@ pub(super) fn rust(world: &World, args: &[&str]) -> Outcome {
     run(Path::new(BIN), &[], world, args)
 }
 
-fn run(
-    program: &Path,
-    prefix: &[&str],
-    world: &World,
-    args: &[&str],
-) -> Outcome {
+fn run(program: &Path, prefix: &[&str], world: &World, args: &[&str]) -> Outcome {
     let mut full = prefix.to_vec();
     full.extend(args);
     let mut command = Command::new(program);

@@ -1,11 +1,11 @@
-//! Show, restore-plan, and capture-provenance answer composition.
+//! Show and restore-plan answer composition.
 
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::RecordId;
 use checkpoint_history::error::Error;
 use checkpoint_history::lanes::PlanRestore;
+use checkpoint_history::plan_restore;
 use checkpoint_history::store::StoreReader;
-use checkpoint_history::{capture_provenance, plan_restore};
 
 /// `planRestore`'s wire shape; serialization belongs to the show answer.
 fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
@@ -58,16 +58,14 @@ fn plan_restore_json(plan: &PlanRestore) -> JsonValue {
     ]))
 }
 
-/// `show`: resolve + record + restore plan + capture provenance.
+/// `show`: resolve + record + restore plan.
 pub fn show_answer(store: &StoreReader, reference: Option<&str>) -> Result<JsonValue, Error> {
     let from = store.resolve(reference)?;
     let record = store.records.read(&RecordId::new(from.id.clone())?)?;
     let restore_plan = plan_restore(&record, &store.registry)?;
-    let capture = capture_provenance(store, &record)?;
     Ok(JsonValue::Object(JsonObject::from([
         ("from", from.to_json()),
         ("record", JsonValue::Object(record.value().clone())),
         ("restore_plan", plan_restore_json(&restore_plan)),
-        ("capture", capture),
     ])))
 }

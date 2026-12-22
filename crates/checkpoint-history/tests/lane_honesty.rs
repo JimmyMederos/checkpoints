@@ -8,7 +8,7 @@ mod common;
 use checkpoint_format::canonical::canonical_bytes;
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_history::lanes::{plan_restore, read_manifest, read_manifest_if_present};
-use checkpoint_history::{capture_provenance, Error, LaneRegistryReader, StoreReader};
+use checkpoint_history::{Error, LaneRegistryReader, StoreReader};
 use common::*;
 
 const T0: &str = "2026-08-01T00:00:00.000Z";
@@ -191,66 +191,4 @@ fn only_an_absent_lane_is_none() {
     let err =
         read_manifest_if_present(&store.blobs, &store.registry, &record, "state").unwrap_err();
     assert_eq!(code_of(&err), "lane/bad-manifest");
-}
-
-fn env_payload() -> JsonValue {
-    JsonValue::Object(JsonObject::from([
-        ("capture_id", JsonValue::from("cap-1")),
-        ("captured_at", JsonValue::from(T0)),
-        ("providers", JsonValue::Array(vec![])),
-    ]))
-}
-
-fn provenance_of(tag: &str, manifest: JsonValue) -> JsonValue {
-    let root = temp_store(tag);
-    let paths = paths_of(&root);
-    let hash = raw_manifest(&paths, manifest);
-    let minted = mint_record(
-        &paths,
-        T0,
-        &[],
-        JsonObject::from([("env", entry(Some(JsonValue::Int(1)), &hash))]),
-        tag,
-    );
-    let store = StoreReader::new(&root);
-    let record = store
-        .records
-        .read(&checkpoint_format::RecordId::new(minted.id).unwrap())
-        .unwrap();
-    capture_provenance(&store, &record).unwrap()
-}
-
-#[test]
-fn evidence_is_not_complete_when_the_env_manifest_is_unreadable() {
-    // A validly hashed manifest that names another lane: unreadable.
-    let bad = manifest_obj(Some("files"), Some(JsonValue::Int(1)), env_payload());
-    let p = provenance_of("lh-ev-bad", bad);
-    let o = p.as_object().unwrap();
-    let codes: Vec<String> = o
-        .get("notices")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|n| n.as_object()?.get("code")?.as_str().map(str::to_string))
-        .collect();
-    assert!(
-        codes.contains(&"env/capture-unreadable".to_string()),
-        "{codes:?}"
-    );
-    assert_eq!(
-        o.get("evidence_complete"),
-        Some(&JsonValue::Bool(false)),
-        "unreadable manifest cannot claim complete evidence"
-    );
-}
-
-#[test]
-fn evidence_is_complete_for_a_readable_manifest_with_nothing_pruned() {
-    let good = manifest_obj(Some("env"), Some(JsonValue::Int(1)), env_payload());
-    let p = provenance_of("lh-ev-good", good);
-    assert_eq!(
-        p.as_object().unwrap().get("evidence_complete"),
-        Some(&JsonValue::Bool(true))
-    );
 }

@@ -11,6 +11,8 @@
   files in it come back as before, `gc` deletes nothing of a checkpoint it keeps, and
   `verify` says once per checkpoint that it holds sealed values it does not read
   (`cannot-tell`, exit 3). ckpt 0.1.1 is the last version that opens them.
+  The JSON keys that described such a capture are gone too: `capture` in `show`, and
+  `capture_notices` in an unconfirmed `load`, `fork` or `overwrite`.
 
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A

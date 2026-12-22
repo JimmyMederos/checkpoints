@@ -5,8 +5,7 @@
 //! The law:
 //!
 //! - **fork**: a new NAMED head at a chosen checkpoint; zero bytes
-//!   copied, nothing moved, with the heavy-verb ceremony and
-//!   provenance notices.
+//!   copied, nothing moved, with the heavy-verb ceremony.
 //!   Refuses `head/bad-name`, `head/exists`, and the `record/missing`
 //!   family for an unknown at-record.
 //! - **deleteHead**: guards IN ORDER `head/delete-current`,

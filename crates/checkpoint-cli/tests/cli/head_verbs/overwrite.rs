@@ -63,7 +63,6 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
     assert!(!refused.stderr.contains("!!"), "no loud notices expected");
     let refused_json = run(&world.cwd, &["overwrite", "main", "side", "--json"]);
     assert_eq!(refused_json.code, 1);
-    assert!(refused_json.stdout.contains("\"capture_notices\": []"));
     assert!(refused_json
         .stdout
         .contains("\"confirm_with\": \"confirm: true (CLI: --yes)\""));

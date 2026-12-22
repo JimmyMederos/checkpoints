@@ -293,7 +293,14 @@ pub(super) fn check_answer(doc: &JsonValue, key: &str, outcome: &Outcome, store:
                 "{key}: expected success, got exit {} stderr {}",
                 outcome.code, outcome.stderr
             );
-            let mine = json_stdout(outcome, key);
+            let mut mine = json_stdout(outcome, key);
+            if key == "show" {
+                // The original engine also told where the environment values
+                // came from. No fixture checkpoint it was asked about has any.
+                let mut shown = mine.as_object().expect("show").clone();
+                shown.set("capture", JsonValue::Null);
+                mine = JsonValue::Object(shown);
+            }
             let normalized = normalize_paths(&mine, &store.display().to_string(), "$STORE");
             if let Err(reason) = answers_match(expected, &normalized, key) {
                 panic!("{key}: --json answer mismatch: {reason}");

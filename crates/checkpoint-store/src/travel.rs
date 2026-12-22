@@ -50,11 +50,6 @@
 //!   `reclaimed_at`, `created_at`, `updated_at`, `rescue`, move metadata,
 //!   and any extra fields (docs/HAZARDS.md H174). Pinned in
 //!   `tests/travel/restore_fields.rs`.
-//! - **Resurrection provenance**: resurrection notices run the shared
-//!   `capture_provenance` policy over every revived tip (created/moved) after
-//!   application and before journal append. This delegates to history's one
-//!   `capture_provenance` owner and adds only the affected `head` field.
-//!   The compatibility `resurrection_tips` receipt slot remains available.
 //! - **Sweep receipts for `whyItIsGone`**:
 //!   [`assert_targets_survive`] reads the answer off the collector's own
 //!   receipts through checkpoint-integrity's exported

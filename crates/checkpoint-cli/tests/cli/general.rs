@@ -175,7 +175,7 @@ fn json_answers_match_the_corpus() {
         let outcome = run_cli_at(&store, now, &["log", "--json"]);
         check_answer(&doc, "log", &outcome, &store);
 
-        // show — resolve + record + planRestore + captureProvenance.
+        // show — resolve + record + planRestore.
         let outcome = run_cli_at(&store, now, &["show", "--json"]);
         check_answer(&doc, "show", &outcome, &store);
 

@@ -1,7 +1,7 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
-use checkpoint_history::{capture_provenance, Resolution, StoreReader};
+use checkpoint_history::{Resolution, StoreReader};
 
 use crate::heads::CreateOptions;
 use crate::journal::CommandJournal;
@@ -84,15 +84,8 @@ pub fn fork<F: VerbClock>(
         let short_serial = record.short_serial().unwrap_or_default();
         let subject = from.head.as_deref().unwrap_or(short_serial);
         // current is read here even though the local is otherwise unused;
-        // malformed/unreadable current state must precede provenance/ceremony.
+        // malformed/unreadable current state must precede the ceremony.
         let _previous_current = reader.heads.current().map_err(flatten)?;
-        let capture = capture_provenance(&reader, &record).map_err(flatten)?;
-        let capture_notices = capture
-            .as_object()
-            .and_then(|value| value.get("notices"))
-            .and_then(JsonValue::as_array)
-            .map(<[JsonValue]>::to_vec)
-            .unwrap_or_default();
 
         // #ceremony("fork", confirm, …). The sentence is
         // machine-stable prose, ported word-for-word (the loadAfter clause
@@ -122,7 +115,6 @@ pub fn fork<F: VerbClock>(
                             ("head", JsonValue::from(name.as_str())),
                             ("at", JsonValue::from(short_serial)),
                             ("destructive", JsonValue::Bool(false)),
-                            ("capture_notices", JsonValue::Array(capture_notices.clone())),
                         ])),
                     ),
                     ("confirm_with", JsonValue::from("confirm: true (CLI: --yes)")),
@@ -161,12 +153,7 @@ pub fn fork<F: VerbClock>(
             head_state(heads_r, &[&name])?,
         )?;
 
-        let mut notices = lock_notice_rows(lock);
-        notices.extend(
-            capture_notices
-                .into_iter()
-                .filter_map(|value| value.as_object().cloned()),
-        );
+        let notices = lock_notice_rows(lock);
         Ok(ForkReceipt {
             head,
             at_id: from.id.clone(),
