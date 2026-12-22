@@ -46,22 +46,14 @@ fn repeated_public_outputs_release_to_repository_baseline() {
     let repo = fixture.open();
     let observer = repo.budget();
     let baseline = observer.live();
-    assert!(
-        baseline > 0,
-        "config and location must be admitted during open"
-    );
+    assert!(baseline > 0, "the location must be admitted during open");
     for _ in 0..32 {
         let head = repo.head().unwrap();
         assert_eq!(head.branch.as_deref(), Some("main"));
         assert!(observer.live() > baseline);
         drop(head);
         assert_eq!(observer.live(), baseline);
-        drop(repo.refs().unwrap());
-        drop(repo.worktrees().unwrap());
-        drop(repo.remotes().unwrap());
-        drop(repo.branch_config("main").unwrap());
-        drop(repo.upstream("main").unwrap());
-        drop(repo.resolve_set(&crate::RefSet::AllRefs).unwrap());
+        assert_eq!(repo.resolve_commit("HEAD").unwrap(), None);
         assert_eq!(
             observer.live(),
             baseline,
@@ -122,24 +114,18 @@ fn retained_results_share_headroom_and_only_last_alias_releases_it() {
 }
 
 #[test]
-fn results_and_config_outlive_repository_and_drop_on_another_thread() {
+fn results_outlive_the_repository_and_drop_on_another_thread() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<crate::Retained<Head>>();
-    send_sync::<crate::Retained<crate::Index>>();
-    send_sync::<crate::Retained<crate::Status>>();
-    send_sync::<crate::Retained<crate::Reach>>();
-    send_sync::<crate::Config>();
     let fixture = Fixture::new();
     let repo = fixture.open();
     let observer = repo.budget();
     let head = repo.head().unwrap();
-    let config = repo.config().clone();
     drop(repo);
     assert!(observer.live() > 0);
     std::thread::spawn(move || {
         assert_eq!(head.branch.as_deref(), Some("main"));
-        assert!(config.get("remote", Some("origin"), "url").is_some());
-        drop((head, config));
+        drop(head);
     })
     .join()
     .unwrap();
@@ -159,59 +145,4 @@ fn separate_repository_accounts_do_not_share_pressure() {
     assert_eq!(second.head().unwrap().branch.as_deref(), Some("main"));
     drop(pressure);
     assert!(first.head().is_ok());
-}
-
-#[test]
-fn linked_duplicate_reflog_names_charge_only_unique_returned_storage() {
-    let fixture = Fixture::new();
-    let registry = fixture.0.join(".git/worktrees/linked");
-    let linked = fixture.0.join("linked");
-    std::fs::create_dir_all(&registry).unwrap();
-    std::fs::create_dir_all(&linked).unwrap();
-    let registry_text = registry.to_str().unwrap().replace('\\', "/");
-    let linked_text = linked.to_str().unwrap().replace('\\', "/");
-    std::fs::write(linked.join(".git"), format!("gitdir: {registry_text}\n")).unwrap();
-    std::fs::write(registry.join("commondir"), "../..\n").unwrap();
-    std::fs::write(registry.join("gitdir"), format!("{linked_text}/.git\n")).unwrap();
-    std::fs::write(registry.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-    for (base, names) in [
-        (
-            fixture.0.join(".git"),
-            &["refs/heads/common", "refs/heads/duplicate"][..],
-        ),
-        (
-            registry.clone(),
-            &["HEAD", "refs/heads/current", "refs/heads/duplicate"][..],
-        ),
-    ] {
-        for name in names {
-            let path = base.join("logs").join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
-        }
-    }
-    let tree = PlatformRootedDir::open(&linked).unwrap();
-    let repo = GitRepo::open(&tree, Limits::default()).unwrap();
-    let observer = repo.budget();
-    let baseline = observer.live();
-    let expected = [
-        "HEAD",
-        "refs/heads/common",
-        "refs/heads/current",
-        "refs/heads/duplicate",
-    ];
-    let result = repo.reflog_names().unwrap();
-    assert_eq!(
-        result.iter().map(String::as_str).collect::<Vec<_>>(),
-        expected
-    );
-    let charge = expected.len() * std::mem::size_of::<String>()
-        + expected.iter().map(|s| s.len()).sum::<usize>();
-    assert_eq!(
-        observer.live(),
-        baseline + charge as u64,
-        "duplicate source strings and scratch storage must not follow the result"
-    );
-    drop(result);
-    assert_eq!(observer.live(), baseline);
 }

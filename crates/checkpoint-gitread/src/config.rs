@@ -10,19 +10,9 @@ use crate::budget::Budget;
 use crate::error::{ct, Reason, Result};
 use crate::retained::{Buffer, Charged, Retained};
 
-/// Which file an entry came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConfigOrigin {
-    /// `<common dir>/config`.
-    Common,
-    /// `<git dir>/config.worktree` (only read when
-    /// `extensions.worktreeConfig` is on).
-    Worktree,
-}
-
 /// One `key = value` line, with its section.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigEntry {
+pub(crate) struct ConfigEntry {
     /// Lowercased section name.
     pub section: String,
     /// Subsection, case preserved (lowercased for the deprecated
@@ -32,7 +22,6 @@ pub struct ConfigEntry {
     pub key: String,
     /// `None` for a bare key (`[core] bare` means true).
     pub value: Option<String>,
-    pub origin: ConfigOrigin,
 }
 
 impl ConfigEntry {
@@ -44,7 +33,7 @@ impl ConfigEntry {
 
 /// A borrowed configuration key. Formatting into caller-owned text is explicit.
 #[derive(Clone, Copy)]
-pub struct ConfigKey<'a>(&'a ConfigEntry);
+pub(crate) struct ConfigKey<'a>(&'a ConfigEntry);
 impl std::fmt::Display for ConfigKey<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let e = self.0;
@@ -57,7 +46,7 @@ impl std::fmt::Display for ConfigKey<'_> {
 
 /// The parsed local configuration (common file, then the per-worktree file).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
     entries: Retained<Vec<ConfigEntry>>,
 }
 
@@ -80,37 +69,6 @@ impl Config {
             e.section.eq_ignore_ascii_case(section)
                 && e.subsection.as_deref() == subsection
                 && e.key.eq_ignore_ascii_case(key)
-        })
-    }
-
-    /// Every value, in order.
-    pub fn get_all<'a>(
-        &'a self,
-        section: &'a str,
-        subsection: Option<&'a str>,
-        key: &'a str,
-    ) -> impl Iterator<Item = &'a ConfigEntry> + 'a {
-        self.entries.iter().filter(move |e| {
-            e.section.eq_ignore_ascii_case(section)
-                && e.subsection.as_deref() == subsection
-                && e.key.eq_ignore_ascii_case(key)
-        })
-    }
-
-    /// Distinct subsection names of a section, in first-seen order.
-    pub fn subsections<'a>(&'a self, section: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.entries.iter().enumerate().filter_map(move |(i, e)| {
-            if !e.section.eq_ignore_ascii_case(section) {
-                return None;
-            }
-            let name = e.subsection.as_deref()?;
-            if self.entries[..i].iter().any(|old| {
-                old.section.eq_ignore_ascii_case(section) && old.subsection.as_deref() == Some(name)
-            }) {
-                None
-            } else {
-                Some(name)
-            }
         })
     }
 
@@ -158,11 +116,7 @@ fn parse_bool(v: Option<&str>) -> Option<bool> {
 }
 
 /// Parse one config file. Includes, odd syntax and non-UTF-8 are refusals.
-pub(crate) fn parse(
-    bytes: &[u8],
-    origin: ConfigOrigin,
-    budget: &Budget,
-) -> Result<Retained<Vec<ConfigEntry>>> {
+pub(crate) fn parse(bytes: &[u8], budget: &Budget) -> Result<Retained<Vec<ConfigEntry>>> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     if std::str::from_utf8(bytes).is_err() {
         return ct(Reason::BadConfig, "the config file is not valid UTF-8");
@@ -233,7 +187,6 @@ pub(crate) fn parse(
                     subsection: sub.as_ref().map(|s| output.string(s)).transpose()?,
                     key: output.absorb(key),
                     value: value.map(|v| output.absorb(v)),
-                    origin,
                 })?;
             }
             c => {
@@ -461,20 +414,9 @@ pub(crate) fn merge(
                 .transpose()?,
             key: output.string(&e.key)?,
             value: e.value.as_ref().map(|s| output.string(s)).transpose()?,
-            origin: e.origin,
         });
     }
     Ok(output.finish(entries))
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Config::from_entries(
-            Budget::new(&crate::Limits::default())
-                .output()
-                .finish(Vec::new()),
-        )
-    }
 }
 
 #[cfg(test)]
@@ -482,11 +424,7 @@ mod tests {
     use super::*;
 
     fn p(s: &str) -> Result<Retained<Vec<ConfigEntry>>> {
-        parse(
-            s.as_bytes(),
-            ConfigOrigin::Common,
-            &Budget::new(&crate::Limits::default()),
-        )
+        parse(s.as_bytes(), &Budget::new(&crate::Limits::default()))
     }
 
     #[test]
@@ -537,12 +475,7 @@ mod tests {
         ] {
             assert!(p(s).is_err(), "{s:?}");
         }
-        assert!(parse(
-            b"[a]\nk = \xff\n",
-            ConfigOrigin::Common,
-            &Budget::new(&crate::Limits::default())
-        )
-        .is_err());
+        assert!(parse(b"[a]\nk = \xff\n", &Budget::new(&crate::Limits::default())).is_err());
     }
 
     #[test]

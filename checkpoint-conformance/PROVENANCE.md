@@ -1,12 +1,16 @@
 # Conformance corpus provenance
 
-Regenerate from the repo root, with `CHECKPOINT_JS_ORACLE` naming a checkout
-of the frozen JS engine at the pinned commit below (its directory holding
-`src/index.mjs`):
+The corpus is frozen. It was minted by the original JavaScript engine, which is
+no longer in this repository, so the generator scripts were removed too; they are
+in the history as `checkpoint-conformance/gen/` at commit `5607679c`. The
+expected answers were recaptured from that engine and byte-compared before it was
+retired. Never edit a fixture or an expected answer to make Rust pass.
+
+`fixture-hashes.txt` pins every fixture byte. To check or rewrite it (GNU tools):
 
 ```
-CHECKPOINT_JS_ORACLE="/path/to/checkpoint-engine" node checkpoint-conformance/gen/generate.mjs
-CHECKPOINT_JS_ORACLE="/path/to/checkpoint-engine" node checkpoint-conformance/gen/generate.mjs --selfcheck   # two-temp-dir byte-compare proof
+cd checkpoint-conformance/fixtures
+find . -type f -printf '%P\0' | LC_ALL=C sort -z | xargs -0 sha256sum | cmp - ../fixture-hashes.txt
 ```
 
 ## Engine provenance (pinned)

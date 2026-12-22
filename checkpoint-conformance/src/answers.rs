@@ -3,8 +3,8 @@
 //!
 //! Each reproducer reads the committed fixture store through
 //! `checkpoint-history`'s read-only facade and renders the same wire shape
-//! the generator captured (`gen/generate.mjs` is the specification of what
-//! ran; `PROVENANCE.md` §"Answer conventions" is the shape law). A verb that
+//! the generator captured (`PROVENANCE.md` §"Answer conventions" is the shape
+//! law). A verb that
 //! REFUSES is an answer too: errors are caught into `{thrown: {code, message,
 //! detail?}}` exactly like the generator's `attempt`/`errorInfo`, and the
 //! comparator ([`crate::compare`]) owns the matching rule.
@@ -32,7 +32,7 @@ use checkpoint_history::store::StoreReader;
 use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
 
-/// Dependency strings named on blocked rows (the CONFORMANCE.md legend).
+/// Dependency strings named on blocked rows.
 pub const DEP_GENERATOR_SKIPPED: &str =
     "no Rust gap — the generator deliberately never ran this verb against this fixture";
 pub const DEP_UNMAPPED: &str =
@@ -97,10 +97,9 @@ pub fn produce(fixture: &Fixture, key: &str, expected: &ExpectedDoc, work: &Path
     };
     // A `{skipped}` whole answer is the generator saying it never ran this
     // verb against this fixture. That is corpus design, not a Rust gap — but
-    // the corpus carries NO skipped gate-1 answers
+    // the corpus carries NO skipped answers
     // (the damaged-store prove answers are captured through a throwaway
-    // copy), so this branch firing on a gate-1-required key now FAILS the
-    // gate instead of silently blocking it.
+    // copy), so this branch firing fails the gate.
     if let Some(reason) = expected
         .answers()
         .ok()

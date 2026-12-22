@@ -191,7 +191,7 @@ fn parsed_tree_does_not_add_count_or_path_caps() {
     let name = vec![b'n'; MAX_PATH + 1];
     let raw = entry(b"100644", &name, 1);
     let limits = Limits {
-        max_index_entries: 0,
+        max_tree_files: 0,
         memory: 1 << 20,
         ..Limits::default()
     };

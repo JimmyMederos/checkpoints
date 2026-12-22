@@ -2,17 +2,14 @@
 //! directory, validating the repository format, and every refusal that is
 //! decided by the shape of the repository rather than by one question.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use checkpoint_fs::backend::EntryKind;
 use checkpoint_fs::{HandleIdentity, PlatformRootedDir};
 
 use crate::budget::{Budget, Limits};
-use crate::config::{self, Config, ConfigOrigin};
+use crate::config::{self, Config};
 use crate::error::{ct, CannotTell, Reason, Result};
 use crate::fsio::{check_component, Dir};
 use crate::hash::Oid;
@@ -46,33 +43,17 @@ pub struct Location {
     pub work_tree: HandleIdentity,
     pub git_dir: HandleIdentity,
     pub common_dir: HandleIdentity,
-    /// `shallow` exists (history questions are refused).
-    pub shallow: bool,
 }
 
-type ParentCache = HashMap<
-    Oid,
-    (
-        Rc<crate::retained::Charged<Vec<Oid>>>,
-        crate::budget::Reservation,
-    ),
->;
-
 /// The open repository. Holds directory handles and caches of immutable
-/// object data; mutable repository state (refs, index, work tree) is read
-/// afresh by each call.
+/// object data; refs are read afresh by each call.
 pub struct GitRepo {
     pub(crate) limits: Limits,
     account: Arc<crate::budget::MemoryAccount>,
-    pub(crate) work: Dir,
     pub(crate) git_dir: Dir,
     pub(crate) common: Dir,
     pub(crate) odb: Odb,
     pub(crate) location: crate::Retained<Location>,
-    pub(crate) config: Config,
-    pub(crate) filemode: bool,
-    pub(crate) symlinks: bool,
-    pub(crate) parents: RefCell<ParentCache>,
 }
 
 /// The extensions this reader knows, and why each is safe to read through.
@@ -338,11 +319,7 @@ impl GitRepo {
 
         // 3. config (common, then per-worktree)
         let cfg_bytes = common.read("config", 8 << 20, &budget)?;
-        let mut entries = config::parse(
-            cfg_bytes.as_deref().unwrap_or(&[]),
-            ConfigOrigin::Common,
-            &budget,
-        )?;
+        let mut entries = config::parse(cfg_bytes.as_deref().unwrap_or(&[]), &budget)?;
         let version = {
             let tmp = Config::from_entries(entries.clone());
             match tmp.get("core", None, "repositoryformatversion") {
@@ -369,7 +346,7 @@ impl GitRepo {
             .unwrap_or(false)
         {
             if let Some(b) = git_dir.read("config.worktree", 8 << 20, &budget)? {
-                let extra = config::parse(&b, ConfigOrigin::Worktree, &budget)?;
+                let extra = config::parse(&b, &budget)?;
                 entries = config::merge(&entries, &extra, &budget)?;
             }
         }
@@ -384,8 +361,10 @@ impl GitRepo {
                 return ct(Reason::PartialClone, format!("{} is set", e.full_key()));
             }
         }
-        let filemode = cfg.get_bool("core", None, "filemode")?.unwrap_or(true);
-        let symlinks = cfg.get_bool("core", None, "symlinks")?.unwrap_or(true);
+        // Not used here, but a value git cannot read is not a repository this
+        // reader understands.
+        cfg.get_bool("core", None, "filemode")?;
+        cfg.get_bool("core", None, "symlinks")?;
 
         // 4. the work tree this git dir claims must be the held one
         if let Some(e) = cfg.get("core", None, "worktree") {
@@ -406,7 +385,6 @@ impl GitRepo {
         if common.meta("info/grafts")?.is_some() {
             return ct(Reason::Grafts, "info/grafts exists");
         }
-        let shallow = common.meta("shallow")?.is_some();
         let Some(objects) = common.sub("objects")? else {
             return ct(Reason::NotARepository, "the git directory has no objects/");
         };
@@ -416,7 +394,6 @@ impl GitRepo {
         let repo = GitRepo {
             limits,
             account: budget.account(),
-            work,
             git_dir,
             common,
             odb,
@@ -429,12 +406,7 @@ impl GitRepo {
                 work_tree: work_id,
                 git_dir: git_id,
                 common_dir: common_id,
-                shallow,
             }),
-            config: cfg,
-            filemode,
-            symlinks,
-            parents: RefCell::new(HashMap::new()),
         };
         // 6. HEAD, packed-refs and replace refs must make sense now.
         repo.refs_store().read_head_raw(&budget)?;
@@ -477,51 +449,14 @@ impl GitRepo {
         &self.location
     }
 
-    /// The local configuration (common file plus the per-worktree file).
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    /// `core.filemode` (default true).
-    pub fn filemode(&self) -> bool {
-        self.filemode
-    }
-
-    /// The limits this reader was opened with.
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
     /// `HEAD`: oid, branch, detached, unborn.
     pub fn head(&self) -> Result<crate::Retained<Head>> {
         let b = self.budget();
         self.refs_store().head(&b)
     }
 
-    /// Every ref, loose and packed, symbolic refs resolved.
-    pub fn refs(&self) -> Result<crate::Retained<crate::refs::RefList>> {
-        let b = self.budget();
-        self.check_replace(&b)?;
-        self.refs_store().all(&b)
-    }
-
-    /// The commit a ref points at (`None` when the ref does not exist).
-    /// `name` is a full ref name such as `refs/heads/main`.
-    pub fn ref_oid(&self, name: &str) -> Result<Option<Oid>> {
-        let b = self.budget();
-        self.lookup_ref(name, &b)
-    }
-
-    /// The tip of the local branch `branch`.
-    pub fn branch_tip(&self, branch: &str) -> Result<Option<Oid>> {
-        let b = self.budget();
-        let name = b.text(&["refs/heads/", branch])?;
-        if !valid_refname(&name) {
-            return ct(Reason::BadRef, format!("{name:?} is not a valid ref name"));
-        }
-        self.lookup_ref(&name, &b)
-    }
-
+    /// The object a full ref name such as `refs/heads/main` points at (`None`
+    /// when the ref does not exist).
     pub(crate) fn lookup_ref(&self, name: &str, budget: &Budget) -> Result<Option<Oid>> {
         let mut output = budget.output();
         let text = output.string(name)?;
