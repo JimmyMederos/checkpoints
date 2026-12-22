@@ -322,7 +322,9 @@ pub fn restore_files_from_store(
         store_root: store_root.clone(),
         basis: request.run.basis.unwrap_or("restore").to_string(),
         floor_paths: planned.plan.floor_paths.clone(),
-        ignore: Some(payload_ignore_set(&payload)?),
+        ignore: Some(
+            payload_ignore_set(&payload)?.with_patterns(&planned.plan.current_ignore.patterns),
+        ),
     }
     .with_scopes(
         planned.scope_selectors.clone(),

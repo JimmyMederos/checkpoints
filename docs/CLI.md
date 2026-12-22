@@ -87,10 +87,10 @@ usage error (exit 2). `checkpoint-recover --out` and
 
 On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
 or other reparse point encountered during capture or observation.
-`save` skips links covered by `.ckptignore`. Whole-tree `diff`, `load`
-and `restore-files` still refuse ignored links. `take` refuses when its
-selection includes the link or a path beneath it. A whole-tree selection
-uses `take main --yes -- .`. See "Windows" in HAZARDS.md.
+`save` skips links covered by `.ckptignore`. `diff`, `load`, `restore-files`
+and `take` skip those that the checkpoint's own rules cover, and the last three
+also those that today's `.ckptignore` names, unless the checkpoint holds files
+there. See "Windows" in HAZARDS.md.
 
 On Windows a bind link (Windows 11 24H2, made by an administrator with
 `CreateBindLink`) shows another directory or file under a name in the tree;
@@ -719,6 +719,16 @@ the path, rather than writing a checkpoint that is silently short:
 - a file that keeps changing while it is read: `files/changed-during-capture`
   after three attempts. Stop the writer, or leave the file out.
 
+**Git worktrees inside the project are left out.** A directory below the root
+whose `.git` is a file that names `<repository>/worktrees/<id>` (what
+`git worktree add .claude/worktrees/x` makes) is another checkout with work of its
+own. `save` says how many it left out, in one line and as the notice
+`files/nested-worktree-skipped` (`total_skipped`, and up to eight `rows`). Save each
+on its own: `ckpt ws adopt <path>` once, then `ckpt ws save <path>`. `ws status` of a
+tree with one in it says "cannot tell" (exit 3) where it would say "saved". Nested clones
+and submodules are saved as before, without their `.git`. The directory being saved
+may itself be a worktree.
+
 **`-m` / `--message <text>`** stores a note on the checkpoint, shown by `ckpt log`
 and `ckpt show`.
 
@@ -1006,6 +1016,60 @@ and `ckpt show`.
   which.
 - **`size-report`** suggests `.ckptignore` lines only for directories that look
   like build output (`target/`, `node_modules/`, `dist/`, ...), and says why.
+
+## What `load`, `restore-files` and `take` change
+
+`--dry-run` prints the plan: every file to delete, overwrite, create, and every file
+whose content matches but whose **mode** changes (`mode_changes` in `--json`;
+`mode_repaired` in the summary of the run). Before anything is changed, the files
+that would be deleted or overwritten are saved in a rescue checkpoint, also those
+that no checkpoint held.
+
+`--yes` is enough for that. `--confirm-unusual` is asked for as well when the plan
+
+- deletes more than 100 files, or more than 50 MiB;
+- deletes more than 10 files, and more than half of what is there;
+- deletes files that no checkpoint holds, in another directory than the one the
+  checkpoint was made in (`--accept-different-root`);
+- replaces files that the `.ckptignore` in the directory names now
+  (`replaces_ignored` in `--json`, each with the pattern that names it);
+- cannot tell what a path is, or whether a checkpoint holds it.
+
+A file that the rescue turns out not to hold as it is now is no question of
+confirmation: the restore refuses before it changes anything
+(`restore/changed-after-rescue`).
+
+Two things in the tree are not looked at, and never written or deleted:
+
+- **What an ignore rule covers**: one saved with the checkpoint, or one in the
+  `.ckptignore` that is in the directory now. So a directory nobody may read, an odd
+  file name or gigabytes of output there do not matter, and an `.env` that was ignored
+  only after the checkpoint was made stays. It is not in the rescue either. The plan
+  says how many paths are left alone for today's file only (`left_by_current_ignore`
+  in `--json`; an ignored directory is one path).
+  - The exception is a path where the checkpoint itself has a file, or needs a
+    directory. That is written: what is there now is rescued first, and if today's
+    file names it, `--confirm-unusual` is asked for. With `*` in `.ckptignore` a
+    restore therefore deletes nothing and asks before it replaces anything.
+  - `--continue` and `--abort` go by the file that was there when the restore began as
+    well, also when the restore has replaced it. So a file that the stopped restore
+    created at a path it names is left there by `--abort`, except below a path where a
+    file was before: there `--abort` removes what still is exactly what the restore
+    wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything
+    else is there. ckpt 0.1.1 and older refuse such a stopped restore; finish it with
+    the version that started it, or a newer one.
+  - A `.ckptignore` that cannot be read or is not UTF-8 text might name anything:
+    `restore/ignore-unreadable`, and nothing is changed.
+  - The restore puts the checkpoint's own `.ckptignore` back (or removes it, if the
+    checkpoint has none). From then on that is today's file: what it does not name is
+    saved by the next `save`, and is a file like any other to the next restore.
+  - `diff` goes by the checkpoint's rules alone.
+- **A Git worktree inside the project** (see `ckpt save`). A checkpoint made before
+  saves left them out may hold files there; they are left alone, and the plan and the
+  receipt say how many and where (`inert_by_boundary` in `--json`, with the reason
+  `nested-git-worktree:<path>`). So is a directory whose `.git` is neither a directory
+  nor a file that Git writes. If the worktree is gone, those files are restored
+  as ordinary files. `diff` does not compare them and says so.
 
 ## Resolving an interrupted restore: `--continue` and `--abort`
 

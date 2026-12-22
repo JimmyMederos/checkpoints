@@ -12,6 +12,7 @@ use crate::stat_cache::StatStamp;
 use crate::utf16_code_unit_cmp;
 
 use super::boundary::Protection;
+use super::nested::{nested_worktree, Nested};
 use super::{
     Boundary, ObserveOptions, ObservedWalk, PrunedRow, SkippedRow, UnreadableRow, WalkBudgets,
     WalkEntryKind, WalkedEntry, REMEDY,
@@ -106,6 +107,12 @@ pub(super) fn walk_with<D: DirHandle + Sync>(
         .walk
         .mounts
         .sort_unstable_by(|a, b| utf16_code_unit_cmp(a, b));
+    for found in [
+        &mut walker.out.walk.nested_worktrees,
+        &mut walker.out.walk.unclear_worktrees,
+    ] {
+        found.sort_unstable_by(|a, b| utf16_code_unit_cmp(a, b));
+    }
     walker
         .out
         .unreadable
@@ -304,6 +311,21 @@ impl<D: DirHandle + Sync> Walker<'_, D> {
             Ok(listing) => listing,
             Err(err) => return self.tolerate(prefix.unwrap_or("."), err),
         };
+        if let Some(rel) = prefix {
+            match nested_worktree(self.root, dir, rel, &listing) {
+                Some(Nested::Worktree) => {
+                    if self.observe.is_some() {
+                        self.out.protected.push(format!("{rel}/.git"));
+                    }
+                    self.out.walk.nested_worktrees.push(rel.to_string());
+                    return Ok(());
+                }
+                Some(Nested::CannotTell) => {
+                    self.out.walk.unclear_worktrees.push(rel.to_string());
+                }
+                None => {}
+            }
+        }
         let name_at = prefix.map_or(0, |p| p.len() + 1);
         for info in listing {
             self.visited += 1;

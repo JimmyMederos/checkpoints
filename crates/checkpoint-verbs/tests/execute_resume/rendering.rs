@@ -27,6 +27,7 @@ fn root_override_renders_in_dry_run_and_real_run_lines() {
             expected_root_id: "captured-root-identity-1234".into(),
             actual_root_id: "live-root-identity-5678".into(),
         }),
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -165,7 +166,7 @@ fn canonical_announcement_serialization_is_mutation_complete() {
     // second projection that drops a field would show up here as an
     // unchanged digest.
     use checkpoint_reconcile::announce::{
-        Announcement, BlockedWrite, DeleteRow, OverwriteRow, RefusalKind, RefusedWrite,
+        Announcement, BlockedWrite, DeleteRow, ModeChange, OverwriteRow, RefusalKind, RefusedWrite,
         RootOverride,
     };
     let err = || {
@@ -207,6 +208,11 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         creates: vec!["c".into()],
         relinks: vec!["l".into()],
         verified_count: 1,
+        mode_changes: vec![ModeChange {
+            path: "m".into(),
+            from: 0o644,
+            to: 0o755,
+        }],
         emptied_dirs: vec!["e".into()],
         kept_dirs: vec![("k".into(), 2)],
         gone_deletes: vec!["g".into()],
@@ -229,6 +235,8 @@ fn canonical_announcement_serialization_is_mutation_complete() {
             expected_root_id: "e1".into(),
             actual_root_id: "a1".into(),
         }),
+        left_by_current_ignore: 1,
+        replaces_ignored: vec![("o".into(), "o*".into())],
     };
     let json_of = |a: &Announcement| {
         checkpoint_format::stringify_json(
@@ -299,6 +307,21 @@ fn canonical_announcement_serialization_is_mutation_complete() {
         ("verified_count", {
             let mut m = base();
             m.verified_count = 2;
+            m
+        }),
+        ("left_by_current_ignore", {
+            let mut m = base();
+            m.left_by_current_ignore = 2;
+            m
+        }),
+        ("replaces_ignored", {
+            let mut m = base();
+            m.replaces_ignored[0].1 = "*".into();
+            m
+        }),
+        ("mode_changes", {
+            let mut m = base();
+            m.mode_changes[0].from = 0o600;
             m
         }),
         ("emptied_dirs", {
@@ -559,6 +582,7 @@ fn execute_outcome_carries_the_durable_intents_rescue_head() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let authority = authority(&t.0);
     let token = confirm_plan(

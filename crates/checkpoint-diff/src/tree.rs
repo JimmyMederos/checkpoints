@@ -37,21 +37,26 @@
 //! never a refusal: the refusal belongs to the act,
 //! and this verb performs none.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use checkpoint_capture::payload::root_identity;
-use checkpoint_capture::walk::{lexical_resolve, walk_tree, Boundary, WalkBudgets, WalkEntryKind};
+use checkpoint_capture::walk::{
+    lexical_resolve, walk_tree_matching, Boundary, WalkBudgets, WalkEntryKind,
+};
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::{CheckpointError, ContentHash, RecordId};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 use checkpoint_history::error::Error;
 use checkpoint_history::lanes::{read_manifest_if_present, STATE_LANE};
 use checkpoint_history::store::StoreReader;
+use checkpoint_reconcile::ignored::{name_the_rules, IgnoredPaths};
 use checkpoint_reconcile::manifest::{
     ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
 };
-use checkpoint_reconcile::plan::{plan_reconcile, Conflict, DestinationMatcher, Effect};
+use checkpoint_reconcile::plan::{
+    plan_reconcile, Boundary as PlanBoundary, Conflict, DestinationMatcher, Effect,
+};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use crate::budget::ResponseBudget;
@@ -110,12 +115,13 @@ pub(crate) fn diff_tree_with_budget(
     let from_payload = read_files_lane(store, &from_ref, &from_label)?;
 
     // ---- THE LIVE TREE, OBSERVED (never written) --------------------------
-    let view = observe_tree(store, &from_ref.id, &root_path)?;
+    let source_manifest = TreeManifest::from_payload(&from_payload)?;
+    let names = checkpoint_fs::name_semantics_at(&root_path);
+    let ignored = IgnoredPaths::new(&source_manifest, &[], None, names.case_insensitive);
+    let view = observe_tree(store, &from_ref.id, &root_path, ignored)?;
     checkpoint_format::seam::pause_point("diff:tree-observed-before-compare");
 
     // ---- PLANNER INVERSION -------------------------------------------------
-    let source_manifest = TreeManifest::from_payload(&from_payload)?;
-    let names = checkpoint_fs::name_semantics_at(&root_path);
     let policy = ReconcilePolicy {
         apfs_names: None,
         // NEVER REFUSED FOR A ROOT MISMATCH: this verb
@@ -192,6 +198,32 @@ pub(crate) fn diff_tree_with_budget(
         notice.set("level", JsonValue::from("loud"));
         notice.set("message", JsonValue::from(message));
         notices.push(notice);
+    }
+
+    // A nested worktree's files are nobody's rows and not "unchanged" either.
+    let mut elsewhere: HashSet<&str> = HashSet::new();
+    let mut worktrees: BTreeMap<&str, usize> = BTreeMap::new();
+    for conflict in &plan.conflicts {
+        if let Conflict::InertByBoundary {
+            path,
+            boundary: PlanBoundary::NestedWorktree(worktree),
+        } = conflict
+        {
+            elsewhere.insert(path);
+            *worktrees.entry(worktree).or_default() += 1;
+        }
+    }
+    for (worktree, paths) in worktrees {
+        notices.push(JsonObject::from([
+            ("level", JsonValue::from("loud")),
+            (
+                "message",
+                JsonValue::from(format!(
+                    "{worktree} is a Git worktree of its own (or its .git cannot be told from \
+                     one): the {paths} path(s) this checkpoint holds there were not compared"
+                )),
+            ),
+        ]));
     }
 
     // ---- EFFECTS -> ROWS ----------------------------------------------------
@@ -298,6 +330,9 @@ pub(crate) fn diff_tree_with_budget(
         if known
             .iter()
             .any(|candidate| in_selection(std::slice::from_ref(selector), candidate))
+            || ignored_paths
+                .iter()
+                .any(|ignored| in_selection(std::slice::from_ref(ignored), selector))
         {
             continue;
         }
@@ -313,10 +348,23 @@ pub(crate) fn diff_tree_with_budget(
     }
 
     // THE COUNTS, taken from the MATCHED rows.
-    let mut summary = summarize(&matched, &manifest.order.clone(), &selectors);
+    let compared: Vec<String> = manifest
+        .order
+        .iter()
+        .filter(|path| !elsewhere.contains(path.as_str()))
+        .cloned()
+        .collect();
+    let mut summary = summarize(&matched, &compared, &selectors);
     let ignored_in_scope = ignored_paths
         .iter()
-        .filter(|candidate| selectors.is_empty() || in_selection(&selectors, candidate))
+        .filter(|candidate| {
+            selectors.is_empty()
+                || in_selection(&selectors, candidate)
+                // A path below an ignored directory: ignored with it.
+                || selectors
+                    .iter()
+                    .any(|selector| in_selection(std::slice::from_ref(candidate), selector))
+        })
         .count();
     // Overwritten IN PLACE: key order survives, and unlike a checkpoint pair
     // a live tree HAS an ignored class.
@@ -440,31 +488,37 @@ struct TreeView {
 
 /// Observe the live tree through rooted authority: BOUNDARIES before
 /// anything else, exactly as capture walks it. The user's ignore set is
-/// deliberately NOT applied here: the planner classifies stray paths against
-/// the ignore patterns CAPTURED WITH THE MANIFEST (`Conflict::
-/// ProtectedByIgnore`) — which is precisely where
-/// `ignored_at_capture` accounting comes from. A walk that pre-filtered
-/// would make ignored paths invisible and the count a permanent zero.
+/// deliberately NOT applied here: `ignored` goes by the patterns CAPTURED
+/// WITH THE MANIFEST and names the outermost paths they cover, which is
+/// where the `ignored_at_capture` count comes from.
 ///
 /// OBSERVATION ONLY: content streams straight into the hasher and is
 /// discarded — nothing buffers whole files, nothing publishes, nothing
 /// writes. A file whose content cannot be read records WHY and moves on:
 /// metadata may prove CHANGED, never unchanged (manifest.rs asymmetric law).
-fn observe_tree(store: &StoreReader, record_id: &str, root_path: &Path) -> Result<TreeView, Error> {
+fn observe_tree(
+    store: &StoreReader,
+    record_id: &str,
+    root_path: &Path,
+    ignored: IgnoredPaths<'_>,
+) -> Result<TreeView, Error> {
     let floor_paths = state_floor_paths(store, record_id)?;
     let rooted = PlatformRootedDir::open(root_path)?;
-    // An empty ignore set is a real absence here, not silence: the walk must
-    // SEE ignored paths so the planner can classify them.
-    let ignore = checkpoint_capture::IgnoreSet::none();
     let boundary = Boundary::new(root_path)
         .with_store_root(store.paths.root.clone())
         .with_floor_paths(floor_paths.clone());
-    let walked = walk_tree(&rooted, &boundary, &ignore, WalkBudgets::default())?;
+    let walked = walk_tree_matching(&rooted, &boundary, WalkBudgets::default(), &|path| {
+        ignored.looks_at(path)
+    })
+    .map_err(name_the_rules)?
+    .without_unclear_worktrees();
 
     let mut dest = TreeObservation {
         root_id: Some(root_identity(root_path)),
         entries: Vec::with_capacity(walked.entries.len()),
         specials: Vec::with_capacity(walked.skipped.len()),
+        ignored: ignored.into_left_out(),
+        nested_worktrees: walked.nested_worktrees,
     };
     let mut unreadable: HashMap<String, String> = HashMap::new();
     // Hash every file in one pass on a bounded pool of threads. The store's

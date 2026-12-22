@@ -195,6 +195,7 @@ fn make_plan(root: &Path, kind: PlanKind) -> RestorePlan {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     }
 }
 

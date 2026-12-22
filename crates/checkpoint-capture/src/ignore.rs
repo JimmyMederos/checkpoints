@@ -118,6 +118,27 @@ impl IgnoreSet {
         self
     }
 
+    /// This set and `more`: a path either names is ignored (no pattern can
+    /// take a path back out).
+    pub fn with_patterns(self, more: &[String]) -> Self {
+        let mut patterns = self.patterns;
+        for pattern in more {
+            if !patterns.contains(pattern) {
+                patterns.push(pattern.clone());
+            }
+        }
+        let source = self
+            .source
+            .or_else(|| (!more.is_empty()).then(|| IGNORE_FILE.to_string()));
+        let both = Self::explicit(source, patterns);
+        let mut both = match self.apfs {
+            Some(policy) => both.for_apfs(policy),
+            None => both,
+        };
+        both.required = self.required;
+        both
+    }
+
     /// Where the set came from (`None` when there was no ignore file).
     pub fn source(&self) -> Option<&str> {
         self.source.as_deref()

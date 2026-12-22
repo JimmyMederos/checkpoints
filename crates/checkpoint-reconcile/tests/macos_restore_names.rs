@@ -140,6 +140,7 @@ impl Fixture {
             protected_by_boundary: Vec::new(),
             inert_by_boundary: Vec::new(),
             root_override: None,
+            current_ignore: Default::default(),
         }
     }
 
@@ -487,6 +488,8 @@ fn selectors_and_execution_use_the_same_equivalence() {
             },
         ],
         specials: Vec::new(),
+        ignored: vec![],
+        nested_worktrees: vec![],
     };
     let mut policy = fixture.policy();
     let folds = policy.apfs_names.unwrap().folds_case();

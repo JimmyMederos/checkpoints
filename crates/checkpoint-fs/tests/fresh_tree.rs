@@ -57,9 +57,9 @@ fn files_dirs_and_links_are_created_at_their_names_with_their_modes() {
     };
     assert_eq!(mode("a/b/x"), 0o751);
     assert_eq!(
-        mode("g") & 0o777,
-        0o775,
-        "group write is set again past the umask"
+        mode("g"),
+        0o4775,
+        "group write is set past the umask, setuid after the bytes (a write strips it)"
     );
     assert_eq!(
         std::fs::read_link(t.join("a/l")).unwrap().to_string_lossy(),

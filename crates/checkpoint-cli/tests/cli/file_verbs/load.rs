@@ -319,8 +319,10 @@ fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
 
     let unusual = TempDir::new("load-unusual");
     initialize(&unusual.0);
-    std::fs::write(unusual.0.join("work/never-one"), b"one").unwrap();
-    std::fs::write(unusual.0.join("work/never-two"), b"two").unwrap();
+    // Most of the tree: more than ten files, and more than half of it.
+    for n in 0..11 {
+        std::fs::write(unusual.0.join(format!("work/never-{n}")), b"new").unwrap();
+    }
     let before = tree_bytes(&unusual.0.join("work"));
     let refused = run(&unusual.0, &["load", "main", "--root", "./work", "--yes"]);
     assert_eq!(refused.code, 1);
@@ -338,8 +340,9 @@ fn load_unfinished_restore_and_unusual_deletes_refuse_before_effects() {
         ],
     );
     assert_eq!(accepted.code, 0, "{}", accepted.stderr);
-    assert!(!unusual.0.join("work/never-one").exists());
-    assert!(!unusual.0.join("work/never-two").exists());
+    for n in 0..11 {
+        assert!(!unusual.0.join(format!("work/never-{n}")).exists());
+    }
 }
 
 #[test]

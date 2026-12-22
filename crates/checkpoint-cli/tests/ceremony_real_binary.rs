@@ -284,12 +284,15 @@ fn bare_run_refuses_cli_no_confirmation_and_touches_nothing() {
 }
 
 #[test]
-fn yes_alone_refuses_the_never_captured_trigger_and_touches_nothing() {
+fn yes_alone_refuses_to_delete_most_of_the_tree_and_touches_nothing() {
     let w = CeremonyWorld::new("rung-refuse-yessolo");
+    for n in 0..9 {
+        std::fs::write(w.work.join(format!("notes/{n}.txt")), "new\n").unwrap();
+    }
     let out = run_cli_in(&w.box_, &["restore-files", "--root", "./work", "--yes"]);
     assert_ne!(
         out.code, 0,
-        "IT DELETED NEVER-CAPTURED WORK: {}",
+        "IT DELETED MOST OF THE TREE ON ONE CONFIRMATION: {}",
         out.stdout
     );
     assert!(

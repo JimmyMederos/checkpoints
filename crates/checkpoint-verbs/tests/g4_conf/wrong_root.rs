@@ -174,6 +174,7 @@ fn wrong_root_refuses_and_override_announces() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&b.0);
     let control = b.0.join("control");

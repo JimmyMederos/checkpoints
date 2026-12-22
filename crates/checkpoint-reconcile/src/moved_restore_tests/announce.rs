@@ -49,15 +49,43 @@ mod announce_tests {
     }
 
     #[test]
-    fn never_captured_paths_escalate_by_name() {
-        let a = announcement(2, 10);
-        let assessment = assess_delete_set(
-            &a,
-            enumerated(&["f0.txt"]).as_ref(),
-            DEFAULT_DELETE_THRESHOLDS,
-        );
-        assert!(assessment.unusual && !assessment.cannot_tell);
+    fn never_captured_paths_are_named_and_escalate_only_in_another_root() {
+        let mut a = announcement(2, 10);
+        let known = enumerated(&["f0.txt"]);
+        let assessment = assess_delete_set(&a, known.as_ref(), DEFAULT_DELETE_THRESHOLDS);
+        assert!(!assessment.unusual && !assessment.cannot_tell);
         assert_eq!(assessment.never_captured, vec!["f1.txt".to_string()]);
+        assert!(render_announcement(&a, &assessment)
+            .iter()
+            .any(|l| l.contains("1 of these are in no checkpoint yet; the rescue saves them")));
+
+        a.root_override = Some(RootOverride {
+            expected_root_id: "e".into(),
+            actual_root_id: "a".into(),
+        });
+        let elsewhere = assess_delete_set(&a, known.as_ref(), DEFAULT_DELETE_THRESHOLDS);
+        assert!(elsewhere.unusual);
+        assert_eq!(elsewhere.reasons[0].0, "never-captured-elsewhere");
+        let all = enumerated(&["f0.txt", "f1.txt"]);
+        assert!(!assess_delete_set(&a, all.as_ref(), DEFAULT_DELETE_THRESHOLDS).unusual);
+    }
+
+    /// More than ten AND more than half of what is there. Files the restore
+    /// keeps, replaces or only chmods are there too.
+    #[test]
+    fn a_large_share_of_the_tree_escalates() {
+        let known: Vec<String> = (0..60).map(|i| format!("f{i}.txt")).collect();
+        let known = Some(CapturedPaths::Enumerated(known.into_iter().collect()));
+        let unusual = |deletes: u64, kept: usize| {
+            let mut a = announcement(deletes, 1);
+            a.verified_count = kept;
+            assess_delete_set(&a, known.as_ref(), DEFAULT_DELETE_THRESHOLDS).unusual
+        };
+        assert!(!unusual(10, 0), "ten files are never a large share");
+        assert!(unusual(11, 0));
+        assert!(unusual(11, 10));
+        assert!(!unusual(11, 11), "half is not more than half");
+        assert!(!unusual(60, 500));
     }
 
     #[test]
@@ -121,7 +149,7 @@ mod announce_tests {
         assert!(!assessment.unusual, "litter alone must not be unusual");
         assert_eq!(assessment.never_captured, Vec::<String>::new());
 
-        // A USER file that merely resembles litter escalates by name.
+        // A USER file that merely resembles litter is named.
         let mut b = announcement(2, 10);
         b.deletes.push(DeleteRow {
             path: "write-notes.tmp".to_string(),
@@ -134,7 +162,6 @@ mod announce_tests {
             enumerated(&["f0.txt", "f1.txt"]).as_ref(),
             DEFAULT_DELETE_THRESHOLDS,
         );
-        assert!(assessment_b.unusual);
         assert_eq!(
             assessment_b.never_captured,
             vec!["write-notes.tmp".to_string()]

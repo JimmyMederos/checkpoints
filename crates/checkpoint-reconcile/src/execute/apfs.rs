@@ -594,6 +594,7 @@ mod tests {
             protected_by_boundary: Vec::new(),
             inert_by_boundary: Vec::new(),
             root_override: None,
+            current_ignore: Default::default(),
         };
         let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes()).unwrap();
         let paths = EffectPaths::new(authority.rooted(), bindings.as_ref());
@@ -634,6 +635,7 @@ mod tests {
             protected_by_boundary: Vec::new(),
             inert_by_boundary: Vec::new(),
             root_override: None,
+            current_ignore: Default::default(),
         };
         let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
             .unwrap()
@@ -726,6 +728,7 @@ mod tests {
             protected_by_boundary: Vec::new(),
             inert_by_boundary: Vec::new(),
             root_override: None,
+            current_ignore: Default::default(),
         };
         let bindings = Bindings::probe(&authority, &plan, &plan.skipped_writes())
             .unwrap()
@@ -789,6 +792,7 @@ mod tests {
             protected_by_boundary: Vec::new(),
             inert_by_boundary,
             root_override: None,
+            current_ignore: Default::default(),
         };
         let tree = authority.root_real();
         let consent =
@@ -827,6 +831,7 @@ mod tests {
                     durability_unconfirmed: false,
                     durability_dirs: None,
                     resolved_planned_paths: false,
+                    current_ignore: Default::default(),
                 }),
             };
             record_intent(&control, &prior).unwrap();

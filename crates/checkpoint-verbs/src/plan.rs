@@ -20,24 +20,22 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::payload::root_identity;
-use checkpoint_capture::walk::{lexical_resolve, Boundary as WalkBoundary, WalkEntryKind};
-use checkpoint_capture::IgnoreSet;
+use checkpoint_capture::walk::lexical_resolve;
+use checkpoint_capture::{is_ignored, IgnoreSet};
 use checkpoint_cas::BlobReader;
-use checkpoint_format::{error, CheckpointError, ContentHash, JsonObject, JsonValue, RecordId};
+use checkpoint_format::{error, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_fs::apfs::ApfsNamePolicy;
 
 use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_history::Error as HistoryError;
-use checkpoint_reconcile::manifest::{
-    ObservedEntry, SpecialEntry, SpecialKind, TreeManifest, TreeObservation,
-};
+use checkpoint_reconcile::ignored::{rules, IgnoredPaths};
+use checkpoint_reconcile::manifest::TreeManifest;
 use checkpoint_reconcile::plan::{plan_reconcile_with_scoped_undo, Boundary, Conflict, Effect};
 use checkpoint_reconcile::policy::ReconcilePolicy;
 
 use checkpoint_reconcile::announce::{CapturedPaths, ManifestEntry};
-use checkpoint_reconcile::execute::{RestorePlan, RootOverrideEvidence};
+use checkpoint_reconcile::execute::{CurrentIgnore, RestorePlan, RootOverrideEvidence};
 use checkpoint_store::Publisher;
 
 use crate::interrupted::RestoreRun;
@@ -170,9 +168,8 @@ pub(crate) fn near_misses_for(
 ///
 /// A records directory that does not EXIST is neither: the history reader
 /// calls that "an empty store", and an empty enumerated set would make every
-/// planned delete read as "never captured by any checkpoint" — an escalation
-/// the caller can wave through with `--confirm-unusual` — when the truth is
-/// that the evidence is gone. It REFUSES (`restore/captured-paths-absent`).
+/// planned delete read as "in no checkpoint" when the truth is that the
+/// evidence is gone. It REFUSES (`restore/captured-paths-absent`).
 /// (A restore already holds a tip record, so reaching this means the store
 /// changed underneath it or is damaged.)
 pub fn captured_paths(publisher: &Publisher) -> Result<CapturedPaths, CheckpointError> {
@@ -333,15 +330,17 @@ pub fn build_restore_plan(
         authority,
         store_root_real,
         floor_paths,
-        RestoreSelection::Explicit(scope),
+        RestoreSelection::Explicit(scope, &[]),
         accept_different_root,
     )
 }
 
+mod observe;
 pub(crate) mod scope;
 
 pub(crate) enum RestoreSelection<'a> {
-    Explicit(Option<Vec<String>>),
+    /// The scope, and the recorded rules of [`RestoreRun::recorded_ignore`].
+    Explicit(Option<Vec<String>>, &'a [String]),
     Recorded(&'a RestoreRun),
     TakeAbort {
         selectors: Vec<String>,
@@ -366,9 +365,10 @@ pub(crate) fn plan_restore(
     let manifest = TreeManifest::from_payload(files_payload)?;
 
     // The dest side: the live tree observed EXACTLY like diff/tree.rs
-    // observes it — boundaries before anything, empty ignore set (the
-    // planner classifies strays against the ignore patterns CAPTURED WITH
-    // THE MANIFEST), streaming hashes under the capture ceiling.
+    // observes it — boundaries before anything, then the ignore patterns
+    // CAPTURED WITH THE MANIFEST and the directory's own
+    // (`checkpoint_reconcile::ignored`), streaming hashes under the capture
+    // ceiling.
     let target_path = lexical_resolve(target_root);
 
     // BOUNDARY NAMESPACE (store alias): execution builds every path
@@ -386,16 +386,32 @@ pub(crate) fn plan_restore(
     // Absolute boundary inputs become ROOT-RELATIVE prefixes.
     let mut policy = restore_boundary_policy(authority, store_root_real, &floor_paths);
     policy.accept_different_root = accept_different_root;
+    // What the `.ckptignore` in the directory names is left alone. It may be
+    // the checkpoint's already where a stopped restore wrote it: then the
+    // rules that restore began with count as well.
+    let recorded = match &selection {
+        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
+            run.recorded_ignore()
+        }
+        RestoreSelection::Explicit(_, recorded) => recorded,
+    };
+    policy.current_ignore = IgnoreSet::explicit(None, authority.current_ignore()?)
+        .with_patterns(recorded)
+        .patterns()
+        .to_vec();
+    if let RestoreSelection::Recorded(run) = &selection {
+        policy.undo_written = run.undo_written.clone();
+    }
     // The way out by hand of the interrupted restore this run continues or
     // aborts, for a case-rule refusal below.
     let by_hand = match &selection {
         RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
             run.by_hand.clone()
         }
-        RestoreSelection::Explicit(_) => None,
+        RestoreSelection::Explicit(..) => None,
     };
     let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
-        RestoreSelection::Explicit(scope) => {
+        RestoreSelection::Explicit(scope, _) => {
             let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
             (logical.clone(), logical, None, None)
         }
@@ -468,13 +484,20 @@ pub(crate) fn plan_restore(
             Ok::<_, CheckpointError>(resolved)
         })
         .transpose()?;
-    let observation = observe_tree_through(
+    let observation = observe::observe_tree_through(
         authority,
         &target_path,
         &real_root,
         store_root_real,
         &floor_paths,
         policy.observed_scope.as_deref(),
+        IgnoredPaths::new(
+            &manifest,
+            &policy.current_ignore,
+            apfs_names,
+            policy.fold_destination_dirs,
+        )
+        .and_written(&policy.undo_written),
     )?;
 
     if policy.apfs_names.is_none() && !policy.fold_boundaries {
@@ -593,6 +616,20 @@ pub(crate) fn plan_restore(
         .collect();
     left_alone.sort();
 
+    // What is left alone for today's rules only.
+    let saved_rules = rules(manifest.ignore_patterns(), apfs_names);
+    let current_rules = rules(&policy.current_ignore, apfs_names);
+    let left_by_current_ignore = rp
+        .conflicts
+        .iter()
+        .filter(|conflict| match conflict {
+            Conflict::ProtectedByIgnore { path } | Conflict::LeftAlone { path } => {
+                is_ignored(path, &current_rules) && !is_ignored(path, &saved_rules)
+            }
+            _ => false,
+        })
+        .count();
+
     // The different-root fact, TYPED: an override with an unobserved side
     // cannot be bound into consent evidence — refuse instead of guessing.
     let root_override = match &rp.root_override {
@@ -679,10 +716,14 @@ pub(crate) fn plan_restore(
             rp.conflicts
                 .iter()
                 .filter_map(|conflict| match (inert, conflict) {
-                    (true, Conflict::InertByBoundary { path, .. }) => {
+                    (true, Conflict::InertByBoundary { path, boundary }) => {
+                        let reason = match boundary {
+                            Boundary::NestedWorktree(_) => boundary_string(boundary),
+                            _ => "protected boundary".to_string(),
+                        };
                         Some(JsonValue::Object(JsonObject::from([
                             ("path", JsonValue::from(path.as_str())),
-                            ("reason", JsonValue::from("protected boundary")),
+                            ("reason", JsonValue::from(reason)),
                         ])))
                     }
                     (false, Conflict::ProtectedByBoundary { path, boundary }) => {
@@ -771,6 +812,10 @@ pub(crate) fn plan_restore(
             protected_by_boundary,
             inert_by_boundary,
             root_override,
+            current_ignore: CurrentIgnore {
+                patterns: policy.current_ignore,
+                left_alone: left_by_current_ignore,
+            },
         },
         left_alone,
         target_root: target_path,
@@ -778,99 +823,6 @@ pub(crate) fn plan_restore(
         scope_selectors: logical_scope,
         effective_scope,
         wire,
-    })
-}
-
-/// Observe the live tree through rooted authority, mirroring diff/tree.rs
-/// `observe_tree`: links recorded AS LINKS and never followed, files
-/// stream-hashed under the role budget with unreadable content named (never
-/// treated as unchanged), specials named separately. Any observation failure
-/// refuses typed `verbs/observe-failed` naming the path.
-/// Observe through a handle the CALLER already owns — never open the root
-/// by name again (a name can be swapped between open and walk; a witnessed
-/// handle cannot).
-fn observe_tree_through(
-    authority: &checkpoint_reconcile::LiveTreeAuthority,
-    target_path: &Path,
-    real_root: &Path,
-    store_root_real: Option<&Path>,
-    floor_paths: &[PathBuf],
-    scope: Option<&[String]>,
-) -> Result<TreeObservation, CheckpointError> {
-    use checkpoint_capture::ignore::{in_selection_for, intersects_selection_for};
-
-    let apfs = authority.apfs_names();
-    let walk = || -> Result<TreeObservation, CheckpointError> {
-        // An empty ignore set is a real absence: the walk must SEE ignored
-        // paths so the planner can classify them against the patterns
-        // captured with the manifest. The walk and every hash go THROUGH
-        // the owned authority's read-only doors — the root is never
-        // re-opened by name.
-        let ignore = IgnoreSet::none();
-        let mut boundary = WalkBoundary::new(real_root).with_floor_paths(floor_paths.to_vec());
-        if let Some(store) = store_root_real {
-            boundary = boundary.with_store_root(store);
-        }
-        let walked = if let Some(selectors) = scope {
-            authority.walk_observed_matching(&boundary, &ignore, &|path| {
-                intersects_selection_for(selectors, path, apfs)
-            })?
-        } else {
-            authority.walk_observed(&boundary, &ignore)?
-        };
-
-        let mut dest = TreeObservation {
-            root_id: Some(root_identity(target_path)),
-            entries: Vec::with_capacity(walked.entries.len()),
-            specials: Vec::with_capacity(walked.skipped.len()),
-        };
-        for entry in walked.entries {
-            if scope.is_some_and(|selectors| !in_selection_for(selectors, &entry.path, apfs)) {
-                continue;
-            }
-            match entry.kind {
-                WalkEntryKind::Link { target } => dest.entries.push(ObservedEntry::Link {
-                    path: entry.path,
-                    target,
-                }),
-                WalkEntryKind::File { size, mode } => {
-                    // Stream-hash under the capture ceiling; bytes discarded.
-                    let hash = match authority.hash_file_observed(&entry.path) {
-                        // Existed at listing time, gone by read time: NOT
-                        // PROVEN — the planner fails closed to "write it".
-                        Ok(Some(hex)) => ContentHash::new(hex).ok(),
-                        Ok(None) => None,
-                        Err(_) => None,
-                    };
-                    dest.entries.push(ObservedEntry::File {
-                        path: entry.path,
-                        size,
-                        hash,
-                        mode,
-                    });
-                }
-            }
-        }
-        for skipped in walked.skipped {
-            dest.specials.push(SpecialEntry {
-                path: skipped.path,
-                kind: SpecialKind::from_capture_label(&skipped.kind),
-            });
-        }
-        Ok(dest)
-    };
-
-    walk().map_err(|err| {
-        error::refusal(
-            "verbs/observe-failed",
-            format!(
-                "could not observe the live tree at {} ({}: {})",
-                target_path.display(),
-                err.code,
-                err.message
-            ),
-            JsonObject::from([("path", JsonValue::from(target_path.display().to_string()))]),
-        )
     })
 }
 
@@ -882,6 +834,9 @@ pub(crate) fn boundary_string(boundary: &Boundary) -> String {
         Boundary::ProtectedName(name) => name.clone(),
         Boundary::CheckpointStore => "checkpoint-store".to_string(),
         Boundary::StateFloor => "state-lane-floor".to_string(),
+        Boundary::NestedWorktree(dir) => {
+            format!("{}{dir}", checkpoint_reconcile::announce::NESTED_WORKTREE)
+        }
     }
 }
 

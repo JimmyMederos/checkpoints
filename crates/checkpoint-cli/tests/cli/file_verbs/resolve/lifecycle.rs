@@ -12,9 +12,9 @@ use super::{
 /// The core claim. After the stop the person edits a file the restore already
 /// wrote, deletes one it had not reached, edits another and adds a new file.
 /// `--continue` must not treat any of that as its own: the dry run lists it,
-/// the run without `--yes` refuses, the delete of a file no checkpoint ever
-/// held needs `--confirm-unusual`, and when it runs the new rescue head holds
-/// every one of those changes. Only then does the tree match the checkpoint.
+/// the run without `--yes` refuses, and when it runs the new rescue head holds
+/// every one of those changes, a file no checkpoint ever held included. Only
+/// then does the tree match the checkpoint.
 #[test]
 fn continue_finishes_the_move_and_rescues_what_was_changed_since_the_stop() {
     let temp = interrupted_load("resolve-continue");
@@ -39,18 +39,12 @@ fn continue_finishes_the_move_and_rescues_what_was_changed_since_the_stop() {
     let bare = run(&temp.0, &["load", "--continue"]);
     assert_eq!(bare.code, 1, "{}", bare.stderr);
     assert_eq!(code_of(&bare), "ceremony/confirmation-required");
-    let no_unusual = run(&temp.0, &["load", "--continue", "--yes"]);
-    assert_eq!(no_unusual.code, 1, "{}", no_unusual.stderr);
-    assert_eq!(code_of(&no_unusual), "restore/unusual-delete-set");
     assert_eq!(files(&temp), before_tree);
     assert_eq!(store_bytes(&temp), before_store);
     assert_eq!(std::fs::read(temp.0.join(RECORD)).unwrap(), before_record);
 
     let heads_before = rescue_heads(&temp);
-    let done = run(
-        &temp.0,
-        &["load", "--continue", "--yes", "--confirm-unusual"],
-    );
+    let done = run(&temp.0, &["load", "--continue", "--yes"]);
     assert_eq!(done.code, 0, "{}{}", done.stdout, done.stderr);
     assert_eq!(files(&temp), saved());
 

@@ -11,9 +11,9 @@ use super::{build_announcement, RestorePlan};
 use crate::announce::Announcement;
 use crate::casefold_exec::{checked_live, refuse_for_execution, PlannedChanges};
 
-/// One measurement of `plan`: the announcement, the directories a whole-tree
-/// `--abort` clears, and the mode repairs.
-pub(super) type Measured<'a> = (&'a Announcement, &'a [String], &'a [String]);
+/// One measurement of `plan`: the announcement and the directories a
+/// whole-tree `--abort` clears.
+pub(super) type Measured<'a> = (&'a Announcement, &'a [String]);
 
 /// The check on one measurement. `by_hand` is the way out of the interrupted
 /// restore this run supersedes, if any.
@@ -21,17 +21,13 @@ pub(super) fn refuse_measured(
     authority: &crate::LiveTreeAuthority,
     plan: &RestorePlan,
     skipped_writes: &HashSet<&str>,
-    (announcement, blocking_dirs, mode_repairs): Measured<'_>,
+    (announcement, blocking_dirs): Measured<'_>,
     rewrite_files: bool,
     by_hand: Option<&str>,
 ) -> Result<(), CheckpointError> {
     refuse_for_execution(
         authority,
-        &PlannedChanges::of(plan, announcement, skipped_writes).with(
-            mode_repairs,
-            blocking_dirs,
-            rewrite_files,
-        ),
+        &PlannedChanges::of(plan, announcement, skipped_writes).with(blocking_dirs, rewrite_files),
         by_hand,
     )
 }
@@ -50,7 +46,7 @@ pub(super) fn refuse_remeasured(
     if !checked_live(authority) {
         return Ok(());
     }
-    let (now, _, blocking, repairs) = build_announcement(
+    let (now, _, blocking) = build_announcement(
         authority,
         plan,
         skipped_writes,
@@ -61,7 +57,7 @@ pub(super) fn refuse_remeasured(
         authority,
         plan,
         skipped_writes,
-        (&now, &blocking.dirs_to_remove, &repairs),
+        (&now, &blocking.dirs_to_remove),
         rewrite_files,
         by_hand,
     )

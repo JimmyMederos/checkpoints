@@ -483,6 +483,19 @@ fn check_tree_inner(
         boundary: Boundary::new(&root).with_store_root(&store_root),
     };
     let walked = observe_files(&rooted, &policy)?;
+    // The plan refuses these (`ws/nested-vcs`); one added since has files that
+    // are in no rescue, and a comparison with the rescue does not see them.
+    if let Some(first) = walked.nested_worktrees.first() {
+        let reason = format!(
+            "{first} is a Git worktree of its own, added since the plan was made; its files \
+             are in no rescue. Move or remove it (`git worktree remove`) and retry"
+        );
+        return Ok(TreeCheck {
+            saved: Saved::CannotTell { reason },
+            walked,
+            held: None,
+        });
+    }
     if !walked.cannot_tell.is_empty() {
         let reason = format!(
             "{} path(s) could not be read, first {} ({})",

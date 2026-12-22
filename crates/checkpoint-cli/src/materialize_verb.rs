@@ -256,6 +256,7 @@ fn boundary_word(boundary: &Boundary) -> String {
         Boundary::ProtectedName(name) => format!("protected name {name}"),
         Boundary::CheckpointStore => "the checkpoint store".to_string(),
         Boundary::StateFloor => "a state floor".to_string(),
+        Boundary::NestedWorktree(dir) => format!("the Git worktree {dir}"),
     }
 }
 

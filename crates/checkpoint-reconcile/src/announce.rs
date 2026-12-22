@@ -27,6 +27,10 @@ pub const DEFAULT_DELETE_THRESHOLDS: DeleteThresholds = DeleteThresholds {
     max_bytes: 50 * 1024 * 1024,
 };
 
+/// Deleting more than half of the files in the directory is unusual, once it
+/// is more than this many: "take me back" in a small project is not.
+const LARGE_SHARE_MIN_DELETES: u64 = 10;
+
 /// One measured delete (path relative to root, size from RESOLVED lstat,
 /// whether the landing place was a link).
 #[derive(Debug, Clone)]
@@ -49,6 +53,15 @@ pub struct OverwriteRow {
     pub bytes_at_risk: u64,
     pub new_size: Option<u64>,
     pub is_link: bool,
+}
+
+/// A file whose bytes are the checkpoint's and whose mode is not: the write
+/// pass sets the mode and leaves the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeChange {
+    pub path: String,
+    pub from: u32,
+    pub to: u32,
 }
 
 /// A typed manifest entry. Links and files are DIFFERENT KINDS, not a flag:
@@ -259,8 +272,9 @@ pub struct Announcement {
     /// link carries no user bytes, folding it into DESTROY would inflate
     /// the one number that has to be trustworthy).
     pub relinks: Vec<String>,
-    /// Files already byte-identical: untouched by the write pass.
+    /// Files already byte-identical, those in `mode_changes` included.
     pub verified_count: usize,
+    pub mode_changes: Vec<ModeChange>,
     /// Directories this restore empties (deepest-first removal order).
     pub emptied_dirs: Vec<String>,
     /// Directories that keep children (named with remaining count).
@@ -286,6 +300,12 @@ pub struct Announcement {
     pub blocked_writes: Vec<BlockedWrite>,
     pub write_refused: Vec<RefusedWrite>,
     pub root_override: Option<RootOverride>,
+    /// How many paths are left alone only because the `.ckptignore` in the
+    /// directory names them now (a directory is one path).
+    pub left_by_current_ignore: usize,
+    /// The files it names that are replaced or removed nevertheless, because
+    /// the checkpoint has something there: the path and the pattern.
+    pub replaces_ignored: Vec<(String, String)>,
 }
 
 impl Announcement {
@@ -305,6 +325,11 @@ impl Announcement {
         self.overwrites.iter().map(|o| o.bytes_at_risk).sum()
     }
 
+    /// Files the restore does not touch at all.
+    pub fn untouched_count(&self) -> usize {
+        self.verified_count.saturating_sub(self.mode_changes.len())
+    }
+
     /// The RESOLVED delete set as plain relative paths.
     pub fn delete_paths(&self) -> Vec<String> {
         self.deletes.iter().map(|d| d.path.clone()).collect()
@@ -322,6 +347,15 @@ pub enum CapturedPaths {
 }
 
 /// Nothing unusual / unusual / could-not-look — never "fine" when blind.
+///
+/// `--yes` alone covers a delete set that is neither: every path in it is held
+/// by the rescue before anything changes (the executor refuses, with nothing
+/// changed, if one is not), so a file no checkpoint holds is not lost by
+/// deleting it and is not unusual by itself. It is `unusual`, and asks a
+/// second time, when it is large (by count, bytes, or share of the directory),
+/// when it takes files no checkpoint holds out of a directory the checkpoint
+/// was not taken of (a mistyped `--root` looks like that), or when the restore
+/// replaces a file that the directory's own `.ckptignore` names.
 /// Orphan staging is NOT an assessment reason: naming our own litter must
 /// not alone make a restore unusual (oracle law); it renders from the
 /// announcement instead.
@@ -331,8 +365,17 @@ pub struct Assessment {
     pub cannot_tell: bool,
     pub reasons: Vec<(String, String)>,
     /// Measured targets absent from the enumerated set (empty unless
-    /// enumerated AND some deletes were never captured).
+    /// enumerated AND some deletes were never captured). A fact the plan
+    /// states, not by itself a reason.
     pub never_captured: Vec<String>,
+}
+
+impl Assessment {
+    /// Every reason in words, for a refusal to say.
+    pub fn details(&self) -> String {
+        let details: Vec<&str> = self.reasons.iter().map(|(_, said)| said.as_str()).collect();
+        details.join("; ")
+    }
 }
 
 pub fn assess_delete_set(
@@ -390,6 +433,40 @@ pub fn assess_delete_set(
         ));
     }
 
+    // Every regular file or link there now: deleted, replaced or kept.
+    let here = announcement.count()
+        + announcement.overwrite_count()
+        + announcement.relinks.len() as u64
+        + announcement.verified_count as u64;
+    if announcement.count() > LARGE_SHARE_MIN_DELETES && announcement.count() * 2 > here {
+        reasons.push((
+            "share-over-threshold".to_string(),
+            format!(
+                "{} of the {here} files here would be deleted",
+                announcement.count()
+            ),
+        ));
+    }
+
+    // The person told ckpt to keep out of these.
+    let named = &announcement.replaces_ignored;
+    if !named.is_empty() {
+        let shown: Vec<String> = named
+            .iter()
+            .take(5)
+            .map(|(path, pattern)| format!("{path} (\"{pattern}\")"))
+            .collect();
+        reasons.push((
+            "replaces-ignored".to_string(),
+            format!(
+                "{} file(s) that the .ckptignore in this directory names would be replaced, after the rescue saves them: {}{}",
+                named.len(),
+                shown.join(", "),
+                if named.len() > shown.len() { ", ..." } else { "" },
+            ),
+        ));
+    }
+
     // MUTANT analog: empty-delete-set-still-escalates.
     if announcement.count() == 0 {
         return Assessment {
@@ -402,11 +479,10 @@ pub fn assess_delete_set(
 
     match captured_paths {
         Some(CapturedPaths::Enumerated(set)) => {
-            // EVERY measured target is compared; absence escalates BY PATH.
-            // OUR OWN STAGING LITTER IS NOT "the only copy" OF ANYTHING — a
-            // crash mid-write must not make the NEXT restore louder, so the
-            // exact generated shape is excluded from escalation (still named
-            // via announcement.orphan_staging).
+            // EVERY measured target is compared; absence is named BY PATH.
+            // OUR OWN STAGING LITTER IS NOBODY'S WORK — a crash mid-write
+            // must not make the NEXT restore louder, so the exact generated
+            // shape is excluded (still named via announcement.orphan_staging).
             let mut never: Vec<String> = announcement
                 .deletes
                 .iter()
@@ -414,11 +490,11 @@ pub fn assess_delete_set(
                 .map(|d| d.path.clone())
                 .collect();
             never.sort();
-            if !never.is_empty() {
+            if !never.is_empty() && announcement.root_override.is_some() {
                 reasons.push((
-                    "never-captured".to_string(),
+                    "never-captured-elsewhere".to_string(),
                     format!(
-                        "{} path(s) were never captured by ANY checkpoint in this store; deleting them destroys the only copy",
+                        "{} file(s) no checkpoint holds would be deleted from a directory this checkpoint was not taken of",
                         never.len()
                     ),
                 ));
@@ -526,6 +602,12 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     if announcement.count() > 10 {
         lines.push(format!("  ...and {} more", announcement.count() - 10));
     }
+    if !assessment.never_captured.is_empty() {
+        lines.push(format!(
+            "  {} of these are in no checkpoint yet; the rescue saves them before anything is deleted.",
+            assessment.never_captured.len()
+        ));
+    }
 
     let mut oranked: Vec<&OverwriteRow> = announcement.overwrites.iter().collect();
     oranked.sort_by(|a, b| {
@@ -630,11 +712,10 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             "-- skipped: protected boundary — {path} will NOT be deleted ({boundary})"
         ));
     }
-    for (path, reason) in &announcement.inert_by_boundary {
-        lines.push(format!(
-            "-- skipped: protected boundary — {path} is in the manifest but will NOT be written ({reason})"
-        ));
-    }
+    lines.extend(render_inert(&announcement.inert_by_boundary));
+    lines.extend(render_left_by_current_ignore(
+        announcement.left_by_current_ignore,
+    ));
 
     // THE LOUDEST LINE AMONG THE WARNINGS: restoring outside the captured
     // root sets aside the engine's usual identity guarantee.
@@ -670,11 +751,90 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
             if *remaining == 1 { "y" } else { "ies" }
         ));
     }
+    lines.extend(render_mode_changes(&announcement.mode_changes));
     lines.push(format!(
         "Restoring {} new file(s), {} link(s); {} already match and will not be touched.",
         announcement.creates.len(),
         announcement.relinks.len(),
-        announcement.verified_count,
+        announcement.untouched_count(),
     ));
     lines
+}
+
+/// What is left alone because of the `.ckptignore` in the directory (none: no
+/// line).
+pub fn render_left_by_current_ignore(count: usize) -> Option<String> {
+    (count > 0).then(|| {
+        format!(
+            "-- left alone: {count} path(s) that the .ckptignore in this directory names now and the checkpoint does not hold; they are not deleted, and not in the rescue"
+        )
+    })
+}
+
+/// How a plan names a boundary that is a linked Git worktree, before its path.
+pub const NESTED_WORKTREE: &str = "nested-git-worktree:";
+
+/// The paths a checkpoint holds that a restore leaves alone, with the
+/// boundary each is behind: a line per path, or per nested worktree, which
+/// may hold thousands.
+pub fn render_inert(rows: &[(String, String)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut worktrees: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (path, reason) in rows {
+        match reason.strip_prefix(NESTED_WORKTREE) {
+            Some(worktree) => worktrees.entry(worktree).or_default().push(path),
+            None => lines.push(format!(
+                "-- skipped: protected boundary — {path} is in the checkpoint but will NOT be written ({reason})"
+            )),
+        }
+    }
+    for (worktree, paths) in worktrees {
+        lines.push(format!(
+            "-- left alone: {worktree} is a Git worktree of its own (or its .git cannot be told from one); the {} path(s) this checkpoint holds there are not written: {}{}",
+            paths.len(),
+            paths[..paths.len().min(3)].join(", "),
+            if paths.len() > 3 { ", ..." } else { "" },
+        ));
+    }
+    lines
+}
+
+/// The files whose mode alone changes, as a plan announces them (none: no
+/// lines).
+pub fn render_mode_changes(changes: &[ModeChange]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if changes.is_empty() {
+        return lines;
+    }
+    lines.push(format!(
+        "CHANGE THE MODE of {} file(s) whose content already matches:",
+        changes.len()
+    ));
+    for row in changes.iter().take(10) {
+        lines.push(format!(
+            "  mode of {}: {:03o} -> {:03o}",
+            row.path, row.from, row.to
+        ));
+    }
+    if changes.len() > 10 {
+        lines.push(format!("  ...and {} more", changes.len() - 10));
+    }
+    lines
+}
+
+/// The same files on the result screen (`ExecuteOutcome::mode_repaired`).
+pub fn render_modes_set(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = paths.iter().take(10).map(String::as_str).collect();
+    let more = match paths.len() {
+        n if n > 10 => format!(" and {} more", n - 10),
+        _ => String::new(),
+    };
+    Some(format!(
+        "changed the mode of {} file(s): {}{more}",
+        paths.len(),
+        shown.join(", ")
+    ))
 }
