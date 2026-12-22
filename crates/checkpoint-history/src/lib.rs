@@ -68,6 +68,7 @@ mod test_fixtures;
 #[cfg(test)]
 mod counted;
 pub mod error;
+pub mod files_lane;
 pub mod graph;
 mod head_storage;
 pub mod heads;

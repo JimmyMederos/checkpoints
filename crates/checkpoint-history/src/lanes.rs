@@ -11,12 +11,16 @@ use checkpoint_format::records::CheckpointRecord;
 use checkpoint_format::{JsonObject, JsonValue};
 
 use crate::error::{refusal, Error};
+use crate::files_lane::OpenLane;
 use crate::js::js_field;
 use crate::text::utf16_cmp;
 use checkpoint_cas::BlobReader;
 
 pub const FILES_LANE: &str = "files";
+/// The codec a save writes.
 pub const FILES_CODEC_VERSION: i64 = 1;
+/// The newest codec this version reads (docs/STORE-FORMAT.md §13).
+const FILES_CODEC_READ: i64 = 2;
 pub const ENV_LANE: &str = "env";
 pub const ENV_CODEC_VERSION: i64 = 1;
 pub const STATE_LANE: &str = "state";
@@ -36,6 +40,16 @@ pub struct Lane {
     pub name: &'static str,
     pub codec_version: i64,
     pub capabilities: LaneCapabilities,
+}
+
+impl Lane {
+    /// The newest codec of this lane that can be read.
+    fn reads(&self) -> i64 {
+        match self.name {
+            FILES_LANE => FILES_CODEC_READ,
+            _ => self.codec_version,
+        }
+    }
 }
 
 /// The engine's lane registry, read side. It registers exactly the
@@ -159,7 +173,19 @@ fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error
     )
 }
 
-/// Read and decode a lane payload out of a record.
+/// Read and decode a lane payload out of a record. A file list stored in
+/// parts is joined, so a caller sees one shape whatever codec wrote it.
+pub fn read_manifest(
+    blobs: &BlobReader,
+    registry: &LaneRegistryReader,
+    record: &CheckpointRecord,
+    lane_name: &str,
+) -> Result<JsonValue, Error> {
+    open_lane(blobs, registry, record, lane_name)?.join(blobs)
+}
+
+/// [`read_manifest`] without the parts of a file list: for a caller that wants
+/// the rest of the payload, or reads the lists of many records.
 ///
 /// - record carries no such lane → `lane/absent`;
 /// - unknown lane → `lane/unknown`;
@@ -167,12 +193,12 @@ fn record_codec_version(entry: &JsonValue, lane_name: &str) -> Result<i64, Error
 /// - manifest blob read/hash-verify via the CAS reader (its own codes);
 /// - malformed manifest JSON → the `json/*` spelling of a raw
 ///   `SyntaxError`.
-pub fn read_manifest(
+pub fn open_lane(
     blobs: &BlobReader,
     registry: &LaneRegistryReader,
     record: &CheckpointRecord,
     lane_name: &str,
-) -> Result<JsonValue, Error> {
+) -> Result<OpenLane, Error> {
     #[cfg(test)]
     crate::counted::note(crate::counted::Read::Manifest);
     let entry = record.lanes().and_then(|lanes| lanes.get(lane_name));
@@ -191,17 +217,17 @@ pub fn read_manifest(
     };
     let lane = registry.get(lane_name)?;
     let codec_version = record_codec_version(entry, lane_name)?;
-    if codec_version > lane.codec_version {
+    if codec_version > lane.reads() {
         return Err(refusal(
             "lane/codec-too-new",
             format!(
                 "{lane_name} lane was written by codec v{codec_version}; this version of ckpt speaks v{}",
-                lane.codec_version
+                lane.reads()
             ),
             JsonObject::from([
                 ("lane", JsonValue::from(lane_name)),
                 ("wrote", JsonValue::Int(codec_version)),
-                ("speaks", JsonValue::Int(lane.codec_version)),
+                ("speaks", JsonValue::Int(lane.reads())),
             ]),
         ));
     }
@@ -259,7 +285,17 @@ pub fn read_manifest(
         ));
     }
     let payload = js_field(&manifest, "payload").cloned();
-    decode_lane_payload(lane.name, payload)
+    if lane.name == FILES_LANE && codec_version >= 2 {
+        let (payload, list) = OpenLane::split(payload)?;
+        return Ok(OpenLane {
+            payload: decode_files_payload(Some(payload))?,
+            list: Some(list),
+        });
+    }
+    Ok(OpenLane {
+        payload: decode_lane_payload(lane.name, payload)?,
+        list: None,
+    })
 }
 
 /// `read_manifest` where ONLY an absent lane is an answer: `Ok(None)` for
@@ -570,7 +606,7 @@ pub fn plan_restore(
         }
         let lane = registry.get(name)?;
         let codec_version = record_codec_version(entry, name)?;
-        if codec_version > lane.codec_version {
+        if codec_version > lane.reads() {
             excluded.push(PlanExcluded {
                 lane: name.to_string(),
                 reason: ExclusionReason::CodecTooNew,
@@ -583,7 +619,7 @@ pub fn plan_restore(
                 message: format!(
                     "lane \"{name}\" was written by codec v{}; this version of ckpt speaks v{}. Preserved untouched and excluded from restore.",
                     codec_version,
-                    lane.codec_version,
+                    lane.reads(),
                 ),
             });
             continue;
@@ -854,7 +890,7 @@ mod tests {
     fn plan_restore_preserves_unknown_and_too_new_lanes_loudly() {
         let registry = LaneRegistryReader::engine_lanes();
         let record = record_with_lanes(JsonObject::from([
-            ("files", lane_entry(2)),     // codec too new
+            ("files", lane_entry(3)),     // codec too new
             ("holochain", lane_entry(1)), // unknown
         ]));
         let plan = plan_restore(&record, &registry).unwrap();

@@ -262,16 +262,15 @@ fn fs_read_error(err: &CheckpointError, op: &str, path: &str) -> RecoverError {
     if err.kind == ErrorKind::Io {
         return RecoverError::new(node_fs_message(err.code, &err.message, op, path));
     }
-    let mut message = err.to_string();
     if err.code == "fs/budget-exceeded" {
         let role = err
             .detail
             .get("role")
             .and_then(JsonValue::as_str)
             .unwrap_or("record");
-        message = format!("{message}; {}", override_hint(role));
+        return RecoverError::over_budget(format!("{err}; {}", override_hint(role)));
     }
-    RecoverError::new(message)
+    RecoverError::new(err.to_string())
 }
 
 /// A 2-lowercase-hex shard directory name (`00`..`ff`).
@@ -441,14 +440,19 @@ impl StoreRoot {
         policy: &BudgetPolicy,
         hash: &str,
     ) -> Result<Vec<u8>, RecoverError> {
+        self.read_manifest_within(policy.apply(ByteBudget::FILES_MANIFEST), hash)
+    }
+
+    pub(crate) fn read_manifest_within(
+        &self,
+        budget: ByteBudget,
+        hash: &str,
+    ) -> Result<Vec<u8>, RecoverError> {
         require_address("manifest hash", hash)?;
         let rel = blob_rel(hash);
         let display = self.blob_display(hash);
-        let manifest_cap = policy.apply(ByteBudget::FILES_MANIFEST).bytes;
-        let bytes = match self
-            .root
-            .read_file_bounded(&rel, policy.apply(ByteBudget::FILES_MANIFEST))
-        {
+        let manifest_cap = budget.bytes;
+        let bytes = match self.root.read_file_bounded(&rel, budget) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
                 return match self.packed(hash, manifest_cap)? {
@@ -522,7 +526,7 @@ impl StoreRoot {
             Packed::NotFound => Ok(None),
             Packed::Found(bytes) => Ok(Some(bytes)),
             Packed::Corrupt(actual) => Err(blob_corrupt(hash, &actual)),
-            Packed::TooLarge(len) => Err(RecoverError::new(format!(
+            Packed::TooLarge(len) => Err(RecoverError::over_budget(format!(
                 "packed blob {hash} is {len} bytes, over the {cap}-byte read budget"
             ))),
         }

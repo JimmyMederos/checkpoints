@@ -72,6 +72,7 @@ const CURRENT_HEAD_BUDGET: checkpoint_fs::ByteBudget = checkpoint_fs::ByteBudget
 /// (`area/code`) errors go through [`classify_checkpoint_error`], which also
 /// consults the errno a wrapper carries in `detail.code`.
 mod evidence;
+mod list;
 mod render;
 mod scan;
 
