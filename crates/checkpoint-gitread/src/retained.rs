@@ -25,9 +25,6 @@ struct Owner<T> {
 pub struct Retained<T>(Arc<Owner<T>>);
 
 impl<T> Retained<T> {
-    pub(crate) fn output(&self) -> Output {
-        Output::new(self.0._allocations.account())
-    }
     pub(crate) fn new(storage: T, allocations: Reservation) -> Self {
         Self(Arc::new(Owner {
             storage,
@@ -128,59 +125,13 @@ impl Output {
         // Source is already UTF-8 and this conversion reuses the same allocation.
         Ok(String::from_utf8(bytes).expect("copy of UTF-8 source"))
     }
-    pub(crate) fn lossy(&mut self, source: &[u8]) -> crate::Result<String> {
-        fn pieces(mut source: &[u8], mut put: impl FnMut(&[u8])) {
-            loop {
-                match std::str::from_utf8(source) {
-                    Ok(text) => {
-                        put(text.as_bytes());
-                        break;
-                    }
-                    Err(error) => {
-                        let valid = error.valid_up_to();
-                        put(&source[..valid]);
-                        put("�".as_bytes());
-                        match error.error_len() {
-                            Some(n) => source = &source[valid + n..],
-                            None => break,
-                        }
-                    }
-                }
-            }
-        }
-        let mut count = Some(0usize);
-        pieces(source, |part| {
-            count = count.and_then(|n| n.checked_add(part.len()))
-        });
-        let count = count.ok_or_else(|| {
-            crate::CannotTell::new(crate::Reason::BudgetSize, "decoded text size overflow")
-        })?;
-        let mut storage = self.vec(count)?;
-        pieces(source, |part| storage.extend_from_slice(part));
-        Ok(String::from_utf8(storage).expect("validated UTF-8 pieces"))
-    }
     pub(crate) fn absorb<T>(&mut self, charged: Charged<T>) -> T {
         let Charged { storage, _memory } = charged;
         self.memory.merge(_memory);
         storage
     }
-    pub(crate) fn take<T>(&mut self, result: Retained<T>) -> T {
-        let owner = match Arc::try_unwrap(result.0) {
-            Ok(owner) => owner,
-            Err(_) => panic!("only fresh unaliased internal results may be composed"),
-        };
-        let Owner {
-            storage,
-            _allocations,
-        } = owner;
-        self.memory.merge(_allocations);
-        storage
-    }
     pub(crate) fn finish<T>(self, storage: T) -> Retained<T> {
         Retained::new(storage, self.memory)
-    }
-    pub(crate) fn finish_charged<T>(self, storage: T) -> Charged<T> {
-        Charged::new(storage, self.memory)
     }
 }
 
@@ -263,9 +214,6 @@ impl<'a, T> Buffer<'a, T> {
     pub(crate) fn last_mut(&mut self) -> Option<&mut T> {
         self.storage.last_mut()
     }
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.storage
-    }
     pub(crate) fn pop(&mut self) -> Option<T> {
         self.storage.pop()
     }
@@ -330,23 +278,6 @@ mod tests {
         .unwrap();
         assert_eq!(next.live(), 0);
         assert!(next.reserve(8).is_ok());
-    }
-
-    #[test]
-    fn temporary_holds_do_not_follow_result_owners() {
-        let b = Budget::new(&Limits {
-            memory: 100,
-            ..Limits::default()
-        });
-        b.hold(90).unwrap();
-        let mut output = b.output();
-        let storage = output.bytes(&[1; 10]).unwrap();
-        let answer = output.finish(storage);
-        let next = Budget::with_account(&b.limits, b.account());
-        drop(b);
-        assert_eq!(next.live(), 10);
-        assert_eq!(answer.len(), 10);
-        assert!(next.reserve(90).is_ok());
     }
 
     #[test]

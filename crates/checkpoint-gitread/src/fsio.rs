@@ -114,17 +114,6 @@ impl Dir {
         }
     }
 
-    /// Like [`Dir::sub`] but absence and wrong type are both `None`: used by
-    /// the work-tree pass, where a missing or retyped directory is a finding,
-    /// not an error.
-    pub fn sub_lenient(&self, name: &OsStr) -> Result<Option<Dir>> {
-        match self.h.open_subdir(name) {
-            Ok(h) => Ok(Some(Dir { h })),
-            Err(e) if absent(&e) || wrong_type(&e) => Ok(None),
-            Err(e) => Err(io_err(&e, "open work-tree directory")),
-        }
-    }
-
     /// Walk a slash-separated relative path (no `.`/`..`).
     pub fn sub_path(&self, rel: &str) -> Result<Option<Dir>> {
         let mut cur: Option<Dir> = None;
@@ -227,19 +216,6 @@ impl Dir {
             ),
             Err(e) => Err(io_err(&e, &format!("list {what:?}"))),
         }
-    }
-
-    /// Raw handle operations for the work-tree pass.
-    pub fn lstat(&self, name: &OsStr) -> std::io::Result<EntryMeta> {
-        self.h.symlink_metadata(name)
-    }
-
-    pub fn open_regular(&self, name: &OsStr) -> std::io::Result<File> {
-        self.h.open_file(name)
-    }
-
-    pub fn read_link(&self, name: &OsStr) -> std::io::Result<std::path::PathBuf> {
-        self.h.read_link(name)
     }
 }
 
