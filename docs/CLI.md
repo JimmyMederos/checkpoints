@@ -640,10 +640,16 @@ working directory to the nearest directory that holds a `.checkpoints`.
   store (a sibling git worktree has no `.checkpoints` above it at all), the
   `ws` commands use the store that marker names, as `ws status` always has.
   A marker that cannot be parsed is refused (`ws/status-identity`), not
-  skipped. Other commands are not redirected: `ckpt save` in a workspace tree
-  is refused `save/workspace-tree` or finds no store.
+  skipped. Other commands are not redirected. Where they find no store above the
+  tree they are refused `cli/workspace-tree` (`save`: `save/workspace-tree`),
+  which names the workspace and the command to use: `ckpt ws save <name>` for
+  `save`, and for `log`, `show`, `diff`, `take`, `load` and `restore-files` one
+  that names the project's store and the workspace's own head. A marker
+  whose store does not list the tree (a copy of a workspace) names nothing.
 - **`init` never discovers.** It creates a store where it stands, or where
-  `--store` says, and never adopts one further up.
+  `--store` says, and never adopts one further up. In a registered workspace, or
+  in a folder of one, it refuses `cli/workspace-tree`: the workspace has its
+  project's store. For a separate project there, state the store with `--store`.
 - **Restore verbs do not follow the store's directory.** `load`, `take` and
   `restore-files` act on `--root` or the working directory only. Run from a
   subdirectory of a project, they are refused `files/root-mismatch` by the root

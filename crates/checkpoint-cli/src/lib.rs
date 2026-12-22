@@ -48,6 +48,7 @@ mod gc_verb;
 mod head_verbs;
 mod heads_view;
 pub mod help;
+mod in_workspace;
 mod log_view;
 mod materialize_verb;
 pub mod mutations;

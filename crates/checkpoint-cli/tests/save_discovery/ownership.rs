@@ -167,15 +167,6 @@ fn ws_verbs_inside_a_sibling_tree_use_the_store_its_marker_names() {
         "{}",
         json.stdout
     );
-    // `ckpt save` is not redirected by the marker: nothing is found above
-    // the tree, and it says so.
-    let out = w.run(&tree, &["save"]);
-    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
-    assert!(
-        out.stderr.starts_with("REFUSED [cli/no-project]"),
-        "{}",
-        out.stderr
-    );
     // A marker that cannot be parsed refuses; it is never skipped.
     fs::write(tree.join(".checkpoint-workspace"), "not json").unwrap();
     let out = w.run(&tree, &["ws", "save", "agent1"]);
@@ -185,6 +176,131 @@ fn ws_verbs_inside_a_sibling_tree_use_the_store_its_marker_names() {
         "{}",
         out.stderr
     );
+}
+
+#[cfg(target_os = "linux")]
+/// The refusal of `args` in `cwd`, and the command it says to use.
+fn told(w: &World, cwd: &Path, code: &str, args: &[&str]) -> String {
+    let out = w.run(cwd, args);
+    assert_eq!(out.code, 1, "{args:?}: {}{}", out.stdout, out.stderr);
+    let said = out.stderr;
+    assert!(said.starts_with(&format!("REFUSED [{code}]")), "{said}");
+    assert!(said.contains("is the workspace agent1 of"), "{said}");
+    assert!(!said.contains("run `ckpt init"), "{said}");
+    said.split('`')
+        .find(|part| part.starts_with("ckpt ") && part.len() > "ckpt ".len() + args[0].len())
+        .unwrap_or_else(|| panic!("{args:?} names no command: {said}"))
+        .to_string()
+}
+
+/// Runs `command` as a user would paste it.
+#[cfg(target_os = "linux")]
+fn pasted(w: &World, cwd: &Path, command: &str) -> String {
+    let bin = Path::new(super::BIN).parent().unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = Command::new("sh")
+        .args(["-c", command])
+        .current_dir(cwd)
+        .env("HOME", w.home())
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{command}: {said}{err}");
+    said
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verbs_in_a_workspace_beside_the_project_name_it_and_the_command_that_works() {
+    let w = World::initialised_and_saved("in-ws");
+    // A quote in the path: the commands are pasted into a shell.
+    let tree = w.home().join("agent's tree");
+    fs::create_dir_all(tree.join("src")).unwrap();
+    fs::write(tree.join("src/lib.rs"), "one\n").unwrap();
+    let adopt = ["ws", "adopt", tree.to_str().unwrap(), "--name", "agent1"];
+    assert_eq!(w.run(&w.proj(), &adopt).code, 0);
+    let src = tree.join("src");
+    let code = "cli/workspace-tree";
+
+    // Before its first save there is no head to look at.
+    assert_eq!(told(&w, &src, code, &["log"]), "ckpt ws save agent1");
+    let save = told(&w, &src, "save/workspace-tree", &["save"]);
+    assert_eq!(save, "ckpt ws save agent1");
+    pasted(&w, &src, &save);
+    fs::write(src.join("lib.rs"), "two\n").unwrap();
+
+    assert!(pasted(&w, &src, &told(&w, &src, code, &["log"])).contains("first save"));
+    pasted(&w, &src, &told(&w, &src, code, &["show"]));
+    let diff = pasted(&w, &src, &told(&w, &src, code, &["diff"]));
+    assert!(
+        diff.contains("src/lib.rs") && diff.contains("+two"),
+        "{diff}"
+    );
+    let head =
+        checkpoint_format::parse_json(&w.run(&w.proj(), &["ws", "list", "--json"]).stdout).unwrap();
+    let rows = head.as_object().unwrap().get("workspaces").unwrap();
+    let id = rows.as_array().unwrap()[0].as_object().unwrap();
+    let id = id
+        .get("workspace_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let take = told(&w, &src, code, &["take", &id, "--yes", "--", "src/lib.rs"]);
+    pasted(&w, &src, &take);
+    let load = told(&w, &src, code, &["load", &id, "--yes"]);
+    assert!(load.starts_with("ckpt restore-files"), "{load}");
+    pasted(&w, &src, &load);
+    // What it says are dry runs.
+    assert_eq!(fs::read_to_string(src.join("lib.rs")).unwrap(), "two\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn init_in_a_workspace_refuses_and_a_stated_store_is_made() {
+    let w = World::initialised_and_saved("ws-init");
+    let tree = w.home().join("agent1");
+    fs::create_dir_all(tree.join("src")).unwrap();
+    let adopt = ["ws", "adopt", tree.to_str().unwrap(), "--name", "agent1"];
+    assert_eq!(w.run(&w.proj(), &adopt).code, 0);
+    for cwd in [tree.clone(), tree.join("src")] {
+        assert_eq!(
+            told(&w, &cwd, "cli/workspace-tree", &["init"]),
+            "ckpt ws save agent1"
+        );
+        assert!(!cwd.join(".checkpoints").exists());
+    }
+    // The store of the project itself, again.
+    assert_eq!(w.run(&w.proj(), &["init"]).code, 0);
+    // A copy of a workspace is not the workspace.
+    let copy = w.home().join("copy");
+    fs::create_dir(&copy).unwrap();
+    let marker = ".checkpoint-workspace";
+    fs::copy(tree.join(marker), copy.join(marker)).unwrap();
+    let out = w.run(&copy, &["save"]);
+    assert!(
+        out.stderr.starts_with("REFUSED [cli/no-project]"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(w.run(&copy, &["init"]).code, 0);
+    // A separate project inside a workspace says where its store goes.
+    let out = w.run(&tree.join("src"), &["init", "--store", ".checkpoints"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    // Whose workspace it is cannot be told while its store is away.
+    fs::remove_dir_all(tree.join("src/.checkpoints")).unwrap();
+    fs::rename(w.store(), w.base.join("away")).unwrap();
+    for verb in ["init", "save"] {
+        let out = w.run(&tree, &[verb]);
+        assert_eq!(out.code, 1, "{verb}: {}", out.stdout);
+        assert!(
+            out.stderr.starts_with("REFUSED [ws/status-identity]"),
+            "{}",
+            out.stderr
+        );
+    }
 }
 
 // ------------------------------- H65: the directory must be the one that was saved

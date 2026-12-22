@@ -2,7 +2,7 @@
 
 use super::{CliError, DEFAULT_STORE_DIR};
 use crate::args::ParsedArgs;
-use crate::discover::{self, Origin, Search, StoreLocation};
+use crate::discover::{self, NotFound, Origin, Search, StoreLocation};
 use std::path::{Component, PathBuf};
 
 /// `path.resolve(store ?? ".checkpoints")` — lexical only (no symlink
@@ -66,10 +66,18 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
                 not_found: None,
             })
         }
-        Search::NotFound { start, stopped, .. } => Ok(StoreLocation {
+        Search::NotFound {
+            start,
+            stopped,
+            workspace_tree,
+        } => Ok(StoreLocation {
             path: explicit_store_root(flags)?,
             origin: Origin::Default,
-            not_found: Some((start, stopped)),
+            not_found: Some(NotFound {
+                start,
+                stopped,
+                workspace_tree,
+            }),
         }),
     }
 }

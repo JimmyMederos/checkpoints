@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::args::ParsedArgs;
-use crate::discover;
 use checkpoint_format::config::{assert_store_ownership, decode_config, StoreConfig, STORE_FILE};
 use checkpoint_format::error::{refusal, CheckpointError};
 use checkpoint_format::{JsonObject, JsonValue};
@@ -99,8 +98,8 @@ pub(crate) fn init_hint(root: &Path) -> Result<InitHint, CliError> {
 /// are unconditional.
 pub fn resolve_store(flags: &ParsedArgs) -> Result<OpenedStore, CliError> {
     let location = locate_store(flags)?;
-    if let Some((start, stopped)) = &location.not_found {
-        return Err(discover::not_found_refusal(start, stopped));
+    if let Some(not_found) = &location.not_found {
+        return Err(crate::in_workspace::not_found_refusal(flags, not_found));
     }
     let root = location.path;
     let root_display = root.to_string_lossy().to_string();

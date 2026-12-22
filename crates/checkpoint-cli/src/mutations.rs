@@ -24,6 +24,8 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
+use checkpoint_workspace::reclaim::{save_command, selector};
+use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
@@ -67,6 +69,7 @@ fn lexical_root(raw: &str) -> PathBuf {
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // `init` creates a store where it stands (or where --store says): it
     // never adopts a store found further up.
+    crate::in_workspace::refuse_init(parsed)?;
     let store_root = explicit_store_root(parsed)?;
     let key_input = preflight_key_input(parsed)?;
     let hint = init_hint(&store_root)?;
@@ -543,11 +546,17 @@ fn save_root(
         } else if cfg!(windows) {
             // Of the store the tree belongs to, which this one need not be.
             let store = checkpoint_workspace::workspace_store(&tree).ok().flatten();
-            let command = checkpoint_workspace::reclaim::save_command(
+            let command = save_command(
                 store.as_deref().unwrap_or(&opened.root),
                 &tree.to_string_lossy(),
             );
             format!("{command} saves the tree onto the workspace's own head.")
+        } else if let Ok(TreeMarker::Workspace { store, record }) = tree_marker(&tree) {
+            format!(
+                "It is the workspace {}: {} saves the tree onto the workspace's own head.",
+                record.name,
+                save_command(&store, selector(&record))
+            )
         } else {
             "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
              it saves the tree onto the workspace's own head."

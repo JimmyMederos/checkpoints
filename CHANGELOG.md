@@ -9,6 +9,12 @@
   `ws new` do it for an older store, and say so once. A store that Git already tracks is
   named with the command that takes it out of the index. `git clean -fdx` still deletes
   the store. See [docs/CLI.md](docs/CLI.md#the-store-and-git).
+- **Commands in a workspace name it instead of `ckpt init`.** `save`, `log`, `diff`,
+  `show`, `take` and the rest, run in a workspace beside its project, said "no store
+  found, run `ckpt init`", and that made a second store inside the workspace. They
+  refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
+  the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
+  where the store goes.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

@@ -69,4 +69,4 @@ pub use policy::{PolicySource, ResolvedPolicy};
 pub use saved::{Saved, Unsaved};
 pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};
-pub use status_identity::workspace_store;
+pub use status_identity::{tree_marker, workspace_store, TreeMarker};
