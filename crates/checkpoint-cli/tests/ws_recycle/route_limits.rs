@@ -150,3 +150,30 @@ fn what_must_be_saved_first_counts() {
     );
     still_released(&w, &ws);
 }
+
+/// A tree left for `--recycle` does not hide that another one was refused, and
+/// what would let ckpt look at it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tree_left_for_recycle_does_not_hide_a_refused_one() {
+    if !sudo_ok("a_tree_left_for_recycle_does_not_hide_a_refused_one") {
+        return;
+    }
+    let (w, c1, ws) = undeclared("route-both");
+    write(&ws, "node_modules/left-pad/index.js", "x\n");
+    ok(&w, &["ws", "new", "agent-2", "--rev", &c1, "--no-sync"]);
+    let other = w.ws("agent-2");
+    write(&other, "target/CACHEDIR.TAG", CARGO_TAG);
+    write(&other, "target/debug/deps/u.o", "object\n");
+    for name in ["agent-1", "agent-2"] {
+        ok(&w, &["ws", "release", name]);
+    }
+    let admin = w.git(&other, &["rev-parse", "--absolute-git-dir"]);
+    write(Path::new(admin.trim()), "sequencer/todo", "pick\n");
+    let args = ["ws", "new", "agent-3", "--rev", &c1, "--sudo-scan"];
+    let doc = ok(&w, &args);
+    let reason = text(route(&doc), &["reason"]);
+    for said in ["agent-1", "node_modules", "--recycle", "agent-2", "ws/"] {
+        assert!(reason.contains(said), "{said}: {reason}");
+    }
+}

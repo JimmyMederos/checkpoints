@@ -202,6 +202,11 @@ fn plan_inner(
             }
         }
     }
+    let left = considered.iter().find_map(|c| match &c.refusal {
+        Some((ASK_FIRST, why)) => Some(format!("{} was not taken: {why}", c.name)),
+        _ => None,
+    });
+    let only_passed_over = considered.iter().all(Considered::passed_over);
     let reason = if considered.is_empty() {
         format!(
             "no workspace of this project is released ({} releases one)",
@@ -211,12 +216,9 @@ fn plan_inner(
                 "`ckpt ws release <name>`"
             }
         )
-    } else if let Some((first, why)) = considered.iter().find_map(|c| match &c.refusal {
-        Some((ASK_FIRST, why)) => Some((c, why)),
-        _ => None,
-    }) {
-        format!("{} was not taken: {why}", first.name)
-    } else if considered.iter().all(Considered::passed_over) {
+    } else if let (Some(left), true) = (&left, only_passed_over) {
+        left.clone()
+    } else if only_passed_over {
         // No check refused a tree, and none would pay off (some were not
         // checked: they lose even before their build output is counted):
         // the warmest one's estimate says why.
@@ -247,6 +249,14 @@ fn plan_inner(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        if let Some(left) = &left {
+            reason.push_str(&format!(". {left}"));
+        }
+        let refused = |c: &&Considered| !c.passed_over() && !c.needs_sudo_scan();
+        if let Some(first) = considered.iter().find(refused) {
+            let why = first.refusal.as_ref().map_or("", |(_, m)| m.as_str());
+            reason.push_str(&format!(". {}: {why}", first.name));
+        }
         let blocked: Vec<&Considered> = considered.iter().filter(|c| c.needs_sudo_scan()).collect();
         if let Some(first) = blocked.first() {
             let names = blocked
@@ -534,7 +544,12 @@ pub(super) fn deep_check(
         ));
     }
     staged_check(tree)?;
-    worktree_state_check(tree, &git.git_dir, "run the recycle again")?;
+    judge_worktree_state(tree, &git.git_dir, "run the recycle again")?;
+    // Which way the new commit's files are written was judged by the project's
+    // settings (`plan_source`), which the tree gets. How the old ones were
+    // written does not matter: a file is kept for its content.
+    let project = &source.request.project_root;
+    let settings = clean::dropped_settings(project, &source.common_dir, &git.git_dir)?;
     let roots: Vec<String> = status
         .classification
         .ignored_roots
@@ -565,26 +580,6 @@ pub(super) fn deep_check(
         registry.store(),
         preview.then_some(protected.as_slice()),
     )?;
-    // The tree's own configuration (its `config.worktree`, say) applies to
-    // what a checkout in it writes: judged as `ws new` judges the project's.
-    let mut check = if preview {
-        crate::create::AttrCheck::start_preview(tree, &protected, new_tree.tree.to_hex())
-    } else {
-        crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex())
-    };
-    check.send_paths(new_tree);
-    if let Some(why) =
-        crate::create::checkout_transforms(tree, &source.common_dir, new_tree, Some(check))
-    {
-        return Err(fail(
-            "ws/recycle-git-path",
-            format!(
-                "a checkout in {} would not be the raw blobs ({why}); a recycle never writes \
-                 such a tree",
-                record.path
-            ),
-        ));
-    }
     steps.push(("plan.check", ms(t)));
     let c = &status.classification;
     let mut roots_sorted = roots;
@@ -607,7 +602,7 @@ pub(super) fn deep_check(
             common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
             remote: None,
         },
-        notes: Vec::new(),
+        notes: settings.into_iter().collect(),
     })
 }
 

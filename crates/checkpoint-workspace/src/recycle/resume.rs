@@ -227,7 +227,7 @@ fn resume_run(
             synced: 0,
         },
         timings: Vec::new(),
-        notes: Vec::new(),
+        notes: info.note.iter().cloned().collect(),
         sudo_scan,
     };
     if !abandon && info.no_sync != (request.durability != Durability::Durable) {
@@ -563,7 +563,7 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
     }
     // So with what a ref of this worktree alone names.
     if let Some(admin) = registration_of(&tree.join(".git"), common) {
-        if let Err(err) = worktree_state_check(tree, &admin, "go on") {
+        if let Err(err) = judge_worktree_state(tree, &admin, "go on") {
             first_steps.push(err.message);
         }
     }

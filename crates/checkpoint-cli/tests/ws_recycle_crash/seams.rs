@@ -116,6 +116,11 @@ fn every_recycle_seam_is_killed_and_recovered() {
         );
         assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         assert_eq!(text(&out.json(), &["action"]), "recycled", "{seam}");
+        // Told once, whichever run it was that dropped them.
+        let doc = out.json();
+        let notes = support::get(&doc, &["notes"]).as_array().unwrap().iter();
+        let told = notes.filter(|n| n.as_str().unwrap().contains("user.email"));
+        assert_eq!(told.count(), 1, "{seam}: {}", out.stdout);
         assert_eq!(state_of(&w, "agent-2"), "ready", "{seam}");
         assert_eq!(state_of(&w, "agent-1"), "recycled", "{seam}");
         assert_exact(&w, &ws, &c2, seam);

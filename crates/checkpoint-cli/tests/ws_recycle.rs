@@ -239,6 +239,11 @@ fn assert_untouched(w: &World, ws: &Path, before: &[(String, Entry)], records: u
 /// Run a recycle into `agent-2` held at the pause right before the first
 /// removal, do `meanwhile` there, and return what it ended with.
 fn paused_recycle(w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
+    paused_at("ws-recycle:staged-before-last-checks", w, c2, meanwhile)
+}
+
+/// [`paused_recycle`], held at the pause `at`.
+fn paused_at(at: &str, w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
     let pause = w.base.join("pause");
     fs::create_dir_all(&pause).unwrap();
     let (signal, release) = (pause.join("signal"), pause.join("release"));
@@ -254,10 +259,7 @@ fn paused_recycle(w: &World, c2: &str, meanwhile: impl FnOnce()) -> Out {
     ]);
     command
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
-        .env(
-            "CHECKPOINT_PAUSE_AT",
-            "ws-recycle:staged-before-last-checks",
-        )
+        .env("CHECKPOINT_PAUSE_AT", at)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
         .stdout(std::process::Stdio::piped())

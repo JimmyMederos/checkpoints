@@ -144,7 +144,7 @@ pub use execute::{execute, execute_or_stop, Stopped};
 pub use resume::{is_interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
 use {
-    clean::worktree_state_check, eligible::*, execute::*, holders::*, staged::*,
+    clean::judge_worktree_state, eligible::*, execute::*, holders::*, staged::*,
     times::PlacingTime, util::*,
 };
 

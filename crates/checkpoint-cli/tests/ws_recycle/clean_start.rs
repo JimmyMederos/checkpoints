@@ -185,19 +185,284 @@ fn what_only_a_worktree_ref_names_refuses() {
     assert_eq!(w.git(&w.proj(), &["rev-parse", "kept"]).trim(), commit);
 }
 
-/// A cherry-pick of several commits that was reset, not aborted: Git still has
-/// it in progress, and the next agent's `--continue` would go on with it.
+/// `agent-2` from `agent-1`'s tree at `rev`, with `more` flags.
+fn recycle(w: &World, rev: &str, more: &[&str]) -> Out {
+    let args = ["ws", "new", "agent-2", "--recycle-from", "agent-1"];
+    let args = [&args[..], &["--sudo-scan", "--rev", rev], more].concat();
+    ck(w, &args)
+}
+
+/// What a new worktree has nothing like, and what is not known to be safe to
+/// drop, keeps the tree from being recycled: it is named, and nothing changes.
 #[test]
-fn a_sequence_in_progress_refuses() {
-    if !sudo_ok("a_sequence_in_progress_refuses") {
+fn an_entry_a_new_worktree_does_not_have_refuses() {
+    if !sudo_ok("an_entry_a_new_worktree_does_not_have_refuses") {
         return;
     }
-    let (w, c1, c2) = world("clean-start-sequence");
+    let (w, c1, c2) = world("clean-start-entries");
     let ws = agent_day(&w, "agent-1", &c1);
-    write(&admin(&w, &ws), "sequencer/todo", "pick 0123456 later\n");
+    let admin = admin(&w, &ws);
+    let entry = "ws/recycle-git-entry";
+    for (path, code) in [
+        // A cherry-pick of several commits that was reset, not aborted.
+        ("sequencer/todo", entry),
+        ("MERGE_AUTOSTASH", entry),
+        ("BISECT_START", entry),
+        ("info/something", entry),
+        ("a-tool-of-theirs/state", entry),
+        // A ref's older values: they may alone name commits.
+        ("logs/refs/worktree/mine", entry),
+        ("refs/heads/odd", entry),
+        ("refs/worktree/garbled", entry),
+        ("config.worktree.lock", "ws/recycle-git-locked"),
+        ("refs/worktree/mine.lock", "ws/recycle-git-locked"),
+    ] {
+        write(&admin, path, "left\n");
+        let before = snapshot(&ws);
+        let git = snapshot(&admin);
+        let out = recycle(&w, &c2, &[]);
+        assert_eq!(
+            out.code_word(),
+            code,
+            "{path}: {}{}",
+            out.stdout,
+            out.stderr
+        );
+        let named = path.split('/').next().unwrap();
+        assert!(out.stderr.contains(named), "{path}: {}", out.stderr);
+        assert_untouched(&w, &ws, &before, 1);
+        assert_eq!(snapshot(&admin), git, "{path}");
+        fs::remove_file(admin.join(path)).unwrap();
+        let folder = Path::new(path).parent().unwrap();
+        if named != "refs" && named != "logs" && !folder.as_os_str().is_empty() {
+            fs::remove_dir(admin.join(folder)).unwrap();
+        }
+    }
+    let out = recycle(&w, &c2, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    // Nothing is left but what a new worktree has, and HEAD's reflog.
+    let left: Vec<String> = snapshot(&admin)
+        .into_iter()
+        .filter(|(_, entry)| !matches!(entry, Entry::Dir(_)))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(left, ["HEAD", "commondir", "gitdir", "index", "logs/HEAD"]);
+    assert_exact(&w, &ws, &c2);
+}
+
+/// A submodule's repository outlives `git submodule deinit`: its hooks would
+/// run for the next agent, and it can hold commits nothing else does.
+#[test]
+fn a_submodules_repository_is_never_deleted_or_passed_on() {
+    if !sudo_ok("a_submodules_repository_is_never_deleted_or_passed_on") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-submodule");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let module = w.base.join("module");
+    fs::create_dir(&module).unwrap();
+    w.git(&module, &["init", "-q", "-b", "main"]);
+    w.git(&module, &["commit", "-q", "--allow-empty", "-m", "theirs"]);
+    let from = module.to_str().unwrap();
+    let allow = ["-c", "protocol.file.allow=always"];
+    let add = ["submodule", "--quiet", "add", from, "sub"];
+    w.git(&ws, &[&allow[..], &add].concat());
+    let sub = ws.join("sub");
+    w.git(&sub, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+    let unpushed = w.git(&sub, &["rev-parse", "HEAD"]);
+    w.git(&ws, &["submodule", "--quiet", "deinit", "-f", "sub"]);
+    w.git(&ws, &["rm", "-q", "-r", "--cached", "sub", ".gitmodules"]);
+    fs::remove_file(ws.join(".gitmodules")).unwrap();
+    let _ = fs::remove_dir(&sub);
+    let repository = admin(&w, &ws).join("modules/sub");
+    assert!(repository.is_dir());
+
     let before = snapshot(&ws);
-    let args = ["ws", "new", "agent-2", "--recycle-from", "agent-1"];
-    let out = ck(&w, &[&args[..], &["--sudo-scan", "--rev", &c2]].concat());
-    assert_eq!(out.code_word(), "ws/vcs-in-progress", "{}", out.stderr);
+    let out = recycle(&w, &c2, &[]);
+    assert_eq!(
+        out.code_word(),
+        "ws/recycle-git-entry",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert!(out.stderr.contains("modules"), "{}", out.stderr);
     assert_untouched(&w, &ws, &before, 1);
+    // The automatic route makes a fresh workspace, and says why.
+    super::auto_route::warm(&ws);
+    let args = ["ws", "new", "agent-2", "--rev", &c2, "--sudo-scan"];
+    let doc = ok(&w, &args);
+    assert_eq!(
+        text(super::auto_route::route(&doc), &["taken"]),
+        "fresh",
+        "{doc:?}"
+    );
+    let row = &super::auto_route::considered(&doc)[0];
+    assert_eq!(text(row, &["code"]), "ws/recycle-git-entry");
+    assert_ne!(w.ws("agent-2"), ws);
+    // So does `--recycle` that names no tree; without that it refuses.
+    let args = ["ws", "new", "agent-3", "--recycle", "--rev", &c2];
+    let args = [&args[..], &["--sudo-scan"]].concat();
+    let out = ck(&w, &[&args[..], &["--no-fallback"]].concat());
+    assert_eq!(out.code_word(), "ws/recycle-none", "{}", out.stderr);
+    assert!(out.stderr.contains("modules"), "{}", out.stderr);
+    let out = ck(&w, &args);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("modules"), "{}", out.stdout);
+    let tip = w.git(&repository, &["rev-parse", "HEAD"]);
+    assert_eq!(tip, unpushed, "the submodule's commit");
+}
+
+/// A real sparse checkout: the setting goes with `config.worktree`, so the
+/// tree is judged and written by the next agent's settings.
+#[test]
+fn a_sparse_checkout_is_recycled_whole() {
+    if !sudo_ok("a_sparse_checkout_is_recycled_whole") {
+        return;
+    }
+    for (tag, more) in [("cone", &[][..]), ("index", &["--sparse-index"][..])] {
+        let (w, c1, c2) = world(&format!("clean-start-sparse-{tag}"));
+        let ws = agent_day(&w, "agent-1", &c1);
+        let set = [&["sparse-checkout", "set"][..], more, &["keep"]].concat();
+        w.git(&ws, &set);
+        assert!(!ws.join("src").exists(), "it is sparse");
+        let out = recycle(&w, &c2, &[]);
+        assert_eq!(out.code, 0, "{tag}: {}{}", out.stdout, out.stderr);
+        assert_eq!(config(&w, &ws, "core.sparseCheckout"), "", "{tag}");
+        assert_exact(&w, &ws, &c2);
+        let flags = w.git(&ws, &["ls-files", "-v"]);
+        assert!(flags.lines().all(|l| l.starts_with("H ")), "{tag}: {flags}");
+    }
+}
+
+/// `core.symlinks=false` in the previous agent's own settings: a link of the
+/// commit was a plain file in its tree, and is a link in the next one's.
+#[cfg(unix)]
+#[test]
+fn a_file_written_under_the_old_settings_is_judged_by_its_content() {
+    if !sudo_ok("a_file_written_under_the_old_settings_is_judged_by_its_content") {
+        return;
+    }
+    let (w, c1, _c2) = world("clean-start-links");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let proj = w.proj();
+    w.git(&proj, &["config", "extensions.worktreeConfig", "true"]);
+    w.git(&ws, &["config", "--worktree", "core.symlinks", "false"]);
+    w.git(&ws, &["config", "--worktree", "core.autocrlf", "true"]);
+    for path in ["main-link", "keep/k01.txt"] {
+        fs::remove_file(ws.join(path)).unwrap();
+        w.git(&ws, &["checkout", "--", path]);
+    }
+    assert!(ws.join("main-link").symlink_metadata().unwrap().is_file());
+    assert_eq!(fs::read(ws.join("keep/k01.txt")).unwrap(), b"kept 1\r\n");
+    let out = recycle(&w, &c1, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_exact(&w, &ws, &c1);
+}
+
+/// A symbolic ref that leads nowhere, or to itself, is not among what `git
+/// for-each-ref` lists. It holds nothing, and goes.
+#[test]
+fn a_symbolic_ref_that_leads_nowhere_goes() {
+    if !sudo_ok("a_symbolic_ref_that_leads_nowhere_goes") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-dangling");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let itself = "refs/worktree/round";
+    for (name, to) in [
+        ("refs/worktree/nowhere", "refs/heads/none"),
+        (itself, itself),
+    ] {
+        w.git(&ws, &["symbolic-ref", name, to]);
+    }
+    let refs = admin(&w, &ws).join("refs/worktree");
+    assert_eq!(support::names(&refs).len(), 2);
+    let out = recycle(&w, &c2, &[]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(
+        support::names(&refs).is_empty(),
+        "{:?}",
+        support::names(&refs)
+    );
+}
+
+/// A ref that is made, or moved, between the last judgement and the drop is
+/// not dropped: the run stops, and `--continue` judges again.
+#[test]
+fn a_ref_made_or_moved_after_the_judgement_is_kept() {
+    if !sudo_ok("a_ref_made_or_moved_after_the_judgement_is_kept") {
+        return;
+    }
+    for name in ["refs/worktree/made", "refs/worktree/mine"] {
+        let (w, c1, c2) = world(&format!("clean-start-late-{}", &name[14..]));
+        let ws = agent_day(&w, "agent-1", &c1);
+        w.git(&ws, &["update-ref", "refs/worktree/mine", "HEAD"]);
+        let commit = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "late"];
+        let commit = w.git(&ws, &commit);
+        let commit = commit.trim();
+        let at = "ws-recycle:worktree-state-judged";
+        let out = paused_at(at, &w, &c2, || {
+            w.git(&ws, &["update-ref", name, commit]);
+        });
+        assert_ne!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
+        assert_eq!(w.git(&ws, &["rev-parse", name]).trim(), commit, "{name}");
+        let args = ["ws", "new", "agent-2", "--continue", "--sudo-scan"];
+        let out = ck(&w, &args);
+        assert_eq!(out.code_word(), "ws/worktree-ref-commits", "{}", out.stderr);
+        assert_eq!(w.git(&ws, &["rev-parse", name]).trim(), commit, "{name}");
+        w.git(&ws, &["branch", "kept", name]);
+        let out = ck(&w, &args);
+        assert_eq!(out.code, 0, "{name}: {}{}", out.stdout, out.stderr);
+        assert_eq!(worktree_refs(&w, &ws), "", "{name}");
+        assert_exact(&w, &ws, &c2);
+    }
+}
+
+/// The settings of the previous agent's worktree are in no rescue: the plan,
+/// the report and `--json` say which ones go. One the new workspace has too
+/// is not among them, nor is any value.
+#[test]
+fn the_settings_that_are_dropped_are_named() {
+    if !sudo_ok("the_settings_that_are_dropped_are_named") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-told");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let proj = w.proj();
+    w.git(&proj, &["config", "extensions.worktreeConfig", "true"]);
+    w.git(&proj, &["config", "--worktree", "ckpt.same", "s"]);
+    let own = [("ckpt.same", "s"), ("user.email", "agent-1@example.com")];
+    for (key, value) in own {
+        w.git(&ws, &["config", "--worktree", key, value]);
+    }
+    let named = |notes: &str| {
+        let line = notes.lines().find(|l| l.contains("config.worktree"));
+        let line = line.unwrap_or_else(|| panic!("{notes}")).to_string();
+        assert!(line.contains("user.email"), "{line}");
+        assert!(line.contains("not saved"), "{line}");
+        assert!(!line.contains("ckpt.same"), "{line}");
+        assert!(!line.contains("example.com"), "{line}");
+    };
+    let notes = |doc: &checkpoint_format::JsonValue| {
+        let notes = get(doc, &["notes"]).as_array().unwrap().iter();
+        let notes: Vec<&str> = notes.map(|n| n.as_str().unwrap()).collect();
+        assert_eq!(
+            notes.iter().filter(|n| n.contains("user.email")).count(),
+            1,
+            "{notes:?}"
+        );
+        notes.join("\n")
+    };
+    named(&recycle(&w, &c2, &["--dry-run"]).stdout);
+    named(&notes(&recycle(&w, &c2, &["--dry-run", "--json"]).json()));
+    let out = recycle(&w, &c2, &["--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    named(&notes(&out.json()));
+    // Nothing of its own: nothing to tell.
+    ok(&w, &["ws", "release", "agent-2"]);
+    let args = ["ws", "new", "agent-3", "--recycle-from", "agent-2"];
+    let out = ck(&w, &[&args[..], &["--sudo-scan", "--rev", &c1]].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!out.stdout.contains("config.worktree"), "{}", out.stdout);
 }

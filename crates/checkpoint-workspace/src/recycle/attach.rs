@@ -467,7 +467,6 @@ impl Run<'_> {
         // recycle is simply run again; in a resumed clearing the run is part
         // way and its flags are fixed (review round 4, finding 4).
         let part_way = info.phase == RECYCLE_CLEARING;
-        let again = self.then_again();
         if let (Some(branch), true, None) = (&info.branch, info.new_branch, &info.git_step) {
             crate::create::check_new_branch(&common, branch).map_err(|err| {
                 if !part_way {
@@ -488,30 +487,12 @@ impl Run<'_> {
                 )
             })?;
         }
-        // A lock git left (or a git running there now) would stop the
-        // switch after the tree is converted: met here instead (finding 7).
-        if let Some(admin) = registration_of(&self.tree_path.join(".git"), &common) {
-            let mut locks = vec![admin.join("index.lock"), admin.join("HEAD.lock")];
-            if let Some(branch) = &info.branch {
-                locks.push(common.join(format!("refs/heads/{branch}.lock")));
-            }
-            if let Some(lock) = locks.iter().find(|l| !staging::gone(l)) {
-                return Err(fail(
-                    "ws/recycle-git-locked",
-                    format!(
-                        "{} exists: a git is working in {} now, or one that stopped left it. \
-                         Nothing {}was changed. If no git process is running there{}, it is \
-                         stale: remove it and {again}",
-                        lock.display(),
-                        self.tree_path.display(),
-                        if part_way { "more " } else { "" },
-                        if cfg!(windows) {
-                            String::new()
-                        } else {
-                            format!(" (`ps`, `lsof {}`)", q(&lock.to_string_lossy()))
-                        }
-                    ),
-                ));
+        // A lock of the new branch would stop the switch after the tree is
+        // converted: met here instead, as the worktree's own were just now.
+        if let Some(branch) = &info.branch {
+            let lock = common.join(format!("refs/heads/{branch}.lock"));
+            if !staging::gone(&lock) {
+                return Err(git_locked(&lock, &self.tree_path, &self.then_again()));
             }
         }
         let roots: Vec<String> = self
@@ -603,7 +584,7 @@ impl Run<'_> {
                         ),
                     ));
                 }
-                worktree_state_check(tree, &facts.git_dir, &self.then_again())
+                judge_worktree_state(tree, &facts.git_dir, &self.then_again()).map(drop)
             }
             _ => Err(fail(
                 "ws/cannot-tell",

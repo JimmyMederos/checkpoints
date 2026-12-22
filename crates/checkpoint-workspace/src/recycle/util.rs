@@ -463,6 +463,25 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
     Ok(out)
 }
 
+/// The refusal for `lock`, which Git makes while it changes what is beside it.
+pub(super) fn git_locked(lock: &Path, tree: &Path, again: &str) -> CheckpointError {
+    fail(
+        "ws/recycle-git-locked",
+        format!(
+            "{} exists: a git is working in {} now, or one that stopped left it, so nothing more \
+             was changed. If no git process is running there{}, it is stale: remove it, then \
+             {again}",
+            lock.display(),
+            tree.display(),
+            if cfg!(windows) {
+                String::new()
+            } else {
+                format!(" (`ps`, `lsof {}`)", q(&lock.to_string_lossy()))
+            }
+        ),
+    )
+}
+
 /// What makes a branch at `at` (nothing: at HEAD) in the worktree `tree`, as a
 /// command; the name is the owner's to choose.
 pub(super) fn branch_command(tree: &Path, at: &str) -> String {

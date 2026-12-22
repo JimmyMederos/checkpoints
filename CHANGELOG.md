@@ -4,10 +4,13 @@
 
 - **A recycled workspace starts with the Git state of a fresh one** (HAZARDS H205).
   The previous agent's `git config --worktree` settings (an identity,
-  `core.hooksPath`), `refs/worktree/*`, sparse-checkout patterns and leftover commit
-  message no longer reach the next agent. A ref of the worktree's own that alone names
-  a commit refuses the recycle (`ws/worktree-ref-commits`), and so does a series of
-  cherry-picks still in progress.
+  `core.hooksPath`), `refs/worktree/*`, sparse checkout and leftover commit
+  message no longer reach the next agent; a note names the settings that are
+  dropped. Anything else in the worktree's Git directory that a new worktree does
+  not have, such as a submodule's repository, refuses the recycle and is named
+  (`ws/recycle-git-entry`), and so does a ref of the worktree's own that alone
+  names a commit (`ws/worktree-ref-commits`). `ws new` on its own then makes a
+  fresh workspace.
 - **`ws new` on its own reuses only build output that is checked again**: what a
   `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
   output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone

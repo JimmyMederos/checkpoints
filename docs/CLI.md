@@ -2271,13 +2271,18 @@ path, or a slot folder of `<project>.ws`).
   ckpt may be over soon, so ckpt looks again for up to two seconds), with nothing `ws reclaim` would refuse
   (unreadable paths, nested repositories, mounts, an operation in progress,
   commits only a detached HEAD holds, `ws/...`), no staged changes (the
-  index is replaced: `ws/recycle-staged`), no ref of the worktree's own
-  (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`) that alone names
-  something (`ws/worktree-ref-commits`: make a branch for it), and no path of the new commit
+  index is replaced: `ws/recycle-staged`), nothing in the worktree's Git
+  directory that a new worktree does not have and that is not known to be safe
+  to drop (a submodule's `modules/`, a `sequencer/`, another tool's folder:
+  `ws/recycle-git-entry`, which names it; a lock file: `ws/recycle-git-locked`),
+  no ref of the worktree's own (`refs/worktree/*`, `refs/bisect/*`,
+  `refs/rewritten/*`) that alone names something (`ws/worktree-ref-commits`:
+  make a branch for it), and no path of the new commit
   inside or above a carried-forward root (`ws/recycle-path-conflict`). Any
   other state refuses `ws/recycle-not-ready`. A commit the fast path of `ws
-  new` would not write, judged with the tree's own configuration too
-  (`config.worktree`), is never recycled into (`ws/recycle-git-path`).
+  new` would not write, by the project's configuration, is never recycled into
+  (`ws/recycle-git-path`); the previous agent's own (`config.worktree`, a
+  sparse checkout) does not count, as the tree does not keep it.
   `--recycle` takes the eligible tree whose commit differs from the new one
   in the fewest paths (the warmest), and passes over the others with their
   reason (the document's `considered`). When none qualifies, a fresh `ws
@@ -2366,11 +2371,12 @@ path, or a slot folder of `<project>.ws`).
   the workspace and the store: it is listed (`tool_state`), never cleared.
 - **What Git keeps for the one worktree starts anew.** `config.worktree` (what
   `git config --worktree` wrote: an identity, `core.hooksPath`) becomes what a
-  fresh `ws new` gives, and what the previous agent set there is in no rescue.
-  The worktree's own refs go, named in a note; a branch, tag or remote holds
-  what they named, or the tree was refused. So do sparse-checkout patterns,
-  `ORIG_HEAD`, `FETCH_HEAD` and a message left for the next commit. HEAD's
-  reflog stays: it can be the last name of a commit.
+  fresh `ws new` gives. What the previous agent set there is in no rescue: a
+  note in the plan and the report (`notes` in `--json`) names the settings
+  that go, not their values. The worktree's own refs go, named in a note; a
+  branch, tag or remote holds what they named, or the tree was refused. So do
+  sparse-checkout patterns, `ORIG_HEAD`, `FETCH_HEAD` and a message left for the
+  next commit. HEAD's reflog stays: it can be the last name of a commit.
 - **Generated build configuration.** An ignored local `.cargo/config.toml`
   is rescued and cleared like other local settings. Keeping the slot path
   preserves path-keyed build output, but does not preserve the configuration
