@@ -188,6 +188,11 @@
   safety head, `gc --yes` could close it, and `load --continue` then refused
   (`restore/target-moved`). Its files were never collected. A restore record whose
   `target_head` is damaged stops `gc`, as its other fields do.
+- **`gc --yes` does not run beside a restore** (HAZARDS R8). A `load`, `take` or
+  `restore-files` that had begun and not yet written its record was not seen: `gc` could
+  close the old safety head that it was loading and collect its files, and it stopped half
+  way. `gc` now refuses while one runs (`restore/another-restore-running`), and a restore
+  while `gc` does.
 
 ## 0.1.1
 

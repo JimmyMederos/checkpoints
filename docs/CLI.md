@@ -1178,9 +1178,9 @@ person decides. These are the two answers. ckpt never runs either by itself.
   another restore, a resolution or `save` meanwhile is refused
   `restore/another-restore-running`, which is not an interrupted restore. `save`
   and the head verbs (`fork`, `overwrite`, `delete`, `undo`, `redo`, `ws save`,
-  a `load` that only moves the pointer) hold the same guard, shared, for the
-  whole of their run, so a restore cannot begin in the middle of a save and a
-  save cannot begin in the middle of a restore. Dry runs only look: any number of
+  a `load` that only moves the pointer) and `gc --yes` hold the same guard,
+  shared, for the whole of their run, so a restore cannot begin in the middle of
+  a save or a collection, nor one of them in the middle of a restore. Dry runs only look: any number of
   them can run beside each other and beside a save.
 - A resolution that stops after its rescue names that rescue (head and
   checkpoint, and `rescue_head` / `rescue_ref` in `--json` `details`), and

@@ -223,6 +223,7 @@ fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_rec
                 vec!["save", "--root", "./work", "--store", ".checkpoints"],
                 vec!["fork", "main", "side", "--yes"],
                 vec!["undo"],
+                vec!["gc", "--yes"],
             ] {
                 let other = run(&temp.0, &args);
                 seen.push((args.join(" "), other.code, code_of(&other)));
@@ -237,6 +238,50 @@ fn save_and_the_head_verbs_are_refused_while_a_restore_is_running_before_its_rec
             );
         }
     }
+}
+
+/// `gc` closes old safety heads. One that is being loaded is in no record yet,
+/// so only the guard keeps it: without it the load wrote the files and then had
+/// no head to move to.
+#[test]
+fn gc_does_not_close_the_head_that_a_load_has_begun_to_load() {
+    let temp = project("resolve-gc-running");
+    let heads = temp.0.join(".checkpoints/heads");
+    let main = std::fs::read_to_string(heads.join("main.json")).unwrap();
+    for n in 0..30 {
+        let name = format!("pre-load-{n:04}");
+        let head = checkpoint_format::parse_json(&main).unwrap();
+        let mut head = head.as_object().unwrap().clone();
+        head.set("name", name.as_str().into());
+        head.set("rescue", checkpoint_format::JsonValue::Bool(true));
+        head.set(
+            "created_at",
+            format!("2020-01-{:02}T00:00:00.000Z", n + 1).into(),
+        );
+        let bytes = checkpoint_format::canonical_bytes(&head.into()).unwrap();
+        std::fs::write(heads.join(format!("{name}.json")), bytes).unwrap();
+    }
+    edit_all(&temp);
+    let mut load = LOAD_YES;
+    load[1] = "pre-load-0000";
+    let out = run_paused(&temp.0, "restore:rescued-before-intent", &load, || {
+        let gc = run(&temp.0, &["gc", "--yes"]);
+        assert_eq!(
+            code_of(&gc),
+            "restore/another-restore-running",
+            "{}",
+            gc.stdout
+        );
+    });
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(files(&temp), saved());
+    let gc = run(&temp.0, &["gc", "--yes"]);
+    assert_eq!(gc.code, 0, "{}{}", gc.stdout, gc.stderr);
+    assert!(
+        heads.join("pre-load-0000.json").exists(),
+        "the current head"
+    );
+    assert!(!heads.join("pre-load-0001.json").exists(), "an old one");
 }
 
 // ---------------------------------------------------------------------------
@@ -404,8 +449,9 @@ fn a_dry_run_is_refused_while_a_restore_is_running() {
 /// that checks the guard at entry and then lets it go.)
 #[test]
 fn a_restore_cannot_begin_under_any_command_that_saves_or_moves_a_head() {
-    // `save` is covered by its own test; these are the head verbs.
-    let commands: [(&str, &[&str]); 5] = [
+    // `save` is covered by its own test; these are the head verbs, and `gc`.
+    let commands: [(&str, &[&str]); 6] = [
+        ("gc", &["gc", "--yes"]),
         ("fork", &["fork", "main", "other", "--yes"]),
         ("delete", &["delete", "side"]),
         ("overwrite", &["overwrite", "side", "main", "--yes"]),
@@ -435,7 +481,11 @@ fn a_restore_cannot_begin_under_any_command_that_saves_or_moves_a_head() {
         }
         let tree = files(&temp);
         let mut refused = None;
-        let out = run_paused(&temp.0, "store:lock-held-before-work", args, || {
+        let seam = match name {
+            "gc" => "gc:lock-bound-before-mark",
+            _ => "store:lock-held-before-work",
+        };
+        let out = run_paused(&temp.0, seam, args, || {
             let other = run_bounded(&temp.0, &LOAD_YES, 20);
             refused = Some((other.code, code_of(&other)));
         });
