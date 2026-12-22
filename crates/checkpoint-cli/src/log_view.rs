@@ -10,11 +10,10 @@
 //! to `ckpt save -m`. `--json` is untouched apart from a `message` key on
 //! entries that have one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use checkpoint_format::{canonicalize, parse_iso_ms_utc, JsonValue, RecordId};
 use checkpoint_history::lanes::{read_manifest, FILES_LANE};
-use checkpoint_history::records::EntryState;
 use checkpoint_history::store::StoreReader;
 
 use crate::render::{log_footer, one_line};
@@ -45,23 +44,38 @@ pub(crate) fn age(ts: Option<&str>, now_ms: f64) -> String {
     }
 }
 
-/// Path → canonical entry, for comparing two saves. `None` when the record or
-/// its files lane cannot be read.
-fn files_of(store: &StoreReader, id: &str) -> Option<BTreeMap<String, String>> {
+/// Path → entry, for comparing two saves.
+type Files = HashMap<String, JsonValue>;
+
+/// The files of a save. `None` when the record or its files lane cannot be
+/// read.
+fn files_of(store: &StoreReader, id: &str) -> Option<Files> {
     let record_id = RecordId::new(id).ok()?;
     let entry = store.records.read_if_present(&record_id).ok()?;
-    if entry.state != EntryState::Present {
+    let payload = read_manifest(&store.blobs, &store.registry, &entry.record?, FILES_LANE).ok()?;
+    let JsonValue::Array(rows) = payload.into_object()?.remove("entries")? else {
         return None;
-    }
-    let record = entry.record?;
-    let payload = read_manifest(&store.blobs, &store.registry, &record, FILES_LANE).ok()?;
-    let mut files = BTreeMap::new();
-    for row in field(&payload, "entries")?.as_array()? {
-        let path = field(row, "path")?.as_str()?.to_string();
-        // real-path: the canonical JSON of a row, not a path.
-        files.insert(path, canonicalize(row).ok()?);
-    }
-    Some(files)
+    };
+    rows.into_iter()
+        .map(|row| Some((field(&row, "path")?.as_str()?.to_string(), row)))
+        .collect()
+}
+
+/// How many paths two saves do not have in common, or not alike.
+fn files_changed(before: &Files, now: &Files) -> usize {
+    // Two rows are equal by their canonical JSON; rows of one writer are
+    // equal as they stand, so that is only asked of the few that are not.
+    let alike = |a: &JsonValue, b: &JsonValue| {
+        a == b || matches!((canonicalize(a), canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+    };
+    let kept = |(path, row): &(&String, &JsonValue)| {
+        before.get(*path).is_some_and(|before| alike(before, row))
+    };
+    now.iter().filter(|entry| !kept(entry)).count()
+        + before
+            .keys()
+            .filter(|path| !now.contains_key(*path))
+            .count()
 }
 
 fn plural(n: usize, what: &str) -> String {
@@ -93,13 +107,9 @@ fn heads_by_checkpoint(store: &StoreReader) -> HashMap<String, Vec<String>> {
 
 pub(crate) fn log_lines(store: &StoreReader, result: &JsonValue, now_ms: f64) -> Vec<String> {
     let heads = heads_by_checkpoint(store);
-    let mut manifests: HashMap<String, Option<BTreeMap<String, String>>> = HashMap::new();
-    let mut manifest = |id: &str| -> Option<BTreeMap<String, String>> {
-        manifests
-            .entry(id.to_string())
-            .or_insert_with(|| files_of(store, id))
-            .clone()
-    };
+    // The files of the last parent read: the next line is that parent. Older
+    // ones are let go, a long log of a large tree does not fit in memory.
+    let mut known: Option<(String, Option<Files>)> = None;
     let entries = field(result, "entries")
         .and_then(JsonValue::as_array)
         .unwrap_or(&[]);
@@ -135,27 +145,23 @@ pub(crate) fn log_lines(store: &StoreReader, result: &JsonValue, now_ms: f64) ->
         let files = if index >= FILE_COUNTS_FOR {
             "-".to_string()
         } else {
-            match (manifest(id), &parent) {
+            let now = match known.take() {
+                Some((known_id, files)) if known_id == id => files,
+                _ => files_of(store, id),
+            };
+            match (now, parent) {
                 (None, _) => "files unknown".to_string(),
                 (Some(now), None) => format!("first save, {}", plural(now.len(), "file")),
-                (Some(now), Some(parent)) => match manifest(parent) {
-                    None => "files unknown".to_string(),
-                    Some(before) => {
-                        let changed = now
-                            .iter()
-                            .filter(|(path, row)| before.get(*path) != Some(*row))
-                            .count()
-                            + before
-                                .keys()
-                                .filter(|path| !now.contains_key(*path))
-                                .count();
-                        if changed == 0 {
-                            "no files changed".to_string()
-                        } else {
-                            format!("{} changed", plural(changed, "file"))
-                        }
+                (Some(now), Some(parent)) => {
+                    let before = files_of(store, &parent);
+                    let changed = before.as_ref().map(|before| files_changed(before, &now));
+                    known = Some((parent, before));
+                    match changed {
+                        None => "files unknown".to_string(),
+                        Some(0) => "no files changed".to_string(),
+                        Some(changed) => format!("{} changed", plural(changed, "file")),
                     }
-                },
+                }
             }
         };
         let names = heads

@@ -72,7 +72,7 @@ impl StoreReader {
         })
     }
 
-    fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
+    pub(crate) fn walk_stores(&self) -> crate::reachability::WalkStores<'_> {
         crate::reachability::WalkStores {
             records: &self.records,
             heads: &self.heads,

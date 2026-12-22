@@ -208,6 +208,8 @@ impl RecordStoreReader {
     /// semantics (a non-string id hits the same `record/bad-id` gate the
     /// regex coercion produces).
     pub(crate) fn read_value(&self, id: &JsonValue) -> Result<CheckpointRecord, Error> {
+        #[cfg(test)]
+        crate::counted::note(crate::counted::Read::Record);
         let rel = self.rel_for(id)?;
         let text = match self.fs.read_file(&rel, ByteBudget::RECORD)? {
             Some(bytes) => bytes,

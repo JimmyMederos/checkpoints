@@ -65,6 +65,8 @@ extern crate self as checkpoint_history;
 #[path = "../tests/common/mod.rs"]
 mod test_fixtures;
 
+#[cfg(test)]
+mod counted;
 pub mod error;
 pub mod graph;
 mod head_storage;
