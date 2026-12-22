@@ -6,6 +6,8 @@
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "protect/automatic.rs"]
+mod automatic;
 #[path = "protect/trust.rs"]
 mod trust;
 #[path = "protect/whose.rs"]

@@ -62,15 +62,16 @@ impl ApplyReceipt {
 /// Recreated heads are restored from the snapshot with `name` set to the
 /// target spelling (preserving `workspace`, `reclaimed_at`, `created_at`,
 /// `updated_at`, `rescue`, move metadata, and any unknown extra fields);
-/// moves ride `reason: "undo"`.
+/// moves ride `reason: "undo"`. For `left` see [`plan_head_state`].
 pub fn apply_head_state(
     heads: &HeadStore<'_>,
     heads_reader: &HeadStoreReader,
     records: &RecordStoreReader,
     store_root: &Path,
     state: &JsonObject,
+    left: Option<&JsonObject>,
 ) -> Result<ApplyReceipt, CheckpointError> {
-    let steps = plan_head_state(heads, heads_reader, state)?;
+    let steps = plan_head_state(heads, heads_reader, state, left)?;
     assert_targets_survive(&steps, records, store_root)?;
     let mut current_now = heads.current()?;
     let mut set_current = None;
@@ -112,6 +113,7 @@ pub fn apply_head_state(
     let mut applied = Vec::new();
     for step in &steps {
         match step.action {
+            StepAction::Kept => {}
             StepAction::Deleted => {
                 heads.delete(&step.head)?;
             }

@@ -231,7 +231,7 @@ impl World {
         let ident = reclaim::identity_from(Some("p"), Some("p"));
         let save = |record: &Record| -> Result<SaveOutcome, CheckpointError> {
             meanwhile();
-            let saved = reclaim::save_workspace(&registry, &ident, record);
+            let saved = reclaim::save_workspace(&registry, &ident, record, reclaim::SavedBy::Run);
             after();
             saved
         };

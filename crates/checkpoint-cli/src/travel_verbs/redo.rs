@@ -28,11 +28,9 @@ pub(crate) fn cmd_redo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         ("notices", notices_json(outcome.notices)),
         ("files_changed", JsonValue::Bool(false)),
     ]));
-    let lines = vec![
-        format!("redone: {}", outcome.reapplied),
-        format!("receipt: {}", stringify_json(&receipt)?),
-        "files were not changed: redo moves heads only".to_string(),
-    ];
+    let mut lines = super::headlines("redone", &outcome.reapplied, &outcome.receipt);
+    lines.push(format!("receipt: {}", stringify_json(&receipt)?));
+    lines.push("files were not changed: redo moves heads only".to_string());
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }

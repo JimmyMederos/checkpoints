@@ -77,6 +77,9 @@ pub use checkpoint_format::heads::DEFAULT_HEAD as DEFAULT_HEAD_NAME;
 /// Read budget for one head file (role policy, §8).
 const HEAD_BUDGET: ByteBudget = ByteBudget::HEAD;
 
+/// `last_move_reason` of a head that a save without a journal row moved.
+pub(crate) const AUTOMATIC: &str = "automatic save";
+
 fn workspace_mismatch(name: &str, other: &str) -> CheckpointError {
     refusal(
         "head/workspace-mismatch",
@@ -406,12 +409,15 @@ impl<'a> HeadStore<'a> {
     /// Persist the save's journal intent with the exact head we will publish.
     /// The store lock covers both writes. Keep the receipt's pre-promotion
     /// snapshot while applying the promotion in the same head publication.
+    /// `automatic_of` is the workspace of an automatic save: the head gets its
+    /// mark, and says why no journal row has this move.
     pub(crate) fn publish_checkpoint(
         &self,
         name: &str,
         checkpoint_id: &str,
         before: Option<&JsonObject>,
         promote: bool,
+        automatic_of: Option<&str>,
         stage: impl FnOnce(&JsonObject) -> Result<(), CheckpointError>,
     ) -> Result<JsonObject, CheckpointError> {
         let rel = self.rel_for(name)?;
@@ -426,10 +432,18 @@ impl<'a> HeadStore<'a> {
                 JsonObject::from([("name", JsonValue::from(name))]),
             ));
         }
-        let receipt = match live {
+        let mut receipt = match live {
             Some(head) => self.moved_head(head, checkpoint_id, "checkpoint"),
             None => self.new_head(name, checkpoint_id, &CreateOptions::default()),
         };
+        if let Some(id) = automatic_of {
+            let is_of = receipt.get("workspace").and_then(JsonValue::as_str);
+            if let Some(other) = is_of.filter(|other| *other != id) {
+                return Err(workspace_mismatch(name, other));
+            }
+            receipt.set("workspace", JsonValue::from(id));
+            receipt.set("last_move_reason", JsonValue::from(AUTOMATIC));
+        }
         let mut published = receipt.clone();
         if promote {
             self.stamp_promotion(&mut published, true);

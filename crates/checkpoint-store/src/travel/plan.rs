@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use checkpoint_format::error::refusal;
+use checkpoint_format::heads::is_workspace_head;
 use checkpoint_format::{js_string_or_undefined, CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::heads::HeadStoreReader;
 use checkpoint_history::records::RecordStoreReader;
@@ -32,6 +33,9 @@ pub enum StepAction {
     Unpromoted,
     /// Snapshot says null, head exists now: delete the name.
     Deleted,
+    /// A workspace's head that has newer saves: nothing is written. `at` is where
+    /// it would have gone, and `None` that it would have been deleted.
+    Kept,
 }
 
 impl StepAction {
@@ -42,6 +46,7 @@ impl StepAction {
             StepAction::Promoted => "promoted",
             StepAction::Unpromoted => "unpromoted",
             StepAction::Deleted => "deleted",
+            StepAction::Kept => "kept",
         }
     }
 }
@@ -78,10 +83,19 @@ pub(super) fn js_truthy(value: Option<&JsonValue>) -> bool {
 ///
 /// Only `checkpoint_id` and `promoted` are acted on; volatile metadata
 /// (`created_at`/`updated_at`) never drives a step.
+///
+/// `left` is the state that the reversed act left (for undo, the entry's
+/// `forward`; for redo, its `inverse`), or `None` to restore `state` whatever is
+/// there now. `ckpt protect` saves onto a workspace's head without a journal row,
+/// so such a head that is not where the act left it is [`StepAction::Kept`]: moved,
+/// it would leave those saves without a name. The other heads of the snapshot stay
+/// too then. They are the rescues that the act made for that head, and what they
+/// name has no other.
 pub fn plan_head_state(
     heads: &HeadStore<'_>,
     heads_reader: &HeadStoreReader,
     state: &JsonObject,
+    left: Option<&JsonObject>,
 ) -> Result<Vec<Step>, CheckpointError> {
     let mut steps = Vec::new();
     let empty = JsonObject::new();
@@ -114,8 +128,32 @@ pub fn plan_head_state(
             }
         }
     }
+    let mut kept = HashSet::new();
+    for name in wanted_heads.keys().filter(|_| left.is_some()) {
+        if heads.exists(name)? {
+            let live = heads_reader.read(name).map_err(flatten)?;
+            let live = live.as_object().unwrap_or(&empty);
+            if is_workspace_head(name, live) && tip_in(left, name) != live.get("checkpoint_id") {
+                kept.insert(name);
+            }
+        }
+    }
     for (name, wanted) in wanted_heads.iter() {
         let exists = heads.exists(name)?;
+        if kept.contains(name) {
+            // An act that moved nothing, such as a promotion, has nothing to say.
+            if wanted.is_null() || tip_in(Some(state), name) != tip_in(left, name) {
+                steps.push(Step {
+                    head: name.to_string(),
+                    action: StepAction::Kept,
+                    at: tip_in(Some(state), name).and_then(|id| Some(id.as_str()?.to_owned())),
+                    wanted: None,
+                });
+                continue;
+            }
+        } else if !kept.is_empty() {
+            continue;
+        }
         match wanted {
             JsonValue::Null => {
                 if exists {
@@ -147,7 +185,7 @@ pub fn plan_head_state(
                         JsonObject::new(),
                     )
                 })?;
-                if live.get("checkpoint_id") != wanted.get("checkpoint_id") {
+                if live.get("checkpoint_id") != wanted.get("checkpoint_id") && kept.is_empty() {
                     let at = required_checkpoint_id(wanted)?;
                     steps.push(Step {
                         head: name.to_string(),
@@ -182,6 +220,12 @@ pub fn plan_head_state(
         }
     }
     Ok(steps)
+}
+
+/// Where head `name` is in the snapshot `state`.
+fn tip_in<'a>(state: Option<&'a JsonObject>, name: &str) -> Option<&'a JsonValue> {
+    let head = state?.get("heads")?.as_object()?.get(name)?;
+    head.as_object()?.get("checkpoint_id")
 }
 
 pub(super) fn snapshot_current(state: &JsonObject) -> Option<&str> {
@@ -226,8 +270,8 @@ pub fn assert_targets_survive(
 ) -> Result<(), CheckpointError> {
     for step in steps {
         // A delete and a promotion name no checkpoint; nothing about them
-        // retention can have taken away.
-        let Some(at) = &step.at else {
+        // retention can have taken away. A kept head goes nowhere.
+        let Some(at) = step.at.as_ref().filter(|_| step.action != StepAction::Kept) else {
             continue;
         };
         let id = RecordId::new(at.clone())?;

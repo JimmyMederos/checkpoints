@@ -272,5 +272,5 @@ pub(super) fn apply_snapshot(
     let heads = HeadStore::new(&publisher).with_now_epoch_ms(|| FIXED_MS);
     let reader = HeadStoreReader::new(&paths.heads_dir, &paths.current_file);
     let records = RecordStoreReader::new(&paths.records_dir);
-    apply_head_state(&heads, &reader, &records, &store.root, state)
+    apply_head_state(&heads, &reader, &records, &store.root, state, None)
 }

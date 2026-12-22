@@ -18,6 +18,27 @@ fn receipt_json(receipt: &ApplyReceipt) -> JsonValue {
     JsonValue::Object(receipt.to_json())
 }
 
+/// `done`, or that nothing was, and each workspace's head that stays where it is.
+fn headlines(done: &str, act: &str, receipt: &ApplyReceipt) -> Vec<String> {
+    let stays: Vec<_> = receipt
+        .applied
+        .iter()
+        .filter(|s| s.action == "kept")
+        .collect();
+    let nothing = !stays.is_empty() && stays.len() == receipt.applied.len();
+    let not = if nothing { "not " } else { "" };
+    let mut lines = vec![format!("{not}{done}: {act}")];
+    lines.extend(stays.iter().map(|step| {
+        let head = &step.head;
+        let instead = step.at.as_ref().map_or("been deleted".to_owned(), |at| {
+            let id = at.get(..12).unwrap_or(at);
+            format!("gone to checkpoint {id}: `ckpt fork {id} --yes` gives that a head")
+        });
+        format!("{head} has newer saves, so it stays. It would have {instead}")
+    }));
+    lines
+}
+
 fn notices_json(notices: Vec<JsonObject>) -> JsonValue {
     JsonValue::Array(notices.into_iter().map(JsonValue::Object).collect())
 }

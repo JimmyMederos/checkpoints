@@ -15,12 +15,12 @@ mod files_lane;
 mod prefix;
 mod unreadable_tip;
 
-#[doc(hidden)]
-pub use checkpoint::checkpoint_if_changed_and_tag_workspace;
 pub use checkpoint::{
     checkpoint, checkpoint_if_changed, checkpoint_onto_existing_head,
     checkpoint_with_source_reader, CheckpointArgs, CheckpointReceipt,
 };
+#[doc(hidden)]
+pub use checkpoint::{checkpoint_if_changed_and_tag_workspace, WorkspaceSave};
 pub use files_lane::{captured_files_lane, captured_files_lane_with_notices, Notice};
 pub use prefix::{save_onto_internal_head, save_prefix, SaveArgs, SaveReceipt};
 pub use unreadable_tip::unreadable_tip;

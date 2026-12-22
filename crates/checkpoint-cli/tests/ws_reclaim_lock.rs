@@ -412,6 +412,34 @@ fn a_reclaim_while_a_protect_run_saves_is_busy_and_the_release_stands() {
     assert_eq!(text(&record, &["released_at"]), released);
 }
 
+/// A run and a `ws save` that read the files at different times: the head ends with
+/// the newer ones, whichever of the two comes to store its own last.
+#[cfg(target_os = "linux")]
+#[test]
+fn of_a_run_and_a_save_by_hand_the_newer_files_are_the_last() {
+    let run = &["protect", "--run", "--json"][..];
+    let hand = &["ws", "save", "alpha", "--json"][..];
+    for (slow, quick) in [(run, hand), (hand, run)] {
+        let sb = Sandbox::new("protect-beside");
+        let (id, tree) = protected_and_released(&sb);
+        fs::write(tree.join("work"), "old").unwrap();
+        let out = ckpt_paused_at(&sb, slow, "save:captured-before-lock", || {
+            fs::write(tree.join("work"), "new").unwrap();
+            let out = sb.ckpt(quick);
+            assert_eq!(out.code, 0, "{quick:?}: {}{}", out.stdout, out.stderr);
+        });
+        assert_eq!(out.code, 0, "{slow:?}: {}{}", out.stdout, out.stderr);
+        let back = sb.0.join("back");
+        let out = sb.ckpt(&["materialize", &id, back.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(
+            fs::read_to_string(back.join("work")).unwrap(),
+            "new",
+            "{slow:?}"
+        );
+    }
+}
+
 /// The record of a worktree that Git moved is not changed under a reclaim.
 #[cfg(target_os = "linux")]
 #[test]

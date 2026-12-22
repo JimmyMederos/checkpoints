@@ -30,7 +30,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::{
     self, public_record, Location, Plan, ReclaimOptions, ReclaimPlan, ReclaimReport, RescueState,
-    ResumePlan, SaveOutcome, VcsReclaim,
+    ResumePlan, SaveOutcome, SavedBy, VcsReclaim,
 };
 use checkpoint_workspace::registry::{
     Record, Registry, STATE_CREATING, STATE_DAMAGED, STATE_HELD, STATE_PRESERVED,
@@ -84,7 +84,7 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
-    let outcome = save_one(&registry, &opened.config, &record)?;
+    let outcome = save_one(&registry, &opened.config, &record, SavedBy::Hand)?;
     emit(
         parsed,
         &saved_json(&outcome),
@@ -94,11 +94,12 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     Ok(0)
 }
 
-/// `ws save` of one workspace; `ckpt protect` saves each with it.
+/// The save of one workspace, by `ws save` or by a run of `ckpt protect`.
 pub(crate) fn save_one(
     registry: &Registry,
     config: &StoreConfig,
     record: &Record,
+    by: SavedBy,
 ) -> Result<SaveOutcome, CheckpointError> {
     // Refused only when the workspace is, holds or sits inside the
     // interrupted restore's directory, or its head is one the record relies
@@ -110,7 +111,7 @@ pub(crate) fn save_one(
         reclaim::head_name(&record.workspace_id),
     )?;
     let ident = reclaim::identity_from(config.project_id(), config.root_id());
-    reclaim::save_workspace(registry, &ident, record)
+    reclaim::save_workspace(registry, &ident, record, by)
 }
 
 /// The `ws save --json` document (schema 1):

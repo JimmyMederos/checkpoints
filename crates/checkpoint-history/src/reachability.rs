@@ -16,7 +16,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use checkpoint_cas::BlobReader;
-use checkpoint_format::{JsonObject, JsonValue};
+use checkpoint_format::heads::is_workspace_head;
+use checkpoint_format::{JsonObject, JsonValue, RecordId};
 
 use crate::error::{refusal, Error};
 use crate::heads::HeadStoreReader;
@@ -298,6 +299,18 @@ pub fn collect_roots(
         ) {
             return Ok(outcome);
         } // MUTANT:roots-filter-rescue-heads
+        let before = js_field(head, "previous_checkpoint_id").unwrap_or(&JsonValue::Null);
+        // An older ckpt's `undo` moves a workspace's head off the saves of
+        // `ckpt protect`, which are in no journal row: the head alone says where
+        // it was. Kept while the record is there, or cannot be shown to be gone.
+        let is_gone = |id| matches!(stores.records.has(&id), Ok(false));
+        let id = before.as_str().and_then(|id| RecordId::new(id).ok());
+        let is_workspace = head
+            .as_object()
+            .is_some_and(|head| is_workspace_head(&name_str, head));
+        if is_workspace && id.is_some_and(|id| !is_gone(id)) {
+            add_root(&mut roots, &mut seen, RootKind::Head, &name_str, before);
+        }
         if js_field(head, "promoted").is_some_and(js_truthy) {
             // Promotion is a durable pin, recorded as its OWN root label.
             if let Some(outcome) = add_root(

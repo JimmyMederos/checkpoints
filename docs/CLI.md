@@ -1705,7 +1705,7 @@ build output too.
   protected (`ws/cannot-tell`), and nothing of it is changed: `ws adopt` says that it is
   this project's.
 - Then each worktree in which something changed since its last save is saved, as `ws save`
-  does it. A look at change times (`ctime`), sizes and inodes decides that, without what the
+  does it, but without a row in the journal (below). A look at change times (`ctime`), sizes and inodes decides that, without what the
   last save left out by a rule. A modified time that a program set back hides nothing from
   it. What a save leaves out is found out again for each look, and if that is something else
   than for the last save, or ckpt is another one, the worktree is saved. A look can miss a
@@ -1730,6 +1730,19 @@ looks at a released worktree refuses `ws/busy`. It also says what a save has not
 other disks, worktrees in it that are not protected themselves), and when a detached HEAD has commits
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
+
+**`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
+not in the journal, so `ckpt undo` is about the last thing that a person did, however many
+runs came since. Where that moved, made or deleted a workspace's head and a run has saved
+onto it since, `undo` and `redo` leave that head where it is, with every rescue head that the
+same command made for it. They say so, with the checkpoint that it would have gone to (action
+`kept` in the `receipt`), and the next `undo --escalate` goes on from there. ckpt 0.1.1 and
+older do not know this rule: their `undo` moves the head back all the same. `gc` keeps the
+save that it was moved off, and the next run gives it a head of its own.
+
+**A save meanwhile.** If the head gets another save while a run or `ws save` reads the
+files, what was read can be older: it is read again, and the second time `head/moved` is
+refused and nothing is saved.
 
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.

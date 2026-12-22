@@ -141,6 +141,7 @@ fn checkpoint_with_capture_source<F: VerbClock>(
             now.clone(),
             args,
             false,
+            None,
             source_reader,
         )?;
         // Housekeeping after the record and head are safely published, while
@@ -168,7 +169,7 @@ pub fn checkpoint_if_changed<F: VerbClock>(
     now: F,
     args: &CheckpointArgs<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
-    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, || Ok(()))
+    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, None, || Ok(()))
 }
 
 /// [`checkpoint`] (or, with `skip_unchanged`, [`checkpoint_if_changed`])
@@ -214,6 +215,7 @@ pub fn checkpoint_onto_existing_head<F: VerbClock>(
             args,
             skip_unchanged,
             None,
+            None,
         )?;
         publisher.consolidate_after_save(lock);
         let mut notices = lock_notice_rows(lock);
@@ -221,6 +223,19 @@ pub fn checkpoint_onto_existing_head<F: VerbClock>(
         receipt.notices = notices;
         Ok(receipt)
     })
+}
+
+/// A save of a workspace, for [`checkpoint_if_changed_and_tag_workspace`].
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceSave<'a> {
+    pub workspace_id: &'a str,
+    /// Not asked for by a person: no journal row says it, so that `undo` stays
+    /// about what a person did. The head has its mark from the first write on.
+    pub automatic: bool,
+    /// The checkpoint that the head was at before the files were read. If it is at
+    /// another one now, that can have newer files: `head/moved`, nothing is saved.
+    pub from: Option<&'a str>,
 }
 
 /// Save and freshly tag an explicit workspace head under one store lock.
@@ -241,7 +256,7 @@ pub fn checkpoint_if_changed_and_tag_workspace<F: VerbClock>(
     root_id: &str,
     now: F,
     args: &CheckpointArgs<'_>,
-    workspace_id: &str,
+    workspace: &WorkspaceSave<'_>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let head = args.head.ok_or_else(|| {
         refusal(
@@ -250,8 +265,10 @@ pub fn checkpoint_if_changed_and_tag_workspace<F: VerbClock>(
             JsonObject::new(),
         )
     })?;
-    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, || {
-        tag_workspace_after_checkpoint(publisher, head, workspace_id)
+    let id = workspace.workspace_id;
+    let workspace = Some(workspace);
+    checkpoint_if_changed_then(publisher, project_id, root_id, now, args, workspace, || {
+        tag_workspace_after_checkpoint(publisher, head, id)
     })
 }
 
@@ -274,6 +291,7 @@ fn checkpoint_if_changed_then<F: VerbClock>(
     root_id: &str,
     now: F,
     args: &CheckpointArgs<'_>,
+    workspace: Option<&WorkspaceSave<'_>>,
     after_publication: impl FnOnce() -> Result<(), CheckpointError>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let root = publisher.paths().root.clone();
@@ -287,6 +305,7 @@ fn checkpoint_if_changed_then<F: VerbClock>(
             now.clone(),
             args,
             true,
+            workspace,
             None,
         )?;
         publisher.consolidate_after_save(lock);
@@ -363,6 +382,7 @@ fn checkpoint_locked<F: VerbClock>(
     now: F,
     args: &CheckpointArgs<'_>,
     skip_unchanged: bool,
+    workspace: Option<&WorkspaceSave<'_>>,
     source_reader: Option<&super::CaptureSourceReader<'_>>,
 ) -> Result<CheckpointReceipt, CheckpointError> {
     let paths = publisher.paths();
@@ -404,6 +424,17 @@ fn checkpoint_locked<F: VerbClock>(
         .as_ref()
         .and_then(|head| head.get("checkpoint_id"))
         .and_then(JsonValue::as_str);
+    if workspace.is_some_and(|workspace| workspace.from != tip) {
+        return Err(refusal(
+            "head/moved",
+            format!(
+                "head {chosen} got another save while the files for this one were read, so \
+                 nothing was saved: run it again"
+            ),
+            JsonObject::from([("name", JsonValue::from(chosen.as_str()))]),
+        ));
+    }
+    let automatic_of = workspace.filter(|w| w.automatic).map(|w| w.workspace_id);
     let parent = match args.parent.or(tip) {
         Some(id) => {
             let read = records.read(&checkpoint_format::RecordId::new(id)?);
@@ -573,7 +604,11 @@ fn checkpoint_locked<F: VerbClock>(
         &record_id,
         head_before.as_ref(),
         args.promote,
+        automatic_of,
         |head| {
+            if automatic_of.is_some() {
+                return Ok(());
+            }
             let mut forward = head_state(&heads_reader, &snapshot_names)?;
             let mut named = forward
                 .get("heads")
@@ -600,14 +635,20 @@ fn checkpoint_locked<F: VerbClock>(
         "forward",
         JsonValue::Object(head_state(&heads_reader, &snapshot_names)?),
     );
-    let damage = journal_intent::finish(
-        publisher.rooted(),
-        &intent,
-        &journal,
-        &entry,
-        &chosen,
-        &record_id,
-    )?;
+    let damage = if automatic_of.is_some() {
+        // One that is still there could not be finished, and is overtaken now.
+        let _ = publisher.rooted().remove_entry(&intent);
+        None
+    } else {
+        journal_intent::finish(
+            publisher.rooted(),
+            &intent,
+            &journal,
+            &entry,
+            &chosen,
+            &record_id,
+        )?
+    };
     if let Some(damage) = damage {
         // A pending save finished above may have said it already.
         notices.retain(|notice| notice.get("code") != damage.get("code"));

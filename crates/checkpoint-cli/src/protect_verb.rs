@@ -99,8 +99,9 @@ fn go(
     saves: bool,
 ) -> Result<Done, CliError> {
     let registry = &Registry::open(&opened.root).leaving_trees_alone();
+    let by = checkpoint_workspace::reclaim::SavedBy::Run;
     let save =
-        |record: &Record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record);
+        |record: &Record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record, by);
     let run = Run {
         registry,
         project,

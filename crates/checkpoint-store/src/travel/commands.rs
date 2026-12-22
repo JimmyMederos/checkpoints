@@ -104,7 +104,10 @@ pub fn undo<F: VerbClock>(
             )
         })?;
 
-        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
+        // Without it nothing says where the entry left a head.
+        let forward = target.get("forward").and_then(JsonValue::as_object);
+        let left = forward.cloned().unwrap_or_default();
+        let receipt = travel(&heads, &reader, &inverse, &left)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -137,6 +140,16 @@ pub fn undo<F: VerbClock>(
             notices,
         })
     })
+}
+
+fn travel(
+    heads: &HeadStore<'_>,
+    reader: &StoreReader,
+    to: &JsonObject,
+    left: &JsonObject,
+) -> Result<ApplyReceipt, CheckpointError> {
+    let root = &reader.paths.root;
+    apply_head_state(heads, &reader.heads, &reader.records, root, to, Some(left))
 }
 
 /// What [`redo`] hands back.
@@ -273,7 +286,12 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
                 )
             })?;
 
-        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
+        let inverse = target.as_object().and_then(|row| row.get("inverse"));
+        let left = inverse
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let receipt = travel(&heads, &reader, &forward, &left)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));

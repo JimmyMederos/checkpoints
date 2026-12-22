@@ -4,9 +4,10 @@
 //! One run compares `git worktree list` with the registry. What is new is
 //! registered and what was moved is followed, both as `ws adopt` does it; of
 //! what Git no longer has the record becomes `removed`. Then each worktree in
-//! which something changed is saved, as `ws save` does it. What a run saw is in
-//! `workspaces/protect.json`, by workspace, for the next one. `ckpt protect status`
-//! is the same look, which saves nothing.
+//! which something changed is saved, as `ws save` does it, but without a
+//! journal row. What a run saw is in `workspaces/protect.json`, by workspace,
+//! for the next one. `ckpt protect status` is the same look, which saves
+//! nothing.
 //!
 //! No program that makes, moves or removes a worktree is asked or stopped: there
 //! is no Git hook, no lock and no file of ckpt's in the worktree, so one can go at
@@ -170,7 +171,7 @@ fn parse(out: &[u8]) -> Vec<Listed> {
     all
 }
 
-/// `ws save` of a workspace.
+/// The save of a workspace by a run ([`crate::reclaim::SavedBy::Run`]).
 pub type Save<'a> = &'a dyn Fn(&Record) -> Result<crate::reclaim::SaveOutcome, CheckpointError>;
 
 /// One look at the worktrees of a project.

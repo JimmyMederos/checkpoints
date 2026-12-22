@@ -1016,6 +1016,9 @@ restore?, store?, worktree?}`.
 nothing else. State `removed` is history, like `reclaimed`: Git no longer has the worktree
 (`removed_at`). A `name` that reads as a path (`.`, `..`, or with `/` or `\`) makes the
 record damaged.
+A head that a run of `ckpt protect` moved last has `last_move_reason: "automatic save"`, and
+no journal row has that move. The head of a workspace (by its field `workspace`, or its name
+`ws-<16 hex>`) also roots its `previous_checkpoint_id` for `gc`, while that record is there.
 `workspaces/protect.json` is what the runs of `ckpt protect` saw, by workspace. It can be
 deleted: the next run then saves every worktree again.
 

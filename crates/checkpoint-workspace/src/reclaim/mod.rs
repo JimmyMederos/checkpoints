@@ -77,7 +77,7 @@ pub(crate) use rescue::{
 };
 pub use rescue::{
     head_name, require_project_head, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome,
-    SaveReceipt, StoreIdentity,
+    SaveReceipt, SavedBy, StoreIdentity,
 };
 /// The programs that use `tree`, or that it cannot be told (Windows; `None`
 /// there says that nobody does, and elsewhere nothing: the processes are in

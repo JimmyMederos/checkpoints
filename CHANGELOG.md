@@ -9,7 +9,9 @@
   again for what changed; nothing repeats it by itself yet. A worktree that Git removed gets
   the new state `removed` and the command that brings its files back, and `ckpt protect
   status` looks at each worktree, and says what is not protected and why. A new worktree at
-  the path of an old one no longer goes on with that one's saves. See
+  the path of an old one no longer goes on with that one's saves. What the runs save is
+  not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
+  head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
 - **A checkpoint stores only the part of its file list that changed.** Each save wrote the
   whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
@@ -28,6 +30,9 @@
 - **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
   can be in a pack with something to collect; the collection refused then, each time, while
   `verify` said intact. It takes the good copy now, as does the merge of small packs.
+- **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
+  save` at the same time, the one that had read its files first could be the last to store
+  them. It reads them again now.
 - **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
   changed line takes a third less time and half the memory.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
