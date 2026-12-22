@@ -44,8 +44,10 @@ impl Registry {
                 return Err(refusal(
                     "ws/not-ready",
                     format!(
-                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back",
-                        record.name, record.state
+                        "workspace {} is {}, not ready: only a ready workspace can be released or taken back{}",
+                        record.name,
+                        record.state,
+                        crate::reclaim::advice::and_if_removed(&self.store, record)
                     ),
                     details,
                 ));

@@ -104,12 +104,15 @@ pub(crate) fn registration_of(dotgit: &Path, common: &Path) -> Option<PathBuf> {
     same_place.then_some(real)
 }
 
-/// Where `p` lies, for comparing paths: resolved lexically, its parent
-/// resolved through the filesystem (the leaf itself may be gone).
+/// Where `p` lies, for comparing paths: its parent resolved through the
+/// filesystem (the leaf itself may be gone), which follows a link before a `..`
+/// behind it, and lexically where that is not there.
 pub(crate) fn place_of(p: &Path) -> Option<PathBuf> {
-    let p = checkpoint_fs::lexical_resolve(p);
-    let parent = checkpoint_fs::ntfs::real_path(p.parent()?).ok()?;
-    Some(parent.join(p.file_name()?))
+    let at = |p: &Path| {
+        let parent = checkpoint_fs::ntfs::real_path(p.parent()?).ok()?;
+        Some(parent.join(p.file_name()?))
+    };
+    at(p).or_else(|| at(&checkpoint_fs::lexical_resolve(p)))
 }
 
 /// The forms of a path that identify the place it names, for comparing

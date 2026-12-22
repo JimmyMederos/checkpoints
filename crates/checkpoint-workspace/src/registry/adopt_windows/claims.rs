@@ -361,6 +361,7 @@ mod tests {
             last_seen_at: "2026-12-06T00:00:00.000Z".into(),
             rescue_head: None,
             released_at: None,
+            worktree: None,
             session: None,
             marker_nonce: "own".into(),
             reclaim: None,

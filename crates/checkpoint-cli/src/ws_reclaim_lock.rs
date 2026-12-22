@@ -31,8 +31,9 @@ pub(crate) fn hold_judged(
 /// Refuse `ws/stale-changed` when the record of `judged` is no longer the one
 /// that was judged (another run acted on it between the report and the lock).
 /// Everything the action reads from the judged record is compared: its
-/// state and incarnation, its session and release (a candidate whose session
-/// began or whose release was taken back is not planned or rescued), and the
+/// state and incarnation, its path, its session and release (a candidate whose
+/// session began or whose release was taken back is not planned or rescued), when
+/// it was last seen and saved (somebody worked in it since), and the
 /// whole reclaim operation (a `finish` never gates on a history snapshot
 /// another run renewed meanwhile).
 fn unchanged_since_judged(registry: &Registry, judged: &Record) -> Result<(), CheckpointError> {
@@ -41,6 +42,8 @@ fn unchanged_since_judged(registry: &Registry, judged: &Record) -> Result<(), Ch
         (
             r.state.clone(),
             r.marker_nonce.clone(),
+            r.path.clone(),
+            (r.last_seen_at.clone(), r.rescue_head.clone()),
             r.session.clone(),
             r.released_at.clone(),
             r.reclaim.clone(),
@@ -52,7 +55,7 @@ fn unchanged_since_judged(registry: &Registry, judged: &Record) -> Result<(), Ch
     Err(refusal(
         "ws/stale-changed",
         format!(
-            "{} changed after it was judged (it is {} now: another run acted on it); nothing \
+            "{} changed after it was judged (it is {} now: another run acted on it, or saved it); nothing \
              was written",
             judged.name, now.state
         ),

@@ -619,6 +619,7 @@ pub(super) fn new_records(plan: &RecyclePlan) -> Result<(Record, RecycleInfo), C
         last_seen_at: now.clone(),
         rescue_head: None,
         released_at: None,
+        worktree: None,
         session: None,
         marker_nonce: nonce.clone(),
         reclaim: None,

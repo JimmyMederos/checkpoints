@@ -301,6 +301,10 @@ fn ends_it(store: &Path, record: &Record) -> String {
             "It is ended already, and the record is the way back to its files: {} shows how",
             advice::restore_command(store, record, &["--dry-run"])
         ),
+        STATE_REMOVED => {
+            let gone = advice::if_removed(store, record).unwrap_or_default();
+            format!("It is ended already, and the record is the way back to its files. {gone}")
+        }
         _ => "The record is all that says what became of it".to_string(),
     }
 }

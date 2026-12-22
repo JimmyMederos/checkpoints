@@ -46,7 +46,9 @@ fn fate(path: &str, is_dir: bool) -> Option<Fate> {
     // fetch brings its own again), none of which keeps an object from being
     // pruned. And the paths a sparse checkout wrote, which are nothing without
     // its settings. What an operation needs to go on is not here.
-    const DROPS: [&str; 17] = [
+    const DROPS: [&str; 18] = [
+        // Whose worktree it was: the new workspace gets its own.
+        crate::registry::worktree::ID_FILE,
         "ADD_EDIT.patch",
         "addp-hunk-edit.diff",
         "COMMIT_EDITMSG",
@@ -463,6 +465,7 @@ mod tests {
         let told = |path: &str| (fate(path, false), fate(path, true));
         assert_eq!(told("HEAD"), (Some(Fate::Stays), None));
         assert_eq!(told("ORIG_HEAD"), (Some(Fate::Drops), None));
+        assert_eq!(told("ckpt-id"), (Some(Fate::Drops), None));
         assert_eq!(told("refs/worktree/a/b").0, Some(Fate::OwnRef));
         assert_eq!(told("logs/refs"), (None, Some(Fate::Within)));
         assert_eq!(told("logs/ORIG_HEAD").0, Some(Fate::Stays));

@@ -95,6 +95,34 @@ fn a_recycled_workspace_has_a_fresh_ones_worktree_state() {
     assert_eq!(last.trim(), "by agent-2");
 }
 
+/// HAZARDS H213: the id of `ckpt protect` says which workspace a worktree is,
+/// and a recycled tree is another one's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recycled_workspace_does_not_go_on_with_the_old_ones_id() {
+    if !sudo_ok("a_recycled_workspace_does_not_go_on_with_the_old_ones_id") {
+        return;
+    }
+    let (w, c1, c2) = world("clean-start-id");
+    let ws = agent_day(&w, "agent-1", &c1);
+    ok(&w, &["ws", "release", "agent-1", "--undo"]);
+    let id_file = admin(&w, &ws).join("ckpt-id");
+    let id = || fs::read_to_string(&id_file).unwrap();
+    ok(&w, &["protect", "--run"]);
+    let old = id();
+    ok(&w, &["ws", "release", "agent-1"]);
+    let args = ["ws", "new", "agent-2", "--recycle-from", "agent-1"];
+    let doc = ok(&w, &[&args[..], &["--sudo-scan", "--rev", &c2]].concat());
+    assert_eq!(text(&doc, &["action"]), "recycled");
+    assert!(!id_file.exists());
+    let run = ok(&w, &["protect", "--run"]);
+    assert_ne!(id(), old);
+    let new = text(&doc, &["workspace", "workspace_id"]);
+    assert!(id().starts_with(new), "{}", id());
+    assert_eq!(get(&run, &["registered"]).as_int(), Some(0));
+    assert_exact(&w, &ws, &c2);
+}
+
 /// Without `extensions.worktreeConfig` a fresh worktree has no
 /// `config.worktree`; one the previous agent left would come into force as
 /// soon as somebody turned the extension on.

@@ -131,6 +131,10 @@ const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
         "this workspace subcommand has not been reviewed for macOS",
     ),
     (
+        "protect",
+        "which worktree is which has not been reviewed for macOS",
+    ),
+    (
         "upgrade",
         "store-wide migration has not been reviewed for macOS",
     ),
@@ -287,6 +291,17 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
 
 /// Windows: the workspace verbs that delete or replace trees.
 fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
+    if parsed.command == "protect" {
+        return Err(refusal(
+            UNSUPPORTED_ON_PLATFORM,
+            "`ckpt protect` is not supported on Windows yet: which worktree is which is not told \
+             there. `ckpt ws adopt` and `ckpt ws save` register and save one. Nothing was changed.",
+            JsonObject::from([
+                ("verb", JsonValue::from("protect")),
+                ("platform", JsonValue::from("windows")),
+            ]),
+        ));
+    }
     if parsed.command != "ws" {
         return Ok(());
     }
@@ -358,6 +373,7 @@ mod tests {
     fn verbs_that_delete_or_replace_trees_are_refused_on_windows() {
         for words in [
             &["ws"][..],
+            &["protect"],
             &["ws", "setup-holder-scan"],
             &["ws", "no-such-verb"],
         ] {

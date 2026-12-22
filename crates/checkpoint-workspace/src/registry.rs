@@ -81,11 +81,13 @@ mod adopt_windows;
 pub(crate) use adopt_windows::{a_place_for_a_restore, resolved};
 mod forget;
 mod git_exclude;
+mod live;
 mod ops;
 #[cfg(target_os = "macos")]
 pub(crate) use git_exclude::append_marker_at;
 pub(crate) use git_exclude::exclude_marker_from_git;
-pub use git_exclude::{exclude_store, StoreExclusion};
+pub use git_exclude::{exclude_store, git_ignores, StoreExclusion};
+pub use live::liveness;
 mod own;
 pub(crate) mod owner;
 mod reclaim_lock;
@@ -94,12 +96,14 @@ mod release;
 mod session;
 mod state;
 mod streams;
+pub(crate) mod worktree;
 
 pub use forget::{split_rescue, KeptHead, SplitRescue};
 pub use owner::Owner;
 pub use session::{Session, SessionEnd};
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
+pub use worktree::{is_linked, WorktreeInfo};
 
 use records::*;
 
@@ -199,10 +203,16 @@ pub fn leftover_lock(record: &Record) -> Option<PathBuf> {
     crate::restore::git::own_ready_lock(record)
 }
 
-/// A record that is history: its tree was reclaimed, or handed to another
-/// workspace by a recycle. It claims no path and holds no name.
+/// History, like [`STATE_RECLAIMED`]: Git no longer has the worktree
+/// (`git worktree remove`, by whatever program). What was saved of it stays on
+/// its head, and `worktree` says how it was found out. Schema 1: an older
+/// ckpt acts on no state that it does not know.
+pub const STATE_REMOVED: &str = "removed";
+
+/// A record that is history: its tree was reclaimed, removed by Git, or
+/// handed to another workspace by a recycle. It claims no path and holds no name.
 pub fn is_history(state: &str) -> bool {
-    state == STATE_RECLAIMED || state == STATE_RECYCLED
+    [STATE_RECLAIMED, STATE_RECYCLED, STATE_REMOVED].contains(&state)
 }
 /// `create.phase` while the tree is not yet in place.
 pub const CREATE_INTENT: &str = "intent";
@@ -290,6 +300,8 @@ pub struct Record {
     /// On a workspace `ws new --recycle` made: the released workspace whose
     /// tree it took over.
     pub recycled_from: Option<RecycledFrom>,
+    /// Which of Git's worktrees it is, once that was written down.
+    pub worktree: Option<WorktreeInfo>,
     /// The real path of the store this record was last written in: a record
     /// that names another one, which is there and has it, is a copy
     /// ([`Registry::owner`]). `None` in a record of ckpt 0.1.0, and after that
@@ -717,6 +729,9 @@ pub enum PathState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkerState {
     Ok,
+    /// There is none, but the id in Git's folder of the worktree is the
+    /// record's: `ckpt protect` writes nothing into a worktree.
+    ById,
     Missing,
     /// A marker is there but names another workspace or another nonce.
     Mismatch,
@@ -734,7 +749,7 @@ pub struct Liveness {
 
 impl Liveness {
     pub fn is_ok(&self) -> bool {
-        self.path == PathState::Ok && self.marker == MarkerState::Ok
+        self.path == PathState::Ok && matches!(self.marker, MarkerState::Ok | MarkerState::ById)
     }
 }
 
@@ -746,6 +761,13 @@ pub struct Marker {
 }
 
 impl Marker {
+    fn of(record: &Record) -> Marker {
+        Marker {
+            workspace_id: record.workspace_id.clone(),
+            marker_nonce: record.marker_nonce.clone(),
+        }
+    }
+
     fn to_bytes(&self, store: &Path) -> Result<Vec<u8>, CheckpointError> {
         let mut bytes = canonical_bytes(&JsonValue::Object(JsonObject::from([
             ("schema", JsonValue::Int(REGISTRY_SCHEMA)),
@@ -829,6 +851,8 @@ pub struct Registry {
     /// guard the caller holds (`Registry::with_restore_record`), or, given
     /// none, looked up from the store root without following anything.
     pub(crate) restore_record: Option<crate::reclaim::RestoreRecordReader>,
+    /// See [`Registry::leaving_trees_alone`].
+    leaves_trees_alone: bool,
 }
 
 fn detail(pairs: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonObject {
@@ -878,16 +902,22 @@ fn reads_as_a_flag(name: &str) -> bool {
     name == "-m" || name.starts_with("--")
 }
 
+/// `.`, `..` and what has a separator is a path wherever a workspace is given,
+/// and never a name.
+fn reads_as_a_path(name: &str) -> bool {
+    name == "." || name == ".." || name.contains(['/', '\\'])
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<(), CheckpointError> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME_BYTES
-        || name
-            .chars()
-            .any(|c| c.is_control() || c == '/' || c == '\\');
+        || reads_as_a_path(name)
+        || name.chars().any(char::is_control);
     if bad {
         return Err(refusal(
             "ws/bad-name",
-            "a workspace name is 1-128 characters with no slashes or control characters",
+            "a workspace name is 1-128 characters with no slashes or control characters, and not \
+             `.` or `..`",
             detail([("name", JsonValue::from(name))]),
         ));
     }
@@ -919,17 +949,17 @@ fn derived_name(tree: &Path) -> String {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
-    let cleaned: String = base
-        .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
-        .take(MAX_NAME_BYTES - 8)
-        .collect();
+    let is_bad = |c: char| c.is_control() || c == '/' || c == '\\';
+    let mut cleaned = base.replace(is_bad, "_");
+    while cleaned.len() > MAX_NAME_BYTES - 8 {
+        cleaned.pop();
+    }
     let name = if reads_as_a_flag(&cleaned) {
         cleaned.trim_start_matches('-')
     } else {
         &cleaned
     };
-    if name.is_empty() {
+    if ["", "-"].contains(&name) || reads_as_a_path(name) {
         "workspace".to_string()
     } else {
         name.to_string()
@@ -959,39 +989,6 @@ fn read_marker(tree: &PlatformRootedDir) -> Result<MarkerRead, CheckpointError> 
         None => MarkerRead::Absent,
         Some(bytes) => Marker::parse(&bytes).map_or(MarkerRead::Foreign, MarkerRead::Valid),
     })
-}
-
-/// The cheap check `ws list` makes for one record.
-pub fn liveness(record: &Record) -> Liveness {
-    let path = Path::new(&record.path);
-    let path_state = match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => PathState::Ok,
-        Ok(_) => PathState::NotDirectory,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PathState::Missing,
-        Err(e) => PathState::Unreadable(e.to_string()),
-    };
-    if path_state != PathState::Ok {
-        return Liveness {
-            path: path_state,
-            marker: MarkerState::NotChecked,
-        };
-    }
-    let marker = match PlatformRootedDir::open(path).and_then(|dir| read_marker(&dir)) {
-        Ok(MarkerRead::Absent) => MarkerState::Missing,
-        Ok(MarkerRead::Foreign) => MarkerState::Mismatch,
-        Ok(MarkerRead::Valid(m)) => {
-            if m.workspace_id == record.workspace_id && m.marker_nonce == record.marker_nonce {
-                MarkerState::Ok
-            } else {
-                MarkerState::Mismatch
-            }
-        }
-        Err(err) => MarkerState::Unreadable(err.message),
-    };
-    Liveness {
-        path: path_state,
-        marker,
-    }
 }
 
 #[cfg(test)]
