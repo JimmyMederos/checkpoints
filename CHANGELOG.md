@@ -19,6 +19,9 @@
 - **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
   can be in a pack with something to collect; the collection refused then, each time, while
   `verify` said intact. It takes the good copy now, as does the merge of small packs.
+- **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
+  changed line takes a third less time and half the memory. A process that saves many
+  times reads it again only if something else has written to it.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

@@ -4,13 +4,13 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::heads::head_filename;
 use checkpoint_format::layout::CURRENT_HEAD_FILE;
 use checkpoint_format::{
-    canonical_bytes, parse_json_bytes, sha256_hex, CheckpointError, JsonObject, JsonValue,
+    canonical_bytes, parse_json_bytes, CheckpointError, JsonObject, JsonValue,
 };
 use checkpoint_fs::{rooted::AppendParentSync, ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::heads::HeadStoreReader;
 
 use crate::heads::HeadStore;
-use crate::journal::{damage_notice, CommandJournal};
+use crate::journal::{damage_notice, tail_digest, CommandJournal};
 use crate::verbs::head_state;
 use crate::Publisher;
 
@@ -28,10 +28,7 @@ pub(super) fn stage(
     let receipt = JsonObject::from([
         ("entry", JsonValue::Object(entry.clone())),
         ("request", request.clone()),
-        (
-            "journal_tail",
-            tail_digest(journal.scan_past_damage()?.rows.last())?,
-        ),
+        ("journal_tail", journal.end(root)?.end.tail()),
     ]);
     root.durable_write(
         rel,
@@ -95,15 +92,15 @@ pub(super) fn recover(
         if !skip_unchanged {
             return Ok(None);
         }
-        let scan = journal.scan_past_damage()?;
-        let mut found = if scan.rows.iter().any(|row| records_tip(row, name, live)) {
+        let known = journal.end(root)?;
+        let mut found = if known.end.records(name, live) {
             Recovery::default()
         } else {
             uncertain().unwrap_or_default()
         };
         found
             .notices
-            .extend(scan.damage.as_ref().map(damage_notice));
+            .extend(known.end.damage.as_ref().map(damage_notice));
         Ok(Some(found))
     };
     let Some(bytes) = root.read_file_bounded(rel, ByteBudget::JOURNAL_LINE)? else {
@@ -260,17 +257,6 @@ fn matches_entry(row: &JsonObject, entry: &JsonObject) -> Result<bool, Checkpoin
     Ok(true)
 }
 
-fn records_tip(row: &JsonValue, name: &str, live: &JsonObject) -> bool {
-    row.as_object()
-        .and_then(|row| object(row, "forward"))
-        .and_then(|forward| object(forward, "heads"))
-        .and_then(|heads| object(heads, name))
-        .is_some_and(|head| {
-            head.get("checkpoint_id") == live.get("checkpoint_id")
-                && head.get("previous_checkpoint_id") == live.get("previous_checkpoint_id")
-        })
-}
-
 fn object<'a>(value: &'a JsonObject, field: &str) -> Option<&'a JsonObject> {
     value.get(field).and_then(JsonValue::as_object)
 }
@@ -280,12 +266,6 @@ fn same_value(a: Option<&JsonValue>, b: Option<&JsonValue>) -> Result<bool, Chec
         (Some(a), Some(b)) => Ok(a == b || canonical_bytes(a)? == canonical_bytes(b)?),
         _ => Ok(a.is_none() && b.is_none()),
     }
-}
-
-fn tail_digest(row: Option<&JsonValue>) -> Result<JsonValue, CheckpointError> {
-    row.map(|row| canonical_bytes(row).map(|bytes| JsonValue::from(sha256_hex(&bytes))))
-        .transpose()
-        .map(|value| value.unwrap_or(JsonValue::Null))
 }
 
 fn notice(code: &str, message: String) -> JsonObject {

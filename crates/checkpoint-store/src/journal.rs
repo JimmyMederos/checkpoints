@@ -52,10 +52,18 @@
 //!   verbatim (canonical bytes make the key order invisible anyway).
 
 use std::path::{Path, PathBuf};
+use std::sync::MutexGuard;
 
 use checkpoint_format::{canonical_bytes, CheckpointError, JsonObject, JsonValue};
 use checkpoint_fs::{rooted::AppendParentSync, PlatformRootedDir, PublishOptions};
 use checkpoint_history::{JournalDamage, JournalReader};
+
+mod end;
+
+use end::Known;
+#[cfg(test)]
+pub(crate) use end::READS;
+pub(crate) use end::{tail_digest, KnownEnd};
 
 use crate::publish::Publisher;
 use crate::record::flatten;
@@ -122,6 +130,7 @@ pub(crate) fn damage_notice(damage: &JournalDamage) -> JsonObject {
 pub struct CommandJournal {
     root: PathBuf,
     authority: Option<PlatformRootedDir>,
+    known_end: KnownEnd,
     now_epoch_ms: Box<dyn Fn() -> u64 + Send>,
 }
 
@@ -132,6 +141,7 @@ impl CommandJournal {
         CommandJournal {
             root: root.as_ref().to_path_buf(),
             authority: None,
+            known_end: KnownEnd::default(),
             now_epoch_ms: Box::new(|| {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -158,6 +168,7 @@ impl CommandJournal {
     ) -> Result<Self, CheckpointError> {
         let mut journal = Self::new(&publisher.paths().root).with_now_epoch_ms(now);
         journal.authority = Some(publisher.rooted().try_clone()?);
+        journal.known_end = publisher.journal_end().clone();
         Ok(journal)
     }
 
@@ -195,6 +206,15 @@ impl CommandJournal {
     /// [`Self::scan`] that passes over damaged lines and reports them.
     pub(crate) fn scan_past_damage(&self) -> Result<JournalScan, CheckpointError> {
         self.reader()?.scan_past_damage().map_err(flatten)
+    }
+
+    /// What a save needs of the journal, read again only if it was changed by
+    /// somebody else. The caller holds the store lock.
+    pub(crate) fn end(
+        &self,
+        authority: &PlatformRootedDir,
+    ) -> Result<MutexGuard<'_, Known>, CheckpointError> {
+        self.known_end.read(authority, &self.root)
     }
 
     /// Every parsed row (`entries`).
@@ -268,9 +288,8 @@ impl CommandJournal {
                 &opened
             }
         };
-        let scan = JournalReader::from_authority(authority, &self.root)?
-            .scan_past_damage()
-            .map_err(flatten)?;
+        let mut known = self.end(authority)?;
+        let end = &mut known.end;
 
         // HEAL THE TORN TAIL BEFORE WRITING PAST IT: an append
         // would convert the tail tear into an interior tear permanently, so
@@ -279,8 +298,11 @@ impl CommandJournal {
         // after writing the new row, including when repair replaced the file.
         // The rewrite keeps only lines that parse, so a journal with damaged
         // lines is never rewritten: its torn line gets a newline and stays.
-        let heal = scan.torn.is_some() && scan.damage.is_none();
+        let heal = end.torn && end.damage.is_none();
         if heal {
+            let scan = JournalReader::from_authority(authority, &self.root)?
+                .scan()
+                .map_err(flatten)?;
             let mut payload =
                 Vec::with_capacity(scan.intact.iter().map(|line| line.len() + 1).sum::<usize>());
             for line in &scan.intact {
@@ -288,7 +310,7 @@ impl CommandJournal {
                 payload.push(b'\n');
             }
             authority.publish_synced_file_at_root(JOURNAL_FILE, &payload)?;
-        } else if scan.unterminated_tail {
+        } else if end.unterminated_tail {
             // Keep the exact bytes of the last line and make the separator
             // durable before appending the next row.
             authority.append_regular_file_with_parent_sync(
@@ -306,8 +328,8 @@ impl CommandJournal {
         crate::seam::crash_point(JOURNAL_HEAL_CRASH_POINT);
 
         // A torn line that was kept is damage from now on: the notice names it.
-        let mut damage = scan.damage;
-        let kept_torn = scan.torn.is_some() && !heal;
+        let mut damage = end.damage.clone();
+        let kept_torn = end.torn && !heal;
         if let (true, Some(damage)) = (kept_torn, &mut damage) {
             damage.lines.push(damage.total_lines);
         }
@@ -315,7 +337,7 @@ impl CommandJournal {
         // SEQ IS A MONOTONE COUNTER, NOT A ROW COUNT: the highest one the
         // file can have held + 1, seeded at 1. Row removal from the OLD end
         // cannot walk this backwards. A torn line kept above counts too.
-        let seq = scan.highest_seq.saturating_add(1 + i64::from(kept_torn));
+        let seq = end.highest_seq.saturating_add(1 + i64::from(kept_torn));
 
         // {seq, ts, ...entry} — the spread comes LAST, so
         // caller fields override; canonical bytes order keys canonically.
@@ -330,7 +352,7 @@ impl CommandJournal {
 
         let mut bytes = canonical_bytes(&row)?;
         bytes.push(b'\n');
-        if scan.intact.is_empty() && authority.metadata(JOURNAL_FILE)?.is_none() {
+        if authority.metadata(JOURNAL_FILE)?.is_none() {
             // The head may already be visible. Publish a complete, synced
             // first row before the directory barrier so a failed barrier
             // leaves the row available to a retry that sees an unchanged head.
@@ -342,13 +364,18 @@ impl CommandJournal {
                 PublishOptions::DURABLE,
             )?;
         } else {
-            let sync = sync_each || scan.torn.is_some() || scan.unterminated_tail;
+            let sync = sync_each || end.torn || end.unterminated_tail;
             authority.append_regular_file_with_parent_sync(
                 JOURNAL_FILE,
                 &bytes,
                 sync,
                 AppendParentSync::AfterWrite,
             )?;
+        }
+        if damage.is_none() {
+            known.appended(authority, &row)?;
+        } else {
+            known.forget();
         }
         Ok((row, damage.as_ref().map(damage_notice)))
     }

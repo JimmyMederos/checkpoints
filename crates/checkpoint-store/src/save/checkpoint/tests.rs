@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "journal_end_tests.rs"]
+mod journal_end;
+
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
