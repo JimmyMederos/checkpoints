@@ -14,39 +14,10 @@ use crate::fsio::Dir;
 use crate::hash::Oid;
 use crate::retained::{Buffer, Output, Retained};
 
-/// A ref with the object it finally points at.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ref {
-    /// Full name, `refs/heads/main`.
-    pub name: String,
-    /// The object id (after following symbolic refs).
-    pub oid: Oid,
-    /// For a symbolic ref, the ref it names (one step).
-    pub symref: Option<String>,
-}
-
-/// Every ref visible from one worktree, sorted by name.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RefList {
-    pub refs: Vec<Ref>,
-    /// Symbolic refs whose target does not exist. git ignores these (with a
-    /// warning); they are listed so a caller can see them.
-    pub dangling_symrefs: Vec<String>,
-}
-
-impl RefList {
-    pub fn get(&self, name: &str) -> Option<&Ref> {
-        self.refs
-            .binary_search_by(|r| r.name.as_str().cmp(name))
-            .ok()
-            .map(|i| &self.refs[i])
-    }
-
-    /// Refs whose name starts with `prefix` (e.g. `refs/remotes/`).
-    pub fn with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Ref> + 'a {
-        self.refs.iter().filter(move |r| r.name.starts_with(prefix))
-    }
-}
+/// Every ref visible from one worktree with the object it finally points at,
+/// sorted by name. A symbolic ref whose target does not exist is left out, as
+/// git does.
+type RefList = Vec<(String, Oid)>;
 
 /// What `HEAD` says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,7 +231,7 @@ impl Refs<'_> {
     }
 
     /// Loose and packed refs (loose wins), symbolic refs resolved.
-    pub fn all(&self, budget: &Budget) -> Result<Retained<RefList>> {
+    fn all(&self, budget: &Budget) -> Result<Retained<RefList>> {
         let mut raw_memory = budget.output();
         let mut raw: BTreeMap<String, Raw> = BTreeMap::new();
         let packed = self.packed(budget)?;
@@ -277,23 +248,14 @@ impl Refs<'_> {
             }
         }
         let mut output = budget.output();
-        let mut list = RefList {
-            refs: output.vec(raw.len())?,
-            dangling_symrefs: output.vec(raw.len())?,
-        };
+        let mut list: RefList = output.vec(raw.len())?;
         for (name, r) in &raw {
-            let (oid, symref) = match r {
-                Raw::Direct(o) => (Some(*o), None),
-                Raw::Symbolic(t) => (resolve_in(&raw, t)?, Some(t.as_str())),
+            let oid = match r {
+                Raw::Direct(o) => Some(*o),
+                Raw::Symbolic(t) => resolve_in(&raw, t)?,
             };
             if let Some(oid) = oid {
-                list.refs.push(Ref {
-                    name: output.string(name)?,
-                    oid,
-                    symref: symref.map(|s| output.string(s)).transpose()?,
-                });
-            } else {
-                list.dangling_symrefs.push(output.string(name)?);
+                list.push((output.string(name)?, oid));
             }
         }
         Ok(output.finish(list))
@@ -304,14 +266,14 @@ impl Refs<'_> {
         let raw = self.read_head_raw(budget)?;
         let all = match &raw {
             Raw::Symbolic(_) => self.all(budget)?,
-            Raw::Direct(_) => budget.output().finish(RefList::default()),
+            Raw::Direct(_) => budget.output().finish(RefList::new()),
         };
         head_from(&raw, &all, budget)
     }
 }
 
 /// Build a separate immutable answer; raw refs remain temporary owners.
-pub(crate) fn head_from(raw: &Raw, all: &RefList, budget: &Budget) -> Result<Retained<Head>> {
+fn head_from(raw: &Raw, all: &[(String, Oid)], budget: &Budget) -> Result<Retained<Head>> {
     let mut output = budget.output();
     let head = match raw {
         Raw::Direct(o) => Head {
@@ -322,7 +284,10 @@ pub(crate) fn head_from(raw: &Raw, all: &RefList, budget: &Budget) -> Result<Ret
             unborn: false,
         },
         Raw::Symbolic(t) => {
-            let oid = all.get(t).map(|r| r.oid);
+            let oid = all
+                .binary_search_by(|(name, _)| name.as_str().cmp(t))
+                .ok()
+                .map(|i| all[i].1);
             Head {
                 oid,
                 branch: t

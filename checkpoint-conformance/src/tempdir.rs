@@ -1,4 +1,4 @@
-//! Unique temporary directories for the certification leg, always cleaned
+//! Unique temporary directories for the answer runs, always cleaned
 //! up — including on test-failure unwinds (the default test panic strategy
 //! is `unwind`, so `Drop` runs).
 

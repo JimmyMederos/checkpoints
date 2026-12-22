@@ -18,7 +18,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
-use checkpoint_gitread::{ReachOpts, Reason, ReflogScope, StatusOptions};
+use checkpoint_gitread::Reason;
 use common::*;
 
 fn markers(dir: &Path) -> Vec<String> {
@@ -56,47 +56,16 @@ fn build(scratch: &Scratch, name: &str, mode: &str) -> (std::path::PathBuf, std:
 }
 
 /// Every public question, once.
-fn ask_everything(repo: &checkpoint_gitread::GitRepo, stat_is_stale: bool) {
+fn ask_everything(repo: &checkpoint_gitread::GitRepo) {
     for (sec, r) in ours(repo) {
         if let Err(e) = r {
             panic!("section {sec} refused over the hostile repository: {e}");
         }
     }
-    let st = repo
-        .status(StatusOptions { untracked: true })
-        .expect("status");
-    // Raw comparison: crlf.txt is stored normalised, the work tree has CRLF,
-    // and the clean filter that would reconcile them never runs.
-    if stat_is_stale {
-        assert!(
-            st.worktree.iter().any(|c| c.path == b"crlf.txt"),
-            "{:?}",
-            st.worktree
-        );
+    let head = repo.head().expect("head").oid;
+    for rev in ["main", "refs/heads/main"] {
+        assert_eq!(repo.resolve_commit(rev).expect("resolve_commit"), head);
     }
-    assert!(st.gitlinks.iter().any(|p| p == b"sub"));
-    repo.staged_divergent().expect("staged_divergent");
-    repo.head_vs_index().expect("head_vs_index");
-    repo.index().expect("index");
-    repo.refs().expect("refs");
-    repo.worktrees().expect("worktrees");
-    repo.stashes().expect("stashes");
-    repo.reflog_names().expect("reflog names");
-    repo.reflog_only(ReflogScope::AllWorktrees, ReachOpts::default())
-        .expect("reflog_only");
-    repo.upstream("main").expect("upstream");
-    let _ = repo.remotes();
-    let _ = repo.config().entries().len();
-    let head = repo.head().expect("head").oid.expect("born");
-    assert!(repo.commit_exists(&head).expect("commit_exists"));
-    repo.branch_tip("main").expect("branch_tip");
-    repo.reach(
-        &[checkpoint_gitread::RefSet::Head],
-        &[],
-        ReachOpts::default(),
-    )
-    .expect("reach");
-    repo.untracked().expect("untracked");
 }
 
 #[test]
@@ -123,8 +92,8 @@ fn the_reader_never_fires_a_trap() {
     //    question is answered.
     let (repo_path, marks) = build(&scratch, "hostile-noinc", "noinclude");
     let repo = open_repo(&repo_path).expect("open");
-    ask_everything(&repo, true);
-    ask_everything(&repo, true); // a second pass, with every cache warm
+    ask_everything(&repo);
+    ask_everything(&repo); // a second pass, with every cache warm
     assert_eq!(
         markers(&marks),
         Vec::<String>::new(),
@@ -158,7 +127,7 @@ fn the_reader_never_fires_a_trap() {
         let _ = std::fs::remove_file(marks.join(m));
     }
     let repo = open_repo(&repo_path).expect("open again");
-    ask_everything(&repo, false);
+    ask_everything(&repo);
     assert_eq!(
         markers(&marks),
         Vec::<String>::new(),

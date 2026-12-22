@@ -32,38 +32,8 @@
 pub enum Verdict {
     /// Reproduced and matching (evidence says under which rule).
     Green(String),
-    /// Not reproducible in pure Rust; the dependency that unblocks it.
-    Blocked {
-        dependency: String,
-        evidence: String,
-    },
     /// Reproduced and NOT matching (evidence is the first mismatch).
     Failed(String),
-    /// An oracle leg that did not run in this mode (never green, never
-    /// silent).
-    NotRun(String),
-}
-
-impl Verdict {
-    /// The table cell word.
-    pub fn word(&self) -> &'static str {
-        match self {
-            Verdict::Green(_) => "green",
-            Verdict::Blocked { .. } => "blocked",
-            Verdict::Failed(_) => "failed",
-            Verdict::NotRun(_) => "not-run",
-        }
-    }
-
-    /// The evidence column text.
-    pub fn evidence(&self) -> &str {
-        match self {
-            Verdict::Green(evidence) => evidence,
-            Verdict::Blocked { evidence, .. } => evidence,
-            Verdict::Failed(evidence) => evidence,
-            Verdict::NotRun(evidence) => evidence,
-        }
-    }
 }
 
 /// Replace the fixture's absolute path with the `$STORE` token anywhere it

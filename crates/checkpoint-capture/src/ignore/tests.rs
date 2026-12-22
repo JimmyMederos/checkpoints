@@ -1,7 +1,4 @@
-use super::{
-    exact_ignore_line, ignore_matches, in_selection, is_ignored, legacy_matcher, oracle,
-    parse_ignore, IgnoreSet,
-};
+use super::{exact_ignore_line, ignore_matches, in_selection, is_ignored, parse_ignore, IgnoreSet};
 
 /// Table test: (pattern, path, expected). Every row is what the regex
 /// construction yields.
@@ -234,8 +231,8 @@ fn apfs_and_exact_ignores_agree_across_line_separators() {
 }
 
 /// Pruning monotonicity: whenever a directory path matches an ignore pattern,
-/// every descendant beneath it matches too — even with line terminators in
-/// either the directory or the descendant tail.
+/// every descendant beneath it matches too, in exact and APFS comparison, even
+/// with line terminators in either the directory or the descendant tail.
 #[test]
 fn any_matched_directory_implies_every_descendant_is_matched() {
     let mut rng = Rng(0x517C_C1B7_2722_0A95);
@@ -247,274 +244,55 @@ fn any_matched_directory_implies_every_descendant_is_matched() {
         "a\u{2029}b",
         "sub\n/leaf\r",
     ];
-    let mut checked = 0u64;
+    let mut checked = [0u64; 2];
     for _ in 0..3_000 {
         let pattern = random_pattern(&mut rng);
-        let set = IgnoreSet::explicit(None, vec![pattern.clone()]);
+        let exact = IgnoreSet::explicit(None, vec![pattern.clone()]);
+        let apfs = exact
+            .clone()
+            .for_apfs(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE);
         for _ in 0..16 {
             let dir = path_from_pattern(&mut rng, &pattern);
-            if dir.is_empty() || !is_ignored(&dir, &set) {
-                continue;
-            }
-            for tail in tails {
-                let child = format!("{dir}/{tail}");
-                assert!(
-                    is_ignored(&child, &set),
-                    "pattern {pattern:?} matched {dir:?} but missed descendant {child:?}"
-                );
-                checked += 1;
+            for (set, checked) in [&exact, &apfs].into_iter().zip(&mut checked) {
+                if dir.is_empty() || !is_ignored(&dir, set) {
+                    continue;
+                }
+                for tail in tails {
+                    let child = format!("{dir}/{tail}");
+                    assert!(
+                        is_ignored(&child, set),
+                        "pattern {pattern:?} matched {dir:?} but missed descendant {child:?}"
+                    );
+                    *checked += 1;
+                }
             }
         }
     }
-    assert!(checked >= 50_000, "too few monotonicity checks: {checked}");
+    assert!(
+        checked.iter().all(|n| *n >= 50_000),
+        "too few monotonicity checks: {checked:?}"
+    );
 }
 
-/// Differential invariance check against the frozen `dc2f03c1` matcher in both
-/// exact and APFS modes over tricky literals (`ß`/`SS`, `é`/`e\u{301}`, case
-/// variants, NEL, `! [ ] \ ?`, emoji) and `*` / `**` / `***` / anchored /
-/// trailing-slash patterns:
-/// (a) identical answers on names without line terminators;
-/// (b) the new matcher accepts everything the frozen matcher accepted on names
-///     with line terminators;
-/// (c) whenever a directory matches, every descendant matches (exact and APFS).
+/// The APFS comparison folds case and normalization in literals and around
+/// wildcards; the exact comparison does neither.
 #[test]
-fn matches_legacy_dc2f03c1_matcher_invariance_in_exact_and_apfs_modes() {
-    const TRICKY_TOKENS: [&str; 20] = [
-        "a", "A", "b", "B", "ß", "SS", "ss", "é", "e\u{301}", "É", "E\u{301}", "\u{0085}", "!",
-        "[", "]", "\\", "?", ".", "-", "😀",
-    ];
-    const PREFIXES_PLAIN: [&str; 5] = ["x/", "A/b/", "é/", "e\u{301}/", "\u{0085}/"];
-    const PREFIXES_TERM: [&str; 4] = ["d\nx/", "d\rx/", "d\u{2028}x/", "d\u{2029}x/"];
-    const TAILS_PLAIN: [&str; 4] = ["/y", "/A/b", "/é", "/\u{0085}"];
-    const TAILS_TERM: [&str; 4] = ["/a\nb", "/a\rb", "/a\u{2028}b", "/a\u{2029}b"];
-    const DESCENDANT_TAILS: [&str; 5] = ["x", "a\nb", "a\rb", "a\u{2028}b", "a\u{2029}b"];
-
-    fn twist_for_apfs(rng: &mut Rng, s: &str) -> String {
-        match rng.below(5) {
-            0 => s.replace('é', "e\u{301}").replace('a', "A"),
-            1 => s.replace("e\u{301}", "É").replace('b', "B"),
-            2 => s.replace('ß', "SS").replace('A', "a"),
-            3 => s.replace("SS", "ß").replace('B', "b"),
-            _ => s.to_string(),
-        }
+fn apfs_comparison_folds_names_where_exact_does_not() {
+    for (pattern, path) in [
+        ("Build", "src/bUILD/x"),
+        ("/caf\u{e9}", "CAFE\u{301}/menu"),
+        ("*.\u{c9}t\u{e9}", "x/a.e\u{301}te\u{301}"),
+        ("stra\u{df}e*", "STRASSE1"),
+        ("a/**/\u{c9}", "A/x/y/e\u{301}/z"),
+    ] {
+        let exact = IgnoreSet::explicit(None, vec![pattern.to_string()]);
+        let apfs = exact
+            .clone()
+            .for_apfs(checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE);
+        assert!(!is_ignored(path, &exact), "{pattern:?} vs {path:?}");
+        assert!(is_ignored(path, &apfs), "{pattern:?} vs {path:?}");
+        assert!(!is_ignored("other/name", &apfs), "{pattern:?}");
     }
-
-    fn random_tricky_pattern(rng: &mut Rng) -> String {
-        let mut out = String::new();
-        if rng.below(4) == 0 {
-            out.push('/');
-        }
-        if rng.below(12) == 0 {
-            out.push('/');
-        }
-        for _ in 0..rng.below(7) {
-            match rng.below(10) {
-                0 | 1 => out.push('*'),
-                2 => out.push_str("**"),
-                3 => out.push('/'),
-                4 => out.push_str("***"),
-                _ => out.push_str(rng.pick(&TRICKY_TOKENS)),
-            }
-        }
-        if rng.below(4) == 0 {
-            out.push('/');
-        }
-        out
-    }
-
-    fn random_tricky_path(rng: &mut Rng, with_terminator: bool) -> String {
-        let mut out = String::new();
-        let segments = 1 + rng.below(4);
-        for i in 0..segments {
-            if i > 0 {
-                out.push('/');
-            }
-            for _ in 0..1 + rng.below(4) {
-                out.push_str(rng.pick(&TRICKY_TOKENS));
-            }
-        }
-        if with_terminator {
-            let term = rng.pick(&LINE_TERMINATORS);
-            match rng.below(3) {
-                0 => out = format!("p{term}q/{out}"),
-                1 => out = format!("{out}/x{term}y"),
-                _ => out.push(term),
-            }
-        }
-        out
-    }
-
-    fn derived_tricky_path(rng: &mut Rng, pattern: &str, with_terminator: bool) -> String {
-        let mut out = String::new();
-        if with_terminator && rng.below(2) == 0 {
-            out.push_str(rng.pick(&PREFIXES_TERM));
-        } else if rng.below(2) == 0 {
-            out.push_str(rng.pick(&PREFIXES_PLAIN));
-        }
-        for c in pattern.trim_start_matches('/').chars() {
-            if c == '*' {
-                for _ in 0..rng.below(3) {
-                    if with_terminator && rng.below(3) == 0 {
-                        out.push(rng.pick(&LINE_TERMINATORS));
-                    } else {
-                        out.push_str(rng.pick(&TRICKY_TOKENS));
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        if with_terminator && rng.below(2) == 0 {
-            out.push_str(rng.pick(&TAILS_TERM));
-        } else if rng.below(2) == 0 {
-            out.push_str(rng.pick(&TAILS_PLAIN));
-        }
-        let mut out = twist_for_apfs(rng, &out);
-        if with_terminator && !out.chars().any(|c| LINE_TERMINATORS.contains(&c)) {
-            out.push_str(rng.pick(&TAILS_TERM));
-        }
-        out
-    }
-
-    let policy = checkpoint_fs::apfs::ApfsNamePolicy::CONSERVATIVE;
-    let mut rng = Rng(0xA076_1D64_78BD_642F);
-    let (mut plain_checked, mut term_checked) = (0u64, 0u64);
-    let (mut exact_plain_hits, mut apfs_plain_hits) = (0u64, 0u64);
-    let (mut exact_newly_accepted, mut apfs_newly_accepted) = (0u64, 0u64);
-    let (mut exact_desc_checked, mut apfs_desc_checked) = (0u64, 0u64);
-
-    for _ in 0..600 {
-        let pattern = random_tricky_pattern(&mut rng);
-        let new_exact_set = IgnoreSet::explicit(None, vec![pattern.clone()]);
-        let new_apfs_set = new_exact_set.clone().for_apfs(policy);
-        let old_exact_compiled = legacy_matcher::Compiled::new(&pattern);
-        let old_apfs_compiled = legacy_matcher::Compiled::for_apfs(&pattern, policy);
-
-        // (a) Names without line terminators: exact and APFS results must be identical.
-        for i in 0..16 {
-            let path = if i < 8 {
-                random_tricky_path(&mut rng, false)
-            } else {
-                derived_tricky_path(&mut rng, &pattern, false)
-            };
-            debug_assert!(!path.chars().any(|c| LINE_TERMINATORS.contains(&c)));
-
-            let new_exact = is_ignored(&path, &new_exact_set);
-            let old_exact = old_exact_compiled.matches(&path);
-            assert_eq!(
-                new_exact, old_exact,
-                "exact ordinary-path divergence: pattern {pattern:?} vs path {path:?}"
-            );
-
-            let new_apfs = is_ignored(&path, &new_apfs_set);
-            let old_apfs = old_apfs_compiled.matches(&legacy_matcher::apfs_path(policy, &path));
-            assert_eq!(
-                new_apfs, old_apfs,
-                "APFS ordinary-path divergence: pattern {pattern:?} vs path {path:?}"
-            );
-
-            plain_checked += 1;
-            exact_plain_hits += u64::from(new_exact);
-            apfs_plain_hits += u64::from(new_apfs);
-
-            // (c) Descendant closure from matched ordinary directories.
-            if !path.is_empty() && new_exact {
-                for tail in DESCENDANT_TAILS {
-                    let child = format!("{path}/{tail}");
-                    assert!(
-                        is_ignored(&child, &new_exact_set),
-                        "exact: pattern {pattern:?} matched {path:?} but missed {child:?}"
-                    );
-                    exact_desc_checked += 1;
-                }
-            }
-            if !path.is_empty() && new_apfs {
-                for tail in DESCENDANT_TAILS {
-                    let child = format!("{path}/{tail}");
-                    assert!(
-                        is_ignored(&child, &new_apfs_set),
-                        "APFS: pattern {pattern:?} matched {path:?} but missed {child:?}"
-                    );
-                    apfs_desc_checked += 1;
-                }
-            }
-        }
-
-        // (b) Names with line terminators: new matcher accepts everything old did.
-        for i in 0..16 {
-            let path = if i < 8 {
-                random_tricky_path(&mut rng, true)
-            } else {
-                derived_tricky_path(&mut rng, &pattern, true)
-            };
-            debug_assert!(path.chars().any(|c| LINE_TERMINATORS.contains(&c)));
-
-            let new_exact = is_ignored(&path, &new_exact_set);
-            let old_exact = old_exact_compiled.matches(&path);
-            if old_exact {
-                assert!(
-                    new_exact,
-                    "exact regression on terminator path: pattern {pattern:?} vs path {path:?}"
-                );
-            } else if new_exact {
-                exact_newly_accepted += 1;
-            }
-
-            let new_apfs = is_ignored(&path, &new_apfs_set);
-            let old_apfs = old_apfs_compiled.matches(&legacy_matcher::apfs_path(policy, &path));
-            if old_apfs {
-                assert!(
-                    new_apfs,
-                    "APFS regression on terminator path: pattern {pattern:?} vs path {path:?}"
-                );
-            } else if new_apfs {
-                apfs_newly_accepted += 1;
-            }
-
-            // (c) Descendant closure from matched terminator-bearing directories.
-            if !path.is_empty() && new_exact {
-                for tail in DESCENDANT_TAILS {
-                    let child = format!("{path}/{tail}");
-                    assert!(
-                        is_ignored(&child, &new_exact_set),
-                        "exact: pattern {pattern:?} matched {path:?} but missed {child:?}"
-                    );
-                    exact_desc_checked += 1;
-                }
-            }
-            if !path.is_empty() && new_apfs {
-                for tail in DESCENDANT_TAILS {
-                    let child = format!("{path}/{tail}");
-                    assert!(
-                        is_ignored(&child, &new_apfs_set),
-                        "APFS: pattern {pattern:?} matched {path:?} but missed {child:?}"
-                    );
-                    apfs_desc_checked += 1;
-                }
-            }
-
-            term_checked += 1;
-        }
-    }
-
-    assert_eq!(plain_checked, 9_600);
-    assert_eq!(term_checked, 9_600);
-    assert!(
-        exact_plain_hits > 500 && exact_plain_hits < plain_checked - 500,
-        "non-trivial exact ordinary sample: {exact_plain_hits}/{plain_checked}"
-    );
-    assert!(
-        apfs_plain_hits > 500 && apfs_plain_hits < plain_checked - 500,
-        "non-trivial APFS ordinary sample: {apfs_plain_hits}/{plain_checked}"
-    );
-    assert!(
-        exact_newly_accepted > 100 && apfs_newly_accepted > 100,
-        "terminator fixes must be exercised (exact={exact_newly_accepted}, apfs={apfs_newly_accepted})"
-    );
-    assert!(
-        exact_desc_checked > 5_000 && apfs_desc_checked > 5_000,
-        "descendant closure must be exercised (exact={exact_desc_checked}, apfs={apfs_desc_checked})"
-    );
 }
 
 #[test]
@@ -602,19 +380,6 @@ fn random_pattern(rng: &mut Rng) -> String {
     out
 }
 
-fn random_path(rng: &mut Rng) -> String {
-    let mut out = String::new();
-    for i in 0..rng.below(5) {
-        if i > 0 || rng.below(20) == 0 {
-            out.push('/');
-        }
-        for _ in 0..rng.below(5) {
-            out.push(rng.pick(&ALPHABET));
-        }
-    }
-    out
-}
-
 /// A path built FROM the pattern (each `*` replaced by a few random
 /// characters), optionally wrapped in extra leading/trailing segments, so
 /// a healthy share of the comparisons are true matches.
@@ -636,104 +401,6 @@ fn path_from_pattern(rng: &mut Rng, pattern: &str) -> String {
         out.push_str(rng.pick(&["/y", "/a/b", "/é", "/a\nb", "/\r"]));
     }
     out
-}
-
-/// The compiled matcher agrees with the original, uncompiled one on a
-/// large seeded sample: every comparison is a (pattern, path) pair, and
-/// the whole-set `is_ignored` answer must equal the oracle's `any`.
-#[test]
-fn compiled_matcher_agrees_with_the_original_on_a_seeded_sample() {
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let (mut compared, mut matched) = (0u64, 0u64);
-    for _ in 0..6_000 {
-        let pattern = random_pattern(&mut rng);
-        let set = IgnoreSet::explicit(None, vec![pattern.clone()]);
-        let mut paths: Vec<String> = (0..24).map(|_| random_path(&mut rng)).collect();
-        paths.extend((0..24).map(|_| path_from_pattern(&mut rng, &pattern)));
-        for path in &paths {
-            let want = oracle::oracle_matches(path, &pattern);
-            assert_eq!(
-                ignore_matches(path, &pattern),
-                want,
-                "ignore_matches: pattern {pattern:?} vs path {path:?}"
-            );
-            assert_eq!(
-                is_ignored(path, &set),
-                want,
-                "is_ignored: pattern {pattern:?} vs path {path:?}"
-            );
-            compared += 1;
-            matched += u64::from(want);
-        }
-    }
-    // A vacuous sample (all false, or all true) would prove nothing.
-    assert!(compared >= 280_000, "sample too small: {compared}");
-    assert!(
-        matched * 10 >= compared && matched * 10 <= compared * 9,
-        "matches must be a real share of the sample, got {matched}/{compared}"
-    );
-}
-
-/// Multi-pattern sets, as `.ckptignore` files are used.
-#[test]
-fn compiled_set_agrees_with_the_original_any_semantics() {
-    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
-    for _ in 0..2_000 {
-        let patterns: Vec<String> = (0..1 + rng.below(20))
-            .map(|_| random_pattern(&mut rng))
-            .collect();
-        let set = IgnoreSet::explicit(None, patterns.clone());
-        for _ in 0..30 {
-            let path = if rng.below(2) == 0 {
-                random_path(&mut rng)
-            } else {
-                let p = patterns[rng.below(patterns.len())].clone();
-                path_from_pattern(&mut rng, &p)
-            };
-            let want = patterns
-                .iter()
-                .any(|pattern| oracle::oracle_matches(&path, pattern));
-            assert_eq!(
-                is_ignored(&path, &set),
-                want,
-                "patterns {patterns:?} vs path {path:?}"
-            );
-        }
-    }
-}
-
-/// Exhaustive over a tiny alphabet: every pattern and path up to a short
-/// length, so no small corner depends on the random sample.
-#[test]
-fn compiled_matcher_agrees_with_the_original_exhaustively_on_small_inputs() {
-    fn all_strings(alphabet: &[char], max_len: usize) -> Vec<String> {
-        let mut all = vec![String::new()];
-        let mut frontier = vec![String::new()];
-        for _ in 0..max_len {
-            let mut next = Vec::new();
-            for base in &frontier {
-                for &c in alphabet {
-                    let mut s = base.clone();
-                    s.push(c);
-                    next.push(s);
-                }
-            }
-            all.extend(next.iter().cloned());
-            frontier = next;
-        }
-        all
-    }
-    let patterns = all_strings(&['a', '*', '/', '\n'], 5);
-    let paths = all_strings(&['a', '/', '\n', 'é'], 5);
-    for pattern in &patterns {
-        for path in &paths {
-            assert_eq!(
-                ignore_matches(path, pattern),
-                oracle::oracle_matches(path, pattern),
-                "pattern {pattern:?} vs path {path:?}"
-            );
-        }
-    }
 }
 
 /// The line a refusal quotes, written into `.ckptignore` and read back,

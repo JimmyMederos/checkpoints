@@ -5,10 +5,7 @@
 //!
 //! Both run over: the shared node-oracle battery, the 14 conformance fixtures, and
 //! a generated hostile corpus. Compared: acceptance agreement, refusal-code
-//! agreement, and canonical output bytes where both accept. Resource use is
-//! measured single-threaded by `examples/parser_resources.rs` (a counting
-//! global allocator cannot isolate parallel test threads, so it lives in a
-//! single-threaded binary, not in this target).
+//! agreement, and canonical output bytes where both accept.
 
 mod candidate_b;
 mod corpus;

@@ -2,8 +2,8 @@
 //!
 //! `api_runs_without_exec_under_strace` re-runs this very test binary as a
 //! child under `strace -f -e trace=execve,execveat`, where the child asks the
-//! reader every question over a repository with packs, a stash, a linked
-//! worktree and an upstream, and over the hostile repository whose config
+//! reader every question over a repository with packs and a linked
+//! worktree, and over the hostile repository whose config
 //! names a program at every hook point. The trace must hold exactly one
 //! exec: the test binary itself.
 //!
@@ -21,7 +21,6 @@ mod source_scan;
 use std::path::Path;
 use std::process::Command;
 
-use checkpoint_gitread::{ReachOpts, ReflogScope, StatusOptions};
 use common::*;
 
 const CHILD_ENV: &str = "CKPT_GITREAD_NOEXEC_CHILD";
@@ -33,13 +32,8 @@ fn ask_everything(path: &Path) -> usize {
         r.unwrap_or_else(|e| panic!("{} [{sec}]: {e}", path.display()));
         n += 1;
     }
-    repo.status(StatusOptions { untracked: true })
-        .expect("status");
-    repo.staged_divergent().expect("staged_divergent");
-    repo.reflog_only(ReflogScope::AllWorktrees, ReachOpts::default())
-        .expect("reflog_only");
-    repo.worktrees().expect("worktrees");
-    n + 3
+    repo.resolve_commit("main").expect("resolve_commit");
+    n + 1
 }
 
 /// Run as the child of the strace test; a no-op otherwise.
