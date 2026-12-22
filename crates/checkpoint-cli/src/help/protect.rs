@@ -12,17 +12,18 @@ pub(super) const PROTECT: Verb = Verb {
         "ckpt protect status [--store <dir>] [--json]",
     ],
     about: "\
-Run once in the project's folder. It says what it will change, makes a store
-that only your account can open if there is none, saves the project if it was
-never saved, and does one run.
+Run once in the project's folder. It says what it will change and how much it
+will save, makes a store that only your account can open if there is none,
+saves the project if it was never saved, and does one run.
 A run asks Git for its linked worktrees, registers each new one as `ckpt ws
 adopt` does, follows one that was moved, and saves each in which something
-changed, files that Git ignores (.env) included. One that Git removed is
-marked `removed`, with the `ckpt materialize` command that brings its files
-back. A worktree whose folder is not there but that Git still has is not.
-What cannot be saved is NOT PROTECTED, with the reason, and stops nothing.
-`status` says when each worktree was last saved. What the last run saw counts
-for 15 minutes; after that ckpt does not know what changed.
+changed, files that Git ignores (.env) included, but no build output. One that
+Git removed is marked `removed`, with the `ckpt materialize` command that
+brings its files back. A worktree whose folder is not there but that Git still
+has is not. What cannot be saved is NOT PROTECTED, with the reason, and stops
+nothing.
+`status` looks at each worktree, saves nothing, and says whether something
+changed since its last save.
 Nothing repeats a run yet: a timer or a script of yours has to. Nothing is
 deleted, and Git's own commands neither wait for ckpt nor fail because of it.
 The project's own folder is saved by `ckpt save`.",

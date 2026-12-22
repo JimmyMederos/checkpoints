@@ -63,7 +63,7 @@
 //! { "schema": 1, "workspace_id": "...", "marker_nonce": "...", "store": "<store dir>" }
 //! ```
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;

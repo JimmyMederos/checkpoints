@@ -166,7 +166,7 @@ pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, Ch
             ));
         }
     }
-    let at_path: Vec<_> = listing
+    let mut at_path: Vec<_> = listing
         .records
         .iter()
         // Reclaimed records are history. A newly adopted tree at the same
@@ -181,6 +181,11 @@ pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, Ch
             canonical_tree(Path::new(&record.path)).ok().as_ref() == Some(&canonical_root)
         })
         .collect();
+    // One that waits in the trash area, say, has its old path in its record, and
+    // Git can have made another worktree there.
+    if at_path.iter().any(|record| record.state == STATE_READY) {
+        at_path.retain(|record| record.state == STATE_READY);
+    }
     if at_path.len() > 1 {
         return Err(invalid("multiple workspace registrations name this tree"));
     }

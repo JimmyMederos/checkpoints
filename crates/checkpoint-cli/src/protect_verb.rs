@@ -83,69 +83,45 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
                 ),
             ));
         };
-        let registry = Registry::open(&opened.root);
         if status {
-            let look = Run {
-                registry: &registry,
-                project: &project,
-                project_id: opened.config.project_id(),
-                save: None,
-            };
-            return show_status(parsed, &registry, &project, &look.go(None)?, stdout);
+            return show_status(parsed, &opened, &project, stdout);
         }
         require_project_head(&opened.root)?;
-        let done = one_run(&registry, &opened, &project, only.as_deref())?;
-        return show_run(parsed, &registry, &project, None, &done, stdout);
+        return show_run(parsed, &opened, &project, only.as_deref(), None, stdout);
     }
     let (opened, project, changes) = set_up(parsed, &cwd, found, stdout)?;
-    let registry = Registry::open(&opened.root);
-    let done = one_run(&registry, &opened, &project, None)?;
-    show_run(parsed, &registry, &project, Some(&changes), &done, stdout)
+    show_run(parsed, &opened, &project, None, Some(&changes), stdout)
 }
 
-fn one_run(
-    registry: &Registry,
+/// One run, or only a look.
+fn go(
     opened: &OpenedStore,
     project: &Project,
     only: Option<&Path>,
+    saves: bool,
 ) -> Result<Done, CliError> {
+    let registry = &Registry::open(&opened.root);
+    let save =
+        |record: &Record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record);
     let run = Run {
         registry,
         project,
         project_id: opened.config.project_id(),
-        save: Some(&|record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record)),
+        save: if saves { Some(&save) } else { None },
     };
-    let done = run.go(only)?;
-    if let Some(only) = only.filter(|_| done.rows.is_empty()) {
-        return Err(refused(
-            "protect/no-worktree",
-            format!(
-                "Git has no linked worktree of {} at {}. (The project's own folder is saved by \
-                 `ckpt save`.)",
-                project.dir.display(),
-                only.display()
-            ),
-        ));
-    }
-    Ok(done)
+    Ok(run.go(only)?)
 }
 
-/// `parsed` as another command: with this store, this root, and as text.
-fn as_command(parsed: &ParsedArgs, command: &str, store: &Path, root: &Path) -> ParsedArgs {
+/// `parsed` for another command, with this store and this root, and as text.
+fn as_command(parsed: &ParsedArgs, store: &Path, root: &Path) -> ParsedArgs {
+    let mut args = parsed.clone();
     let kept = ["project", "key-file", "lock-timeout"];
-    let kept = parsed
-        .flags
-        .iter()
-        .filter(|(flag, _)| kept.contains(&flag.as_str()));
-    let text = |path: &Path| FlagValue::Value(path.to_string_lossy().into_owned());
-    let mut flags: Vec<_> = kept.cloned().collect();
-    flags.push(("store".to_string(), text(store)));
-    flags.push(("root".to_string(), text(root)));
-    ParsedArgs {
-        command: command.to_string(),
-        flags,
-        ..ParsedArgs::default()
+    args.flags.retain(|(flag, _)| kept.contains(&flag.as_str()));
+    for (flag, path) in [("store", store), ("root", root)] {
+        let path = FlagValue::Value(path.to_string_lossy().into_owned());
+        args.flags.push((flag.to_string(), path));
     }
+    args
 }
 
 /// The store and the project of the repository that `at` is in, or that `--store`
@@ -153,8 +129,10 @@ fn as_command(parsed: &ParsedArgs, command: &str, store: &Path, root: &Path) -> 
 /// parent, say) is not it.
 fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>, CliError> {
     let here = protect::repository(at)?.map(|(common, _)| common);
+    // Of a run that was stopped there can be the empty folder.
+    let is_store = |dir: &PathBuf| std::fs::read_dir(dir).is_ok_and(|mut all| all.next().is_some());
     let store = if parsed.flag("store").is_some() {
-        Some(explicit_store_root(parsed)?).filter(|store| store.exists())
+        Some(explicit_store_root(parsed)?).filter(is_store)
     } else {
         let Some(common) = &here else {
             return Err(no_git(at));
@@ -163,7 +141,7 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
         let above = at.ancestors().chain(common.parent());
         let mut stores = above
             .map(|dir| dir.join(DEFAULT_STORE_DIR))
-            .filter(|dir| dir.is_dir());
+            .filter(is_store);
         let is_ours = |store: &PathBuf| matches!(whose(store), Some(Some((theirs, _))) if same_path(&theirs, common));
         // The id of one that a run registered names a store that is beside
         // the repository: a bare one's, or a submodule's.
@@ -178,20 +156,24 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
     };
     let dir = store.parent().filter(|_| has_default_name(&store));
     let Some(dir) = dir.map(Path::to_path_buf) else {
-        return Err(refused(
-            "protect/store-elsewhere",
-            format!(
-                "{} is not named {DEFAULT_STORE_DIR}, so which folder is its project cannot be \
-                 told from it",
-                store.display()
-            ),
-        ));
+        return Err(store_elsewhere(&store));
     };
     // One beside a bare repository is in none: then what `at` is in was meant.
     let theirs = protect::repository(&dir)?.map(|(common, _)| common);
     let common = theirs.or(here).ok_or_else(|| no_git(&dir))?;
-    let opened = resolve_store(&as_command(parsed, "protect", &store, &dir))?;
+    let opened = resolve_store(&as_command(parsed, &store, &dir))?;
     Ok(Some((opened, Project { dir, common })))
+}
+
+fn store_elsewhere(store: &Path) -> CliError {
+    refused(
+        "protect/store-elsewhere",
+        format!(
+            "{} is not the {DEFAULT_STORE_DIR} of its project's own folder. `ckpt protect` tells \
+             from that which project a store is for",
+            store.display()
+        ),
+    )
 }
 
 fn no_git(at: &Path) -> CliError {
@@ -221,15 +203,23 @@ fn set_up(
     };
     let store = match &found {
         Some((opened, _)) => opened.root.clone(),
-        None if parsed.flag("store").is_some() => explicit_store_root(parsed)?,
-        None => project.dir.join(DEFAULT_STORE_DIR),
+        None => {
+            let store = project.dir.join(DEFAULT_STORE_DIR);
+            let asked = explicit_store_root(parsed)?;
+            let above = asked.parent().and_then(|dir| real_path(dir).ok());
+            let is_it =
+                has_default_name(&asked) && above.is_some_and(|dir| same_path(&dir, &project.dir));
+            if parsed.flag("store").is_some() && !is_it {
+                return Err(store_elsewhere(&asked));
+            }
+            store
+        }
     };
     let saved = found.is_some() && require_project_head(&store).is_ok();
     let bare = protect::top(&project.dir).is_none();
     if bare && !saved {
         return Err(bare_repository(&project));
     }
-    let open_to = found.as_ref().and_then(|_| open_to_others(&store));
 
     let mut plan: Vec<String> = Vec::new();
     if found.is_none() {
@@ -245,11 +235,6 @@ fn set_up(
                 starter::patterns_of(&found).join(" ")
             ));
         }
-    }
-    if let Some(Openness::Loose(mode)) = &open_to {
-        plan.push(format!(
-            "let only your account open the store (its mode is {mode:04o} now)"
-        ));
     }
     if !matches!(git_ignores(&store), Ok(true)) {
         plan.push("hide the store from Git, with a line in the repository's info/exclude".into());
@@ -290,38 +275,28 @@ fn set_up(
 
     let mut changes: Vec<String> = Vec::new();
     if found.is_none() {
-        let args = as_command(parsed, "protect", &store, &project.dir);
-        changes.extend(said(|out| crate::mutations::cmd_init(&args, out))?);
-        // Before anything of the project is in it.
+        // Nobody else can open it, from the first moment on.
         make_private(&store)?;
+        let args = as_command(parsed, &store, &project.dir);
+        changes.extend(said(|out| crate::mutations::cmd_init(&args, out))?);
     } else {
         crate::store_exclude::keep_from_git(&store, &mut JsonValue::Null, &mut changes);
-        match open_to {
-            Some(Openness::Loose(mode)) => {
-                make_private(&store)?;
-                changes.push(format!(
-                    "only your account can open the store now; {} takes that back",
-                    fenced(&format!(
-                        "chmod {mode:04o} {}",
-                        shell_quote(&store.to_string_lossy())
-                    ))
-                ));
-            }
-            Some(Openness::Shared(why)) => {
-                changes.push(format!(
-                "warning: other accounts can read what is saved, .env files too. The store looks \
-                 shared on purpose ({why}), so that was left; {} ends it",
-                fenced(&format!("chmod 700 {}", shell_quote(&store.to_string_lossy())))
+    }
+    if is_open_to_others(&store) {
+        changes.push(format!(
+            "warning: the store's mode lets other accounts read what is saved, .env files too. {} \
+             closes it to them",
+            fenced(&format!(
+                "chmod go-rwx {}",
+                shell_quote(&store.to_string_lossy())
             ))
-            }
-            None => {}
-        }
+        ));
     }
     if !saved {
-        let args = as_command(parsed, "save", &store, &project.dir);
+        let args = as_command(parsed, &store, &project.dir);
         changes.extend(said(|out| crate::mutations::cmd_save(&args, out))?);
     }
-    let opened = resolve_store(&as_command(parsed, "protect", &store, &project.dir))?;
+    let opened = resolve_store(&as_command(parsed, &store, &project.dir))?;
     Ok((opened, project, changes))
 }
 
@@ -420,62 +395,34 @@ fn bare_repository(project: &Project) -> CliError {
     )
 }
 
-/// Who but its owner can open a store.
-#[cfg_attr(not(unix), allow(dead_code))]
-enum Openness {
-    /// Whoever the default mode lets in.
-    Loose(u32),
-    /// Those it was opened to, and how that shows.
-    Shared(&'static str),
-}
-
-/// Does the store let other accounts in? The mode of its own folder alone
-/// decides that, for nobody gets to what is in it past that one.
-#[cfg(unix)]
-fn open_to_others(store: &Path) -> Option<Openness> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(store).ok()?;
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o077 == 0 {
-        return None;
-    }
-    let entries = std::fs::read_dir(store).ok()?.flatten();
-    let mut owners = entries
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| meta.uid());
-    Some(if mode & 0o2000 != 0 {
-        Openness::Shared("new files in it get its group")
-    } else if owners.any(|uid| uid != meta.uid()) {
-        Openness::Shared("another account has files in it")
-    } else if mode & 0o007 == 0 {
-        Openness::Shared("its mode lets in its group and nobody else")
-    } else {
-        Openness::Loose(mode)
-    })
-}
-
-#[cfg(not(unix))]
-fn open_to_others(_store: &Path) -> Option<Openness> {
-    None
-}
-
-fn make_private(store: &Path) -> Result<(), CliError> {
+/// Does the mode of the store let other accounts in? That of its own folder alone
+/// says so, for nobody gets to what is in it past that one.
+fn is_open_to_others(store: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(store, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
-            refused(
-                "protect/store-open",
-                format!(
-                    "{} could not be closed to other accounts, and nothing was saved into it: {err}",
-                    store.display()
-                ),
-            )
-        })?;
+        std::fs::metadata(store).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0)
     }
     #[cfg(not(unix))]
-    let _ = store;
-    Ok(())
+    {
+        let _ = store;
+        false
+    }
+}
+
+/// Make the folder of a new store. One that is there already, of a run that was
+/// stopped, stays as it is.
+fn make_private(store: &Path) -> Result<(), CliError> {
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    match make.create(store) {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(refused(
+            "protect/no-store",
+            format!("{} cannot be made: {err}", store.display()),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn count(rows: &[Row], state: RowState) -> usize {
@@ -519,15 +466,28 @@ fn exit_code(rows: &[Row]) -> i32 {
     i32::from(count(rows, RowState::NotProtected) > 0)
 }
 
+/// One run, and what it did. `set_up`: what was changed before.
 fn show_run(
     parsed: &ParsedArgs,
-    registry: &Registry,
+    opened: &OpenedStore,
     project: &Project,
+    only: Option<&Path>,
     set_up: Option<&[String]>,
-    done: &Done,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let store = registry.store();
+    let done = go(opened, project, only, true)?;
+    if let Some(only) = only.filter(|_| done.rows.is_empty()) {
+        return Err(refused(
+            "protect/no-worktree",
+            format!(
+                "Git has no linked worktree of {} at {}. (The project's own folder is saved by \
+                 `ckpt save`.)",
+                project.dir.display(),
+                only.display()
+            ),
+        ));
+    }
+    let store = &opened.root;
     let mut doc = document(store, project, &done.rows, &done.removed);
     let changes = set_up.unwrap_or_default();
     let all_changes = changes.iter().map(|line| JsonValue::from(line.as_str()));
@@ -639,13 +599,13 @@ fn removed_lines(store: &Path, record: &Record) -> Vec<String> {
 
 fn show_status(
     parsed: &ParsedArgs,
-    registry: &Registry,
+    opened: &OpenedStore,
     project: &Project,
-    seen: &Done,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    let store = registry.store();
-    let records = registry.list()?.records;
+    let store = &opened.root;
+    let seen = go(opened, project, None, false)?;
+    let records = Registry::open(store).list()?.records;
     let (mut removed, others): (Vec<_>, Vec<_>) = records
         .into_iter()
         .partition(|record| record.state == STATE_REMOVED);

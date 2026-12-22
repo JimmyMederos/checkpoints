@@ -6,6 +6,9 @@
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "protect/whose.rs"]
+mod whose;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -199,24 +202,62 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     assert_eq!(world.states(), before);
 }
 
+/// A store that is there is its owner's to open and close.
 #[test]
-fn a_store_open_to_others_is_closed_unless_it_is_shared_on_purpose() {
-    let world = World::new("mode");
-    assert_eq!(world.ckpt(&["init"]).code, 0);
-    set_mode(&world.store(), 0o755);
-    let doc = world.set_up();
-    assert_eq!(mode(&world.store()), 0o700);
-    assert!(format!("{doc:?}").contains("chmod 0755"), "{doc:?}");
-    for shared in [0o2775, 0o770] {
-        set_mode(&world.store(), shared);
-        let doc = world.set_up();
-        assert_eq!(mode(&world.store()), shared);
-        assert!(format!("{doc:?}").contains("shared on purpose"), "{doc:?}");
+fn a_new_store_is_private_and_an_open_one_is_only_named() {
+    let world = World::new("open");
+    // Whatever the shell says that new folders are.
+    let script = format!("umask 0; exec '{BIN}' protect");
+    let command = world.0.command(&[]);
+    let mut shell = Command::new("sh");
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => shell.env(key, value),
+            None => shell.env_remove(key),
+        };
     }
-    // A run changes nothing in how the project is set up.
-    set_mode(&world.store(), 0o755);
-    world.run(0);
-    assert_eq!(mode(&world.store()), 0o755);
+    let out = shell.args(["-c", &script]).current_dir(world.app());
+    let out = out.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(mode(&world.store()), 0o700);
+    for open in [0o755, 0o750, 0o2770] {
+        set_mode(&world.store(), open);
+        let out = world.ckpt(&["protect"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(out.stdout.contains("chmod go-rwx"), "{}", out.stdout);
+        assert_eq!(mode(&world.store()), open);
+    }
+    set_mode(&world.store(), 0o700);
+    assert!(!world.ckpt(&["protect"]).stdout.contains("chmod"));
+}
+
+/// Stopped just when it had made the folder of the store.
+#[test]
+fn an_empty_store_folder_is_no_store_yet() {
+    let world = World::new("half-store");
+    fs::create_dir(world.store()).unwrap();
+    set_mode(&world.store(), 0o700);
+    let out = world.ckpt(&["protect", "status"]);
+    assert!(out.stderr.contains("protect/not-set-up"), "{}", out.stderr);
+    assert_eq!(state(&world.set_up(), "one"), "protected");
+}
+
+#[test]
+fn a_store_that_does_not_say_which_project_it_is_for_is_refused_at_once() {
+    let world = World::new("elsewhere");
+    let other = world.at("elsewhere");
+    fs::create_dir(&other).unwrap();
+    for store in [other.join("mine"), other.join(".checkpoints")] {
+        let out = world.ckpt(&["protect", "--store", store.to_str().unwrap()]);
+        let refused = out.stderr.contains("protect/store-elsewhere");
+        assert!(refused, "{}{}", out.stdout, out.stderr);
+        assert!(!store.exists() && !world.store().exists());
+    }
+    let own = world.store();
+    let own = ["protect", "--store", own.to_str().unwrap()];
+    for _ in 0..2 {
+        assert_eq!(world.ckpt(&own).code, 0);
+    }
 }
 
 #[test]
@@ -766,7 +807,7 @@ fn a_commit_that_no_ref_has_is_said() {
 }
 
 #[test]
-fn a_workspace_of_ckpts_own_is_in_the_list_once_and_a_released_one_is_left() {
+fn a_workspace_of_ckpts_own_is_in_the_list_once_and_a_released_one_is_saved() {
     let world = World::new("own");
     world.set_up();
     let made = world.doc(&["ws", "new", "mine"], 0);
@@ -779,14 +820,24 @@ fn a_workspace_of_ckpts_own_is_in_the_list_once_and_a_released_one_is_left() {
     assert_eq!(id_file(&tree), Some(mine.clone()));
     assert_eq!(world.states().len(), 2);
 
-    assert_eq!(world.ckpt(&["ws", "release", "mine"]).code, 0);
-    fs::write(tree.join("late"), "x").unwrap();
-    let run = world.run(0);
-    assert_eq!(state(&run, name), "left_alone");
-    assert_eq!(get(&run, &["saved"]).as_int(), Some(0));
-    assert_eq!(world.ckpt(&["ws", "release", "mine", "--undo"]).code, 0);
-    assert_eq!(state(&world.status(1), name), "not_protected");
-    assert_eq!(state(&world.run(0), name), "protected");
+    // Released is that it may be reclaimed, not that its changes may be lost.
+    for (released, late) in [("mine", "x"), ("one", "y")] {
+        let tree = if released == "one" {
+            world.at("one")
+        } else {
+            tree.clone()
+        };
+        assert_eq!(world.ckpt(&["ws", "release", released]).code, 0);
+        fs::write(tree.join("late"), late).unwrap();
+        world.status(1);
+        let run = world.run(0);
+        assert_eq!(get(&run, &["saved"]).as_int(), Some(1));
+        let it = id(&run, tree.file_name().unwrap().to_str().unwrap());
+        assert_eq!(world.head_file(&it, "late"), late);
+    }
+    // And it still can be.
+    let out = world.ckpt(&["ws", "reclaim", "mine", "--yes", "--keep-branch"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
 }
 
 #[test]

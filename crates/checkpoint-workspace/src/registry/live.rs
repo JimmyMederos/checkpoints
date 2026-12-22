@@ -20,6 +20,7 @@ pub fn liveness(record: &Record) -> Liveness {
     let marker = match PlatformRootedDir::open(path).and_then(|dir| read_marker(&dir)) {
         Ok(MarkerRead::Absent) => match worktree::linked(path) {
             Ok(Some(git)) if git.is_known_as(record) => MarkerState::ById,
+            Err(err) => MarkerState::Unreadable(err.message),
             _ => MarkerState::Missing,
         },
         Ok(MarkerRead::Foreign) => MarkerState::Mismatch,

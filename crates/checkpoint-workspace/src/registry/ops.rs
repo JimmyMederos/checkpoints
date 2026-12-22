@@ -188,7 +188,9 @@ impl Registry {
                     .iter()
                     .filter(|r| checkpoint_fs::ntfs::same_path(Path::new(&r.path), &path))
                     .collect();
-                matches.sort_by_key(|r| is_history(&r.state));
+                // One that waits in the trash area is not at its path, where
+                // another one can be.
+                matches.sort_by_key(|r| (is_history(&r.state), r.state != STATE_READY));
                 if let Some(record) = matches.first() {
                     return Ok((*record).clone());
                 }

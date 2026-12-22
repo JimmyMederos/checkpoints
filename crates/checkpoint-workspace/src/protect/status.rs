@@ -1,9 +1,11 @@
-//! What a look says of each worktree, and what the last run saw
+//! What a look says of each worktree, and what the runs saw
 //! (`workspaces/protect.json`).
 
-use super::*;
+use std::collections::BTreeMap;
 
 use checkpoint_capture::IgnoreSet;
+
+use super::*;
 
 const SCHEMA: i64 = 1;
 const FILE: &str = "protect.json";
@@ -14,7 +16,7 @@ pub enum RowState {
     /// Saved, and nothing changed since, as far as the change times say.
     Protected,
     NotProtected,
-    /// Another command of ckpt's has it: it was released, say.
+    /// Another command of ckpt's is at work on it.
     LeftAlone,
 }
 
@@ -47,10 +49,14 @@ pub struct Row {
     /// did not say).
     pub detached_at: Option<String>,
     pub held: Option<bool>,
-    /// Of the look before that save. `None`: not one to rely on.
-    pub(super) digest: Option<String>,
-    /// What that save left out, and the look too.
-    pub(super) ignored: IgnoreSet,
+}
+
+fn text(value: &Option<String>) -> JsonValue {
+    value.as_deref().map_or(JsonValue::Null, JsonValue::from)
+}
+
+fn texts(all: &[String]) -> JsonValue {
+    JsonValue::Array(all.iter().map(|s| JsonValue::from(s.as_str())).collect())
 }
 
 impl Row {
@@ -66,9 +72,12 @@ impl Row {
             left_out: Vec::new(),
             detached_at: None,
             held: None,
-            digest: None,
-            ignored: IgnoreSet::none(),
         }
+    }
+
+    pub(super) fn protected(mut self) -> Row {
+        self.state = RowState::Protected;
+        self
     }
 
     pub(super) fn refused(mut self, why: &str) -> Row {
@@ -90,29 +99,15 @@ impl Row {
         self.refused(&format!("{} [{}]", err.message, err.code))
     }
 
-    /// The worktree is the workspace `record`; `old` is what the last run said.
-    pub(super) fn is_of(&mut self, registry: &Registry, record: &Record, old: Option<&Row>) {
+    /// The worktree is the workspace `record`.
+    pub(super) fn is_of(&mut self, registry: &Registry, record: &Record) {
         self.name = Some(record.name.clone());
         self.workspace_id = Some(record.workspace_id.clone());
-        let last = last_save(registry, record);
-        self.checkpoint = last.as_ref().map(|(id, _)| id.clone());
-        self.saved_at = last.map(|(_, at)| at);
-        let same = |old: &&Row| {
-            old.workspace_id == self.workspace_id
-                && old.checkpoint == self.checkpoint
-                && old.checkpoint.is_some()
-        };
-        if let Some(old) = old.filter(same) {
-            self.saved_at = old.saved_at.clone();
-            self.digest = old.digest.clone();
-            self.ignored = old.ignored.clone();
-            self.left_out = old.left_out.clone();
-        }
+        (self.checkpoint, self.saved_at) = last_save(registry, record).unzip();
     }
 
     pub fn to_json(&self) -> JsonObject {
-        let text =
-            |value: &Option<String>| value.as_deref().map_or(JsonValue::Null, JsonValue::from);
+        let held = self.held.map_or(JsonValue::Null, JsonValue::Bool);
         JsonObject::from([
             ("path", JsonValue::from(self.path.as_str())),
             ("state", JsonValue::from(self.state.word())),
@@ -123,104 +118,102 @@ impl Row {
             ("saved_at", text(&self.saved_at)),
             ("left_out", texts(&self.left_out)),
             ("detached_at", text(&self.detached_at)),
-            (
-                "commit_held",
-                self.held.map_or(JsonValue::Null, JsonValue::Bool),
-            ),
+            ("commit_held", held),
         ])
     }
+}
 
-    fn from_json(value: &JsonValue) -> Option<Row> {
+/// What a run saw of a workspace when it saved it.
+#[derive(Debug, Clone)]
+pub(super) struct Saw {
+    pub checkpoint: String,
+    pub saved_at: String,
+    pub left_out: Vec<String>,
+    /// What the save left out by a rule, and the look too.
+    pub ignored: IgnoreSet,
+    /// Of the look before the save. `None`: not one to rely on.
+    pub digest: Option<String>,
+    pub rules: Option<String>,
+}
+
+/// The file that a run writes when it is done. It is only to compare with, and
+/// can go: the next run then saves everything again.
+#[derive(Debug, Default)]
+pub(super) struct Seen {
+    /// When the last run over all worktrees of a repository began.
+    pub runs: BTreeMap<String, String>,
+    /// By workspace.
+    pub saves: BTreeMap<String, Saw>,
+}
+
+impl Seen {
+    /// Empty where there is none, or none that this ckpt can read.
+    pub fn read(registry: &Registry) -> Seen {
+        let parsed = || {
+            let store = PlatformRootedDir::open(registry.store()).ok()?;
+            let bytes = store.read_file_bounded(&format!("{REGISTRY_DIR}/{FILE}"), BUDGET);
+            let value = parse_json_bytes(&bytes.ok()??).ok()?;
+            let o = value.as_object()?;
+            (o.get("schema")?.as_int()? == SCHEMA).then_some(())?;
+            let runs = o.get("runs")?.as_object()?.iter();
+            let runs = runs.map(|(of, at)| Some((of.to_string(), at.as_str()?.to_owned())));
+            let saves = o.get("saves")?.as_object()?.iter();
+            let saves = saves.map(|(id, saw)| Some((id.to_string(), Saw::from_json(saw)?)));
+            Some(Seen {
+                runs: runs.collect::<Option<_>>()?,
+                saves: saves.collect::<Option<_>>()?,
+            })
+        };
+        parsed().unwrap_or_default()
+    }
+
+    pub fn write(&self, registry: &Registry) -> Result<(), CheckpointError> {
+        let mut runs = JsonObject::new();
+        for (of, at) in &self.runs {
+            runs.set(of, JsonValue::from(at.as_str()));
+        }
+        let mut saves = JsonObject::new();
+        for (id, saw) in &self.saves {
+            saves.set(id, saw.to_json());
+        }
+        let doc = JsonValue::Object(JsonObject::from([
+            ("schema", JsonValue::Int(SCHEMA)),
+            ("runs", JsonValue::Object(runs)),
+            ("saves", JsonValue::Object(saves)),
+        ]));
+        let rel = format!("{REGISTRY_DIR}/{FILE}");
+        PlatformRootedDir::open(registry.store())?
+            .durable_write(&rel, &canonical_bytes(&doc)?, PublishOptions::DURABLE)
+            .map(drop)
+    }
+}
+
+impl Saw {
+    fn to_json(&self) -> JsonValue {
+        JsonValue::Object(JsonObject::from([
+            ("checkpoint", JsonValue::from(self.checkpoint.as_str())),
+            ("saved_at", JsonValue::from(self.saved_at.as_str())),
+            ("left_out", texts(&self.left_out)),
+            ("ignored", texts(self.ignored.patterns())),
+            ("digest", text(&self.digest)),
+            ("rules", text(&self.rules)),
+        ]))
+    }
+
+    fn from_json(value: &JsonValue) -> Option<Saw> {
         let o = value.as_object()?;
         let text = |key: &str| o.get(key).and_then(JsonValue::as_str).map(str::to_owned);
         let texts = |key: &str| -> Option<Vec<String>> {
             let all = o.get(key)?.as_array()?.iter();
             all.map(|s| s.as_str().map(str::to_owned)).collect()
         };
-        let state = text("state")?;
-        let states = [
-            RowState::Protected,
-            RowState::NotProtected,
-            RowState::LeftAlone,
-        ];
-        Some(Row {
-            path: text("path")?,
-            state: states.into_iter().find(|one| one.word() == state)?,
-            reason: text("reason"),
-            name: text("name"),
-            workspace_id: text("workspace_id"),
-            checkpoint: text("checkpoint"),
-            saved_at: text("saved_at"),
+        Some(Saw {
+            checkpoint: text("checkpoint")?,
+            saved_at: text("saved_at")?,
             left_out: texts("left_out")?,
-            // Asked of Git each time.
-            detached_at: None,
-            held: None,
-            digest: text("digest"),
             ignored: IgnoreSet::explicit(None, texts("ignored")?),
+            digest: text("digest"),
+            rules: text("rules"),
         })
-    }
-}
-
-fn texts(all: &[String]) -> JsonValue {
-    JsonValue::Array(all.iter().map(|s| JsonValue::from(s.as_str())).collect())
-}
-
-/// The file that a run writes when it is done.
-#[derive(Debug, Clone, Default)]
-pub(super) struct Status {
-    /// When the last run over all worktrees began.
-    pub last_run_at: Option<String>,
-    pub rules: Option<String>,
-    pub rows: Vec<Row>,
-}
-
-impl Status {
-    /// `Err`: why nothing is known.
-    pub(super) fn read(registry: &Registry) -> Result<Status, String> {
-        let read = PlatformRootedDir::open(registry.store())
-            .and_then(|store| store.read_file_bounded(&format!("{REGISTRY_DIR}/{FILE}"), BUDGET));
-        let Some(bytes) = read.map_err(|err| err.message)? else {
-            return Err("no `ckpt protect` has finished yet".to_string());
-        };
-        let value = parse_json_bytes(&bytes).map_err(|err| err.message)?;
-        let parsed = || {
-            let o = value.as_object()?;
-            let text = |key: &str| o.get(key).and_then(JsonValue::as_str).map(str::to_owned);
-            (o.get("schema")?.as_int()? == SCHEMA).then_some(())?;
-            let rows = o.get("worktrees")?.as_array()?.iter().map(Row::from_json);
-            Some(Status {
-                last_run_at: text("last_run_at"),
-                rules: text("rules"),
-                rows: rows.collect::<Option<_>>()?,
-            })
-        };
-        parsed().ok_or_else(|| "what the last run wrote is not for this ckpt".to_string())
-    }
-
-    pub(super) fn write(&self, registry: &Registry) -> Result<(), CheckpointError> {
-        let text =
-            |value: &Option<String>| value.as_deref().map_or(JsonValue::Null, JsonValue::from);
-        let rows = self.rows.iter().map(|row| {
-            let mut row_json = row.to_json();
-            row_json.set("digest", text(&row.digest));
-            row_json.set("ignored", texts(row.ignored.patterns()));
-            JsonValue::Object(row_json)
-        });
-        let doc = JsonValue::Object(JsonObject::from([
-            ("schema", JsonValue::Int(SCHEMA)),
-            ("last_run_at", text(&self.last_run_at)),
-            ("rules", text(&self.rules)),
-            ("worktrees", JsonValue::Array(rows.collect())),
-        ]));
-        let store = PlatformRootedDir::open(registry.store())?;
-        let bytes = canonical_bytes(&doc)?;
-        let rel = format!("{REGISTRY_DIR}/{FILE}");
-        store
-            .durable_write(&rel, &bytes, PublishOptions::DURABLE)
-            .map(drop)
-    }
-
-    pub(super) fn row(&self, path: &str) -> Option<&Row> {
-        self.rows.iter().find(|row| row.path == path) // real-path: as Git wrote both
     }
 }

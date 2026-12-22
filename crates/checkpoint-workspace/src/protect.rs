@@ -5,8 +5,8 @@
 //! registered and what was moved is followed, both as `ws adopt` does it; of
 //! what Git no longer has the record becomes `removed`. Then each worktree in
 //! which something changed is saved, as `ws save` does it. What a run saw is in
-//! `workspaces/protect.json`, for the next one. `ckpt protect status` is the same
-//! look, which saves nothing.
+//! `workspaces/protect.json`, by workspace, for the next one. `ckpt protect status`
+//! is the same look, which saves nothing.
 //!
 //! No program that makes, moves or removes a worktree is asked or stopped: there
 //! is no Git hook, no lock and no file of ckpt's in the worktree, so one can go at
@@ -32,18 +32,19 @@ use crate::activity::{self, Activity};
 use crate::git::{failure_line, run_raw};
 use crate::policy::{self, PolicySource};
 use crate::reclaim::head_name;
-use crate::registry::worktree::{had_id, ids_of, linked};
+use crate::registry::worktree::{had_id, linked, place_of};
 use crate::registry::{
-    is_history, liveness, AdoptKind, AdoptRequest, Record, Registry, REGISTRY_DIR, STATE_READY,
+    is_history, liveness, AdoptKind, AdoptRequest, Record, Registry, REGISTRY_DIR, STATE_CREATING,
+    STATE_READY, STATE_RECYCLING, STATE_REMOVED, STATE_RESTORING,
 };
 use crate::staging;
 use crate::status_identity::says_workspace;
 
 mod status;
-use status::Status;
 pub use status::{Row, RowState};
+use status::{Saw, Seen};
 
-const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
 fn ms(at: SystemTime) -> i64 {
     let since = at.duration_since(SystemTime::UNIX_EPOCH);
@@ -114,10 +115,8 @@ pub fn top(dir: &Path) -> Option<PathBuf> {
 
 /// The store that the worktree which `dir` is in was registered in.
 pub fn registered_in(dir: &Path) -> Option<PathBuf> {
-    linked(&top(dir)?)
-        .ok()??
-        .store
-        .filter(|store| store.is_dir())
+    let store = crate::workspace_store(&top(dir)?).ok()??;
+    Some(store).filter(|store| store.is_dir())
 }
 
 /// The linked worktrees that Git has of `project`.
@@ -129,12 +128,33 @@ pub fn worktrees(project: &Project) -> Result<Vec<Listed>, CheckpointError> {
         let out = run_raw(&project.common, &[], &[], None, None, &args);
         let out = out.map_err(|e| git_failed(&e.reason()))?;
         if out.code == 0 {
-            // The first is the main one, or the bare repository.
-            return Ok(parse(&out.stdout).into_iter().skip(1).collect());
+            return linked_ones(&out.stdout);
         }
         why = failure_line(&out.stderr).to_owned();
     }
     Err(git_failed(&why))
+}
+
+/// Of the list `out`, all but the first: the main worktree, or the bare
+/// repository, which every list has.
+fn linked_ones(out: &[u8]) -> Result<Vec<Listed>, CheckpointError> {
+    let mut all = parse(out);
+    if all.is_empty() {
+        return Err(git_failed("its list of worktrees is empty"));
+    }
+    all.remove(0);
+    for at in &mut all {
+        // As the registry has it: Git writes down the links on the way.
+        let real = |path: &PathBuf| {
+            let real = real_path(path).ok();
+            real.or_else(|| crate::restore::git::place_of(path))
+        };
+        at.path = at
+            .path
+            .as_ref()
+            .map(|path| real(path).unwrap_or(path.clone()));
+    }
+    Ok(all)
 }
 
 fn parse(out: &[u8]) -> Vec<Listed> {
@@ -177,11 +197,9 @@ pub struct Size {
 pub fn size_of(project: &Path, tree: &Path) -> Result<Size, CheckpointError> {
     let store = |dir: &Path| dir.join(".checkpoints");
     let mut rules = policy::resolve(tree, &store(tree))?;
-    if rules.source != PolicySource::Tree {
-        let of_project = policy::resolve(project, &store(project))?;
-        if of_project.source == PolicySource::Tree {
-            rules = of_project;
-        }
+    let of_project = project.join(checkpoint_capture::IGNORE_FILE);
+    if rules.source != PolicySource::Tree && !staging::gone(&of_project) {
+        rules = policy::resolve(project, &store(project))?;
     }
     let request = SizeReportRequest {
         store_root: Some(store(project)),
@@ -221,13 +239,6 @@ pub struct Done {
     pub last_run_at: Option<String>,
 }
 
-/// What the last run saw, as far as it can be compared with now.
-struct Before {
-    status: Status,
-    /// Why it cannot be, of a worktree that has nothing there.
-    unknown: String,
-}
-
 impl Run<'_> {
     /// Look at every worktree, or at the one that `only` is in.
     pub fn go(&self, only: Option<&Path>) -> Result<Done, CheckpointError> {
@@ -236,9 +247,10 @@ impl Run<'_> {
         let started = SystemTime::now();
         let listed = worktrees(self.project)?;
         let rules = self.rules();
-        let before = self.before(&rules);
+        let mut seen = Seen::read(self.registry);
+        let common = self.project.common.to_string_lossy().into_owned();
         let mut done = Done {
-            last_run_at: before.status.last_run_at.clone(),
+            last_run_at: seen.runs.get(&common).cloned(),
             ..Done::default()
         };
         let is_asked = |at: &&Listed| match (only, &at.path) {
@@ -252,7 +264,7 @@ impl Run<'_> {
         let mut asked: Vec<&Listed> = listed.iter().filter(is_asked).collect();
         asked.sort_by_key(|at| !at.path.as_deref().is_some_and(says_workspace));
         for at in asked {
-            let row = self.one(at, &listed, &records, &before, &mut done);
+            let row = self.one(at, &listed, &records, &rules, &mut seen, &mut done);
             done.rows.push(row);
         }
         let order = |row: &Row| listed.iter().position(|at| at.shown == row.path); // real-path: as Git wrote both
@@ -268,53 +280,45 @@ impl Run<'_> {
         if self.save.is_none() {
             return Ok(done);
         }
+        // All of them, whatever step of this run found it out.
+        let was_removed = |record: &Record| {
+            let mut same = records
+                .iter()
+                .filter(|r| r.workspace_id == record.workspace_id);
+            same.any(|r| r.state == STATE_REMOVED)
+        };
+        let now = self.registry.list()?.records;
+        let removed = now.iter().filter(|r| r.state == STATE_REMOVED);
+        done.removed = removed.filter(|r| !was_removed(r)).cloned().collect();
         crash_point("protect:done-status-unwritten");
-        let mut rows = done.rows.clone();
         if only.is_none() {
             done.last_run_at = Some(iso(started));
-        } else {
-            let is_new = |old: &Row| done.rows.iter().any(|row| row.path == old.path); // real-path: as Git wrote both
-            let kept = before.status.rows.into_iter().filter(|old| !is_new(old));
-            rows.extend(kept);
+            seen.runs.insert(common, iso(started));
         }
-        let status = Status {
-            last_run_at: done.last_run_at.clone(),
-            rules,
-            rows,
+        let is_live = |id: &String| {
+            let mut same = now.iter().filter(|r| r.workspace_id == *id);
+            same.any(|r| !is_history(&r.state))
         };
-        status.write(self.registry)?;
+        seen.saves.retain(|id, _| is_live(id));
+        seen.write(self.registry)?;
         Ok(done)
     }
 
-    fn before(&self, rules: &Option<String>) -> Before {
-        let (mut status, unknown) = match Status::read(self.registry) {
-            Ok(status) => (status, "no run has looked at it yet".to_string()),
-            Err(why) => (Status::default(), why),
-        };
-        if status.rules == *rules && rules.is_some() {
-            return Before { status, unknown };
-        }
-        let is_first = status.last_run_at.is_none() && status.rows.is_empty();
-        status.rows.clear();
-        let another = "ckpt, or the project's .ckptignore, is another one since the last run";
-        Before {
-            status,
-            unknown: if is_first { unknown } else { another.into() },
-        }
-    }
-
-    /// What a save leaves out is not told by the worktree alone: another ckpt, or
-    /// another `.ckptignore` of the project, looks at everything again.
-    /// `None`: cannot be told, which is never the same as before.
+    /// What a save leaves out is not told by the worktree alone: another ckpt,
+    /// another `.ckptignore` of the project or another `info/exclude` can leave
+    /// out something else. `None`: cannot be told, which is never the same.
     fn rules(&self) -> Option<String> {
-        let read = PlatformRootedDir::open(&self.project.dir)
-            .and_then(|dir| dir.read_file_bounded(checkpoint_capture::IGNORE_FILE, BUDGET));
-        let text = read.ok()?.unwrap_or_default();
-        Some(format!(
-            "{} {}",
-            env!("CARGO_PKG_VERSION"),
-            sha256_hex(&text)
-        ))
+        let read = |dir: &Path, file: &str| {
+            let read = PlatformRootedDir::open(dir)
+                .and_then(|dir| dir.read_file_bounded(file, BUDGET))
+                .ok()?;
+            // No file is not an empty one, which says that nothing is left out.
+            Some(read.map_or("none".to_string(), |text| sha256_hex(&text)))
+        };
+        let ours = read(&self.project.dir, checkpoint_capture::IGNORE_FILE)?;
+        let of_git = read(&self.project.common, "info/exclude")?;
+        let all = format!("{} {ours} {of_git}", env!("CARGO_PKG_VERSION"));
+        Some(sha256_hex(all.as_bytes()))
     }
 
     fn one(
@@ -322,21 +326,18 @@ impl Run<'_> {
         at: &Listed,
         listed: &[Listed],
         records: &[Record],
-        before: &Before,
+        rules: &Option<String>,
+        seen: &mut Seen,
         done: &mut Done,
     ) -> Row {
         let now = SystemTime::now();
-        let old = before.status.row(&at.shown);
         let mut row = Row::new(&at.shown);
         let Some(tree) = &at.path else {
             return row.refused("its path is not UTF-8, which the registry cannot hold");
         };
-        let known = |r: &&Record| same_path(Path::new(&r.path), tree) && !is_history(&r.state);
-        if let Some(record) = records.iter().find(known) {
-            row.is_of(self.registry, record, old);
-            if record.state != STATE_READY {
-                return row.left_alone(&format!("it is {}, see `ckpt ws list`", record.state));
-            }
+        if let Some(record) = records.iter().find(|r| is_at_work_on(r, tree)) {
+            row.is_of(self.registry, record);
+            return row.left_alone(&format!("it is {}, see `ckpt ws list`", record.state));
         }
         // Git writes this while `git worktree add` runs.
         if at.locked.as_deref() == Some("initializing") {
@@ -349,33 +350,27 @@ impl Run<'_> {
             Ok(record) => record,
             Err(err) => return row.failed(tree, &err),
         };
-        row.is_of(self.registry, &registered, old);
-        if registered.released_at.is_some() {
-            return row.left_alone("it is released: ckpt saves it before it reclaims it");
+        row.is_of(self.registry, &registered);
+        let saw = seen.saves.get(&registered.workspace_id);
+        if let Some(saw) = saw.filter(|saw| row.checkpoint.as_ref() == Some(&saw.checkpoint)) {
+            row.saved_at = Some(saw.saved_at.clone());
+            row.left_out = saw.left_out.clone();
         }
-        let seen = old.map(|old| (old, activity::look(tree, &old.ignored)));
-        let unsaved = match &seen {
-            None if row.checkpoint.is_none() => Some("it was never saved".to_string()),
-            None => Some(before.unknown.clone()),
-            Some((old, look)) => unsaved(old, &row, look, now),
+        let looked = saw.map(|saw| (saw, activity::look(tree, &saw.ignored)));
+        let unsaved = match &looked {
+            _ if row.checkpoint.is_none() => Some("it was never saved".to_string()),
+            None => Some("no look of a run is known that this one can be compared with".into()),
+            Some((saw, look)) => unsaved(saw, &row, look, rules, now),
         };
         let Some(save) = self.save else {
-            let Some(why) = unsaved else {
-                row.state = RowState::Protected;
-                return row;
-            };
-            let failed = old.filter(|old| {
-                old.state == RowState::NotProtected && old.workspace_id == row.workspace_id
-            });
-            return match failed.and_then(|old| old.reason.as_deref()) {
-                Some(failed) => row.refused(&format!("the last run could not save it: {failed}")),
-                None => row.refused(&format!("{why}; `ckpt protect --run` saves it")),
+            return match unsaved {
+                Some(why) => row.refused(&format!("{why}; `ckpt protect --run` saves it")),
+                None => row.protected(),
             };
         };
-        if let (None, Some((_, look))) = (&unsaved, &seen) {
-            if !is_daily_save_due(&row, look, now) {
-                row.state = RowState::Protected;
-                return row;
+        if let (None, Some((saw, look))) = (&unsaved, &looked) {
+            if !is_save_due(&saw.saved_at, look, now) {
+                return row.protected();
             }
         }
         // What this save will leave out decides what has to be looked at, before
@@ -384,25 +379,31 @@ impl Run<'_> {
             Ok(policy) => policy.ignore,
             Err(err) => return row.failed(tree, &err),
         };
-        let seen = seen.filter(|(old, _)| old.ignored.patterns() == ignored.patterns());
-        let look = seen.map_or_else(|| activity::look(tree, &ignored), |(_, look)| look);
+        let looked = looked.filter(|(saw, _)| saw.ignored.patterns() == ignored.patterns());
+        let look = looked.map_or_else(|| activity::look(tree, &ignored), |(_, look)| look);
         match save(&registered) {
             Err(err) => row.failed(tree, &err),
             // Of one that was being deleted, only a part may have been saved.
             Ok(_) if !self.still_is(tree, &registered) => {
-                row.is_of(self.registry, &registered, None);
+                row.is_of(self.registry, &registered);
                 row.refused("it went away, or was changed for another, while it was being saved")
             }
             Ok(saved) => {
                 done.saved += usize::from(!saved.receipt.unchanged);
                 row.left_out = left_out(tree, listed, &saved.receipt);
-                row.checkpoint = Some(saved.receipt.checkpoint_id);
+                row.checkpoint = Some(saved.receipt.checkpoint_id.clone());
                 row.saved_at = Some(iso(now));
                 let same = saved.policy.ignore.patterns() == ignored.patterns();
-                row.digest = (same && settled(&look, now)).then(|| digest(&look));
-                row.ignored = saved.policy.ignore;
-                row.state = RowState::Protected;
-                row
+                let saw = Saw {
+                    checkpoint: saved.receipt.checkpoint_id,
+                    saved_at: iso(now),
+                    left_out: row.left_out.clone(),
+                    ignored: saved.policy.ignore,
+                    digest: (same && settled(&look, now)).then(|| digest(&look)),
+                    rules: rules.clone(),
+                };
+                seen.saves.insert(registered.workspace_id, saw);
+                row.protected()
             }
         }
     }
@@ -468,17 +469,23 @@ impl Run<'_> {
         settled: bool,
         done: &mut Done,
     ) -> Result<(), CheckpointError> {
-        // One that cannot be read can be any of them.
-        let Ok(ids) = ids_of(&self.project.common) else {
-            return Ok(());
-        };
         for record in self.registry.list()?.records {
-            if !unlisted(self.project, &record, listed) || ids.contains_key(&record.workspace_id) {
+            if !unlisted(self.project, &record, listed) {
                 continue;
             }
+            let mut row = Row::new(&record.path);
+            row.is_of(self.registry, &record);
+            match place_of(&record) {
+                Ok(None) => {}
+                // It was moved, and that was not followed: its row says why.
+                Ok(Some(_)) => continue,
+                Err(why) => {
+                    let why = format!("whether Git still has it cannot be told: {why}");
+                    done.rows.push(row.refused(&why));
+                    continue;
+                }
+            }
             if !staging::gone(Path::new(&record.path)) {
-                let mut row = Row::new(&record.path);
-                row.is_of(self.registry, &record, None);
                 done.rows.push(row.refused(
                     "Git no longer has this worktree, but its folder is still there: `ckpt ws \
                      save` with its name saves it",
@@ -486,8 +493,6 @@ impl Run<'_> {
                 continue;
             }
             if self.save.is_none() {
-                let mut row = Row::new(&record.path);
-                row.is_of(self.registry, &record, None);
                 done.rows.push(row.refused(
                     "Git no longer has it: it was removed since the last run, and what changed \
                      between its save and that is not known",
@@ -497,7 +502,8 @@ impl Run<'_> {
             if !had_id(&record) && !settled {
                 continue;
             }
-            let removed = self
+            // Changed meanwhile, or another project's: not for this run to say.
+            let _ = self
                 .registry
                 .update("protect", &record.workspace_id, |now| {
                     let same = now.state == STATE_READY && now.marker_nonce == record.marker_nonce;
@@ -507,8 +513,6 @@ impl Run<'_> {
                     self.registry.set_removed(now);
                     Ok(())
                 });
-            // Changed meanwhile, or another project's: not for this run to say.
-            done.removed.extend(removed.ok().map(|(record, ())| record));
         }
         Ok(())
     }
@@ -538,33 +542,43 @@ fn look_at_detached(project: &Project, listed: &[Listed], rows: &mut [Row]) {
     }
 }
 
+/// Is a command of ckpt's at work on `record`, and the worktree at `tree` its? One
+/// that is reclaimed, or waits in the trash area, has its tree elsewhere, and then
+/// Git can have made another worktree at its path.
+fn is_at_work_on(record: &Record, tree: &Path) -> bool {
+    let is_here = |path: &str| same_path(Path::new(path), tree);
+    let target = record.restore.as_ref().map(|op| op.target.as_str());
+    match record.state.as_str() {
+        STATE_CREATING | STATE_RECYCLING => is_here(&record.path),
+        STATE_RESTORING => is_here(&record.path) || target.is_some_and(is_here),
+        state if state == STATE_READY || is_history(state) => false,
+        _ => is_here(&record.path) && (staging::gone(tree) || liveness(record).is_ok()),
+    }
+}
+
 /// What a save says it has not, but for the worktrees that have a row of their
 /// own.
 fn left_out(tree: &Path, listed: &[Listed], saved: &crate::reclaim::SaveReceipt) -> Vec<String> {
-    let has_row = |path: &str| {
-        let path = tree.join(path);
-        let mut all = listed.iter().filter_map(|at| at.path.as_deref());
-        all.any(|at| same_path(at, &path))
-    };
+    let below = |at: &&Path| checkpoint_fs::ntfs::path_within(at, tree) && !same_path(at, tree);
+    let listed = listed.iter().filter_map(|at| at.path.as_deref());
+    let own: Vec<&Path> = listed.filter(below).collect();
     let mut all = Vec::new();
     for notice in &saved.notices {
         let nested = notice.code == "files/nested-worktree-skipped";
-        let own = notice
-            .rows
-            .iter()
-            .filter(|(path, _)| nested && has_row(path))
-            .count();
-        if own == notice.total_skipped && own > 0 {
-            continue;
-        }
-        let rows = notice
-            .rows
-            .iter()
-            .filter(|(path, _)| !(nested && has_row(path)));
-        let what: Vec<String> = rows
+        let has_row = |path: &str| nested && own.iter().any(|at| same_path(at, &tree.join(path)));
+        let rows = notice.rows.iter().filter(|(path, _)| !has_row(path));
+        let mut what: Vec<String> = rows
             .map(|(path, kind)| format!("{path} ({kind})"))
             .collect();
-        all.push(format!("{} [{}]", what.join(", "), notice.code));
+        // A notice names only the first few.
+        let own = if nested { own.len() } else { 0 };
+        let more = notice.total_skipped.saturating_sub(own + what.len());
+        if more > 0 {
+            what.push(format!("{more} more"));
+        }
+        if !what.is_empty() {
+            all.push(format!("{} [{}]", what.join(", "), notice.code));
+        }
     }
     all
 }
@@ -620,19 +634,28 @@ fn settled(look: &Activity, now: SystemTime) -> bool {
 }
 
 /// Why it cannot be said that the save of `row` has what is in its worktree,
-/// of which `old` is the last run's row. `None`: nothing changed since, as far
-/// as the change times say.
-fn unsaved(old: &Row, row: &Row, look: &Activity, now: SystemTime) -> Option<String> {
+/// where a run saw `saw`. `None`: nothing changed since, as far as the change
+/// times say.
+fn unsaved(
+    saw: &Saw,
+    row: &Row,
+    look: &Activity,
+    rules: &Option<String>,
+    now: SystemTime,
+) -> Option<String> {
     let cannot = |why: &str| {
         Some(format!(
             "whether something changed since its save cannot be told: {why}"
         ))
     };
-    if row.checkpoint.is_none() {
-        return Some("it was never saved".to_string());
-    }
-    if old.workspace_id != row.workspace_id || old.checkpoint != row.checkpoint {
+    if row.checkpoint.as_ref() != Some(&saw.checkpoint) {
         return cannot("its last save was not made by a run");
+    }
+    if rules.is_none() || *rules != saw.rules {
+        return cannot(
+            "ckpt, the project's .ckptignore or Git's info/exclude is another one since, and can \
+             leave out something else",
+        );
     }
     if let Some(path) = look.unreadable_sample.first() {
         return cannot(&format!("{path} cannot be looked at"));
@@ -640,7 +663,7 @@ fn unsaved(old: &Row, row: &Row, look: &Activity, now: SystemTime) -> Option<Str
     if look.other_mounts > 0 {
         return cannot("a part of it is on another disk");
     }
-    let Some(digest_then) = &old.digest else {
+    let Some(digest_then) = &saw.digest else {
         return cannot("files changed just before that");
     };
     if *digest_then != digest(look) {
@@ -650,23 +673,24 @@ fn unsaved(old: &Row, row: &Row, look: &Activity, now: SystemTime) -> Option<Str
             last.unwrap_or("something")
         ));
     }
-    let saved = old.saved_at.as_deref().and_then(parse_iso_ms_utc);
-    if !settled(look, now) || saved.is_none_or(|at| at > ms(now)) {
+    if !settled(look, now) || parse_iso_ms_utc(&saw.saved_at).is_none_or(|at| at > ms(now)) {
         return cannot("the clock was set back");
     }
     None
 }
 
-/// The change times do not show every change, so a worktree in which something
-/// changed this week is saved once a day whatever they say.
-fn is_daily_save_due(row: &Row, look: &Activity, now: SystemTime) -> bool {
-    let saved = row.saved_at.as_deref().and_then(parse_iso_ms_utc);
-    let this_week = look.idle_for(now).is_none_or(|idle| idle < 7 * 24 * HOUR);
-    this_week && saved.is_none_or(|at| ms(now) - at >= 24 * 3_600_000)
+/// The change times do not show every change, so a worktree is saved now and
+/// then whatever they say: once a day when something changed in it this week,
+/// else once a week.
+fn is_save_due(saved_at: &str, look: &Activity, now: SystemTime) -> bool {
+    let this_week = look.idle_for(now).is_none_or(|idle| idle < 7 * DAY);
+    let wait = if this_week { DAY } else { 7 * DAY };
+    let since = parse_iso_ms_utc(saved_at).and_then(|at| u64::try_from(ms(now) - at).ok());
+    since.is_none_or(|since| Duration::from_millis(since) >= wait)
 }
 
 const BUDGET: ByteBudget = ByteBudget {
-    role: "protect-status",
+    role: "protect-seen",
     bytes: 64 * 1024 * 1024,
 };
 

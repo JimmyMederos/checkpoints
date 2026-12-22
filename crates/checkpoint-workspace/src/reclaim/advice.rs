@@ -347,14 +347,16 @@ pub fn recover_commands(store: &Path, record: &Record) -> Vec<String> {
     // The folder above can be gone with it: then beside the project.
     let above = tree.parent().filter(|above| above.is_dir());
     let above = above.or_else(|| store.parent()?.parent());
-    let into = above.unwrap_or(tree).join(format!("{name}-recovered"));
-    let into = quoted(&into.to_string_lossy());
+    let above = above.unwrap_or(tree);
     let fuller = record
         .worktree
         .as_ref()
         .and_then(|w| w.fuller_save.as_deref());
     let saves = record.rescue_head.as_deref().into_iter().chain(fuller);
-    let command = |save| {
+    let command = |(at, save): (usize, &str)| {
+        let suffix = ["", "-before"][at];
+        let into = above.join(format!("{name}-recovered{suffix}"));
+        let into = quoted(&into.to_string_lossy());
         let said = || {
             render(
                 "materialize",
@@ -367,7 +369,7 @@ pub fn recover_commands(store: &Path, record: &Record) -> Vec<String> {
         let command = with_recovery_store(store, said);
         command.code().unwrap_or_else(|| command.plain())
     };
-    saves.map(command).collect()
+    saves.enumerate().map(command).collect()
 }
 
 /// What to say of a workspace whose worktree Git no longer has; `None` in any
@@ -384,9 +386,19 @@ pub fn if_removed(store: &Path, record: &Record) -> Option<String> {
         "Git no longer has this worktree (seen {})",
         gone.unwrap_or("?")
     );
+    let unread = record
+        .worktree
+        .as_ref()
+        .and_then(|w| w.unread_save.as_deref());
+    let unread = unread.map_or(String::new(), |save| {
+        format!(
+            ". Whether the save before the last one has files that the last one has not is not \
+             known: {save} cannot be read"
+        )
+    });
     Some(match &recover_commands(store, record)[..] {
         [] => format!("{gone}, and nothing was saved of it"),
-        [last] => format!("{gone}: {last} brings its files back"),
+        [last] => format!("{gone}: {last} brings its files back{unread}"),
         [last, fuller, ..] => format!(
             "{gone}: {last} brings its files back as last saved. The save before that one has \
              files that it has not, which were deleted, perhaps with the worktree: {fuller} \

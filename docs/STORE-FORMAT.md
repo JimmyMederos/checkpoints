@@ -1076,12 +1076,13 @@ last_seen_at, rescue_head?, released_at?, session?, marker_nonce, reclaim?,
 restore?, store?, worktree?}`.
 
 `worktree` is there for a linked Git worktree: `{git_dir | null, removed_at | null,
-fuller_save | null}`. `git_dir` is Git's own folder of it, whose file `ckpt-id` has the
+fuller_save | null, unread_save | null}`. `git_dir` is Git's own folder of it, whose file `ckpt-id` has the
 workspace's id on its first line and the store on its second. State `removed` is history,
 like `reclaimed`: Git no longer has the worktree (`removed_at`). `fuller_save` is the
-checkpoint before the last one, when that has files that the last one has not.
-`workspaces/protect.json` is what the last `ckpt protect` saw. It can be deleted: the next
-run then saves every worktree again.
+checkpoint before the last one, when that has files that the last one has not;
+`unread_save` is a checkpoint that could not be read, so that this is not known.
+`workspaces/protect.json` is what the runs of `ckpt protect` saw, by workspace. It can be
+deleted: the next run then saves every worktree again.
 
 `released_at` (an ISO time) is there while the workspace is released: `ws
 release` writes it (and keeps the first time), `ws release --undo` removes it,

@@ -32,6 +32,8 @@ pub struct WorktreeInfo {
     /// The save before the last one, when the last one has not all of its files:
     /// it can have been made while the worktree was being deleted.
     pub fuller_save: Option<String>,
+    /// A save that could not be read, so that this was not compared.
+    pub unread_save: Option<String>,
 }
 
 impl WorktreeInfo {
@@ -40,6 +42,7 @@ impl WorktreeInfo {
             ("git_dir", records::opt(&self.git_dir)),
             ("removed_at", records::opt(&self.removed_at)),
             ("fuller_save", records::opt(&self.fuller_save)),
+            ("unread_save", records::opt(&self.unread_save)),
         ]))
     }
 
@@ -50,6 +53,7 @@ impl WorktreeInfo {
             git_dir: text("git_dir"),
             removed_at: text("removed_at"),
             fuller_save: text("fuller_save"),
+            unread_save: text("unread_save"),
         })
     }
 }
@@ -107,68 +111,69 @@ pub(crate) fn linked(tree: &Path) -> Result<Option<Linked>, CheckpointError> {
 }
 
 /// The id that Git's folder `git_dir` of a worktree has, and the store it names.
+/// `Err`: there is something that says neither, which is not the same as nothing.
 fn read_id(git_dir: &Path) -> Result<Option<(String, Option<PathBuf>)>, String> {
-    let Some(text) = read_small(&git_dir.join(ID_FILE))? else {
-        return Ok(None);
+    let file = git_dir.join(ID_FILE);
+    let named = |text: String| {
+        let mut lines = text.lines().map(str::to_owned);
+        let id = lines.next()?;
+        is_record_file(&format!("{id}.json"))?;
+        Some((id, lines.next().map(PathBuf::from)))
     };
-    let mut lines = text.lines().map(str::to_owned);
-    let id = lines.next();
-    let id = id.filter(|id| is_record_file(&format!("{id}.json")).is_some());
-    Ok(id.map(|id| (id, lines.next().map(PathBuf::from))))
+    match read_small(&file)? {
+        None if crate::staging::gone(&file) => Ok(None),
+        text => text.and_then(named).map(Some).ok_or_else(|| {
+            format!(
+                "{} has no id that ckpt wrote. Without that file the worktree would be a new \
+                 workspace",
+                file.display()
+            )
+        }),
+    }
 }
 
-/// Every id in the repository's folders of its worktrees, with its folder.
-/// `Err`: one could not be read.
-pub(crate) fn ids_of(common: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
-    let folders = common.join("worktrees");
-    let names = crate::staging::listed(&folders).map_err(|err| err.to_string())?;
-    let mut ids = BTreeMap::new();
-    for name in names.unwrap_or_default() {
-        let folder = folders.join(name);
-        if let Some((id, _)) = read_id(&folder)? {
-            ids.insert(id, folder);
-        }
+/// Where Git has the worktree of `record` now, by the id in Git's folder of it.
+/// `None`: that folder is gone, or is another worktree's, or no id was ever
+/// written for `record`.
+pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, String> {
+    let git_dir = record.worktree.as_ref().and_then(|w| w.git_dir.as_deref());
+    let Some(git_dir) = git_dir.map(Path::new) else {
+        return Ok(None);
+    };
+    if read_id(git_dir)?.is_none_or(|(id, _)| id != record.workspace_id) {
+        return Ok(None);
     }
-    Ok(ids)
+    let dotgit = crate::restore::git::gitdir_of(git_dir);
+    let dotgit = dotgit.map(|dotgit| checkpoint_fs::lexical_resolve(&dotgit));
+    let tree = dotgit.as_deref().and_then(Path::parent);
+    tree.map(|tree| Some(tree.to_path_buf()))
+        .ok_or_else(|| format!("{} does not say where its worktree is", git_dir.display()))
+}
+
+/// [`place_of`] as a typed refusal.
+pub(super) fn place_or_refuse(record: &Record) -> Result<Option<PathBuf>, CheckpointError> {
+    place_of(record).map_err(|why| {
+        refusal(
+            "ws/cannot-tell",
+            format!(
+                "where Git has the worktree of {} cannot be told: {why}",
+                record.name
+            ),
+            detail([(
+                "workspace_id",
+                JsonValue::from(record.workspace_id.as_str()),
+            )]),
+        )
+    })
 }
 
 impl Linked {
-    /// Git's folder of the worktree of this repository that has the id
-    /// `workspace_id`, and where Git has that worktree now.
-    pub(super) fn worktree_of(
-        &self,
-        workspace_id: &str,
-    ) -> Result<Option<(String, String)>, CheckpointError> {
-        let found = || {
-            let Some(folder) = ids_of(&self.common)?.remove(workspace_id) else {
-                return Ok(None);
-            };
-            let dotgit = read_small(&folder.join("gitdir"))?;
-            let dotgit = dotgit.ok_or("Git's folder of it has no gitdir file")?;
-            // Relative to that folder, where Git was told to write it so.
-            let dotgit = checkpoint_fs::lexical_resolve(&folder.join(dotgit.trim()));
-            let tree = dotgit.parent().and_then(Path::to_str);
-            let tree = tree.ok_or("where it is now is no path that can be written down")?;
-            Ok(Some((
-                folder.to_string_lossy().into_owned(),
-                tree.to_owned(),
-            )))
-        };
-        found().map_err(|why: String| {
-            refusal(
-                "ws/cannot-tell",
-                format!("where Git has the worktree of {workspace_id} cannot be told: {why}"),
-                detail([("workspace_id", JsonValue::from(workspace_id))]),
-            )
-        })
-    }
-
     /// Is `record` known to be this worktree?
     pub(crate) fn is_known_as(&self, record: &Record) -> bool {
         self.id.as_deref() == Some(&record.workspace_id) && self.is_folder_of(record)
     }
 
-    fn is_folder_of(&self, record: &Record) -> bool {
+    pub(super) fn is_folder_of(&self, record: &Record) -> bool {
         let known = record.worktree.as_ref().and_then(|w| w.git_dir.as_deref());
         known.is_some_and(|known| checkpoint_fs::ntfs::same_path(Path::new(known), &self.git_dir))
     }
@@ -222,37 +227,41 @@ impl Registry {
         if record.rescue_head.is_none() && reader.heads.exists(&head).unwrap_or(true) {
             record.rescue_head = Some(head);
         }
-        let fuller = fuller_save(&reader, record);
+        let compared = fuller_save(&reader, record);
         let known = record.worktree.take().unwrap_or_default();
         record.state = STATE_REMOVED.to_string();
         record.worktree = Some(WorktreeInfo {
             removed_at: Some(now_iso()),
-            fuller_save: fuller,
+            unread_save: compared.as_ref().err().cloned(),
+            fuller_save: compared.unwrap_or_default(),
             ..known
         });
     }
 }
 
 /// The save before the last one of `record`, when it has files that the last one
-/// has not. Also when that cannot be read.
-fn fuller_save(reader: &StoreReader, record: &Record) -> Option<String> {
-    let last = reader
-        .resolve(Some(record.rescue_head.as_deref()?))
-        .ok()?
-        .id;
+/// has not. `Err`: the save that cannot be read, so that this is not known.
+fn fuller_save(reader: &StoreReader, record: &Record) -> Result<Option<String>, String> {
+    let Some(head) = record.rescue_head.as_deref() else {
+        return Ok(None);
+    };
+    let last = reader.resolve(Some(head)).map_err(|_| head.to_owned())?.id;
     // The first save of a workspace can have one of another head before it.
     if record.base_checkpoint.as_deref() == Some(&last) {
-        return None;
+        return Ok(None);
     }
-    let read = reader
-        .records
-        .read(&checkpoint_format::RecordId::new(&last).ok()?);
-    let before = read.ok()?.parents()?.first()?.as_str()?.to_owned();
+    let unread = || last.clone();
+    let id = checkpoint_format::RecordId::new(&last).map_err(|_| unread())?;
+    let read = reader.records.read(&id).map_err(|_| unread())?;
+    let parents = read.parents().ok_or_else(unread)?;
+    let Some(before) = parents.first().and_then(JsonValue::as_str) else {
+        return Ok(None);
+    };
+    let then = load_manifest(reader, before).map_err(|_| before.to_owned())?;
     let Ok(now) = load_manifest(reader, &last) else {
-        return Some(before);
+        return Ok(Some(before.to_owned()));
     };
     let now: BTreeSet<&str> = now.entries().iter().map(|entry| entry.path()).collect();
-    let then = load_manifest(reader, &before).ok()?;
     let lost = then.entries().iter().any(|e| !now.contains(e.path()));
-    lost.then_some(before)
+    Ok(lost.then(|| before.to_owned()))
 }

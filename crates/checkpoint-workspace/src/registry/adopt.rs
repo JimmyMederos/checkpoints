@@ -314,8 +314,13 @@ impl Registry {
         };
 
         if let Some(retained) = listing.records.iter().find(|record| {
+            // Git makes a worktree at a path that is free: the preserved one is not
+            // there any more, unless the tree says that it is that one.
             record.state == STATE_PRESERVED
-                && (same_place(&record.path, tree_text)
+                && (mark && same_place(&record.path, tree_text)
+                    || linked
+                        .as_ref()
+                        .is_some_and(|git| git.id.as_deref() == Some(&record.workspace_id))
                     || matches!(&marker, MarkerRead::Valid(m)
                         if m.workspace_id == record.workspace_id
                             && m.marker_nonce == record.marker_nonce))
@@ -418,6 +423,7 @@ impl Registry {
             matches!(&marker, MarkerRead::Valid(m)
             if m.workspace_id == r.workspace_id && m.marker_nonce == r.marker_nonce)
         };
+        let mut copy_of = None;
         let ready_here = match &linked {
             None => at_path,
             Some(git) => {
@@ -425,6 +431,13 @@ impl Registry {
                     r.state == STATE_READY && git.id.as_deref() == Some(&r.workspace_id)
                 };
                 let by_id = listing.records.iter().find(its_own);
+                // Its own folder has the id too: this one is a copy.
+                let copied = match by_id.filter(|r| !git.is_folder_of(r)) {
+                    Some(r) => worktree::place_or_refuse(r)?.map(|_| r.workspace_id.clone()),
+                    None => None,
+                };
+                copy_of = copied;
+                let by_id = by_id.filter(|_| copy_of.is_none());
                 by_id.or(at_path.filter(|r| marked_as(r) && !worktree::had_id(r)))
             }
         };
@@ -476,7 +489,7 @@ impl Registry {
         }
 
         // 2. The marker names a registered workspace that lives elsewhere.
-        let mut kind = AdoptKind::Registered;
+        let mut kind = copy_of.map_or(AdoptKind::Registered, |of| AdoptKind::Copied { of });
         if let MarkerRead::Valid(m) = &marker {
             if let Some(old) = listing.records.iter().find(|r| {
                 r.workspace_id == m.workspace_id
@@ -543,14 +556,8 @@ impl Registry {
         crash_point("ws-adopt:identified-unrecorded");
         if let Some(gone) = gone {
             let mut gone = gone.clone();
-            match git.worktree_of(&gone.workspace_id)? {
-                Some((git_dir, tree)) => {
-                    gone.path = tree;
-                    gone.worktree = Some(WorktreeInfo {
-                        git_dir: Some(git_dir),
-                        ..WorktreeInfo::default()
-                    });
-                }
+            match worktree::place_or_refuse(&gone)? {
+                Some(tree) => gone.path = tree.to_string_lossy().into_owned(),
                 None => self.set_removed(&mut gone),
             }
             self.write_record(authority, &gone)?;
@@ -576,7 +583,7 @@ impl Registry {
         // A reclaimed workspace gives its name back, and so does one that was
         // here and that Git has nowhere else.
         let ends = match (linked, gone) {
-            (Some(git), Some(gone)) if git.worktree_of(&gone.workspace_id)?.is_none() => Some(gone),
+            (Some(_), Some(gone)) if worktree::place_or_refuse(gone)?.is_none() => Some(gone),
             _ => None,
         };
         let taken = |name: &str| {

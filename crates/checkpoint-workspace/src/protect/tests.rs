@@ -8,7 +8,7 @@ use crate::activity::Activity;
 use crate::reclaim::{self, SaveOutcome};
 use crate::registry::STATE_REMOVED;
 
-const DAY: Duration = Duration::from_secs(24 * 3600);
+const HOUR: Duration = Duration::from_secs(3600);
 
 #[test]
 fn a_listing_is_read_with_any_name_and_every_word_about_it() {
@@ -24,67 +24,107 @@ fn a_listing_is_read_with_any_name_and_every_word_about_it() {
     assert_eq!(all[2].path, None, "not UTF-8, and not taken for another");
     assert_eq!(all[2].prunable.as_deref(), Some("gone"));
     assert_eq!(all[3].locked.as_deref(), Some(""));
-    assert_eq!(parse(b""), Vec::new());
+    // Every repository has a main one: a list without it is no list.
+    assert_eq!(linked_ones(out).unwrap().len(), 3);
+    assert_eq!(linked_ones(b"").unwrap_err().code, "protect/git-failed");
 }
 
-/// What the last run saw, a look that saw the same, and the time now.
-fn seen(changed_ago: Duration, saved_ago: Duration) -> (Row, Row, Activity, SystemTime) {
+/// A notice names eight of what a save has not.
+#[test]
+fn what_a_save_has_not_is_named_or_counted() {
+    let listed: Vec<Listed> = (0..10)
+        .map(|n| Listed {
+            path: Some(PathBuf::from(format!("/w/in/{n}"))),
+            ..Listed::default()
+        })
+        .collect();
+    let said = |code: &str, total_skipped: usize| {
+        let named = (0..8).map(|n| (format!("in/{n}"), "nested worktree".to_string()));
+        let notice = reclaim::SaveNotice {
+            code: code.to_string(),
+            level: "info".to_string(),
+            total_skipped,
+            rows: named.collect(),
+        };
+        let saved = reclaim::SaveReceipt {
+            head: "h".to_string(),
+            checkpoint_id: "c".to_string(),
+            serial: "s".to_string(),
+            unchanged: false,
+            notices: vec![notice],
+            store_notices: Vec::new(),
+        };
+        left_out(Path::new("/w"), &listed, &saved)
+    };
+    let nested = "files/nested-worktree-skipped";
+    assert_eq!(said(nested, 10), Vec::<String>::new(), "each has a row");
+    assert_eq!(said(nested, 11), [format!("1 more [{nested}]")]);
+    let sockets = said("files/special-skipped", 10);
+    assert!(sockets[0].contains("in/7") && sockets[0].contains("2 more"));
+}
+
+/// What a run saw, its row, a look that saw the same, and the time now.
+fn seen(changed_ago: Duration, saved_ago: Duration) -> (Saw, Row, Activity, SystemTime) {
     let now = SystemTime::now();
     let look = Activity {
         newest_change: Some((now - changed_ago, "a".to_string())),
         digest: 7,
         ..Activity::default()
     };
-    let mut old = Row::new("/w");
-    old.workspace_id = Some("ws-1".to_string());
-    old.checkpoint = Some("c".to_string());
-    old.saved_at = Some(iso(now - saved_ago));
-    old.digest = Some(format!("{:016x}", look.digest));
-    (old.clone(), old, look, now)
+    let saw = Saw {
+        checkpoint: "c".to_string(),
+        saved_at: iso(now - saved_ago),
+        left_out: Vec::new(),
+        ignored: checkpoint_capture::IgnoreSet::none(),
+        digest: Some(digest(&look)),
+        rules: Some("r".to_string()),
+    };
+    let mut row = Row::new("/w");
+    row.checkpoint = Some("c".to_string());
+    (saw, row, look, now)
 }
 
 #[test]
 fn nothing_is_called_the_same_that_can_have_changed() {
-    let hours = |n| HOUR * n;
-    let why = |change: &dyn Fn(&mut Row, &mut Row, &mut Activity, &mut SystemTime)| {
-        let (mut old, mut row, mut look, mut now) = seen(hours(3), hours(1));
-        change(&mut old, &mut row, &mut look, &mut now);
-        unsaved(&old, &row, &look, now).unwrap_or_default()
+    let why = |change: &dyn Fn(&mut Saw, &mut Row, &mut Activity, &mut SystemTime)| {
+        let (mut saw, mut row, mut look, mut now) = seen(HOUR * 3, HOUR);
+        change(&mut saw, &mut row, &mut look, &mut now);
+        unsaved(&saw, &row, &look, &Some("r".to_string()), now).unwrap_or_default()
     };
     assert_eq!(why(&|_, _, _, _| {}), "", "the same as last time");
     assert!(why(&|_, _, look, _| look.digest = 8).contains("changed since its save, last a"));
-    let blind = |_: &mut Row, _: &mut Row, look: &mut Activity, _: &mut SystemTime| {
+    let blind = |_: &mut Saw, _: &mut Row, look: &mut Activity, _: &mut SystemTime| {
         look.unreadable = 1;
         look.unreadable_sample = vec!["shut".to_string()];
     };
     assert!(why(&blind).contains("cannot be told: shut"));
     assert!(why(&|_, _, look, _| look.other_mounts = 1).contains("another disk"));
     assert!(why(&|_, _, look, _| look.newest_change = None).contains("cannot be told"));
-    assert!(why(&|old, _, _, _| old.digest = None).contains("cannot be told"));
-    assert!(why(&|old, _, _, _| old.saved_at = None).contains("cannot be told"));
-    assert!(why(&|_, row, _, _| row.checkpoint = None).contains("never saved"));
-    let other = |_: &mut Row, row: &mut Row, _: &mut Activity, _: &mut SystemTime| {
-        row.workspace_id = Some("ws-2".to_string());
+    assert!(why(&|saw, _, _, _| saw.digest = None).contains("cannot be told"));
+    assert!(why(&|saw, _, _, _| saw.saved_at = String::new()).contains("cannot be told"));
+    assert!(why(&|saw, _, _, _| saw.rules = None).contains(".ckptignore"));
+    let other = |_: &mut Saw, row: &mut Row, _: &mut Activity, _: &mut SystemTime| {
+        row.checkpoint = Some("d".to_string());
     };
-    assert!(why(&other).contains("cannot be told"));
-    let back = |_: &mut Row, _: &mut Row, _: &mut Activity, now: &mut SystemTime| {
+    assert!(why(&other).contains("not made by a run"));
+    let back = |_: &mut Saw, _: &mut Row, _: &mut Activity, now: &mut SystemTime| {
         *now -= HOUR * 2;
     };
     assert!(why(&back).contains("clock"));
+    let (saw, row, look, now) = seen(HOUR * 3, HOUR);
+    assert!(unsaved(&saw, &row, &look, &None, now).is_some());
 }
 
 #[test]
-fn a_worktree_in_use_is_saved_once_a_day_whatever_its_change_times_say() {
+fn a_worktree_is_saved_now_and_then_whatever_its_change_times_say() {
     let due = |changed, saved| {
-        let (_, row, look, now) = seen(changed, saved);
-        is_daily_save_due(&row, &look, now)
+        let (saw, _, look, now) = seen(changed, saved);
+        is_save_due(&saw.saved_at, &look, now)
     };
     assert!(!due(DAY * 2, HOUR * 23));
-    assert!(
-        due(DAY * 2, HOUR * 25),
-        "changed this week, saved yesterday"
-    );
-    assert!(!due(DAY * 8, DAY * 5), "nothing changed for a week");
+    assert!(due(DAY * 2, HOUR * 25), "changed this week");
+    assert!(!due(DAY * 30, DAY * 6), "nothing changed for long");
+    assert!(due(DAY * 30, DAY * 8), "but once a week");
 }
 
 /// A change just before a look can be followed by one that looks the same.
@@ -270,6 +310,31 @@ fn a_save_of_a_half_deleted_worktree_does_not_hide_the_whole_one() {
     let commands = reclaim::recover_commands(&dir.join(".checkpoints"), &removed);
     assert_eq!(commands.len(), 2, "{commands:?}");
     assert!(commands[1].contains(&whole), "{commands:?}");
+}
+
+/// Which save has more is then not known, and that is said.
+#[test]
+fn a_save_that_cannot_be_compared_is_named() {
+    let world = World::new("unread");
+    let (dir, one) = (world.project().dir, world.one());
+    let first = world.run(&|| {}, &|| {}).rows[0]
+        .checkpoint
+        .clone()
+        .unwrap();
+    fs::write(one.join("note"), "x").unwrap();
+    world.run(&|| {}, &|| {});
+    let store = dir.join(".checkpoints");
+    let record = store
+        .join("records")
+        .join(&first[..2])
+        .join(format!("{first}.json"));
+    fs::remove_file(record).unwrap();
+    git(&dir, &["worktree", "remove", "--force", "../one"]);
+    let removed = world.run(&|| {}, &|| {}).removed[0].clone();
+    let said = reclaim::if_removed(&store, &removed).unwrap();
+    assert!(said.contains("brings its files back"), "{said}");
+    let unread = format!("not known: {first} cannot be read");
+    assert!(said.contains(&unread), "{said}");
 }
 
 #[test]
