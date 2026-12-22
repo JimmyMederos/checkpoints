@@ -623,18 +623,14 @@ impl Publisher {
         };
         for (pack_index, entry, written_at_ms) in order {
             let pack = &set.packs()[pack_index];
-            let bytes = pack
-                .read_entry(&entry)
-                .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
-            let digest: RawHash = Sha256::digest(&bytes);
-            if digest != entry.hash {
+            let Some(bytes) = self.sound_copy(pack, &entry)? else {
                 // Never propagate a corrupt entry. The writer's staged file
                 // is swept by its Drop; every input stays untouched.
                 return Ok(MergeStep::Corrupt {
                     pack: pack.name.clone(),
                     hash: hex_from_raw(&entry.hash),
                 });
-            }
+            };
             if let Some(finished) = writer.append(&entry.hash, &bytes, written_at_ms)? {
                 publish_pack(finished)?;
             }
@@ -693,12 +689,35 @@ pub(crate) enum Rewrite {
     Replaced,
     /// Nothing survives: no replacement was written.
     Emptied,
-    /// A SURVIVING entry failed its rehash (raw hash, hex): nothing was
-    /// written. Callers refuse rather than copy damage forward.
+    /// No copy of a SURVIVING entry passes its rehash (raw hash, hex): nothing
+    /// was written. Callers refuse rather than copy damage forward.
     Corrupt(String),
 }
 
 impl Publisher {
+    /// The object of `entry` for a pack that takes the place of `pack`, always
+    /// rehashed. A save writes an object it finds damaged anew, into another
+    /// pack; that copy is taken where the one in `pack` is the damaged one,
+    /// which can go with its pack then. `None`: there is no good copy.
+    fn sound_copy(
+        &self,
+        pack: &checkpoint_cas::pack::PackFile,
+        entry: &IndexEntry,
+    ) -> Result<Option<Vec<u8>>, CheckpointError> {
+        let own = match pack.read_entry(entry) {
+            Ok(bytes) if Sha256::digest(&bytes) == entry.hash => return Ok(Some(bytes)),
+            other => other.map(drop),
+        };
+        let reader = self.blob_reader()?;
+        reader.refresh_pack_set()?;
+        match reader.read_bytes(&ContentHash::new(hex_from_raw(&entry.hash))?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(_) => own
+                .map(|()| None)
+                .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name)),
+        }
+    }
+
     /// GC's pack rewrite: write the entries of `pack` that are not in
     /// `drop` into a replacement pack, REHASHING each on the way (timestamps
     /// carried), and make it durable. The old pack is untouched; removing
@@ -722,13 +741,9 @@ impl Publisher {
         let mut state = PackDirState::default();
         let mut replaced = false;
         for entry in survivors {
-            let bytes = pack
-                .read_entry(entry)
-                .map_err(|e| checkpoint_fs::error::io(e, "read pack entry", &pack.name))?;
-            let digest: RawHash = Sha256::digest(&bytes);
-            if digest != entry.hash {
+            let Some(bytes) = self.sound_copy(pack, entry)? else {
                 return Ok(Rewrite::Corrupt(hex_from_raw(&entry.hash)));
-            }
+            };
             if let Some(finished) = writer.append(&entry.hash, &bytes, entry.written_at_ms)? {
                 self.finalize_pack(finished, &mut state, false)?;
                 replaced = true;

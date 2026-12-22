@@ -456,6 +456,34 @@ fn merge_rehashes_and_leaves_a_corrupt_pack_alone() {
     );
 }
 
+/// The damaged copy goes in the merge once a good one is in the new pack.
+#[test]
+fn merge_takes_a_damaged_object_from_its_good_copy() {
+    let root = temp_store("merge-mended", false);
+    let _c = Cleanup(root.clone());
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 0..1);
+    let first = pack_files(&root).remove(0);
+    let mut bytes = std::fs::read(&first).unwrap();
+    let victim = payload(1);
+    let at = bytes.windows(victim.len()).position(|w| w == victim);
+    bytes[at.unwrap()] ^= 0x7f;
+    std::fs::write(&first, bytes).unwrap();
+    // Loose, so that the damaged copy is the one the merge meets.
+    let id = hash(&victim);
+    let shard = root.join("objects").join(&id.as_str()[..2]);
+    std::fs::create_dir_all(&shard).unwrap();
+    std::fs::write(shard.join(id.as_str()), &victim).unwrap();
+    let publisher = Publisher::open(&root).unwrap();
+    many_small_batches(&publisher, 1..PACK_MERGE_TRIGGER * 3);
+    assert!(!first.exists(), "the damaged pack was merged");
+    assert!(pack_files(&root).len() <= PACK_MERGE_TRIGGER);
+    let fresh = checkpoint_cas::BlobReader::new(publisher.paths());
+    for i in 0..PACK_MERGE_TRIGGER * 9 {
+        assert_eq!(fresh.read_bytes(&hash(&payload(i))).unwrap(), payload(i));
+    }
+}
+
 #[test]
 fn duplicate_packs_are_harmless_and_merge_cleans_them() {
     let root = temp_store("dups", false);
