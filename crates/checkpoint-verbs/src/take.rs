@@ -395,7 +395,7 @@ pub fn take_from_store(
             &authority,
             Some(&store_root),
             floor_paths.clone(),
-            RestoreSelection::Explicit(Some(selectors.clone()), run.recorded_ignore()),
+            RestoreSelection::Explicit(Some(selectors.clone()), &run.left_out),
             accept_different_root,
         )
         .map_err(|error| {

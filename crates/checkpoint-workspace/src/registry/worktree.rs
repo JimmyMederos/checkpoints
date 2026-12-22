@@ -193,7 +193,7 @@ impl Linked {
     /// The store of the repository's project: the one in the folder of its main
     /// worktree. `None`: a bare repository or a submodule, whose Git folder says
     /// nothing of one.
-    pub(super) fn store(&self) -> Option<PathBuf> {
+    pub(crate) fn store(&self) -> Option<PathBuf> {
         let main = self.common.parent()?;
         (self.common.file_name()? == ".git").then(|| main.join(".checkpoints"))
     }

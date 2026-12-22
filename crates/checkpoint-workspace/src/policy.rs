@@ -407,6 +407,31 @@ pub fn resolve(tree: &Path, store: &Path) -> Result<ResolvedPolicy, CheckpointEr
     Ok(resolve_in(&rooted, tree, store)?)
 }
 
+/// The patterns of what a restore into `root`, which has no `.ckptignore`, leaves
+/// alone: the build output that is detected there (but for the `bin/` of .NET in the
+/// project itself, which `ckpt save` keeps), and in a linked Git worktree of the
+/// project of `store` what the project's `.ckptignore` names.
+pub fn left_out_of(root: &Path, store: &Path) -> Result<Vec<String>, CheckpointError> {
+    let root = lexical_resolve(root);
+    let project = store_project_dir(store);
+    let is_project = project.as_ref().is_some_and(|dir| same_dir(dir, &root));
+    let detected = detect::detect(&root).into_iter();
+    let detected = detected.filter(|root| !is_project || root.kind != detect::Kind::DotnetBin);
+    let mut patterns: Vec<String> = detected.map(|root| root.pattern()).collect();
+    let theirs = crate::registry::worktree::linked(&root)?.and_then(|git| git.store());
+    let is_theirs = theirs.is_some_and(|theirs| same_dir(&theirs, store));
+    if let Some(project) = project.filter(|_| is_theirs) {
+        let file = project.join(IGNORE_FILE);
+        let read = PlatformRootedDir::open(&project).and_then(|dir| read_ignore_bytes(&dir));
+        let bytes = read
+            .map_err(|err| unreadable(&file, &err))?
+            .unwrap_or_default();
+        let named = IgnoreSet::from_text(&String::from_utf8_lossy(&bytes));
+        patterns.extend_from_slice(named.patterns());
+    }
+    Ok(patterns)
+}
+
 /// The sha256 the registry records for `tree`'s effective policy; `None`
 /// when there is no policy or it cannot be read (recording is best effort).
 pub fn effective_hash(tree: &Path, store: &Path) -> Option<String> {

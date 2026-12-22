@@ -770,6 +770,50 @@ fn a_plain_save_names_the_build_output_that_it_leaves_out() {
     assert_eq!(saved("back-all"), (true, true));
 }
 
+/// No save of the worktree has its output, so a restore into it leaves that
+/// alone, the `bin/` of .NET too: only a plain `ckpt save` keeps it.
+#[test]
+fn a_restore_into_a_worktree_leaves_its_build_output_alone() {
+    let world = World::new("restored");
+    let (app, one) = (world.app(), world.at("one"));
+    fs::write(app.join(".git/info/exclude"), "target/\nbin/\nobj/\n").unwrap();
+    built(&one.join("target"), 10);
+    for dir in ["bin", "obj"] {
+        fs::create_dir(one.join(dir)).unwrap();
+    }
+    fs::write(one.join("obj/project.assets.json"), "{}").unwrap();
+    fs::write(one.join("bin/app.dll"), "x").unwrap();
+    fs::write(app.join("a.csproj"), "<Project/>").unwrap();
+    fs::write(one.join("a.csproj"), "<Project/>").unwrap();
+    assert_eq!(world.ckpt(&["protect"]).code, 0);
+    let root = one.to_str().unwrap();
+    let restore = ["restore-files", "main", "--root", root, "--yes"];
+    let out = world.ckpt(&[&restore[..], &["--accept-different-root"]].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for kept in ["target/debug/out", "bin/app.dll", "obj/project.assets.json"] {
+        assert!(one.join(kept).exists(), "{kept}: {}", out.stdout);
+    }
+}
+
+/// Whichever head is current: a load of a worktree's makes that the current one.
+#[test]
+fn a_restore_into_a_worktree_goes_by_the_projects_ckptignore() {
+    let world = World::new("restored-rules");
+    let one = world.at("one");
+    world.set_up();
+    fs::write(world.app().join(".ckptignore"), "notes/\n").unwrap();
+    let id = id(&world.run(0), "one");
+    let root = one.to_str().unwrap();
+    let out = world.ckpt(&["load", &id, "--root", root, "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    fs::create_dir(one.join("notes")).unwrap();
+    fs::write(one.join("notes/mine"), "mine").unwrap();
+    let restore = ["restore-files", "main", "--root", root, "--yes"];
+    let out = world.ckpt(&[&restore[..], &["--accept-different-root"]].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(one.join("notes/mine").exists(), "{}", out.stdout);
+}
+
 #[test]
 fn the_ckptignore_of_the_main_folder_alone_counts_in_every_worktree() {
     let world = World::new("inherited");

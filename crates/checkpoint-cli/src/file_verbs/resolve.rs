@@ -239,11 +239,17 @@ fn resolve_in_store(
     // then the sources it names, are read and checked first.
     let open = open_restore(store_root, verb, resolution, &retry_flags)?;
     check_root_exists(&open, resolution, &retry_flags)?;
+    let root = open.root();
     let run: RestoreRun = match resolution {
-        Resolution::Continue => continue_from_store(&store, &open)?,
+        Resolution::Continue => {
+            let mut run = continue_from_store(&store, &open)?;
+            // And what was built since.
+            let now = crate::mutations::restore_into(&root, store_root)?;
+            run.left_out.extend(now.left_out);
+            run
+        }
         Resolution::Abort => abort_from_store(&store, &open)?,
     };
-    let root = open.root();
     let accept_different_root = parsed.flag_bool("accept-different-root");
     let command = resolution.render(verb, &[], accept_different_root);
     let name = match resolution {

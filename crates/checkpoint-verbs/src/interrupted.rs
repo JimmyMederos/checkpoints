@@ -59,20 +59,16 @@ pub struct RestoreRun {
     /// `--abort`: what the stopped restore wrote where the source has a file
     /// ([`checkpoint_reconcile::ReconcilePolicy::undo_written`]).
     pub undo_written: Vec<checkpoint_reconcile::ManifestEntry>,
+    /// Patterns that count beside the `.ckptignore` that is there: of what a save
+    /// of the destination leaves out though no such file in it says so, and, for a
+    /// run that resolves a stopped restore, those that restore began with.
+    pub left_out: Vec<String>,
 }
 
 impl RestoreRun {
     /// Is this a `--continue` / `--abort` run?
     pub fn is_resolution(&self) -> bool {
         self.supersede.is_some()
-    }
-
-    /// What the `.ckptignore` named when the interrupted restore began.
-    pub(crate) fn recorded_ignore(&self) -> &[String] {
-        self.supersede
-            .as_ref()
-            .and_then(|prior| prior.lineage.as_ref())
-            .map_or(&[], |lineage| &lineage.current_ignore)
     }
 
     pub(crate) fn is_abort(&self) -> bool {
@@ -742,6 +738,7 @@ pub fn continue_from_store(
         selectors: target.scope.clone(),
         resolved_selectors: target.resolved_scope.clone(),
         by_hand: Some(open.by_hand.clone()),
+        left_out: open.lineage.current_ignore.clone(),
         ..RestoreRun::default()
     })
 }
@@ -915,6 +912,7 @@ pub fn abort_from_store(
         empty_source,
         by_hand: Some(open.by_hand.clone()),
         undo_written,
+        left_out: open.lineage.current_ignore.clone(),
     })
 }
 

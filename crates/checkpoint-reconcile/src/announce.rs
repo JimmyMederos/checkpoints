@@ -459,7 +459,7 @@ pub fn assess_delete_set(
         reasons.push((
             "replaces-ignored".to_string(),
             format!(
-                "{} file(s) that the .ckptignore in this directory names would be replaced, after the rescue saves them: {}{}",
+                "{} file(s) that a save here leaves out would be replaced, after the rescue saves them: {}{}",
                 named.len(),
                 shown.join(", "),
                 if named.len() > shown.len() { ", ..." } else { "" },
@@ -761,12 +761,12 @@ pub fn render_announcement(announcement: &Announcement, assessment: &Assessment)
     lines
 }
 
-/// What is left alone because of the `.ckptignore` in the directory (none: no
+/// What is left alone because no save of the directory keeps it now (none: no
 /// line).
 pub fn render_left_by_current_ignore(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "-- left alone: {count} path(s) that the .ckptignore in this directory names now and the checkpoint does not hold; they are not deleted, and not in the rescue"
+            "-- left alone: {count} path(s) that a save here leaves out (named in .ckptignore, or detected build output) and the checkpoint does not hold; they are not deleted, and not in the rescue"
         )
     })
 }

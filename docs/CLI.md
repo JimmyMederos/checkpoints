@@ -711,7 +711,8 @@ make the next `load` delete what is not in it.
 
 **It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
 leaves out is skipped, and without that file the [build output](#detected-build-output) that
-is detected, which the output names (`policy` in `--json`); anything else it cannot record refuses the save, naming
+is detected, which the output names (`policy` in `--json`); anything else it cannot record
+refuses the save, naming
 the path, rather than writing a checkpoint that is silently short:
 
 - a file over **256 MiB**: `files/file-too-large` (`details.size`,
@@ -1042,7 +1043,8 @@ that no checkpoint held.
 - deletes more than 10 files, and more than half of what is there;
 - deletes files that no checkpoint holds, in another directory than the one the
   checkpoint was made in (`--accept-different-root`);
-- replaces files that the `.ckptignore` in the directory names now
+- replaces files that a save of the directory leaves out now: its `.ckptignore` names
+  them, or they are [detected build output](#detected-build-output)
   (`replaces_ignored` in `--json`, each with the pattern that names it);
 - cannot tell what a path is, or whether a checkpoint holds it.
 
@@ -1053,17 +1055,20 @@ confirmation: the restore refuses before it changes anything
 Two things in the tree are not looked at, and never written or deleted:
 
 - **What an ignore rule covers**: one saved with the checkpoint, or one in the
-  `.ckptignore` that is in the directory now. So a directory nobody may read, an odd
-  file name or gigabytes of output there do not matter, and an `.env` that was ignored
-  only after the checkpoint was made stays. It is not in the rescue either. The plan
+  `.ckptignore` that is in the directory now. Where there is none, it is the
+  [build output](#detected-build-output) that is detected there, whichever head is current,
+  and in a linked Git worktree of the project (Linux and macOS) also what the project's
+  `.ckptignore` names. So a directory nobody may read, an odd file name or gigabytes of
+  output there do not matter, and an `.env` that was ignored only after the checkpoint was
+  made stays. It is not in the rescue either. The plan
   says how many paths are left alone for today's file only (`left_by_current_ignore`
   in `--json`; an ignored directory is one path).
   - The exception is a path where the checkpoint itself has a file, or needs a
     directory. That is written: what is there now is rescued first, and if today's
     file names it, `--confirm-unusual` is asked for. With `*` in `.ckptignore` a
     restore therefore deletes nothing and asks before it replaces anything.
-  - `--continue` and `--abort` go by the file that was there when the restore began as
-    well, also when the restore has replaced it. So a file that the stopped restore
+  - `--continue` and `--abort` go by the file that was there when the restore began (or the
+    output detected then) as well, also when the restore has replaced it. So a file that the stopped restore
     created at a path it names is left there by `--abort`, except below a path where a
     file was before: there `--abort` removes what still is exactly what the restore
     wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything

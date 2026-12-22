@@ -21,7 +21,7 @@ impl World {
         world
     }
 
-    fn crash(&self, seam: &str, args: &[&str]) {
+    pub(super) fn crash(&self, seam: &str, args: &[&str]) {
         let stopped = Command::new(env!("CARGO_BIN_EXE_ckpt"))
             .current_dir(self.at(""))
             .args(args)
@@ -61,7 +61,7 @@ fn count(out: &Out) -> Option<i64> {
 /// How many paths each line about today's `.ckptignore` speaks of.
 fn said(plan: &Out) -> Vec<String> {
     let start = "-- left alone: ";
-    let end = " that the .ckptignore in this directory";
+    let end = " that a save here leaves out";
     plan.stdout
         .lines()
         .filter_map(|line| Some(line.strip_prefix(start)?.split_once(end)?.0.to_string()))
@@ -321,7 +321,7 @@ fn a_current_ignore_file_that_names_everything_is_understandable() {
     let plan = w.ok(&["load", "old", "--dry-run"]);
     for part in [
         "DELETE 0 file(s)",
-        "path(s) that the .ckptignore in this directory names",
+        "path(s) that a save here leaves out",
         "a.txt (\"*\")",
     ] {
         assert!(plan.stdout.contains(part), "{part}\n{}", plan.text());

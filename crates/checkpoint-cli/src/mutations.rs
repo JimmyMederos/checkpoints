@@ -24,6 +24,7 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
+use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_workspace::policy::{self, detect::Kind, PolicySource, ResolvedPolicy};
 use checkpoint_workspace::reclaim::{save_command, selector};
 use checkpoint_workspace::{starter, tree_marker, TreeMarker};
@@ -405,6 +406,19 @@ fn detected_output(tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
         return None;
     }
     policy.without(Kind::DotnetBin)
+}
+
+/// An ordinary restore into `root`, told what the saves of `root` leave out
+/// though no `.ckptignore` in it says so: they do not have it, so a restore
+/// that deleted it could not be taken back by loading a later save. The plan reads
+/// the root's own file, and refuses a root that is no directory.
+pub(crate) fn restore_into(root: &Path, store: &Path) -> Result<RestoreRun, CliError> {
+    let own_file = root.join(checkpoint_capture::IGNORE_FILE);
+    let mut run = RestoreRun::default();
+    if root.is_dir() && std::fs::symlink_metadata(own_file).is_err() {
+        run.left_out = policy::left_out_of(root, store)?;
+    }
+    Ok(run)
 }
 
 /// The longest message `save -m` stores, in characters.

@@ -13,7 +13,6 @@ use checkpoint_reconcile::announce::{
 };
 use checkpoint_reconcile::consequence_json::{announcement_json, assessment_json};
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
-use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::restore_files::{
     restore_files_from_store, RestoreFilesFromStore, RestoreFilesOutcome,
 };
@@ -83,7 +82,7 @@ pub fn cmd_restore_files(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         yes: parsed.flag_bool("yes"),
         confirm_unusual: parsed.flag_bool("confirm-unusual"),
         thresholds: RESTORE_THRESHOLDS,
-        run: &RestoreRun::default(),
+        run: &crate::mutations::restore_into(&target_root, &opened.root)?,
     })?;
     let recover = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
         preview_hint(
