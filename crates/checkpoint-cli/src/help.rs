@@ -324,9 +324,9 @@ nothing is lost, and your other heads do not move.
 
 Always look first: --dry-run prints exactly what would be deleted and
 overwritten and changes nothing. Without --yes the command prints the same
-plan and refuses. A delete of work no checkpoint ever captured needs
---confirm-unusual as well. A directory other than the one the checkpoint
-was saved from needs --accept-different-root.
+plan and refuses. What the plan calls UNUSUAL (over 100 files, 50 MiB or half
+of the tree to delete, say) needs --confirm-unusual as well. A directory other
+than the one the checkpoint was saved from needs --accept-different-root.
 
 If a load stops part way (a file was read-only or held open, the machine
 died), the tree is half one checkpoint and half the other and ckpt refuses
@@ -352,7 +352,7 @@ the record says which.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow a delete of work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL",
             ),
             (
                 "--accept-different-root",
@@ -408,7 +408,7 @@ rescue head first. They take no <ref>, no paths and no --root.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow overwriting work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL (--abort)",
             ),
             (
                 "--accept-different-root",
@@ -440,8 +440,8 @@ was is first saved on a pre-restore-* head, and your current head does not
 move. A directory that was empty has nothing to save, and no head is made.
 
 --dry-run FIRST: it prints the measured delete set and changes nothing.
-Without --yes the command prints the same plan and refuses. A delete of
-work no checkpoint ever captured needs --confirm-unusual as well. This is
+Without --yes the command prints the same plan and refuses. What the plan
+calls UNUSUAL needs --confirm-unusual as well (see `ckpt load --help`). This is
 also how a deleted workspace is brought back from its rescue head:
 `ckpt restore-files <rescue head> --root <empty dir> --yes`.
 
@@ -465,7 +465,7 @@ would replace on a new rescue head first. They take no <ref> and no --root.",
             ("--yes", "go ahead (after reading the plan)"),
             (
                 "--confirm-unusual",
-                "also allow a delete of work no checkpoint ever captured",
+                "also allow a delete set the plan calls UNUSUAL",
             ),
             (
                 "--accept-different-root",

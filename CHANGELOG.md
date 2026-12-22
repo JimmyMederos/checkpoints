@@ -87,6 +87,30 @@
   - `--json` reports the barriers the recycle issued (`barriers`).
   - On Linux the carried build output is looked at by name, so its size is not
     measured (`carried.bytes` is `null`).
+- **Git worktrees inside the project are left alone** (HAZARDS H208). `save` no longer
+  stores the files of a worktree such as `.claude/worktrees/x`, and says how many it
+  left out; save each on its own with `ckpt ws adopt` and `ckpt ws save`. `load`,
+  `restore-files`, `take` and `diff` do not read, write or delete there, also when an
+  older checkpoint holds files of one, and say what they left alone. `ws status` does
+  not call a workspace saved while there is one in it.
+- **`--yes` is enough to delete files that no checkpoint held**: the rescue saves them
+  first. `--confirm-unusual` is still asked for when a restore deletes more than 100
+  files or 50 MiB, more than 10 files that are over half of the tree, unsaved files in
+  another project's directory, or something it cannot judge.
+- **`load`, `restore-files`, `take` and `diff` do not look into what the checkpoint's
+  ignore rules cover.** An unreadable directory or an odd name there no longer stops
+  them, and gigabytes of build output are no longer read. `protected_by_ignore` and
+  `ignored_at_capture` now count an ignored directory as one path.
+- **`load`, `restore-files` and `take` also leave alone what today's `.ckptignore`
+  names** (HAZARDS H209), so loading a checkpoint from before `.env` was ignored no
+  longer deletes it. The plan says how many paths that are. Where the checkpoint has a
+  file at such a path, it is rescued and replaced only with `--confirm-unusual`. A
+  `.ckptignore` that cannot be read stops the restore before it changes anything. If
+  such a restore is stopped half way, ckpt 0.1.1 and older refuse to finish it or undo
+  it (its record has a new type); use this version or a newer one.
+- **Files whose mode alone changes are announced**, in the plan, on the receipt and in
+  `--json` (`mode_changes`, `mode_change_count`), for `restore-files` as well.
+- **`materialize` keeps setuid and setgid**: the mode is set after the content.
 - **A file that somebody put into the hidden folder of a stopped recycle, or changed
   there, is no longer deleted** (HAZARDS H201, every system). `ws new --continue`
   refuses (`ws/recycle-staging-changed`) while it would have to write that folder

@@ -418,7 +418,14 @@ retired ones.
   is not `complete`, an optional `lineage` object (written since `--continue` and
   `--abort`: `verb`, `target_id`, `target_head`, `target_ref`, `scope`, `rescue_id`,
   `later_rescues[]`, `attempt`) roots the target, the original rescue and every
-  later rescue by id, and `later_rescues[].rescue_head` is never closed. A reader
+  later rescue by id, and `later_rescues[].rescue_head` is never closed. A
+  record's `record_type` is `checkpoint-restore-intent`, or
+  `checkpoint-restore-intent-v2` while it is open and has a `lineage.current_ignore[]`:
+  the patterns, at least one, of the `.ckptignore` that was in the directory when the
+  restore began. A resolution leaves alone what they name, so a reader that does not
+  know the field MUST refuse the record, as ckpt 0.1.1 and older do for the type. A
+  `complete` record never has the field, nor the v2 type. Any other `record_type`, or
+  one that does not fit the field, is an unreadable record. A reader
   MUST ignore a record's absence of `lineage` (the original engine wrote none; such a
   record blocks but cannot be resolved by `--continue` or `--abort`) and MUST treat a
   malformed `lineage` as an unreadable record. `restore/restore.guard` is an empty

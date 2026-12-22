@@ -238,6 +238,7 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
                 ("targets", "delete"),
                 ("overwrite", "overwrite"),
                 ("create", "create"),
+                ("mode_changes", "change the mode of"),
             ] {
                 if let Some(rows) = announcement.get(key).and_then(JsonValue::as_array) {
                     let named: Vec<JsonValue> = rows
@@ -260,8 +261,29 @@ fn human_detail(code: &str, detail: &JsonObject) -> Vec<String> {
                     list_lines(label, &named, &mut out);
                 }
             }
+            let rows = announcement.get("inert_by_boundary");
+            let left_alone: Vec<(String, String)> = rows
+                .and_then(JsonValue::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|row| {
+                    let field = |key| row.as_object()?.get(key)?.as_str().map(str::to_string);
+                    Some((field("path")?, field("reason")?))
+                })
+                .collect();
+            out.extend(checkpoint_reconcile::announce::render_inert(&left_alone));
+            let ignored = announcement.get("left_by_current_ignore");
+            out.extend(
+                checkpoint_reconcile::announce::render_left_by_current_ignore(
+                    ignored.and_then(JsonValue::as_int).unwrap_or(0) as usize,
+                ),
+            );
         }
         if let Some(assessment) = consequence.get("assessment").and_then(JsonValue::as_object) {
+            let unsaved = assessment.get("never_captured");
+            if let Some(rows) = unsaved.and_then(JsonValue::as_array) {
+                list_lines("in no checkpoint yet", rows, &mut out);
+            }
             let reasons = assessment.get("reasons").and_then(JsonValue::as_array);
             for reason in reasons.unwrap_or(&[]) {
                 if let Some(reason) = reason.as_object() {

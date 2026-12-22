@@ -211,6 +211,8 @@ fn without_yes_load_refuses_with_the_full_sentence_and_touches_nothing() {
         "create_count",
         "relink_count",
         "verified_count",
+        "mode_change_count",
+        "mode_changes",
     ] {
         assert!(
             announcement.get(key).is_some(),
@@ -580,6 +582,7 @@ fn re_running_load_is_idempotent() {
 #[test]
 fn load_sentence_carries_both_halves_byte_for_byte_shape() {
     let announcement = Announcement {
+        mode_changes: vec![],
         root: String::new(),
         deletes: Vec::new(),
         overwrites: vec![OverwriteRow {
@@ -604,6 +607,8 @@ fn load_sentence_carries_both_halves_byte_for_byte_shape() {
         blocked_writes: Vec::new(),
         write_refused: Vec::new(),
         root_override: None,
+        left_by_current_ignore: 0,
+        replaces_ignored: vec![],
     };
     let sentence = load_sentence("main", Some("old"), Path::new("/tmp/tree"), &announcement);
     assert!(sentence.starts_with(

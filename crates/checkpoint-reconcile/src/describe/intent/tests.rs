@@ -11,7 +11,7 @@ use checkpoint_fs::PlatformRootedDir;
 use super::{
     check_intent_size_with_limit, read_record_with_policy, record_intent, render_two_space,
     unreadable_intent_advice, AnnouncedTotals, Lineage, RestoreInspection, RestoreIntent,
-    RestorePhase, RestoreTarget, RESTORE_INTENT_FILE, VERB_LOAD,
+    RestorePhase, RestoreTarget, RECORD_TYPE, RECORD_TYPE_V2, RESTORE_INTENT_FILE, VERB_LOAD,
 };
 
 struct Scratch(PathBuf);
@@ -60,6 +60,7 @@ fn sample_lineage(durability_unconfirmed: bool, durability_dirs: Option<Vec<Stri
         durability_unconfirmed,
         durability_dirs,
         resolved_planned_paths: false,
+        current_ignore: Default::default(),
     }
 }
 
@@ -95,7 +96,7 @@ fn sample_rescued(lineage: Option<Lineage>) -> RestoreIntent {
         planned_deletes: vec!["old/file.txt".to_string()],
         planned_writes: vec!["new/file.txt".to_string()],
         plan_digest: Some("3".repeat(64)),
-        started_at: crate::execute::now_iso(),
+        started_at: "2026-01-01T00:00:00.000Z".to_string(),
         finished_at: None,
         lineage,
     }
@@ -363,4 +364,70 @@ fn resolved_scope_round_trips_and_rejects_mismatched_or_unscoped_values() {
     let exact_intent = sample_rescued(Some(exact_lineage));
     let exact_json = exact_intent.to_json().unwrap();
     assert_eq!(RestoreIntent::try_from(&exact_json).unwrap(), exact_intent);
+}
+
+/// An open record with `current_ignore` has a type that older versions refuse;
+/// without it, and once completed, it has the one they read.
+#[test]
+fn a_record_older_versions_must_not_resume_has_another_type() {
+    let with = |patterns: &[&str], phase: RestorePhase| {
+        let mut lineage = sample_lineage(false, None);
+        lineage.current_ignore = patterns.iter().map(|p| p.to_string()).collect();
+        let mut intent = sample_rescued(Some(lineage));
+        intent.phase = phase;
+        intent.finished_at =
+            (phase == RestorePhase::Complete).then(|| "2026-01-01T00:00:00Z".to_string());
+        intent
+    };
+    for phase in [
+        RestorePhase::Rescued,
+        RestorePhase::Deleting,
+        RestorePhase::Writing,
+        RestorePhase::Complete,
+    ] {
+        for patterns in [&[][..], &[".env", "/target"]] {
+            let intent = with(patterns, phase);
+            let json = intent.to_json().unwrap();
+            let open = phase != RestorePhase::Complete && !patterns.is_empty();
+            let object = json.as_object().unwrap();
+            assert_eq!(
+                object.get("record_type").and_then(JsonValue::as_str),
+                Some(if open { RECORD_TYPE_V2 } else { RECORD_TYPE }),
+                "{phase:?} {patterns:?}"
+            );
+            let lineage = object.get("lineage").unwrap().as_object().unwrap();
+            assert_eq!(lineage.contains_key("current_ignore"), open);
+            let read = RestoreIntent::try_from(&json).unwrap();
+            assert_eq!(read, with(if open { patterns } else { &[] }, phase));
+        }
+    }
+}
+
+/// A type this version does not know, or one that does not fit what the
+/// record holds, is unreadable and blocks: never "no restore".
+#[test]
+fn an_unknown_or_unfitting_record_type_is_unreadable() {
+    let scratch = Scratch::new("record-type");
+    let mut lineage = sample_lineage(false, None);
+    lineage.current_ignore = vec![".env".to_string()];
+    let v2 = sample_rescued(Some(lineage)).to_json().unwrap();
+    let v1 = sample_rescued(Some(sample_lineage(false, None)));
+    let v1 = v1.to_json().unwrap();
+    for (record, record_type) in [
+        (&v1, "checkpoint-restore-intent-v3"),
+        (&v2, "checkpoint-restore-intent-v3"),
+        (&v2, RECORD_TYPE),
+        (&v1, RECORD_TYPE_V2),
+    ] {
+        let mut object = record.clone().into_object().unwrap();
+        object.set("record_type", JsonValue::from(record_type));
+        let text = render_two_space(&JsonValue::Object(object), 0);
+        std::fs::write(scratch.0.join(RESTORE_INTENT_FILE), text).unwrap();
+        let found = super::inspect_intent(&scratch.0).unwrap();
+        assert!(found.blocks_fresh_restore());
+        let RestoreInspection::Unreadable { reason } = found else {
+            panic!("{record_type}: {found:?}");
+        };
+        assert!(reason.contains("record_type"), "{reason}");
+    }
 }

@@ -179,7 +179,7 @@ pub(crate) fn present(
         executed.written.len(),
         post.overwrite_count(),
         post.overwrite_bytes(),
-        executed.verified.len(),
+        executed.verified.len() - executed.mode_repaired.len(),
         post.count(),
     );
     let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
@@ -222,6 +222,14 @@ pub(crate) fn present(
     }
     lines.push(rescue_line);
     lines.push(summary_line);
+    if !outcome.cross_root {
+        lines.extend(checkpoint_reconcile::announce::render_inert(
+            &executed.announcement.inert_by_boundary,
+        ));
+    }
+    lines.extend(checkpoint_reconcile::announce::render_modes_set(
+        &executed.mode_repaired,
+    ));
     lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
         &executed.kept_dirs,
     ));
@@ -297,6 +305,18 @@ fn consequence_payload(
                 ),
                 ("verified", JsonValue::Int(executed.verified.len() as i64)),
                 ("announced", JsonValue::Int(announcement.count() as i64)),
+                (
+                    "mode_repaired",
+                    JsonValue::Int(executed.mode_repaired.len() as i64),
+                ),
+                (
+                    "mode_unclaimed",
+                    JsonValue::Int(executed.mode_unclaimed.len() as i64),
+                ),
+                (
+                    "mode_unenforceable",
+                    JsonValue::Int(executed.mode_unenforceable.len() as i64),
+                ),
             ])),
         );
     }

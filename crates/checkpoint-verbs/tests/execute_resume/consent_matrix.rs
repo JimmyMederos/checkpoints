@@ -56,6 +56,7 @@ fn consent_matrix_every_binding_field_stales_independently() {
         protected_by_boundary: vec![("p.txt".into(), ".git".into())],
         inert_by_boundary: vec![("i.txt".into(), "boundary now covers it".into())],
         root_override: None,
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(

@@ -22,7 +22,7 @@ pub(super) fn phase_dry_run(
     // rescue, no control dir. It touches nothing. (The caller checked
     // args.dry_run.)
     let skipped_writes = plan.skipped_writes();
-    let (announcement, _, blocking_dirs, mode_repairs) = build_announcement(
+    let (announcement, _, blocking_dirs) = build_announcement(
         authority,
         plan,
         &skipped_writes,
@@ -36,7 +36,7 @@ pub(super) fn phase_dry_run(
         authority,
         plan,
         &skipped_writes,
-        (&announcement, &blocking_dirs.dirs_to_remove, &mode_repairs),
+        (&announcement, &blocking_dirs.dirs_to_remove),
         rewrite_files,
         by_hand,
     )?;

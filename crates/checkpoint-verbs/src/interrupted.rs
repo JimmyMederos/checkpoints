@@ -56,12 +56,23 @@ pub struct RestoreRun {
     /// The by-hand way out of the record ([`release_record_by_hand`]), carried
     /// to the refusals that can strand it (the directory was replaced).
     pub by_hand: Option<String>,
+    /// `--abort`: what the stopped restore wrote where the source has a file
+    /// ([`checkpoint_reconcile::ReconcilePolicy::undo_written`]).
+    pub undo_written: Vec<checkpoint_reconcile::ManifestEntry>,
 }
 
 impl RestoreRun {
     /// Is this a `--continue` / `--abort` run?
     pub fn is_resolution(&self) -> bool {
         self.supersede.is_some()
+    }
+
+    /// What the `.ckptignore` named when the interrupted restore began.
+    pub(crate) fn recorded_ignore(&self) -> &[String] {
+        self.supersede
+            .as_ref()
+            .and_then(|prior| prior.lineage.as_ref())
+            .map_or(&[], |lineage| &lineage.current_ignore)
     }
 
     pub(crate) fn is_abort(&self) -> bool {
@@ -759,23 +770,17 @@ pub fn abort_from_store(
     let instruction =
         finish.describe(|code| format!("Instead, look at the tree and {code} finishes the move."));
     let by_hand = format!("{instruction} {}", open.by_hand);
+    // `None` when it is missing or cannot be read.
+    let target_manifest = || {
+        let record = record_present(store, &target.target_id).ok().flatten()?;
+        let lanes = LaneRegistryReader::engine_lanes();
+        let payload = read_manifest(&blobs, &lanes, &record, FILES_LANE).ok()?;
+        checkpoint_reconcile::TreeManifest::from_payload(&payload).ok()
+    };
     let (source_id, empty_source, source_manifest) = if open.intent.rescue_ref == NOTHING_TO_RESCUE
     {
         let id = target.target_id.clone();
-        let manifest = record_present(store, &id)
-            .ok()
-            .flatten()
-            .and_then(|record| {
-                read_manifest(
-                    &blobs,
-                    &LaneRegistryReader::engine_lanes(),
-                    &record,
-                    FILES_LANE,
-                )
-                .ok()
-            })
-            .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok());
-        let Some(manifest) = manifest else {
+        let Some(manifest) = target_manifest() else {
             let area = if target.scope.is_some() {
                 "the selected paths"
             } else {
@@ -876,20 +881,7 @@ pub fn abort_from_store(
             // it is still present to reject tampered intents; if the target was
             // pruned or damaged, `--abort` is the recovery path and planning
             // derives its scope strictly from the content-addressed rescue.
-            if let Some(target_manifest) = record_present(store, &target.target_id)
-                .ok()
-                .flatten()
-                .and_then(|record| {
-                    read_manifest(
-                        &blobs,
-                        &LaneRegistryReader::engine_lanes(),
-                        &record,
-                        FILES_LANE,
-                    )
-                    .ok()
-                })
-                .and_then(|payload| checkpoint_reconcile::TreeManifest::from_payload(&payload).ok())
-            {
+            if let Some(target_manifest) = target_manifest() {
                 supported.extend(crate::plan::scope::include_rescued_spellings(
                     &target_manifest,
                     base_scope,
@@ -905,6 +897,14 @@ pub fn abort_from_store(
             }
         }
     }
+    // Without the target nothing can be told from what somebody else put
+    // there, and the abort refuses where that is in its way.
+    let undo_written = match target_manifest() {
+        Some(target) if !empty_source => {
+            checkpoint_reconcile::ignored::written_in_place_of_a_file(&source_manifest, &target)
+        }
+        _ => Vec::new(),
+    };
     Ok(RestoreRun {
         supersede: Some(open.intent.clone()),
         basis: Some("abort"),
@@ -914,6 +914,7 @@ pub fn abort_from_store(
         lenient_scope: target.scope.is_some(),
         empty_source,
         by_hand: Some(open.by_hand.clone()),
+        undo_written,
     })
 }
 

@@ -112,8 +112,12 @@ mod cases {
     /// The saved files-lane payload, read back through the store's own
     /// read model.
     fn files_payload(fixture: &Fixture) -> JsonValue {
-        let reader = checkpoint_history::store::StoreReader::new(&fixture.store.path);
-        let from = reader.resolve(Some(&fixture.record_id)).unwrap();
+        payload_of(&fixture.store.path, &fixture.record_id)
+    }
+
+    fn payload_of(store: &Path, record: &str) -> JsonValue {
+        let reader = checkpoint_history::store::StoreReader::new(store);
+        let from = reader.resolve(Some(record)).unwrap();
         let record_id = RecordId::new(from.id).unwrap();
         let record = reader.records.read(&record_id).unwrap();
         read_manifest(&reader.blobs, &reader.registry, &record, FILES_LANE).unwrap()
@@ -310,6 +314,116 @@ mod cases {
         // NAMED, out-of-selection ones silent.
         assert!(planned.plan.delete_paths.is_empty());
         assert_eq!(planned.left_alone, vec!["sub/stray.txt".to_string()]);
+    }
+
+    /// A checkpoint can hold a path its own ignore rules cover (a rescue
+    /// does). A restore writes there, so the plan sees what is there now and
+    /// the rescue holds it before it is replaced.
+    /// What lies beside it is not looked at, readable or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_path_under_an_ignored_directory_is_planned_and_never_lost() {
+        use crate::restore_files::{restore_files, RestoreFilesRequest};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = fixture("plan-held-ignored", |base| {
+            seed_small(base);
+            std::fs::create_dir_all(base.join("data")).unwrap();
+            std::fs::write(base.join("data/held"), b"saved\n").unwrap();
+        });
+        let publisher = publisher_of(&fx);
+        let mut payload = files_payload(&fx);
+        let JsonValue::Object(object) = &mut payload else {
+            panic!("a files payload")
+        };
+        object.set(
+            "ignore",
+            JsonValue::Object(JsonObject::from([
+                ("source", JsonValue::from(".ckptignore")),
+                ("patterns", JsonValue::Array(vec![JsonValue::from("/data")])),
+            ])),
+        );
+        let record = checkpoint_store::save::checkpoint_with_source_reader(
+            &publisher,
+            "verbs-project",
+            "verbs-root",
+            || 1_767_225_600_000,
+            &checkpoint_store::CheckpointArgs {
+                lanes: vec![("files".to_string(), payload.clone())],
+                producer_app: "test",
+                producer_version: "0",
+                ts: &clock(),
+                parent: None,
+                head: None,
+                promote: false,
+                source_tree: None,
+                message: None,
+            },
+            &|_, _| Ok(None),
+        )
+        .unwrap()
+        .record
+        .id()
+        .as_str()
+        .to_string();
+
+        let root = &fx.project.path;
+        std::fs::write(root.join("data/held"), b"in no checkpoint\n").unwrap();
+        std::fs::write(root.join("data/12:30"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("data/private")).unwrap();
+        let private = root.join("data/private");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let planned = build_restore_plan(
+            &publisher,
+            &payload,
+            root,
+            &test_authority(root),
+            None,
+            Vec::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        let rows =
+            |key: &str| checkpoint_format::stringify_json(planned.wire.get(key).unwrap()).unwrap();
+        assert!(rows("update").contains("data/held"), "{}", rows("update"));
+        for left in ["data/12:30", "data/private"] {
+            assert!(rows("protected_by_ignore").contains(left), "{left}");
+        }
+        assert!(planned.plan.delete_paths.is_empty());
+
+        let result = restore_files(&RestoreFilesRequest {
+            publisher: &publisher,
+            source_id: &record,
+            source_head: None,
+            reference: &record,
+            root,
+            accept_different_root: false,
+            dry_run: false,
+            yes: true,
+            confirm_unusual: true,
+            thresholds: checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS,
+            run: &crate::interrupted::RestoreRun::default(),
+        });
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let held = std::fs::read(root.join("data/held")).unwrap();
+        let executed = result.unwrap().executed.expect("a confirmed run");
+        assert_eq!(held, b"saved\n");
+        let rescue = executed.rescue_head.expect("a rescue head");
+        let rescue = crate::rescue_core::resolve_head_record_id(&publisher.paths().root, &rescue);
+        let rescued = payload_of(&publisher.paths().root, &rescue.unwrap());
+        let hash = checkpoint_format::sha256_hex(b"in no checkpoint\n");
+        let entries = checkpoint_reconcile::manifest::TreeManifest::from_payload(&rescued).unwrap();
+        assert!(
+            entries.entries().iter().any(|entry| matches!(
+                entry,
+                checkpoint_reconcile::ManifestEntry::File { path, hash: Some(held), .. }
+                    if path == "data/held" && *held == hash
+            )),
+            "the rescue holds what was there"
+        );
+        assert!(!entries.contains("data/12:30"));
     }
 
     /// STORE ALIAS: the project and the store inside it are named

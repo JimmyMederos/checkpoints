@@ -55,6 +55,9 @@ pub struct Walked {
     /// Mount points the walk did not enter (relative, sorted): another
     /// filesystem's data, shown in the tree but not part of it.
     pub mounts: Vec<String>,
+    /// Linked Git worktrees below the root, which the walk did not enter: no
+    /// save of this tree holds their files. Their `.git` is in `protected`.
+    pub nested_worktrees: Vec<String>,
     /// Protected metadata found INSIDE an ignored path (relative, sorted):
     /// a nested repository's `.git`, a `.jj`, `.sl`, a workspace marker or a
     /// Checkpoints store that the walk never listed because it prunes the
@@ -203,6 +206,7 @@ fn observe_inner(
         protected: observed.protected,
         cannot_tell,
         mounts,
+        nested_worktrees: observed.walk.nested_worktrees,
         protected_in_ignored,
         aside_in_ignored,
         started_at_ns,

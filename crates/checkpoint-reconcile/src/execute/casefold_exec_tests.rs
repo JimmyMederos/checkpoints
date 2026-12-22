@@ -98,6 +98,7 @@ fn the_executor_refuses_a_folding_directory_before_rescue_or_any_change() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let authority = per_directory_authority(&tree);
     authority.set_dir_folds_for_test("box", true);
@@ -156,6 +157,7 @@ fn the_delete_pass_refuses_when_a_directory_starts_folding_during_the_run() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let authority = per_directory_authority(&tree);
     // `box` compares exactly through planning, the execute-time check and
@@ -219,6 +221,7 @@ fn a_mount_on_the_way_to_a_delete_is_not_reported_as_case_folding() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let authority = per_directory_authority(&tree);
     struct MountAfterRescue<'a>(&'a LiveTreeAuthority);
@@ -271,6 +274,7 @@ fn one_file_plan(path: &str, bytes: &[u8], mode: Option<u32>) -> RestorePlan {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     }
 }
 
@@ -428,6 +432,7 @@ fn an_emptied_directory_under_a_directory_that_folds_now_is_kept() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let authority = per_directory_authority(&tree);
     // Exact through the re-check after the rescue and the delete pass, and
@@ -568,6 +573,7 @@ fn delete_plan(path: &str) -> RestorePlan {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     }
 }
 

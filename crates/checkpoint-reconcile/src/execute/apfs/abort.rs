@@ -164,6 +164,7 @@ mod tests {
                 durability_unconfirmed: false,
                 durability_dirs: None,
                 resolved_planned_paths: false,
+                current_ignore: Default::default(),
             }),
         };
         record_intent(&control, &prior).unwrap();
@@ -190,6 +191,7 @@ mod tests {
             protected_by_boundary: vec![],
             inert_by_boundary: vec![],
             root_override: None,
+            current_ignore: Default::default(),
         };
         let ctx = RestoreContext {
             supersede: Some(prior),
