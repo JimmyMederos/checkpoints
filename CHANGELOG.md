@@ -8,6 +8,10 @@
   message no longer reach the next agent. A ref of the worktree's own that alone names
   a commit refuses the recycle (`ws/worktree-ref-commits`), and so does a series of
   cherry-picks still in progress.
+- **`ws new` on its own reuses only build output that is checked again**: what a
+  `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
+  output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone
+  (`ws/recycle-ask-first`); the `route` line says that `--recycle` would reuse it.
 - **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
   `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
   `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.

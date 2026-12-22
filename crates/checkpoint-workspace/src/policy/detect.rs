@@ -80,6 +80,11 @@ pub struct DetectedRoot {
     pub kind: Kind,
     /// The fingerprint, in words: `CACHEDIR.TAG`, `package.json beside it`.
     pub fingerprint: String,
+    /// The tool that made it compares what is in it with its sources and
+    /// settings before it uses it: Cargo's `target/`, by the tag that Cargo
+    /// writes. The tag alone does not say so: `uv` environments and Meson
+    /// builds have one too.
+    pub checked_again: bool,
 }
 
 impl DetectedRoot {
@@ -91,6 +96,9 @@ impl DetectedRoot {
 
 /// The CACHEDIR.TAG signature (<https://bford.info/cachedir/>).
 const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
+/// What the tag says when Cargo wrote it, within its first [`TAG_MOST`] bytes.
+const CARGO_TAG: &[u8] = b"created by cargo";
+const TAG_MOST: u64 = 512;
 /// The first line CMake writes into every `CMakeCache.txt`.
 const CMAKE_CACHE_HEADER: &[u8] = b"# This is the CMakeCache file.";
 /// How much of git's listing of ignored paths is read. A tree whose
@@ -386,11 +394,19 @@ impl Look<'_> {
                 path: rel.to_string(),
                 kind,
                 fingerprint,
+                checked_again: false,
             })
         };
         let inside = |file: &str| format!("{rel}/{file}");
-        if self.starts_with(&inside("CACHEDIR.TAG"), CACHEDIR_SIGNATURE) {
-            return found(Kind::CacheDir, "CACHEDIR.TAG".to_string());
+        if let Some(tag) = self
+            .head(&inside("CACHEDIR.TAG"), TAG_MOST)
+            .filter(|tag| tag.starts_with(CACHEDIR_SIGNATURE))
+        {
+            let by_cargo = tag.windows(CARGO_TAG.len()).any(|text| text == CARGO_TAG);
+            return Some(DetectedRoot {
+                checked_again: by_cargo,
+                ..found(Kind::CacheDir, "CACHEDIR.TAG".to_string())?
+            });
         }
         if name == "node_modules" && regular_file(&parent.join("package.json")) {
             return found(Kind::Node, "package.json beside it".to_string());

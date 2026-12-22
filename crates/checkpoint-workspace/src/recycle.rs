@@ -205,8 +205,11 @@ pub const NO_OUTPUT: &str = "ws/recycle-no-output";
 /// A tree the automatic route passed over because a fresh tree is
 /// expected to be ready sooner.
 pub const SLOWER: &str = "ws/recycle-slower";
-/// The codes of trees passed over by the estimate, not refused.
-pub const PASSED_OVER: [&str; 2] = [NO_OUTPUT, SLOWER];
+/// A tree the automatic route passed over because it carries detected output
+/// that its tool may use as the previous agent left it: `--recycle` takes it.
+pub const ASK_FIRST: &str = "ws/recycle-ask-first";
+/// The codes of trees the automatic route passed over, not refused.
+pub const PASSED_OVER: [&str; 3] = [NO_OUTPUT, SLOWER, ASK_FIRST];
 
 /// One released workspace looked at, and why it was or was not taken.
 #[derive(Debug, Clone)]
@@ -257,7 +260,7 @@ impl Considered {
         }
     }
 
-    /// Passed over by the automatic route's estimate, not refused by a check.
+    /// Passed over by the automatic route, not refused by a check.
     pub fn passed_over(&self) -> bool {
         self.refusal
             .as_ref()

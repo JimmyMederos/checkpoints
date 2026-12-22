@@ -160,13 +160,13 @@ fn plan_inner(
                 });
                 if let Some(e) = &estimate {
                     considered[index].estimate = Some(e.clone());
-                    let code = match e.verdict {
-                        cost::Verdict::Pays => None,
-                        cost::Verdict::NoOutput => Some(NO_OUTPUT),
-                        cost::Verdict::Slower => Some(SLOWER),
+                    let passed_over = match e.verdict {
+                        cost::Verdict::Pays => ask_first(&found.policy).map(|why| (ASK_FIRST, why)),
+                        cost::Verdict::NoOutput => Some((NO_OUTPUT, e.describe())),
+                        cost::Verdict::Slower => Some((SLOWER, e.describe())),
                     };
-                    if let Some(code) = code {
-                        considered[index].refusal = Some((code, e.describe()));
+                    if passed_over.is_some() {
+                        considered[index].refusal = passed_over;
                         continue;
                     }
                 }
@@ -210,6 +210,11 @@ fn plan_inner(
                 "`ckpt ws release <name>`"
             }
         )
+    } else if let Some((first, why)) = considered.iter().find_map(|c| match &c.refusal {
+        Some((ASK_FIRST, why)) => Some((c, why)),
+        _ => None,
+    }) {
+        format!("{} was not taken: {why}", first.name)
     } else if considered.iter().all(Considered::passed_over) {
         // No check refused a tree, and none would pay off (some were not
         // checked: they lose even before their build output is counted):
@@ -419,6 +424,25 @@ pub(super) struct Found {
     policy: ResolvedPolicy,
     git: GitRecord,
     notes: Vec<String>,
+}
+
+/// Why the automatic route leaves a tree under `policy` to `--recycle`: it
+/// carries detected output that no tool is known to check again (H154). What
+/// a `.ckptignore` names, its owner chose.
+fn ask_first(policy: &ResolvedPolicy) -> Option<String> {
+    let roots: Vec<&str> = policy
+        .roots
+        .iter()
+        .filter(|root| !root.checked_again)
+        .map(|root| root.path.as_str())
+        .collect();
+    (!roots.is_empty()).then(|| {
+        format!(
+            "it carries {}, which a build may use as the previous agent left it, changes and \
+             settings included; `--recycle` would reuse it",
+            roots.join(", ")
+        )
+    })
 }
 
 /// How the deep look is made.

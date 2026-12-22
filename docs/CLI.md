@@ -2507,6 +2507,14 @@ says the recycle pays off:
    otherwise it is passed over (`ws/recycle-slower`), and the next one is
    judged. A tree whose switch alone, before its build output is counted,
    costs more is passed over without the deep look (no holder scan).
+5. A tree that pays off is still passed over (`ws/recycle-ask-first`) when it
+   carries [detected](#detected-build-output) output other than Cargo's:
+   `node_modules/`, a CMake build, a Python environment, .NET's `bin/` and
+   `obj/`, or a cache that another tool tagged. Cargo checks what is in
+   `target/` before it uses it; the others may use a package patched by hand or
+   an option of the previous agent's as it is. The `route` line names it, and
+   `--recycle` takes such a tree. What a `.ckptignore` names is carried on this
+   route too: there the owner chose.
 
 `ckpt.buildSeconds` is a git configuration value, so it is set per
 project (`git config ckpt.buildSeconds 90` in the project, shared by its
@@ -2540,15 +2548,15 @@ reason, estimate, warm_build_lost, considered, next}`: `taken` is
 `--recycle-from` did, `reason` says why in words (with the estimate),
 `estimate` is the taken tree's (`null` otherwise), `warm_build_lost` is
 `true` when released trees were there and one was refused by a check
-rather than passed over by the estimate, `considered` lists the trees
+rather than passed over, `considered` lists the trees
 looked at, and `next` what would let a refused recycle go ahead. A
 `considered` row has `estimate` (or `null`): `{tracked, drift,
 carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
 build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
 `slower`, `carried_*` `null` when the tree was passed over before its
 deep look, and `carried_bytes` `null` too when the plan did not measure the
-sizes (they are reported where known, never decided on). A row passed over by the estimate has the code
-`ws/recycle-no-output` or `ws/recycle-slower`; its `eligible` is `true` when
+sizes (they are reported where known, never decided on). A row passed over has the code
+`ws/recycle-no-output`, `ws/recycle-slower` or `ws/recycle-ask-first`; its `eligible` is `true` when
 every check passed first and `null` when it was passed over before its
 checks ran (whether they would have refused it is not known). A row a check
 refused is `eligible: false`. A recycle plan's
