@@ -194,7 +194,9 @@ pub(super) fn judge_worktree_state(
         let Ok(Some(object)) = object_of(text) else {
             continue;
         };
-        if !held(tree, object)? {
+        let held = crate::reclaim::vcs::held(tree, object)
+            .map_err(|err| cannot(format!("what {name} names: {}", err.reason())))?;
+        if !held {
             return Err(fail(
                 "ws/worktree-ref-commits",
                 format!(
@@ -208,25 +210,6 @@ pub(super) fn judge_worktree_state(
         }
     }
     Ok(judged)
-}
-
-/// Is everything `object` leads to held by a branch, a tag or a
-/// remote-tracking ref?
-fn held(tree: &Path, object: &str) -> Result<bool, CheckpointError> {
-    let mut args = vec!["rev-list", "--objects", object, "--not"];
-    args.extend(["--branches", "--tags", "--remotes"]);
-    match git_run(tree, &args) {
-        Ok(out) => Ok(out.is_empty()),
-        Err(err) => Err(fail(
-            "ws/cannot-tell",
-            format!(
-                "whether a branch holds {object}, which a ref of the worktree {} names, could \
-                 not be told: {}",
-                tree.display(),
-                err.reason()
-            ),
-        )),
-    }
 }
 
 /// Which settings of the worktree's `config.worktree` a recycle drops, if any,

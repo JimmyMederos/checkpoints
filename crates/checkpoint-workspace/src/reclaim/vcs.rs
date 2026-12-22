@@ -13,7 +13,9 @@
 //!   detached HEAD with commits that no branch, tag or remote holds is the
 //!   exception: the worktree's own HEAD is the only thing naming them, and
 //!   removing the worktree registration makes them unreachable, so that
-//!   refuses whatever the flag says. Stashes are repository-wide and safe.
+//!   refuses whatever the flag says. So does a ref that only this worktree
+//!   has (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`) and that
+//!   alone names something. Stashes are repository-wide and safe.
 //! - **A standalone clone** (the repository is the tree's own `.git`).
 //!   Everything in it, local branches, tags, stashes and every linked
 //!   worktree registered with it, is deleted with the tree, so unpushed
@@ -157,6 +159,9 @@ pub struct GitReclaim {
     pub unpushed_all: u64,
     /// Detached only: commits of HEAD that no branch, tag or remote holds.
     pub unheld_head: u64,
+    /// Linked only: a ref of the worktree's own that names something no
+    /// branch, tag or remote holds. [`probe_last_look`] does not ask.
+    pub unheld_ref: Option<String>,
     /// Standalone only: stash entries in the repository deleted with the
     /// tree. 0 when the repository is outside the tree (a linked worktree's
     /// stashes are the shared repository's, and stay).
@@ -271,7 +276,19 @@ pub fn blockers(vcs: &VcsReclaim, keep_branch: bool) -> Vec<Blocker> {
                         git.unheld_head
                     ),
                 ));
-            } else if git.unpushed_head > 0 && !keep_branch {
+            }
+            if let Some(name) = &git.unheld_ref {
+                out.push(Blocker::verdict(
+                    "ws/worktree-ref-commits",
+                    format!(
+                        "{name}, a ref that only this worktree has, names work that no branch, \
+                         tag or remote holds; removing the worktree removes the ref. Create a \
+                         branch (`git branch <name> {name}`), or delete the ref"
+                    ),
+                ));
+            }
+            let stranded = git.detached && git.unheld_head > 0;
+            if git.unpushed_head > 0 && !keep_branch && !stranded {
                 let place = match &git.branch {
                     Some(branch) => format!("branch {branch}"),
                     None => "the commits of this detached HEAD".to_string(),
@@ -300,6 +317,34 @@ fn count(root: &Path, args: &[&str]) -> Result<u64, String> {
     text(out)
         .parse::<u64>()
         .map_err(|_| format!("git {} gave no number", args.join(" ")))
+}
+
+/// Is everything `object` leads to held by a branch, a tag or a
+/// remote-tracking ref?
+pub(crate) fn held(root: &Path, object: &str) -> Result<bool, GitError> {
+    let mut args = vec!["rev-list", "--objects", object, "--not"];
+    args.extend(["--branches", "--tags", "--remotes"]);
+    run(root, &args).map(|out| out.is_empty())
+}
+
+/// The first ref that only the worktree at `root` has and that names something
+/// not [`held`]. One that git cannot read is no answer.
+fn unheld_ref(root: &Path) -> Result<Option<String>, String> {
+    let mut args = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    args.extend(["refs/worktree", "refs/bisect", "refs/rewritten"]);
+    let out = crate::git::run_raw(root, &[], &[], None, None, &args).map_err(|e| e.reason())?;
+    if out.code != 0 || !out.stderr.trim().is_empty() {
+        return Err(crate::git::failure_line(&out.stderr).to_string());
+    }
+    for line in text(out.stdout).lines() {
+        let (object, name) = line
+            .split_once(' ')
+            .ok_or_else(|| format!("git said {line:?}"))?;
+        if !held(root, object).map_err(|e| e.reason())? {
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// Resolve what git printed as a path (it may be relative to `root`), in
@@ -339,16 +384,18 @@ pub fn probe(root: &Path) -> VcsReclaim {
 }
 
 /// [`probe`] for a caller that does not read the count of commits no remote
-/// has (`unpushed_head`, reported 0): a recycle's last looks, which read
+/// has (`unpushed_head`, reported 0) nor of the worktree's own refs
+/// (`unheld_ref`, reported `None`): a recycle's last looks, which read
 /// whether HEAD is detached, what only it holds and an operation in
-/// progress, and its plan, which keeps the branch. That is one `git
+/// progress, and its plan, which keeps the branch. It judges those refs
+/// itself, with all else in the worktree's Git directory. That is one `git
 /// rev-list` over the history fewer; everything else is asked as by
 /// [`probe`].
 pub fn probe_last_look(root: &Path) -> VcsReclaim {
     probe_with(root, false)
 }
 
-fn probe_with(root: &Path, unpushed: bool) -> VcsReclaim {
+fn probe_with(root: &Path, whole: bool) -> VcsReclaim {
     for name in [".jj", ".sl"] {
         if !crate::staging::gone(&root.join(name)) {
             return VcsReclaim::Unsupported {
@@ -455,7 +502,7 @@ fn probe_with(root: &Path, unpushed: bool) -> VcsReclaim {
 
     let (mut unpushed_head, mut unpushed_all, mut unheld_head) = (0, 0, 0);
     if head.is_some() {
-        if unpushed {
+        if whole {
             unpushed_head =
                 match count(root, &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
                     Ok(n) => n,
@@ -513,6 +560,10 @@ fn probe_with(root: &Path, unpushed: bool) -> VcsReclaim {
             Err(why) => return unreadable("unpushed commits on local branches", why),
         };
     }
+    let unheld_ref = match (linked && whole).then(|| unheld_ref(root)).transpose() {
+        Ok(found) => found.flatten(),
+        Err(why) => return unreadable("the refs that only this worktree has", why),
+    };
     // Stashes live in the common repository (`refs/stash`), so only a
     // repository inside the tree loses them; a linked worktree's reclaim
     // leaves the main repository's stashes where they are (issue #104).
@@ -558,6 +609,7 @@ fn probe_with(root: &Path, unpushed: bool) -> VcsReclaim {
         unpushed_head,
         unpushed_all,
         unheld_head,
+        unheld_ref,
         stashes,
         other_worktrees,
         locked,
@@ -609,6 +661,7 @@ mod tests {
             unpushed_head: 0,
             unpushed_all: 0,
             unheld_head: 0,
+            unheld_ref: None,
             stashes: 0,
             in_progress: None,
             other_worktrees: 0,

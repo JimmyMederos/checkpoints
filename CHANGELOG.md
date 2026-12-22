@@ -11,6 +11,9 @@
   (`ws/recycle-git-entry`), and so does a ref of the worktree's own that alone
   names a commit (`ws/worktree-ref-commits`). `ws new` on its own then makes a
   fresh workspace.
+- **`ws reclaim` refuses a linked worktree whose own ref alone names a commit**
+  (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`:
+  `ws/worktree-ref-commits`). It went with the worktree, without a word.
 - **`ws new` on its own reuses only build output that is checked again**: what a
   `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
   output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone

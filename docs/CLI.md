@@ -1635,7 +1635,10 @@ only when none of these apply:
   got no answer for them, `ckpt ws setup-holder-scan` alone. The text ends
   with the same lines, after the actions. `next` is empty otherwise.
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
-  sizes the row also carries. A stale reclaim never keeps a branch: a linked
+  sizes the row also carries: among them, for a linked worktree, commits that
+  only its detached HEAD (`ws/detached-commits`) or a ref of its own
+  (`refs/worktree/*` and the like: `ws/worktree-ref-commits`) holds, which
+  `--keep-branch` does not keep either. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
   pushed, and `--keep-branch` with `--stale` is refused (`cli/usage`).
 
