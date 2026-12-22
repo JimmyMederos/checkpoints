@@ -41,7 +41,6 @@ UNSAFE_COUNTS = {
     "crates/checkpoint-cli/tests/ws_run_windows.rs": 3,
     "crates/checkpoint-cli/tests/ws_run_windows/pty.rs": 3,
     "crates/checkpoint-diff/tests/large_file_memory.rs": 5,
-    "crates/checkpoint-store/tests/save_journey.rs": 1,
     "crates/checkpoint-workspace/tests/windows_workspace_removal.rs": 3,
 }
 

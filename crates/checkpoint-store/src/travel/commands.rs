@@ -1,8 +1,7 @@
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::HeadStoreReader;
-use checkpoint_history::records::EntryState;
-use checkpoint_history::{capture_provenance, StoreReader};
+use checkpoint_history::StoreReader;
 
 use crate::heads::HeadStore;
 use crate::journal::{assert_reversible, describe_entry, CommandJournal};
@@ -11,64 +10,10 @@ use crate::publish::Publisher;
 use crate::record::flatten;
 use crate::verbs::{head_state, VerbClock};
 
-use super::apply::{apply_head_state, resurrection_tips, ApplyReceipt};
+use super::apply::{apply_head_state, ApplyReceipt};
 use super::plan::js_truthy;
 
-/// Resurrection notices: display-only head read, then the single
-/// history-owned provenance policy. Every returned notice is annotated with
-/// the revived head name. This runs after snapshot application and before the
-/// rewind journal row is appended.
-fn resurrection_notices(
-    reader: &StoreReader,
-    receipt: &ApplyReceipt,
-) -> Result<Vec<JsonObject>, CheckpointError> {
-    let mut notices = Vec::new();
-    for step in &receipt.applied {
-        if !matches!(step.action, "created" | "moved") {
-            continue;
-        }
-        let Some(head) = reader.heads.read(&step.head).ok() else {
-            continue;
-        };
-        let Some(id) = head
-            .as_object()
-            .and_then(|head| head.get("checkpoint_id"))
-            .and_then(JsonValue::as_str)
-        else {
-            continue;
-        };
-        let entry = reader
-            .records
-            .read_if_present(&checkpoint_format::RecordId::new(id.to_string())?)
-            .map_err(flatten)?;
-        if entry.state != EntryState::Present {
-            continue;
-        }
-        let provenance = capture_provenance(
-            reader,
-            entry.record.as_ref().expect("present entry has record"),
-        )
-        .map_err(flatten)?;
-        for notice in provenance
-            .as_object()
-            .and_then(|value| value.get("notices"))
-            .and_then(JsonValue::as_array)
-            .unwrap_or(&[])
-        {
-            let Some(mut notice) = notice.as_object().cloned() else {
-                continue;
-            };
-            notice.set("head", JsonValue::from(step.head.as_str()));
-            notices.push(notice);
-        }
-    }
-    Ok(notices)
-}
-
-/// What [`undo`] hands back — `{reversed, target_seq,
-/// command, receipt, notices}` plus the
-/// `resurrection_tips` slot. Provenance notices are captured after applying
-/// the snapshot and before appending the undo journal row.
+/// What [`undo`] hands back.
 #[derive(Debug, Clone)]
 pub struct UndoReceipt {
     /// `describeEntry(target)` rendering — `<summary> (<age>) ago`.
@@ -76,7 +21,6 @@ pub struct UndoReceipt {
     pub target_seq: i64,
     pub command: String,
     pub receipt: ApplyReceipt,
-    pub resurrection_tips: Vec<String>,
     pub notices: Vec<JsonObject>,
 }
 
@@ -161,8 +105,6 @@ pub fn undo<F: VerbClock>(
         })?;
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
-        let tips = resurrection_tips(&receipt.applied);
-        let mut notices = resurrection_notices(&reader, &receipt)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -185,27 +127,24 @@ pub fn undo<F: VerbClock>(
             JsonValue::from(format!("undo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        notices.extend(journal.append_noting_damage(&entry)?.1);
+        let notices = Vec::from_iter(journal.append_noting_damage(&entry)?.1);
 
         Ok(UndoReceipt {
             reversed: describe_entry(Some(&JsonValue::Object(target)), now() as f64),
             target_seq: seq,
             command,
             receipt,
-            resurrection_tips: tips,
             notices,
         })
     })
 }
 
-/// What [`redo`] hands back — `{reapplied, target_seq,
-/// receipt, notices}` plus the `resurrection_tips` slot (module doc).
+/// What [`redo`] hands back.
 #[derive(Debug, Clone)]
 pub struct RedoReceipt {
     pub reapplied: String,
     pub target_seq: i64,
     pub receipt: ApplyReceipt,
-    pub resurrection_tips: Vec<String>,
     pub notices: Vec<JsonObject>,
 }
 
@@ -335,8 +274,6 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             })?;
 
         let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
-        let tips = resurrection_tips(&receipt.applied);
-        let mut notices = resurrection_notices(&reader, &receipt)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));
@@ -347,13 +284,12 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             JsonValue::from(format!("redo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        notices.extend(journal.append_noting_damage(&entry)?.1);
+        let notices = Vec::from_iter(journal.append_noting_damage(&entry)?.1);
 
         Ok(RedoReceipt {
             reapplied: describe_entry(Some(&target), now() as f64),
             target_seq: seq,
             receipt,
-            resurrection_tips: tips,
             notices,
         })
     })

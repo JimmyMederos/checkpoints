@@ -1,5 +1,3 @@
-use std::cell::Cell;
-use std::ffi::OsString;
 use std::path::Path;
 
 use checkpoint_capture::payload::CaptureRequest;
@@ -7,23 +5,18 @@ use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::RecordId;
 use checkpoint_history::read_manifest;
 use checkpoint_history::store::StoreReader;
-use checkpoint_integrity::envelope::{open_value, StaticKeyProvider};
-use checkpoint_store::lane_env::EnvProviderSpec;
-use checkpoint_store::save::{
-    save_journey, EnvJourneySpec, FilesJourneySpec, SaveJourney, StateJourneySpec,
-};
+use checkpoint_store::save::captured_files_lane;
 use checkpoint_store::{init_store_legacy_loose, save_prefix, SaveArgs};
 
-use super::super::semantics::{field, utf16_cmp};
+use super::super::semantics::field;
 use super::super::Produced;
 use crate::expected::ExpectedDoc;
 use crate::inventory::Fixture;
 
 // ---- multi-lane writer journey (writer-lanes) --------------------
 //
-// The Rust half of the writer-lanes fixture. Two journeys, per the fixture's
-// documented determinism discipline (approach (b); see the fixture notes and
-// PROVENANCE.md §"Envelope-RNG carve-out"):
+// The Rust half of the writer-lanes fixture, whose checkpoint has a files, an
+// env and a state lane. ckpt writes only the first of them now:
 //
 // - IDENTITY (`writer_lanes_identity_answer`): the committed lane payloads are
 //   republished through `checkpoint_store::save_prefix` into a fresh disposable
@@ -33,16 +26,9 @@ use crate::inventory::Fixture;
 //   about the record (id/integrity/serial over identical manifests, producer,
 //   ts, empty parents) is genuinely recomputed by the Rust record path.
 //
-// - RECONSTRUCTION (`writer_lanes_reconstruction_answer`): a genuine
-//   `checkpoint_store::save_journey` recaptures ALL THREE lanes from the same
-//   logical inputs — seeded tree in a temp project root; ENV entries read from
-//   the LIVE process environment (vars set in-test, restored on drop) plus a
-//   static shell-adapter provider; STATE floors as temp files of known sizes
-//   observed by the default stat cursor with NO transaction token — and the
-//   answers assert only what is deterministic across engines: the files-lane
-//   manifest hash EXACTLY (no envelope, no absolute path enters it), each
-//   envelope OPENED back to plaintext via integrity `open_value` compared by
-//   plaintext sha256, and the state barrier/window/cursors exactly.
+// - RECONSTRUCTION (`writer_lanes_reconstruction_answer`): the seeded tree is
+//   saved again the way `ckpt save` does it, and the files-lane manifest hash
+//   must be the original's (no absolute path enters it).
 
 /// The seeded files of writer-lanes — EXACT mirrors of the generator's
 /// seeds (changing them without the corpus fails the gate).
@@ -51,41 +37,6 @@ const WRITER_LANES_SEEDS: [(&str, &str, u32); 3] = [
     ("notes.txt", "writer-lanes notes\n", 0o644),
     ("run.sh", "#!/bin/sh\necho writer-lanes\n", 0o755),
 ];
-
-/// The two live-process env entries of writer-lanes (set in-test, restored on
-/// drop), mirroring the original mint's injected env map.
-const WRITER_LANES_ENV_VARS: [(&str, &str); 2] = [
-    ("CONFORMANCE_APP_HOME", "/opt/conformance"),
-    ("CONFORMANCE_TOKEN", "s3cr3t-token-value"),
-];
-
-/// The static shell-adapter entry of writer-lanes.
-const WRITER_LANES_SHELL_ENTRY: (&str, &str) = ("CONFORMANCE_SHELL_FLAG", "on");
-
-/// Restores one env var to its prior state on drop (the original mint injects an env
-/// MAP; the Rust process provider reads the LIVE environment, so the test sets
-/// the vars and MUST restore them).
-pub(super) struct EnvVarGuard {
-    name: &'static str,
-    prior: Option<OsString>,
-}
-
-impl EnvVarGuard {
-    fn set(name: &'static str, value: &str) -> EnvVarGuard {
-        let prior = std::env::var_os(name);
-        std::env::set_var(name, value);
-        EnvVarGuard { name, prior }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        match &self.prior {
-            Some(prior) => std::env::set_var(self.name, prior),
-            None => std::env::remove_var(self.name),
-        }
-    }
-}
 
 pub(super) fn writer_lanes_constants(
     expected: &ExpectedDoc,
@@ -135,60 +86,24 @@ pub(super) fn sole_record(
     store.records.read(&id).expect(label)
 }
 
-/// The plaintext-law tripwire: raw secret values NEVER persist anywhere in a
-/// store this lane writes.
-pub(super) fn assert_no_plaintext_in_store(root: &Path) {
-    fn walk(dir: &Path, needle: &[u8]) {
-        for entry in std::fs::read_dir(dir).expect("store walk readdir") {
-            let entry = entry.expect("store walk entry");
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, needle);
-            } else {
-                let bytes = std::fs::read(&path).unwrap_or_default();
-                assert!(
-                    !bytes.windows(needle.len()).any(|window| window == needle),
-                    "plaintext law violated: canary value found in {}",
-                    path.display()
-                );
-            }
-        }
-    }
-    walk(root, WRITER_LANES_ENV_VARS[1].1.as_bytes());
-}
-
 /// Everything the reconstruction journey produced.
 pub(super) struct WriterLanesReconstruction {
     files_entry: JsonValue,
     files_entry_count: i64,
-    env_shape: JsonValue,
-    env_open_roundtrip: Vec<JsonValue>,
-    state_barrier: String,
-    state_window: JsonValue,
-    state_cursors: Vec<JsonValue>,
 }
 
-/// Run the genuine three-lane save journey over the fixture's logical inputs
-/// into a disposable temp store, then read every lane payload back through the
-/// verifying manifest reader.
+/// Save the fixture's seeded tree into a disposable temp store, then read the
+/// files lane back through the verifying manifest reader.
 pub(super) fn run_writer_lanes_reconstruction(
     expected: &ExpectedDoc,
     work: &Path,
 ) -> WriterLanesReconstruction {
     let (project_id, root_id, files_root_id, epoch_ms, producer_app, producer_version) =
         writer_lanes_constants(expected);
-    let capture_id = expected
-        .constant_str("env_capture_id")
-        .expect("writer-lanes carries constants.env_capture_id");
-
-    // Scratch layout: the store, the captured project root, and the floors
-    // (outside the project root — floors are observed by STATE, never captured
-    // as FILES).
     let base = work.join("writer-lanes-journey");
     let _ = std::fs::remove_dir_all(&base);
     let store_root = base.join("store");
     let project_root = base.join("project");
-    let floors_dir = base.join("floors-writer-lanes");
 
     let initialized =
         init_store_legacy_loose(&store_root, &project_id, &root_id, || epoch_ms as u64)
@@ -215,115 +130,39 @@ pub(super) fn run_writer_lanes_reconstruction(
             std::fs::set_permissions(&full, perms).expect("seed chmod");
         }
     }
-    std::fs::create_dir_all(&floors_dir).expect("floors mkdir");
-    for (name, size) in [("alpha", 4096usize), ("beta", 8192)] {
-        std::fs::write(floors_dir.join(format!("{name}.log")), vec![0u8; size])
-            .expect("floor write");
-    }
+    let publisher = initialized.store.publisher();
+    let files = captured_files_lane(
+        publisher,
+        &project_root,
+        &CaptureRequest {
+            root_id: Some(files_root_id),
+            captured_at: Some(checkpoint_store::iso_ms_utc(epoch_ms + 1000)),
+            ..Default::default()
+        },
+    )
+    .expect("writer-lanes journey: capture");
+    let ts = checkpoint_store::iso_ms_utc(epoch_ms + 5000);
+    let receipt = save_prefix(
+        publisher,
+        &project_id,
+        &root_id,
+        &SaveArgs {
+            producer_app: &producer_app,
+            producer_version: &producer_version,
+            source_tree: Some(&project_root),
+            ..SaveArgs::new(vec![("files".to_string(), files)], &ts)
+        },
+    )
+    .expect("writer-lanes journey: save");
 
-    // The live-env entries: set then restored. The provider reads the WHOLE
-    // live environment at capture time — that is the point of exercising the
-    // real process provider; only the seeded names are asserted downstream.
-    let _guards: Vec<EnvVarGuard> = WRITER_LANES_ENV_VARS
-        .iter()
-        .map(|(name, value)| EnvVarGuard::set(name, value))
-        .collect();
-
-    let process_spec = EnvProviderSpec::process().expect("process env provider readable");
-
-    // Clock schedule (mirrors the original mint exactly): env captured_at t2, state
-    // window started/ended t3/t4 (capture_floor_cursors calls now() once per
-    // boundary; both floors are readable so there are no extra reads), record
-    // ts t5. The FILES leg pins ITS timestamp via CaptureRequest.captured_at
-    // (=t1) independently of this closure.
-    let clock = Cell::new(epoch_ms + 2000);
-    let now = || {
-        let current = clock.get();
-        clock.set(current + 1000);
-        checkpoint_store::iso_ms_utc(current)
-    };
-
-    let key_provider = StaticKeyProvider::new().insert("conformance-key", "1", &[0x03; 32]);
-    let floors_json = JsonValue::Array(vec![
-        JsonValue::Object(JsonObject::from([
-            ("name", JsonValue::from("alpha")),
-            (
-                "path",
-                JsonValue::from(floors_dir.join("alpha.log").display().to_string()),
-            ),
-        ])),
-        JsonValue::Object(JsonObject::from([
-            ("name", JsonValue::from("beta")),
-            (
-                "path",
-                JsonValue::from(floors_dir.join("beta.log").display().to_string()),
-            ),
-        ])),
-    ]);
-
-    let mut journey = SaveJourney {
-        publisher: initialized.store.publisher(),
-        project_id: &project_id,
-        root_id: &root_id,
-        producer_app: &producer_app,
-        producer_version: &producer_version,
-        now: &now,
-        files: Some(FilesJourneySpec {
-            root_path: project_root,
-            request: CaptureRequest {
-                root_id: Some(files_root_id),
-                captured_at: Some(checkpoint_store::iso_ms_utc(epoch_ms + 1000)),
-                ..Default::default()
-            },
-        }),
-        env: Some(EnvJourneySpec {
-            key_provider: Some(&key_provider),
-            key_id: JsonValue::from("conformance-key"),
-            key_version: JsonValue::from("1"),
-            capture_id,
-            exclude_names: vec![],
-            exclude_values: vec![],
-            providers: vec![
-                EnvProviderSpec {
-                    id: "shell-adapter".to_string(),
-                    scope: "shell".to_string(),
-                    writable: true,
-                    available: true,
-                    note: None,
-                    entries: vec![checkpoint_store::lane_env::RawEnvEntry::new(
-                        WRITER_LANES_SHELL_ENTRY.0,
-                        WRITER_LANES_SHELL_ENTRY.1,
-                    )],
-                },
-                process_spec,
-            ],
-        }),
-        state: Some(StateJourneySpec {
-            floors: floors_json,
-            transaction: None,
-            read_cursor: None,
-        }),
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).expect("writer-lanes journey: save_journey");
-    drop(_guards);
-
-    // Plaintext law before anything else.
-    assert_no_plaintext_in_store(&store_root);
-
-    // Read every lane payload back through the verifying reader.
+    // Read the payload back through the verifying reader.
     let reader = StoreReader::new(&store_root);
     let record = sole_record(&reader, "writer-lanes journey record");
     let files_payload = read_manifest(&reader.blobs, &reader.registry, &record, "files")
         .expect("journey files payload");
-    let env_payload = read_manifest(&reader.blobs, &reader.registry, &record, "env")
-        .expect("journey env payload");
-    let state_payload = read_manifest(&reader.blobs, &reader.registry, &record, "state")
-        .expect("journey state payload");
 
     // FILES: receipt-facing entry + payload facts.
     let files_lane_entry = receipt
-        .save
         .entries
         .get("files")
         .cloned()
@@ -371,155 +210,9 @@ pub(super) fn run_writer_lanes_reconstruction(
     ]));
     let files_entry_count = files_entries.len() as i64;
 
-    // ENV shape: everything pinned here is engine-independent wire shape.
-    let env_providers: Vec<JsonValue> = field(&env_payload, "providers")
-        .and_then(JsonValue::as_array)
-        .expect("env providers")
-        .to_vec();
-    let mut shell_entries = None;
-    let mut provider_rows = Vec::new();
-    for provider in &env_providers {
-        let get = |key: &str| field(provider, key).cloned().unwrap_or(JsonValue::Null);
-        let id = get("provider");
-        if id.as_str() == Some("shell-adapter") {
-            shell_entries = Some(
-                field(provider, "entries")
-                    .and_then(JsonValue::as_array)
-                    .map(<[JsonValue]>::len),
-            );
-        }
-        provider_rows.push((
-            get("provider"),
-            JsonObject::from([
-                ("available", get("available")),
-                ("note", get("note")),
-                ("provider", id.clone()),
-                ("scope", get("scope")),
-                ("writable", get("writable")),
-            ]),
-        ));
-    }
-    provider_rows.sort_by(|a, b| utf16_cmp(a.0.as_str().unwrap_or(""), b.0.as_str().unwrap_or("")));
-    let provider_rows: Vec<JsonValue> = provider_rows
-        .into_iter()
-        .map(|(_, object)| JsonValue::Object(object))
-        .collect();
-    let env_shape = JsonValue::Object(JsonObject::from([
-        (
-            "captured_at",
-            field(&env_payload, "captured_at")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-        (
-            "capture_id",
-            field(&env_payload, "capture_id")
-                .cloned()
-                .unwrap_or(JsonValue::Null),
-        ),
-        ("providers", JsonValue::Array(provider_rows)),
-        (
-            "shell_entries",
-            JsonValue::Int(
-                shell_entries
-                    .expect("shell-adapter present")
-                    .expect("shell entries array") as i64,
-            ),
-        ),
-    ]));
-
-    // ENV open-roundtrip: open the SEEDED entries back to plaintext through
-    // integrity open_value and pin the sha256 of the plaintext. Envelope bytes
-    // carry entropy and are never compared.
-    let capture_id_json = field(&env_payload, "capture_id")
-        .cloned()
-        .unwrap_or(JsonValue::Null);
-    let mut opened_rows: Vec<(String, JsonObject)> = Vec::new();
-    for provider in &env_providers {
-        let scope = field(provider, "scope")
-            .and_then(JsonValue::as_str)
-            .unwrap_or("");
-        let entries = field(provider, "entries")
-            .and_then(JsonValue::as_array)
-            .expect("provider entries");
-        for sealed in entries {
-            let name = field(sealed, "name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("");
-            let seeded = WRITER_LANES_ENV_VARS
-                .iter()
-                .any(|(var_name, _)| *var_name == name)
-                || WRITER_LANES_SHELL_ENTRY.0 == name;
-            if !seeded {
-                continue;
-            }
-            let envelope = field(sealed, "envelope").cloned().expect("envelope");
-            let plaintext = open_value(
-                &key_provider,
-                &envelope,
-                &JsonValue::from(name),
-                &JsonValue::from(scope),
-                Some(&capture_id_json),
-            )
-            .expect("sealed seeded entry opens");
-            let mut row = JsonObject::from([
-                ("name", JsonValue::from(name)),
-                ("scope", JsonValue::from(scope)),
-                ("size", JsonValue::Int(plaintext.len() as i64)),
-                (
-                    "value_sha256",
-                    JsonValue::from(checkpoint_format::sha256_hex(&plaintext).as_str()),
-                ),
-            ]);
-            row.set("name", JsonValue::from(name));
-            opened_rows.push((name.to_string(), row));
-        }
-    }
-    opened_rows.sort_by(|a, b| utf16_cmp(&a.0, &b.0));
-    let env_open_roundtrip = opened_rows
-        .into_iter()
-        .map(|(_, object)| JsonValue::Object(object))
-        .collect();
-
-    // STATE: barrier/window/cursors are fully deterministic given the pinned
-    // clock schedule and floor sizes.
-    let state_barrier = field(&state_payload, "barrier")
-        .and_then(JsonValue::as_str)
-        .expect("state barrier")
-        .to_string();
-    let state_window = field(&state_payload, "window")
-        .cloned()
-        .expect("state window");
-    let state_cursors = field(&state_payload, "floors")
-        .and_then(JsonValue::as_array)
-        .expect("state floors")
-        .iter()
-        .map(|floor| {
-            JsonValue::Object(JsonObject::from([
-                (
-                    "cursor",
-                    field(floor, "cursor").cloned().unwrap_or(JsonValue::Null),
-                ),
-                (
-                    "name",
-                    field(floor, "name").cloned().unwrap_or(JsonValue::Null),
-                ),
-                (
-                    "state",
-                    field(floor, "state").cloned().unwrap_or(JsonValue::Null),
-                ),
-            ]))
-        })
-        .collect::<Vec<_>>();
-
     WriterLanesReconstruction {
         files_entry,
         files_entry_count,
-        env_shape,
-        env_open_roundtrip,
-        state_barrier,
-        state_window,
-        state_cursors,
     }
 }
 
@@ -532,13 +225,8 @@ pub(in crate::answers) fn writer_lanes_reconstruction_answer(
     let value = match key {
         "writer_lanes_files_entry" => journey.files_entry,
         "writer_lanes_files_entry_count" => JsonValue::Int(journey.files_entry_count),
-        "writer_lanes_env_shape" => journey.env_shape,
-        "writer_lanes_env_open_roundtrip" => JsonValue::Array(journey.env_open_roundtrip),
-        "writer_lanes_state_barrier" => JsonValue::from(journey.state_barrier.as_str()),
-        "writer_lanes_state_window" => journey.state_window,
-        "writer_lanes_state_cursors" => JsonValue::Array(journey.state_cursors),
         other => {
-            unreachable!("produce routes only the seven reconstruction keys here, got {other}")
+            unreachable!("produce routes only the two reconstruction keys here, got {other}")
         }
     };
     Produced::Answer(value)

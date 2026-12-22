@@ -24,7 +24,7 @@ checkpoint-integrity = { path = "../checkpoint-integrity" }
 # docs/DEPENDENCY_POLICY.md; entropy failure is typed and fails
 # closed — no deterministic fallback.
 getrandom = { workspace = true }
-zeroize = { workspace = true }
+
 [dev-dependencies]
 checkpoint-testdir = { path = "../checkpoint-testdir" }
 checkpoint-format = { path = "../checkpoint-format", features = ["test-seams"] }

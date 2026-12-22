@@ -47,7 +47,7 @@ use checkpoint_reconcile::{
 use checkpoint_reconcile::{scratch_materialize_parallel, MaterializeOptions};
 use checkpoint_store::init_store_legacy_loose;
 use checkpoint_store::publish::Publisher;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 use common::FixtureControl;
 
 // ---------------------------------------------------------------------------
@@ -139,26 +139,26 @@ fn fixture_seeded(seed_tree: impl FnOnce(&Path)) -> Fixture {
     seed_tree(&project);
     init_store_legacy_loose(&store, "shared-core-project", "shared-core-root", || 0).unwrap();
     let publisher = Publisher::open(&store).unwrap();
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "shared-core-project",
-        root_id: "shared-core-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: project.to_path_buf(),
-            request: CaptureRequest {
-                store_root: Some(store.to_path_buf()),
-                ..CaptureRequest::default()
-            },
-        }),
-        env: None,
-        state: None,
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    let record_id = receipt.save.record.id().as_str().to_string();
+    let files = captured_files_lane(
+        &publisher,
+        &project,
+        &CaptureRequest {
+            store_root: Some(store.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &publisher,
+        "shared-core-project",
+        "shared-core-root",
+        &SaveArgs {
+            source_tree: Some(&project),
+            ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+        },
+    )
+    .unwrap();
+    let record_id = receipt.record.id().as_str().to_string();
     let reader = StoreReader::new(&store);
     let from = reader.resolve(Some(record_id.as_str())).unwrap();
     let rid = checkpoint_format::RecordId::new(from.id).unwrap();

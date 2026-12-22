@@ -51,7 +51,6 @@ impl World {
             .args(args)
             .env("HOME", self.base.join("home"))
             .env("USERPROFILE", self.base.join("home"))
-            .env_remove("CHECKPOINT_ENV_KEY")
             .output()
             .expect("spawn ckpt");
         Out {

@@ -63,7 +63,6 @@ fn overwrite_ceremony_json_rescue_and_journal_are_exact() {
     assert!(!refused.stderr.contains("!!"), "no loud notices expected");
     let refused_json = run(&world.cwd, &["overwrite", "main", "side", "--json"]);
     assert_eq!(refused_json.code, 1);
-    assert!(refused_json.stdout.contains("\"capture_notices\": []"));
     assert!(refused_json
         .stdout
         .contains("\"confirm_with\": \"confirm: true (CLI: --yes)\""));
@@ -211,80 +210,6 @@ fn overwrite_usage_missing_and_unknown_dry_run_are_exact() {
     );
     let real = run(&world.cwd, &["overwrite", "main", "side", "--yes"]);
     assert_eq!(real.code, 0, "{}", real.stderr);
-}
-
-#[test]
-fn head_verbs_load_the_shared_key_before_any_mutation() {
-    for (tag, args) in [
-        (
-            "fork-key-order",
-            vec![
-                "fork",
-                "main",
-                "side",
-                "--yes",
-                "--key-file",
-                "/definitely/absent",
-            ],
-        ),
-        (
-            "delete-key-order",
-            vec![
-                "delete",
-                "main",
-                "--force",
-                "--key-file",
-                "/definitely/absent",
-            ],
-        ),
-        (
-            "overwrite-key-order",
-            vec![
-                "overwrite",
-                "main",
-                "main",
-                "--yes",
-                "--key-file",
-                "/definitely/absent",
-            ],
-        ),
-    ] {
-        let world = World::new(tag);
-        let heads_before = std::fs::read_dir(world.cwd.join(".checkpoints/heads"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        let journal_before = std::fs::read(world.cwd.join(".checkpoints/journal.jsonl")).unwrap();
-        let outcome = run(&world.cwd, &args);
-        assert_eq!(outcome.code, 1);
-        #[cfg(not(windows))]
-        assert!(
-            outcome.stderr.contains("ENOENT")
-                || outcome.stderr.contains("not found")
-                || outcome.stderr.contains("No such file"),
-            "{}",
-            outcome.stderr
-        );
-        // Windows spells ERROR_PATH_NOT_FOUND (3) its own way; exact, not a
-        // loosening of the Linux assertion above.
-        #[cfg(windows)]
-        assert!(
-            outcome.stderr.contains(
-                "code: 3, kind: NotFound, message: \"The system cannot find the path specified.\""
-            ),
-            "{}",
-            outcome.stderr
-        );
-        let heads_after = std::fs::read_dir(world.cwd.join(".checkpoints/heads"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<Vec<_>>();
-        assert_eq!(heads_after, heads_before);
-        assert_eq!(
-            std::fs::read(world.cwd.join(".checkpoints/journal.jsonl")).unwrap(),
-            journal_before
-        );
-    }
 }
 
 #[test]

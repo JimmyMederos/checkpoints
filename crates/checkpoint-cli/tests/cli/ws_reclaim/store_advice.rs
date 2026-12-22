@@ -50,7 +50,6 @@ fn reclaim_preview_uses_the_original_store_from_another_project() {
     let out = std::process::Command::new(shell)
         .args([if cfg!(windows) { "-Command" } else { "-c" }, &pasted])
         .current_dir(other.project())
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();

@@ -89,8 +89,8 @@ pub(super) fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdi
     }
 }
 
-/// `verify` / `verify_without_key`: full structural comparison, with ONE
-/// classified exception. A torn record's finding `detail` carries raw V8
+/// `verify` / `verify_without_key`: full structural comparison, with
+/// classified exceptions. A torn record's finding `detail` carries raw V8
 /// parser text on the original side (`Unterminated string in JSON at position …`)
 /// and the typed `json/malformed` wording on the Rust side — non-contractual
 /// per STORE-FORMAT §7.2 D5 / §9 (verdicts, codes and counts are
@@ -99,22 +99,18 @@ pub(super) fn compare_records(expected: &JsonValue, actual: &JsonValue) -> Verdi
 /// AND the Rust text must carry the typed `json/` code, and both are
 /// recorded in the evidence, so the exception cannot silently widen.
 ///
-/// reality (STORE-FORMAT §7.1/§9): the committed `verify_without_key`
-/// expected doc ALREADY answers `cannot-tell` for the keyless sealed store
-/// (the no-key-supplied branch), and this port answers the same, so the row
-/// compares exactly. The classified correction concerns the WRONG-key case —
-/// the original engine's dead `env/unknown-key[-version]` check turns
-/// `env/key-missing` into DAMAGED where doctrine says cannot-tell — which no
-/// corpus fixture exercises; if a regenerated corpus ever flips this
-/// expected doc to the defective answer, THIS ROW MUST GO RED.
+/// Also accepted, because ckpt no longer takes a key or opens sealed values:
+/// `key_supplied` (the original was given one for `verify`), and the wording
+/// of the finding that says sealed values were not checked. Its state, count
+/// and place are still compared.
 pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str) -> Verdict {
-    let cl1_note = "keyless sealed store answers cannot-tell on both sides (STORE-FORMAT §7.1); \
-                    the classified original defect (wrong-key → damaged via the dead env/unknown-key branch) is \
-                    not exercised by this corpus and a regenerated expected doc saying `damaged` here must fail this row";
     let mut found = Vec::new();
     mismatches(expected, actual, key, &mut found);
     let mut accepted: Vec<String> = Vec::new();
     for mismatch in found {
+        if mismatch.path == format!("{key}.key_supplied") {
+            continue;
+        }
         let is_finding_detail = mismatch
             .path
             .strip_prefix(key)
@@ -122,7 +118,8 @@ pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str
             .is_some_and(|rest| rest.ends_with("].detail"));
         let acceptable = is_finding_detail
             && matches!((&mismatch.expected, &mismatch.actual), (JsonValue::Str(e), JsonValue::Str(a))
-                if e.contains(" in JSON at position ") && a.contains("json/"));
+                if (e.contains(" in JSON at position ") && a.contains("json/"))
+                    || (e.contains("no key was supplied") && a.contains("does not read")));
         if acceptable {
             accepted.push(format!(
                 "{}: js={} rust={}",
@@ -139,18 +136,14 @@ pub(super) fn compare_verify(expected: &JsonValue, actual: &JsonValue, key: &str
             ));
         }
     }
-    let mut evidence = if accepted.is_empty() {
+    Verdict::Green(if accepted.is_empty() {
         "structural match (object key order ignored)".to_string()
     } else {
         format!(
-            "finding detail carries raw V8 parser text on the original side (non-contractual, STORE-FORMAT §7.2); accepted: {}",
+            "finding detail worded differently (non-contractual, STORE-FORMAT §7.2); accepted: {}",
             accepted.join("; ")
         )
-    };
-    if key == "verify_without_key" {
-        evidence = format!("{evidence}; {cl1_note}");
-    }
-    Verdict::Green(evidence)
+    })
 }
 
 /// A head-name-keyed map out of a list answer's rows (order is never

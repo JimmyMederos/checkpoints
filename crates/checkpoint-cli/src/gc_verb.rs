@@ -11,7 +11,7 @@ use crate::store::CliError;
 /// `gc`: report unless `--yes` is truthy; the engine owns every
 /// reachability, receipt, locking, deletion, recovery, and rendering fact.
 pub(crate) fn cmd_gc(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
-    let (opened, _) = crate::open(parsed)?;
+    let opened = crate::store::resolve_store(parsed)?;
     let outcome = garbage_collect(GcRequest {
         root: opened.root,
         consented: parsed.flag_bool("yes"),

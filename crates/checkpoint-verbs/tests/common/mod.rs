@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use checkpoint_capture::payload::CaptureRequest;
 use checkpoint_format::JsonValue;
 use checkpoint_reconcile::execute::ExecuteArgs;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 use checkpoint_store::{init_store, Publisher};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -107,45 +107,39 @@ pub fn open_store(base: &Path) -> StoreFixture {
 /// Capture `root_path` as a files lane into a record; returns the record id.
 /// Moves NO head.
 pub fn capture_files(fixture: &StoreFixture, root_path: &Path) -> String {
-    let mut journey = SaveJourney {
-        publisher: &fixture.publisher,
-        project_id: "verbs-project",
-        root_id: "verbs-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: root_path.to_path_buf(),
-            request: CaptureRequest {
-                store_root: Some(fixture.store_root.clone()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: None,
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    receipt.save.record.id().as_str().to_string()
+    let files = captured_files_lane(
+        &fixture.publisher,
+        root_path,
+        &CaptureRequest {
+            store_root: Some(fixture.store_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &fixture.publisher,
+        "verbs-project",
+        "verbs-root",
+        &SaveArgs {
+            source_tree: Some(root_path),
+            ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+        },
+    )
+    .unwrap();
+    receipt.record.id().as_str().to_string()
 }
 
 /// Capture with NO files lane (env-only shape is enough for the absent /
 /// no-files-lane laws).
 pub fn capture_without_files(fixture: &StoreFixture) -> String {
-    let mut journey = SaveJourney {
-        publisher: &fixture.publisher,
-        project_id: "verbs-project",
-        root_id: "verbs-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: None,
-        env: None,
-        state: None,
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    receipt.save.record.id().as_str().to_string()
+    let receipt = save_prefix(
+        &fixture.publisher,
+        "verbs-project",
+        "verbs-root",
+        &SaveArgs::new(Vec::new(), &clock()),
+    )
+    .unwrap();
+    receipt.record.id().as_str().to_string()
 }
 
 /// Name a head at `record_id` (the `createHead` door the verbs use).
@@ -335,7 +329,6 @@ pub fn capture_files_and_state_floors(
     declared_floors: &[(&str, &Path)],
 ) -> String {
     use checkpoint_format::JsonObject;
-    use checkpoint_store::save::StateJourneySpec;
     let floors = JsonValue::Array(
         declared_floors
             .iter()
@@ -347,30 +340,35 @@ pub fn capture_files_and_state_floors(
             })
             .collect(),
     );
-    let mut journey = SaveJourney {
-        publisher: &fixture.publisher,
-        project_id: "verbs-project",
-        root_id: "verbs-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: root_path.to_path_buf(),
-            request: CaptureRequest {
-                store_root: Some(fixture.store_root.clone()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: Some(StateJourneySpec {
-            floors,
-            transaction: None,
-            read_cursor: None,
-        }),
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    receipt.save.record.id().as_str().to_string()
+    let files = captured_files_lane(
+        &fixture.publisher,
+        root_path,
+        &CaptureRequest {
+            store_root: Some(fixture.store_root.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &fixture.publisher,
+        "verbs-project",
+        "verbs-root",
+        &SaveArgs {
+            source_tree: Some(root_path),
+            ..SaveArgs::new(
+                vec![
+                    ("files".to_string(), files),
+                    (
+                        "state".to_string(),
+                        JsonValue::Object(JsonObject::from([("floors", floors)])),
+                    ),
+                ],
+                &clock(),
+            )
+        },
+    )
+    .unwrap();
+    receipt.record.id().as_str().to_string()
 }
 
 /// Overwrite the STATE manifest blob of `record_id` with garbage: the lane

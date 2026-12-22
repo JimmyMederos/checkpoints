@@ -46,7 +46,6 @@ impl Sandbox {
         let output = Command::new(BIN)
             .current_dir(self.project())
             .args(args)
-            .env_remove("CHECKPOINT_ENV_KEY")
             .env_remove("CHECKPOINT_RS_NOW_MS")
             .output()
             .expect("spawn ckpt");
@@ -228,7 +227,6 @@ fn adopt_opens_git_exclude_for_append_from_the_start() {
     let out = cmd
         .current_dir(sb.project())
         .args(["ws", "adopt", tree.to_str().unwrap(), "--json"])
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .output();
     if append_only {

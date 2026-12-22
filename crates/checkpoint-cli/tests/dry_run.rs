@@ -20,13 +20,8 @@ use ws_sandbox::{get, json, text, Sandbox};
 #[derive(Clone, Copy)]
 enum Expected<'a> {
     Refusal(&'a str),
-    Preview(&'a str, JsonValueCheck),
-}
-
-#[derive(Clone, Copy)]
-enum JsonValueCheck {
-    Present,
-    Bool(bool),
+    /// A preview whose named key has this value.
+    Preview(&'a str, bool),
 }
 
 fn check(
@@ -44,12 +39,9 @@ fn check(
             assert_eq!(code, 2, "{args:?}: {stdout}{stderr}");
             assert_eq!(text(&doc, &["code"]), expected, "{args:?}");
         }
-        Expected::Preview(key, check) => {
+        Expected::Preview(key, expected) => {
             assert_eq!(code, 0, "{args:?}: {stdout}{stderr}");
-            let value = get(&doc, &[key]);
-            if let JsonValueCheck::Bool(expected) = check {
-                assert_eq!(value, &JsonValue::Bool(expected), "{args:?}");
-            }
+            assert_eq!(get(&doc, &[key]), &JsonValue::Bool(expected), "{args:?}");
         }
     }
 }
@@ -79,7 +71,6 @@ fn inline_booleans_exit_two_before_changing_anything() {
 #[test]
 fn mutating_commands_preview_or_refuse_without_writing() {
     use Expected::{Preview, Refusal};
-    use JsonValueCheck::{Bool, Present};
 
     let sb = Sandbox::new("dry-runs");
     let ready = sb.tree("ready");
@@ -101,39 +92,32 @@ fn mutating_commands_preview_or_refuse_without_writing() {
     fs::write(sb.project().join("README.md"), "unsaved changes\n").unwrap();
 
     let cases: &[(&[&str], Expected<'_>)] = &[
-        (
-            &["load", "main", "--dry-run"],
-            Preview("dry_run", Bool(true)),
-        ),
+        (&["load", "main", "--dry-run"], Preview("dry_run", true)),
         (
             &["take", "main", "--dry-run", "--", "README.md"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
         (
             &["restore-files", "main", "--dry-run"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
-        (
-            &["restore", "main", "--dry-run"],
-            Preview("would_apply", Present),
-        ),
-        (&["gc", "--dry-run"], Preview("consented", Bool(false))),
-        (&["upgrade", "--dry-run"], Preview("dry_run", Bool(true))),
+        (&["gc", "--dry-run"], Preview("consented", false)),
+        (&["upgrade", "--dry-run"], Preview("dry_run", true)),
         (
             &["upgrade", "--repack", "--dry-run"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
         (
             &["ws", "reclaim", "ready", "--dry-run"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
         (
             &["ws", "reclaim", "ready", "--keep-branch", "--dry-run"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
         (
             &["ws", "restore", "parked", "--dry-run"],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
         (
             &[
@@ -147,7 +131,7 @@ fn mutating_commands_preview_or_refuse_without_writing() {
                 "other",
                 "--dry-run",
             ],
-            Preview("dry_run", Bool(true)),
+            Preview("dry_run", true),
         ),
     ];
     for (args, want) in cases {
@@ -206,7 +190,6 @@ fn mutating_commands_preview_or_refuse_without_writing() {
 #[test]
 fn file_recovery_dry_runs_preview_without_touching_the_interrupted_operation() {
     use Expected::{Preview, Refusal};
-    use JsonValueCheck::Bool;
     let verbs: &[(&str, &[&str])] = &[
         ("load", &[]),
         ("take", &["--", "README.md"]),
@@ -229,7 +212,7 @@ fn file_recovery_dry_runs_preview_without_touching_the_interrupted_operation() {
             check_sandbox(
                 &sb,
                 &[verb, mode, "--dry-run", "--json"],
-                Preview("dry_run", Bool(true)),
+                Preview("dry_run", true),
             );
             check_sandbox(
                 &sb,
@@ -243,7 +226,6 @@ fn file_recovery_dry_runs_preview_without_touching_the_interrupted_operation() {
 #[test]
 fn workspace_creation_previews_keep_inline_paths_and_refuse_interrupted_runs() {
     use Expected::{Preview, Refusal};
-    use JsonValueCheck::Bool;
 
     let w = World::new("dry-runs");
     // A dirty attributes file must not affect the chosen commit's plan.
@@ -251,7 +233,7 @@ fn workspace_creation_previews_keep_inline_paths_and_refuse_interrupted_runs() {
     let target = w.base.join("custom=path");
     let path_flag = format!("--path={}", target.display());
     let args = ["ws", "new", "fresh", "--dry-run", "--json", &path_flag];
-    check(&w.base, &args, Preview("dry_run", Bool(true)), || {
+    check(&w.base, &args, Preview("dry_run", true), || {
         let out = w.ckpt(&args);
         assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
         assert_eq!(ws_new_support::text(&out.json(), &["method"]), "fast");
@@ -394,27 +376,22 @@ exec "$CKPT_TEST_REAL_GIT" "$@"
             "the system temp directory is inside",
         ),
     ] {
-        check(
-            &project,
-            &args,
-            Expected::Preview("dry_run", JsonValueCheck::Bool(true)),
-            || {
-                let out = w.ckpt_env(
-                    &[
-                        ("PATH", path.clone()),
-                        ("TMPDIR", temp.to_str().unwrap().to_string()),
-                        ("CKPT_TEST_REAL_GIT", real_git.to_str().unwrap().to_string()),
-                    ],
-                    &args,
-                );
-                assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-                let doc = out.json();
-                assert_eq!(ws_new_support::text(&doc, &["method"]), "git");
-                let reason = ws_new_support::text(&doc, &["fallback_reason"]);
-                assert!(reason.contains(expected_reason), "{reason}");
-                (out.code, out.stdout, out.stderr)
-            },
-        );
+        check(&project, &args, Expected::Preview("dry_run", true), || {
+            let out = w.ckpt_env(
+                &[
+                    ("PATH", path.clone()),
+                    ("TMPDIR", temp.to_str().unwrap().to_string()),
+                    ("CKPT_TEST_REAL_GIT", real_git.to_str().unwrap().to_string()),
+                ],
+                &args,
+            );
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+            let doc = out.json();
+            assert_eq!(ws_new_support::text(&doc, &["method"]), "git");
+            let reason = ws_new_support::text(&doc, &["fallback_reason"]);
+            assert!(reason.contains(expected_reason), "{reason}");
+            (out.code, out.stdout, out.stderr)
+        });
     }
     assert!(fs::read_dir(tmp).unwrap().next().is_none());
     assert!(!w.base.join("proj.ws").exists());

@@ -8,13 +8,8 @@
 //! directory the operator named or the temporary one it minted, never the
 //! store.)
 //!
-//! The ENV surface is `src/envelope/mod.rs` (open and the wire-compatible seal
-//! path); `receipts.rs` reads the sweep's receipts
+//! `receipts.rs` reads the sweep's receipts
 //! (`explain_missing_object` / `why_it_is_gone`).
-//! ENV crypto primitives are carried by the established crates admitted
-//! under `docs/DEPENDENCY_POLICY.md`; the earlier hand-rolled
-//! implementations survive only as test-only cross-check vectors
-//! inside the private `crypto::legacy` module.
 //!
 //! ## The three-answers law
 //!
@@ -29,11 +24,9 @@
 //!
 //! ## Classification notes
 //!
-//! - **A key that cannot open an entry is cannot-tell, never damage.**
-//!   When every `openAll` failure row carries a code in
-//!   {`env/key-missing`, `env/unknown-key`, `env/unknown-key-version`}, verify
-//!   of a sealed store WITHOUT the key reports cannot-tell. Regression-pinned
-//!   in `tests/verify/evidence.rs` (`keyless_sealed_values_are_cannot_tell_not_damaged`).
+//! - **Sealed ENV values are cannot-tell.** Older versions could write them;
+//!   this one does not read them, so `verify` says once per checkpoint that
+//!   it holds some and claims nothing about them (`tests/verify/evidence.rs`).
 //! - **Raw JSON parser text is non-contractual** (STORE-FORMAT §7.2). A torn
 //!   record reads `json/malformed:...`; verdicts, codes and counts are
 //!   stable, message text is not compared by the corpus.
@@ -65,9 +58,6 @@
 //! - **Orphan byte accounting** uses lstat; a hostile symlink inside
 //!   `objects/` can shift `orphans.bytes` (a report column, never a verdict
 //!   input).
-//! - **`env/authentication-failed` `detail.cause`** carries the GCM failure
-//!   wording of the crypto crate; the code, entry, scope, key id/version are
-//!   exact.
 //! - `retired` is counted and announced but is skipped by `worst()` — a
 //!   store whose only finding is retention doing its job reports `intact`.
 //!
@@ -78,14 +68,10 @@
 
 #![forbid(unsafe_code)]
 
-pub mod b64;
-pub mod crypto;
-pub mod envelope;
 mod jsval;
 pub mod prove;
 pub mod receipts;
 pub mod verify;
 
-pub use envelope::{key_from_passphrase, KeyProvider, StaticKeyProvider};
 pub use prove::{prove_checkpoint, render_prove, NOT_PROVED, PROVED, PROVE_CANNOT_TELL};
 pub use verify::{render_verify, verify_store, CANNOT_TELL_CODES, VERIFY_SCHEMA_VERSION};

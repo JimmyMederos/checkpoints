@@ -19,7 +19,7 @@ fn quarantined_bytes_are_named_not_a_mystery() {
     std::fs::write(quarantine.join(format!("{hash}.deadbeef.bin")), b"corrupt").expect("seed");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     let rows = findings(&verdict);
     let row = rows
@@ -68,7 +68,7 @@ fn a_live_record_outranks_the_receipts() {
     .expect("decisions");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     assert_eq!(
         field(&verdict, "counts")
@@ -179,7 +179,7 @@ fn a_missing_record_a_live_head_reaches_is_damaged_naming_its_referrer() {
     forge_receipts(&store_copy, "record", &parent);
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_damaged_naming_the_referrer(&verdict, &children);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
@@ -203,7 +203,7 @@ fn a_missing_lane_manifest_a_live_head_reaches_is_damaged_naming_its_referrer() 
     };
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_damaged_naming_the_referrer(&verdict, &[tip]);
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
 }
@@ -224,7 +224,7 @@ fn a_missing_record_nothing_live_reaches_is_still_retired() {
     drop_every_live_root(&store_copy);
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     let counts = field(&verdict, "counts").expect("counts");
     // One finding per child that names the missing parent.
     assert!(
@@ -258,7 +258,7 @@ fn sweep_receipts_make_a_missing_object_retired_not_damage() {
     .expect("decisions");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     // Retired is NOT damage and never degrades the store verdict.
     assert_eq!(state_of(&verdict), VERIFY_INTACT);
     assert_eq!(
@@ -304,7 +304,7 @@ fn a_plan_without_a_swept_row_is_not_retirement() {
     .expect("decisions");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_DAMAGED);
     let rows = findings(&verdict);
     let row = rows
@@ -347,7 +347,7 @@ fn a_torn_interior_receipt_line_means_the_receipts_cannot_be_read() {
     .expect("decisions");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     let row = rows
@@ -414,7 +414,7 @@ fn unreadable_receipts_are_cannot_tell_not_damage() {
     }
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL);
     let rows = findings(&verdict);
     let row = rows
@@ -472,7 +472,7 @@ fn a_torn_final_receipt_line_is_a_crash_artifact_and_tolerated() {
     .expect("decisions");
 
     let store = StoreReader::new(&store_copy);
-    let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+    let verdict = verify_store(&store, true, || 0.0).expect("verify");
     assert_eq!(
         state_of(&verdict),
         VERIFY_INTACT,
@@ -504,7 +504,7 @@ fn verify_under_dt_unknown_honors_retired_receipts_and_turns_metadata_failure_in
     // Part 1: DT_UNKNOWN run directory still explains the retired object.
     {
         let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
-        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        let verdict = verify_store(&store, true, || 0.0).expect("verify");
         assert_eq!(state_of(&verdict), VERIFY_INTACT, "{verdict:?}");
         let rows = findings(&verdict);
         let row = rows
@@ -529,7 +529,7 @@ fn verify_under_dt_unknown_honors_retired_receipts_and_turns_metadata_failure_in
             }
             Ok(())
         });
-        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        let verdict = verify_store(&store, true, || 0.0).expect("verify");
         assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
         let rows = findings(&verdict);
         let row = rows
@@ -564,7 +564,7 @@ fn verify_orphan_scan_under_dt_unknown_reports_metadata_failure_as_cannot_tell()
     // Part 1: under DT_UNKNOWN, the shard resolves as a dir and the orphan is counted.
     {
         let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
-        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        let verdict = verify_store(&store, true, || 0.0).expect("verify");
         assert_eq!(state_of(&verdict), VERIFY_INTACT, "{verdict:?}");
         assert_eq!(
             field(&verdict, "orphans")
@@ -587,7 +587,7 @@ fn verify_orphan_scan_under_dt_unknown_reports_metadata_failure_as_cannot_tell()
             }
             Ok(())
         });
-        let verdict = verify_store(&store, None, true, || 0.0).expect("verify");
+        let verdict = verify_store(&store, true, || 0.0).expect("verify");
         assert_eq!(state_of(&verdict), VERIFY_CANNOT_TELL, "{verdict:?}");
         let rows = findings(&verdict);
         assert!(

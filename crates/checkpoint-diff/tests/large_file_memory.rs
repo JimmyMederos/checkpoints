@@ -11,7 +11,7 @@ use checkpoint_diff::{diff_checkpoints, diff_tree, DiffOptions, MAX_DIFF_FILE_BY
 use checkpoint_format::sha256_hex;
 use checkpoint_format::value::JsonValue;
 use checkpoint_history::store::StoreReader;
-use checkpoint_store::save::{save_journey, FilesJourneySpec, SaveJourney};
+use checkpoint_store::save::{captured_files_lane, save_prefix, SaveArgs};
 
 struct Peak;
 
@@ -91,26 +91,26 @@ fn clock() -> String {
 
 fn save(store: &Path, project: &Path) -> String {
     let publisher = checkpoint_store::Publisher::open(store).unwrap();
-    let mut journey = SaveJourney {
-        publisher: &publisher,
-        project_id: "diff-project",
-        root_id: "diff-root",
-        producer_app: "checkpoint",
-        producer_version: "0.0.0",
-        now: &clock,
-        files: Some(FilesJourneySpec {
-            root_path: project.to_path_buf(),
-            request: CaptureRequest {
-                store_root: Some(store.to_path_buf()),
-                ..Default::default()
-            },
-        }),
-        env: None,
-        state: None,
-        parent: None,
-    };
-    let receipt = save_journey(&mut journey).unwrap();
-    receipt.save.record.id().as_str().to_string()
+    let files = captured_files_lane(
+        &publisher,
+        project,
+        &CaptureRequest {
+            store_root: Some(store.to_path_buf()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let receipt = save_prefix(
+        &publisher,
+        "diff-project",
+        "diff-root",
+        &SaveArgs {
+            source_tree: Some(project),
+            ..SaveArgs::new(vec![("files".to_string(), files)], &clock())
+        },
+    )
+    .unwrap();
+    receipt.record.id().as_str().to_string()
 }
 
 /// Twice the ceiling, so reading even one side whole breaks the bound.

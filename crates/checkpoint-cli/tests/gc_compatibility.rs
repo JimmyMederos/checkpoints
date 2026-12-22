@@ -28,7 +28,6 @@ fn command(fixture: &Fixture, consented: bool, project: &str) -> Command {
         .arg(project)
         .arg("--json")
         .env("CHECKPOINT_RS_NOW_MS", NOW)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_CRASH_AT")
         .env_remove("CHECKPOINT_ALLOW_PAUSE_POINTS")
         .env_remove("CHECKPOINT_PAUSE_AT")

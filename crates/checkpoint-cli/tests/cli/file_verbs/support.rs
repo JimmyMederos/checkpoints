@@ -44,7 +44,6 @@ fn command(program: &Path, cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(program)
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES")
         .output()
@@ -64,7 +63,6 @@ pub(super) fn run_with_env(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> O
     let mut cmd = Command::new(BIN);
     cmd.args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env_remove("CHECKPOINT_RS_NOW_MS")
         .env_remove("CHECKPOINT_RS_BUDGET_OVERRIDES");
     for (key, value) in env {
@@ -114,7 +112,6 @@ pub(super) fn run_bounded(cwd: &Path, args: &[&str], seconds: u64) -> Outcome {
     let mut child = Command::new(BIN)
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -144,7 +141,6 @@ pub(super) fn run_crash(cwd: &Path, seam: &str, args: &[&str]) -> Outcome {
         .current_dir(cwd)
         .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
         .env("CHECKPOINT_CRASH_AT", seam)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .output()
         .unwrap();
     Outcome {
@@ -169,7 +165,6 @@ pub(super) fn run_paused(
         .env("CHECKPOINT_PAUSE_AT", seam)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
         .env("CHECKPOINT_PAUSE_RELEASE", &release)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

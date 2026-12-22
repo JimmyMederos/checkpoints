@@ -12,14 +12,12 @@ mod init;
 mod init_starter;
 #[path = "cli/json_errors.rs"]
 mod json_errors;
-#[path = "cli/key_routes.rs"]
-mod key_routes;
 #[path = "cli/prove.rs"]
 mod prove;
-#[path = "cli/restore.rs"]
-mod restore;
 #[path = "cli/save_unchanged.rs"]
 mod save_unchanged;
+#[path = "cli/sealed_lanes.rs"]
+mod sealed_lanes;
 #[path = "cli/size_report.rs"]
 mod size_report;
 #[path = "cli/store_git_exclude.rs"]

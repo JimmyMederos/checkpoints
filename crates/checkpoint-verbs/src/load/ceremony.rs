@@ -39,8 +39,6 @@ pub(super) fn ceremony_detail(
                 ("root", str(&root.display().to_string())),
                 ("announcement", announcement_obj),
                 ("assessment", assessment_obj),
-                // Capture provenance is unwired this wave (declared pin).
-                ("capture_notices", JsonValue::Array(vec![])),
             ])),
         ),
         ("confirm_with", str("confirm: true (CLI: --yes)")),

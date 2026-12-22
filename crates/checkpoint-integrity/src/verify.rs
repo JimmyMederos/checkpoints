@@ -5,7 +5,7 @@
 //! about the thing that failed — never silence, never a shortened walk:
 //!
 //! - Q1 every record (the verifying read re-derives both hashes) and what it
-//!   claims to reference: ancestry, lane manifests, sealed ENV values;
+//!   claims to reference: ancestry and lane manifests;
 //! - Q2 every head file, ONE AT A TIME (a bulk read would fold one torn
 //!   head into `heads: 0`);
 //! - Q3 the journal (unreadable means undo/redo lost their history);
@@ -18,15 +18,13 @@ use checkpoint_format::value::JsonValue;
 use checkpoint_history::error::Error;
 use checkpoint_history::store::StoreReader;
 
-use crate::envelope::KeyProvider;
-
 pub const VERIFY_SCHEMA_VERSION: i64 = 1;
 
 /// The bytes on disk hash to the address they are filed under.
 pub const VERIFY_INTACT: &str = "intact";
 /// They do not — or the object is gone and nothing accounts for it.
 pub const VERIFY_DAMAGED: &str = "damaged";
-/// The check could not be run: an I/O condition, a missing key, --quick.
+/// The check could not be run: an I/O condition, sealed values, --quick.
 pub const VERIFY_CANNOT_TELL: &str = "cannot-tell";
 /// A store member declares a schema this verifier cannot interpret.
 pub const VERIFY_UNKNOWN_SCHEMA: &str = "unknown-schema";
@@ -91,11 +89,10 @@ pub(crate) fn classify_checkpoint_error(
 
 pub fn verify_store(
     store: &StoreReader,
-    key_provider: Option<&dyn KeyProvider>,
     read_data: bool,
     now: impl Fn() -> f64,
 ) -> Result<JsonValue, Error> {
-    scan::verify_store(store, key_provider, read_data, now)
+    scan::verify_store(store, read_data, now)
 }
 
 pub fn format_bytes(count: i64) -> String {

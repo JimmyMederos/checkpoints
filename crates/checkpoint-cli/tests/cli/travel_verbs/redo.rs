@@ -1,6 +1,6 @@
 use checkpoint_format::{JsonObject, JsonValue};
 
-use super::support::{direct_save, direct_store, run, TempDir, World};
+use super::support::{run, TempDir, World};
 
 #[test]
 fn redo_immediately_after_undo_recreates_a_fork() {
@@ -155,40 +155,6 @@ fn redo_retired_forward_target_refuses_without_mutating_surviving_state() {
         .stderr
         .starts_with("REFUSED [rewind/retired-checkpoint]"));
     assert_eq!(world.mutable_bytes(), before);
-}
-
-#[test]
-fn redo_resurrection_provenance_reaches_the_compiled_cli() {
-    let (_temp, cwd, store) = direct_store("redo-provenance-cli");
-    let env = || {
-        JsonValue::Object(JsonObject::from([
-            ("capture_id", JsonValue::from("shared-capture")),
-            ("captured_at", JsonValue::from("2026-08-17T20:00:00.000Z")),
-            ("entries", JsonValue::Array(Vec::new())),
-        ]))
-    };
-    direct_save(&store, "2026-08-17T20:10:00.000Z", "env", env());
-    direct_save(&store, "2026-08-17T20:20:00.000Z", "env", env());
-    let store_arg = store.to_string_lossy();
-    assert_eq!(run(&cwd, &["--store", &store_arg, "undo"]).code, 0);
-    let outcome = run(&cwd, &["--store", &store_arg, "redo", "--json"]);
-    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    let payload = checkpoint_format::parse_json(outcome.stdout.trim()).unwrap();
-    let notices = payload
-        .as_object()
-        .and_then(|value| value.get("notices"))
-        .and_then(JsonValue::as_array)
-        .unwrap();
-    assert_eq!(
-        notices
-            .iter()
-            .filter_map(|notice| notice.as_object()?.get("code")?.as_str())
-            .collect::<Vec<_>>(),
-        vec!["env/capture-unreadable", "env/capture-reused"]
-    );
-    assert!(notices.iter().all(|notice| {
-        notice.as_object().and_then(|notice| notice.get("head")) == Some(&JsonValue::from("main"))
-    }));
 }
 
 #[test]

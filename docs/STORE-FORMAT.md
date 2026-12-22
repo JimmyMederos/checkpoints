@@ -137,7 +137,7 @@ malformed version in a record or store config is damage.
   a_message_is_hashed_into_the_id_and_absent_leaves_the_record_unchanged`.
 - `timeline_id` is reserved and must equal `"default"` at mint; a record has at
   most one parent. Tests: `store/src/record/tests.rs :: refusals_carry_the_exact_js_codes`,
-  `store/tests/save_journey.rs :: unknown_explicit_parent_refuses_before_anything_publishes`.
+  `store/tests/save_lanes.rs :: unknown_explicit_parent_refuses_before_anything_publishes`.
 
 ### 3.2 Store config (`store.json`)
 
@@ -260,72 +260,28 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 - B6. A symlink at an object address is unreadable, never read through. Test:
   `cas/tests/blob_reader.rs :: symlinked_object_file_is_unreadable_never_read_through`.
 
-### 4.4 ENV envelopes (inside ENV manifests)
+### 4.4 ENV and STATE lanes (retired)
 
-Fixed sizes: key 32 bytes, salt 16, nonce 12, tag 16, all base64. Cipher
-AES-256-GCM; key derivation HKDF-SHA256 with info
-`"checkpoint-engine/env/v<version>|<label>"`. Additional data is the
-canonical bytes of `{key_id, key_version, label, salt}`. A truncated tag is
-`env/envelope-malformed`, never a reduced-strength accept.
-
-- An envelope with no `label_version` field uses version 1 and the original
-  `<captureId>|<scope>|<name>` label, including in existing stores whose
-  labels already contain a pipe in one of the components.
-- New envelopes with a pipe in any of the three components carry
-  `label_version: 2`. Their label is the canonical JSON array
-  `[captureId, scope, name]` of component strings. Each string keeps its own
-  boundary. Pipe-free components still use version 1.
-  When the key is available, older versions of ckpt report
-  `env/authentication-failed` when they read a version 2 envelope, which
-  their verifier classifies as damage, an accepted compatibility limitation
-  before 0.1.0. Without the key, an older `ckpt verify` reports `cannot-tell`.
-
-Tests: `integrity/src/envelope/tests.rs :: sealed_envelope_structure_matches_the_wire_spec`,
-`seal_then_open_roundtrips`, `every_seal_gets_a_fresh_salt_and_nonce`,
-`malformed_field_sizes_are_key_errors`;
-`integrity/tests/crypto_seal.rs :: js_corpus_envelopes_open_in_rust`,
-`truncated_tag_is_malformed_never_reduced_strength_accept`,
-`short_kdf_salt_and_wrong_length_keys_refuse_exactly`,
-`delimiter_in_a_label_component_cannot_change_its_boundary`;
-`store/tests/save_journey.rs :: opens_a_v1_env_store_written_before_label_versioning`.
-
-The passphrase stretch's cost parameters (`settings.env_key_kdf.{N, r, p}`)
-are read from `store.json` and range-checked before any derivation, with the
-limits of `scryptSync` at its 512 MiB `maxmem`: a value that does not fit, `N`
-not a power of two above 1, `r` or `p` zero, a memory cost past `maxmem`, or
-work `N * r * p` over 2^26 (256 times the defaults) is
-`env/bad-kdf-params`, never a panic or an unbounded allocation. The defaults
-(`N` 2^15, `r` 8, `p` 1, 32 MiB) are unchanged. Tests:
-`integrity/tests/crypto_seal.rs :: out_of_range_scrypt_parameters_refuse_typed_never_panic`;
-`cli/src/store/keys/tests.rs :: out_of_range_kdf_parameters_in_the_config_refuse_typed`.
-
-The master key comes from the operator's key input (`--key-file` bytes or
-`CHECKPOINT_ENV_KEY` bytes) by ONE rule (H125): exactly 32 bytes are the key;
-else the input as text, trimmed of surrounding whitespace, that is strict
-canonical standard base64 (with `=` padding) of exactly 32 bytes is decoded to
-the key; else the trimmed text is a passphrase stretched with scrypt over the
-salt and parameters above. The store records no derivation and no key verifier,
-so stores sealed under the two retired readings (the old variable reading:
-lenient base64, raw when that gave 32 bytes, else scrypt; the old file reading:
-raw at exactly 32 bytes, else scrypt) are opened by trial: when the key from the
-rule fails AEAD authentication on an envelope, the retired readings of the same
-input that give a different key (at most one per input; the old variable
-reading only for valid UTF-8 without NUL) are tried, whichever route the input
-came by, as further candidate master keys through the same HKDF and pinned-tag
-AES-256-GCM check, per envelope, derived lazily and once per command, and the
-reader warns. A candidate that needs scrypt is skipped when the stored cost
-parameters exceed the defaults. `CHECKPOINT_NO_LEGACY_KEYS=1` turns the trial
-off. The fallback works with both label versions. A key no candidate
-authenticates is still damage (§7.1).
-Tests: `integrity/src/envelope/tests.rs :: the_key_rule_is_raw_then_strict_base64_then_scrypt`,
-`each_input_has_at_most_one_retired_reading_that_differs`,
-`a_fallback_key_is_asked_for_only_after_the_first_fails`,
-`a_fallback_never_rescues_tampering_or_malformation`,
-`input_no_variable_could_hold_gets_no_environment_reading`;
-`cli/tests/cli/key_routes.rs`;
-`cli/src/store/keys/tests.rs :: scrypt_runs_only_for_the_documented_key_and_at_most_once_per_fallback`,
-`a_fallback_stretch_never_runs_above_the_default_cost`,
-`mixed_keys_open_per_value_and_tampering_still_fails`.
+No command writes these lanes. A reader accepts a record that has them and checks
+their manifest objects like any other. The payloads are
+`{providers: [{provider, scope, entries: [{name, envelope}]}]}` (ENV; `scope` is
+`process`, `shell`, `user`, `machine` or `toolchain`) and `{floors: [{path}]}`
+(STATE). One that lacks any of these is damaged (`env/bad-manifest`,
+`env/bad-scope`, `state/bad-manifest`), never read as an empty lane. Neither
+references objects of its own. A path named as a STATE floor is still protected
+from a restore of that checkpoint. ENV entries hold environment values sealed
+under a key that was never in the store; ckpt does not open them (0.1.1 is the
+last version that does, and its STORE-FORMAT has the envelope). `store.json` keeps
+`settings.env_key_kdf`, the salt they were sealed with, and `init` still writes it:
+older versions refuse a store without it (C5). Tests:
+`history/src/lanes.rs :: env_decoder_rejects_scope_authority_confusion_and_bad_rows`,
+`state_decoder_refuses_a_floor_without_a_path`,
+`plan_restore_applies_the_files_lane_alone`;
+`store/tests/save_lanes.rs :: an_old_store_with_sealed_values_still_reads`;
+`integrity/tests/verify/evidence.rs ::
+a_retired_lane_manifest_it_cannot_follow_is_never_intact`;
+`cli/tests/cli/sealed_lanes.rs`; `recover/tests/behavior.rs ::
+the_files_of_a_checkpoint_with_retired_lanes_come_back`.
 
 ## 5. Legacy and retired states a valid store MAY carry
 
@@ -337,7 +293,7 @@ retired ones.
   not rewrite the file. **Format-locked.** Test: `format/src/config.rs ::
   retired_chunking_block_is_tolerated_not_consulted`.
 - V2. **Unknown lanes** are carried verbatim into child records and excluded
-  from restore loudly. **Format-locked.** Tests: `store/tests/save_journey.rs ::
+  from restore loudly. **Format-locked.** Tests: `store/tests/save_lanes.rs ::
   unknown_parent_lane_is_carried_forward_verbatim`;
   `history/src/lanes.rs :: plan_restore_preserves_unknown_and_too_new_lanes_loudly`.
 - V3. **Codec-too-new lanes** are preserved, not parsed (`lane/codec-too-new`).
@@ -409,8 +365,7 @@ retired ones.
 - V11. **Pruned (retired) ancestors**: reading one yields state `pruned`, and
   walks report `complete: false`. **Format-locked.** Tests:
   `store/src/verbs/load/tests.rs :: pruned_tip_says_so_in_the_ceremony_sentence`,
-  `verbs/tests/load_verb.rs :: a_pruned_tip_is_cannot_tell_and_the_pointer_still_moves`,
-  `history/tests/lane_honesty.rs :: evidence_is_complete_for_a_readable_manifest_with_nothing_pruned`.
+  `verbs/tests/load_verb.rs :: a_pruned_tip_is_cannot_tell_and_the_pointer_still_moves`.
 - V12. **A stale `lock.json`** is reclaimed per the lock law, never damage.
   Tests: see [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2.
 - V13. **A present `restore/restore-intent.json`** is interrupted-restore state;
@@ -548,13 +503,10 @@ Three-state honesty is law: uncertainty never collapses into "damaged" or
   `store/tests/heads_write.rs :: current_absent_is_none_but_unreadable_propagates`;
   `store/tests/journal_write.rs :: unreadable_journal_propagates_never_reads_as_empty`;
   `recover/tests/behavior.rs :: unreadable_records_dir_is_a_named_error_never_an_empty_store`.
-- Sealed ENV without the key is CANNOT-TELL (exit 3), not damage. This is a
-  **correction**: the original engine reported DAMAGED (exit 1) because it
-  checked error codes the envelope never throws. A wrong key, by contrast, is
-  damage: a key under which neither the documented derivation nor a retired
-  one (§4.4) authenticates. Tests: `integrity/tests/verify/evidence.rs :: keyless_sealed_values_are_cannot_tell_not_damaged`,
-  `wrong_key_is_damage_not_cannot_tell`; `cli/tests/cli/key_routes.rs ::
-  a_wrong_key_is_still_damage_and_warns_nothing`.
+- Sealed ENV values (§4.4) are CANNOT-TELL (exit 3), one finding per checkpoint:
+  they are not read, so nothing is claimed about them. Test:
+  `integrity/tests/verify/evidence.rs ::
+  sealed_values_are_said_once_and_called_neither_damaged_nor_intact`.
 - Any unreadable input flips a reachability or verify walk to `complete: false`
   / cannot-tell with reasons, never to a confident answer. In
   `checkpoint-salvage`, a referenced blob that fails authentication
@@ -642,8 +594,7 @@ Any PRESENT member that fails a checkable invariant:
   `lock.json` / `lock.guard`. Anything else (records, heads or objects, a journal,
   `workspaces/`, `current-head.json`, a symlink, an unknown entry) means a store
   that already existed, and `init` refuses `store/config-unreadable` rather than
-  mint a new config with a new key-derivation salt, which would make every sealed
-  ENV value unreadable. Tests: `cli/tests/init_damaged.rs ::
+  mint a new config with a new key-derivation salt. Tests: `cli/tests/init_damaged.rs ::
   init_over_a_store_that_lost_its_config_refuses_and_writes_nothing`,
   `any_sign_of_an_existing_store_refuses_and_only_an_unfinished_init_does_not`.
 
@@ -665,8 +616,7 @@ Per golden store, the runner (`checkpoint-conformance/tests/conformance.rs`):
    - f64 number semantics through the parser (`9007199254740993`, `1e21`, `-0`,
      `5e-324`; CL-3);
    - duplicate keys: last wins, including `__proto__` (CL-4);
-   - lone-surrogate escapes refuse at canonical and decode boundaries; the
-     envelope's lossy path is the classified exception (CL-6);
+   - lone-surrogate escapes refuse at canonical and decode boundaries (CL-6);
    - nesting depth: the parser accepts up to `MAX_DEPTH = 1024`
      (`format/src/parse.rs`) and refuses deeper input typed, without
      overflowing the stack; a valid 600-deep manifest payload round-trips;
@@ -689,7 +639,7 @@ One entry per behaviour that was unpinned or differs from the original
 implementation: classification, basis, compatibility note, and what evidence
 would reopen it.
 
-- CL-1. **Keyless sealed verify is CANNOT-TELL** (correction). See §7.1.
+- CL-1. **Sealed values are CANNOT-TELL** (correction). See §7.1.
 - CL-2. **Torn interior GC receipt lines make receipts unreadable** (correction).
   See §5 V8.
 - CL-3. **Stored numbers parse with ECMAScript f64 semantics before the
@@ -708,13 +658,8 @@ would reopen it.
   implementation detail: no shipped writer mints one). Test:
   `format/src/parse/tests.rs :: duplicate_keys_last_wins`.
 - CL-5. **Schema-minor tolerance** (format-locked acceptance). See §3.
-- CL-6. **Envelope plaintext UTF-8 is lossy; canonical and JSON boundaries
-  refuse lone surrogates** (split). The surrogate refusal at canonical and
-  decode boundaries is format-locked. The envelope plaintext path decodes with
-  U+FFFD replacement in both directions, exactly as the original did: refusing
-  authentic-but-invalid sealed plaintext would weaken the recovery promise. The
-  lossy decode never reaches canonical JSON. Test: `format/src/parse/tests.rs ::
-  lone_surrogates_refuse`.
+- CL-6. **Canonical and JSON boundaries refuse lone surrogates** (format-locked).
+  Test: `format/src/parse/tests.rs :: lone_surrogates_refuse`.
 - CL-7. **Head name versus filename mismatch** (format-locked acceptance). See V10.
 - CL-8. **Quarantine name collision** (implementation detail). See V6.
 - CL-9. **Head listing order** is view-only, never persisted, and not asserted
@@ -723,11 +668,8 @@ would reopen it.
   empty** (format-locked acceptance); any engine open recreates them. A fixture
   in that state is VALID (degenerate), not DAMAGED. Test:
   `history/tests/hostile.rs :: absent_store_root_reads_as_absent_everywhere`.
-- CL-11. **STATE cursor `kind` is open text** (format-locked acceptance of the
-  `{kind, value}` shape). Only `byte-offset` is minted; the lane is report-only,
-  so unknown kinds carry no restore behaviour. Test:
-  `capture/tests/state_lane.rs :: byte_offset_cursor_equals_the_real_file_size`.
-  Unknown kinds are **[no test]**.
+- CL-11. **STATE cursor `kind` is open text** (format-locked acceptance): the
+  lane is retired (§4.4) and cursors are not read.
 - CL-12. **recover: manifest entry paths are contained under `--out`**
   (correction). The original recovery script joined `out` and the entry path
   directly, so a `..` entry wrote outside `--out`. `checkpoint-recover`

@@ -526,7 +526,6 @@ fn ckpt_at_far_future(cwd: &Path, args: &[&str]) -> Outcome {
     let output = Command::new(env!("CARGO_BIN_EXE_ckpt"))
         .args(args)
         .current_dir(cwd)
-        .env_remove("CHECKPOINT_ENV_KEY")
         .env("CHECKPOINT_RS_NOW_MS", FAR_FUTURE_MS)
         .output()
         .expect("spawn ckpt");

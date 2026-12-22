@@ -2,7 +2,6 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::heads::assert_tip_unmoved;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue, RecordId};
 use checkpoint_history::records::EntryState;
-use checkpoint_history::{capture_provenance, StoreReader};
 
 use crate::lock::with_lock;
 use crate::publish::Publisher;
@@ -51,9 +50,7 @@ pub struct LoadArgs<'a> {
     pub files_before: FilesBefore<'a>,
 }
 
-/// What [`load_head`] hands back. Notices come only
-/// from capture provenance; the load callback does not expose lock
-/// reclamation metadata.
+/// What [`load_head`] hands back.
 #[derive(Debug, Clone)]
 pub struct LoadReceipt {
     pub head: JsonObject,
@@ -108,21 +105,6 @@ pub fn load_head<F: VerbClock>(
             (EntryState::Present, Some(serial)) => serial.to_string(),
             _ => "a pruned tip".to_string(),
         };
-        let capture = match tip.record.as_ref() {
-            Some(record) => {
-                capture_provenance(&StoreReader::new(&root), record).map_err(flatten)?
-            }
-            None => JsonValue::Null,
-        };
-        let mut notices: Vec<JsonObject> = capture
-            .as_object()
-            .and_then(|capture| capture.get("notices"))
-            .and_then(JsonValue::as_array)
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(JsonValue::as_object)
-            .cloned()
-            .collect();
 
         // The load ceremony: the sentence is
         // machine-stable prose; the leaving clause
@@ -157,12 +139,6 @@ pub fn load_head<F: VerbClock>(
                                     .unwrap_or(JsonValue::Null),
                             ),
                             ("destructive", JsonValue::Bool(false)),
-                            (
-                                "capture_notices",
-                                JsonValue::Array(
-                                    notices.iter().cloned().map(JsonValue::Object).collect(),
-                                ),
-                            ),
                         ])),
                     ),
                     (
@@ -201,14 +177,14 @@ pub fn load_head<F: VerbClock>(
         if let Some(files_before) = args.files_before.to_json() {
             entry.set("files_before", files_before);
         }
-        notices.extend(journal(&root, now.clone()).append_noting_damage(&entry)?.1);
+        let notices = journal(&root, now.clone()).append_noting_damage(&entry)?.1;
 
         Ok(LoadReceipt {
             head,
             name: args.name.to_string(),
             current: args.name.to_string(),
             previous,
-            notices,
+            notices: Vec::from_iter(notices),
         })
     })
 }
