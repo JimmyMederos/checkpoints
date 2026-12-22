@@ -447,7 +447,12 @@ fn a_truncated_record_is_damaged_and_an_oversized_one_is_cannot_tell() {
         ("big-record", VERIFY_CANNOT_TELL),
     ] {
         let store_copy = fixture_copy("single-files", tag);
-        let (tip, _) = tip_and_parent(&store_copy);
+        let head = std::fs::read_to_string(store_copy.join("heads/main.json")).expect("head");
+        let head = checkpoint_format::parse_json(&head).expect("head parses");
+        let tip = field(&head, "checkpoint_id")
+            .and_then(JsonValue::as_str)
+            .expect("tip")
+            .to_string();
         let path = store_copy
             .join("records")
             .join(&tip[..2])
