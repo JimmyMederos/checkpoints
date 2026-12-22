@@ -159,7 +159,7 @@ malformed version in a record or store config is damage.
 
 - Record-facing lane entry: exactly `{codec_version: int, manifest_hash: 64-hex}`.
 - Manifest object: canonical bytes of `{lane, codec_version, payload}`.
-- Registered codec versions in v1: FILES = 1, ENV = 1, STATE = 1. A codec
+- Registered codec versions: FILES = 1 and 2 (§13), ENV = 1, STATE = 1. A codec
   version must be an integer of at least 1. Decoding uses the codec version in
   the manifest, which must equal the record entry's.
 - A lane whose entry codec version exceeds the engine's is `lane/codec-too-new`
@@ -857,7 +857,12 @@ footer   (fixed 56 bytes, at EOF)
   hash and length so that a pack whose index is damaged can still be walked.
 - `written_at_ms` is when the object first entered the store. GC's grace window
   uses it instead of file mtime. Merging keeps the **oldest** `written_at_ms`
-  among duplicates; it never resets.
+  among duplicates. It resets in one case: when a pack is rewritten and a damaged
+  copy of the object goes with it, the object is taken from a good copy and gets the
+  time of the rewrite. With the old time the new pack could have the name of the
+  damaged one, which is there until the new one is durable. Tests:
+  `store/tests/packed_publish.rs :: merge_gives_a_mended_pack_a_name_of_its_own`,
+  `store/tests/gc_packs.rs :: a_mended_survivor_does_not_meet_its_damaged_twin`.
 - The pack name is the hex of `index_sha256`; two packs with the same name have
   identical indexes and therefore identical content sets. A pack whose file name
   differs from the SHA-256 of its index is unreadable (the name is part of the
@@ -1165,3 +1170,126 @@ else is a miss (the tree is imported again).
 Workspace rescue heads are collected by age (30 days from reclaim by default,
 configurable in `store.json`); a live workspace's head is never closed. Tests:
 `store/tests/gc/workspace_rescue.rs` (all).
+
+## 13. The file list in parts (FILES codec 2)
+
+Codec 1 keeps the whole list of a checkpoint's files in its manifest, as
+`payload.entries`. Codec 2 cuts the same list into parts, each an object of its
+own, so that a checkpoint stores the parts that changed and names the others.
+A reader accepts both, for ever. The rows are the same in both; so is the
+rest of the payload. The code is `format/src/files_list.rs`.
+
+### 13.1 Objects
+
+- **Row.** A file `{hash, kind: "file", mode, path, size}` or a link
+  `{kind: "link", path, target}`, as in codec 1. `path` is the whole path from the
+  root, with `/`. `mode` is left out where the system has none (Windows), so the
+  same files can have another id there. A reader ignores further keys of a row.
+- **Part.** The canonical bytes of an object with exactly one key: `files`, a list
+  of rows, or `parts`, a list of `{first, hash}`. `hash` is the address of a
+  lower part, and `first` the path of the first row in or below it; a `{first, hash}`
+  with any other key is refused. A part has at least one row.
+- **Payload.** The payload of the manifest has exactly one of the same two keys,
+  `files` or `parts`, beside its other keys (`ignore`). `files` may be empty there.
+  It never has the key `entries`: a program that knows only codec 1 looks for that key
+  and must not find an empty list.
+
+### 13.2 Order
+
+Rows are sorted by path, compared by **UTF-16 code unit** (as `Array.sort` in
+JavaScript). This is not the order of the UTF-8 bytes when a name has a character
+outside the Basic Multilingual Plane: U+1F600 comes before U+FF5E, because its first
+code unit is D83D. Each path is strictly greater than the one before it, over the
+whole list. That one rule makes several others true, and a reader checks it: no path
+twice, no part twice in one list, and every path in or below a part is less than the
+`first` of the part after it.
+
+### 13.3 Cuts
+
+A writer makes levels, from level 0. The rows of level 0 are the file rows; the key
+of a row is its path. The rows of level L + 1 are the `{first, hash}` of the parts of
+level L; the key of a row is its `first`.
+
+1. A level with **8 rows or fewer** is not cut. Its rows go into the payload, under
+   `files` on level 0 and under `parts` on every other. So a list of 8 files has
+   no part, and one of 9 has at least one.
+2. A level with 9 rows or more is cut, from its first row to its last. The first
+   row begins the first part. Each later row begins a new part if the part before it
+   - holds **256 rows** already; or
+   - holds **2 rows or more** already, and the row's *cut word* is divisible by 8.
+
+   Otherwise the row goes into the part before it. So every part has from 2 to 256
+   rows, except the last of its level, which has from 1 to 256. The end of the
+   level ends the last part, whatever its size; a level can end up as one part, and is
+   then the one row of the next level.
+3. The *cut word* of a row on level L: take the SHA-256 of its key's UTF-8 bytes,
+   exactly as they are in the list (no normalization, no terminator, the JSON string's
+   value and not its escaped form). The word is the four bytes at offset
+   `4 * (L mod 8)`, as an unsigned little-endian integer.
+4. Each part is stored as an object. All parts, and the manifest, are durable before
+   the record that names them.
+
+The cuts depend on the paths and on nothing else. An edited file changes one part on
+each level; an added or removed one changes the part it is in and, at most now and
+then, a neighbour. Equal lists have equal parts and equal manifests.
+
+The 256 rows are there for names that no cut comes before, by chance or by choice:
+without the limit such a list is one part, and that part can be too large to read.
+
+### 13.4 Limits
+
+- A list has at most **4,194,304** (2^22) rows. A writer refuses more.
+- A list has at most **24** levels of parts. A writer cannot reach that: a level of n
+  rows becomes at most ceil(n / 2) rows, because every part but the last has 2 rows
+  or more, and 2^22 rows are down to 8 after 19 levels. The other 5 are room.
+
+- A reader takes no more than **256 MiB** of parts for one list, the `files-manifest`
+  budget (raised with `CHECKPOINT_RS_BUDGET_OVERRIDES`); `verify` and `gc`, which keep
+  no list in memory, have no such limit.
+
+A reader refuses a list beyond a limit. It does not check where the cuts are: a
+part of another size reads like any other.
+
+It does check that a part is in its **place**: its first path is the `first` it is named
+with, its last path is less than the `first` of the part after it (at the end of a part,
+of the part after that one), and it is not too deep. A part is held to its place, and the
+rows so far to their limit, before anything in it is used or a part below it is read. So
+what is read rises over the whole list, also behind a broken part, and no part is
+gone into twice. A part in a wrong place says nothing about the part: another checkpoint
+can have the same one in its right place.
+
+### 13.5 What a reader says
+
+Three things are different, and none of them is an empty or an unchanged list:
+
+- **A codec above 2**: `lane/codec-too-new`. A newer ckpt wrote it and nothing is wrong
+  with it (`verify`: unknown schema, exit 3).
+- **A part that is not one of codec 2**: `files/unknown-part`. Its bytes are the ones
+  its address names, but it has another key, no list, or a row of no known kind. Codec 2
+  is closed: anything new gets a new codec, so this is damage. A list that breaks the
+  order, a `first` or a limit is `files/bad-list`, damage too.
+- **A part that is missing** or does not match its address: `cas/missing-object`,
+  `cas/corrupt-object`, as for every object.
+
+Every one of the last two names the files it is about, as "the files from `a` up to, not
+including, `b`", because the list itself cannot say more. `verify` looks at every part,
+reports a broken one once however many checkpoints have it, and goes on with the rest.
+`checkpoint-recover` brings back all files of the parts it can read, reports the others
+and exits 1. `gc` deletes nothing while a part cannot be read.
+
+### 13.6 Vectors
+
+`format/src/files_list/golden.json` freezes 13.1 to 13.3. Each case has the paths, the
+address of every part in the order they are written (level 0 first, and from the first to
+the last within a level), and the address of the manifest. A path that begins with
+`link` is `{"kind":"link","path":<path>,"target":"to"}`; any other is
+`{"hash":<SHA-256 of the path's UTF-8 bytes>,"kind":"file","mode":420,"path":<path>,"size":<number of those bytes>}`.
+The manifest is `{"codec_version":2,"lane":"files","payload":<payload>}`, and the payload
+has, beside `files` or `parts`, `"ignore":{"patterns":["target/"],"source":".ckptignore"}`,
+`"root_id":"r2-` and 32 zeros`"`, and `"skipped":[]`. The cases have no files, 1, 8 and 9 files, names that nothing cuts, names that every level cuts,
+links, and names whose UTF-16 and byte order differ. The file was made by a second
+implementation of this section, not by the code it checks.
+
+Tests: `format/src/files_list/tests.rs` (all); `history/tests/list_in_parts.rs` (all);
+`integrity/tests/verify/list.rs` (all); `recover/tests/list_in_parts.rs` (all);
+`verbs/src/plan/captured/tests.rs`.

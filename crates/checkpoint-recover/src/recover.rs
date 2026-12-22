@@ -169,22 +169,17 @@ fn recover_resolved(
             "Cannot read properties of undefined (reading 'entries')",
         ));
     };
-    let entries = match payload.get("entries") {
-        // ECMAScript `for (const entry of undefined)`: uncaught TypeError, mirrored.
-        None => return Err(RecoverError::new("undefined is not iterable")),
-        Some(JsonValue::Array(entries)) => entries,
-        // Format-locked away (entries is always an array); typed, same exit path.
-        Some(_) => {
-            return Err(RecoverError::new(
-                "recover/bad-manifest: payload.entries is not an array",
-            ))
-        }
-    };
+    let codec = files_lane
+        .get("codec_version")
+        .and_then(JsonValue::as_int)
+        .unwrap_or(1);
+    let list = crate::list::read(store_root, policy, codec, payload, manifest_bytes.len())?;
+    let entries = list.rows;
 
     let mut files: u64 = 0;
     let mut links: u64 = 0;
     let mut bytes: u64 = 0;
-    let mut bad: Vec<BadEntry> = Vec::new();
+    let mut bad: Vec<BadEntry> = list.lost;
     // The strip counter only ever moves on mode-observable platforms
     // (`cfg(not(windows))` governs the mode arm below); on Windows the
     // count is a constant zero in the receipt.
@@ -421,7 +416,11 @@ fn recover_resolved(
     let receipt = Receipt {
         checkpoint,
         id: found.id.clone(),
-        captured_at: payload.get("captured_at").cloned(),
+        // Codec 2 may leave it to the record, which has the same moment.
+        captured_at: payload
+            .get("captured_at")
+            .or_else(|| record.get("ts").filter(|_| codec >= 2))
+            .cloned(),
         entries: entries.len(),
         files,
         links,

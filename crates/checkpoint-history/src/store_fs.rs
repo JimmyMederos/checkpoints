@@ -43,7 +43,7 @@ pub struct StoreFs {
 /// `fs/budget-exceeded` learns exactly how to admit the member. The role
 /// comes from the refusal's own detail; the calibrated limit stays in place
 /// until the operator raises it.
-fn with_override_hint(error: CheckpointError) -> CheckpointError {
+pub(crate) fn with_override_hint(error: CheckpointError) -> CheckpointError {
     if error.code != "fs/budget-exceeded" {
         return error;
     }

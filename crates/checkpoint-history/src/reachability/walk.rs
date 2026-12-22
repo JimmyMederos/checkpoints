@@ -1,17 +1,21 @@
 use std::collections::{HashMap, HashSet};
 
 use checkpoint_cas::BlobReader;
+use checkpoint_format::files_list::KnownParts;
 use checkpoint_format::{ContentHash, JsonObject, JsonValue};
 
 use crate::error::Error;
 use crate::js::js_field;
-use crate::lanes::{lane_blob_refs, read_manifest};
+use crate::lanes::{lane_blob_refs, open_lane};
 use crate::records::EntryState;
 
 use super::{
     cannot_tell, LenientSide, ObjectKind, ReachableObject, ReachableSet, Root, WalkOutcome,
     WalkStores,
 };
+
+mod list;
+use list::{mark_list, Stop};
 
 /// An error's `code` as a consumer sees it. A `cas/object-unreadable`
 /// refusal is checkpoint-cas's typed stand-in for the raw OS error — the
@@ -42,6 +46,8 @@ struct Expansion {
 pub(crate) struct LabelMarks {
     pub(crate) records: HashSet<usize>,
     pub(crate) objects: HashSet<usize>,
+    /// The parts of file lists whose content is marked too.
+    parts: HashSet<usize>,
 }
 
 /// Everything the walk has read: each record, manifest and object size once,
@@ -56,6 +62,75 @@ pub(crate) struct SharedReads {
     /// marked so far).
     object_index: HashMap<String, usize>,
     expansions: HashMap<String, Expansion>,
+    parts: KnownParts,
+    /// What each part of a file list names, by position in `objects`.
+    /// Marking the part marks these, so an expansion holds the part alone.
+    below: HashMap<usize, Vec<usize>>,
+}
+
+impl SharedReads {
+    /// The position of an object, noted with its size when it is new.
+    fn position(
+        &mut self,
+        kind: ObjectKind,
+        id: &str,
+        size: impl FnOnce() -> Result<u64, String>,
+    ) -> Result<usize, String> {
+        let key = format!("{}:{id}", kind.as_str());
+        if let Some(&at) = self.object_index.get(&key) {
+            return Ok(at);
+        }
+        let bytes = size()?;
+        let at = self.objects.len();
+        self.object_index.insert(key, at);
+        self.objects.push(ReachableObject {
+            kind,
+            id: id.to_string(),
+            bytes,
+            roots: Vec::new(),
+        });
+        Ok(at)
+    }
+
+    /// Mark an object, and what is below it, for one root label. A file of
+    /// the project can have the very bytes of a part: that it was marked as
+    /// content says nothing about what the part names.
+    fn mark(&mut self, at: usize, label: &str, marks: &mut LabelMarks) {
+        if marks.objects.insert(at) {
+            self.objects[at].roots.push(label.to_string());
+        }
+        let below = self.below.get(&at).map_or(0, Vec::len);
+        if below > 0 && marks.parts.insert(at) {
+            for next in 0..below {
+                self.mark(self.below[&at][next], label, marks);
+            }
+        }
+    }
+}
+
+fn unreadable<T>(kind: ObjectKind, id: &str, code: String) -> WalkOutcome<T> {
+    cannot_tell(
+        "object-unreadable",
+        JsonObject::from([
+            ("kind", JsonValue::from(kind.as_str())),
+            ("id", JsonValue::from(id)),
+            ("code", JsonValue::from(code)),
+        ]),
+    )
+}
+
+/// Size of a blob, keeping the `fs::metadata` spellings: absent
+/// reads as `ENOENT`; an unreadable/symlinked object carries the errno
+/// spelling (read back out of
+/// `cas/object-unreadable`'s detail, as `js_error_code` does).
+fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
+    #[cfg(test)]
+    crate::counted::note(crate::counted::Read::Size);
+    match blobs.size(hash) {
+        Ok(len) => Ok(len),
+        Err(err) if err.code == "cas/missing-object" => Err("ENOENT".to_string()),
+        Err(err) => Err(js_error_code(&Error::Checkpoint(err))),
+    }
 }
 
 /// What a completed walk marked: by root label, and the records it read.
@@ -86,11 +161,6 @@ pub(crate) fn walk(
     mut lenient: Option<&mut LenientSide>,
     reads: &mut SharedReads,
 ) -> Result<WalkOutcome<Marked>, Error> {
-    let SharedReads {
-        objects,
-        object_index,
-        expansions,
-    } = reads;
     let mut labels = HashMap::<String, LabelMarks>::new();
     let mut record_count: i64 = 0;
 
@@ -100,68 +170,23 @@ pub(crate) fn walk(
     // the rooted handle's lstat, blobs via `BlobReader::size` (which refuses
     // a symlinked object); neither follows a link out of the store.
 
-    /// Size of a blob, keeping the `fs::metadata` spellings: absent
-    /// reads as `ENOENT`; an unreadable/symlinked object carries the errno
-    /// spelling (read back out of
-    /// `cas/object-unreadable`'s detail, as `js_error_code` does).
-    fn blob_size(blobs: &BlobReader, hash: &ContentHash) -> Result<u64, String> {
-        #[cfg(test)]
-        crate::counted::note(crate::counted::Read::Size);
-        match blobs.size(hash) {
-            Ok(len) => Ok(len),
-            Err(err) if err.code == "cas/missing-object" => Err("ENOENT".to_string()),
-            Err(err) => Err(js_error_code(&Error::Checkpoint(err))),
-        }
-    }
-
+    let lenient_blobs = lenient.is_some();
+    let missing_is_empty = |size: Result<u64, String>| match size {
+        Err(code) if lenient_blobs && code == "ENOENT" => Ok(0),
+        size => size,
+    };
     // Remember each object position so another root can reuse the expansion.
     macro_rules! note {
-        ($kind:expr, $id:expr, $size:expr, $label:expr, $marks:expr, $expansion:expr) => {{
-            let kind: ObjectKind = $kind;
-            let id: &str = $id;
-            let key = format!("{}:{id}", kind.as_str());
-            if let Some(&at) = object_index.get(&key) {
-                if $marks.objects.insert(at) {
-                    objects[at].roots.push($label.clone());
+        ($kind:expr, $id:expr, $size:expr, $label:expr, $marks:expr, $expansion:expr) => {
+            match reads.position($kind, $id, || $size) {
+                Ok(at) => {
+                    reads.mark(at, &$label, $marks);
+                    $expansion.objects.push(at);
+                    None
                 }
-                $expansion.objects.push(at);
-                None
-            } else {
-                let size: Result<u64, String> = match $size {
-                    Err(ref code)
-                        if lenient.is_some()
-                            && kind == ObjectKind::Blob
-                            && code.as_str() == "ENOENT" =>
-                    {
-                        Ok(0)
-                    }
-                    other => other,
-                };
-                match size {
-                    Ok(bytes) => {
-                        let at = objects.len();
-                        object_index.insert(key, at);
-                        $marks.objects.insert(at);
-                        $expansion.objects.push(at);
-                        objects.push(ReachableObject {
-                            kind,
-                            id: id.to_string(),
-                            bytes,
-                            roots: vec![$label.clone()],
-                        });
-                        None
-                    }
-                    Err(code) => Some(cannot_tell::<Marked>(
-                        "object-unreadable",
-                        JsonObject::from([
-                            ("kind", JsonValue::from(kind.as_str())),
-                            ("id", JsonValue::from(id)),
-                            ("code", JsonValue::from(code)),
-                        ]),
-                    )),
-                }
+                Err(code) => Some(unreadable::<Marked>($kind, $id, code)),
             }
-        }};
+        };
     }
 
     // (record id, root label, who named it: a record id or the root label)
@@ -186,14 +211,13 @@ pub(crate) fn walk(
         let marks = labels.entry(label.clone()).or_default();
         // Replay in the same DFS order to preserve object order, root order,
         // and the first referrer. The store is only read on first expansion.
-        if let Some(expansion) = expansions.get(&id) {
+        if let Some(expansion) = reads.expansions.remove(&id) {
             if !marks.records.insert(expansion.record_at) {
+                reads.expansions.insert(id, expansion);
                 continue;
             }
             for &at in &expansion.objects {
-                if marks.objects.insert(at) {
-                    objects[at].roots.push(label.clone());
-                }
+                reads.mark(at, &label, marks);
             }
             if let Some(side) = lenient.as_deref_mut() {
                 side.unwalked.extend(expansion.unwalked.iter().cloned());
@@ -201,13 +225,15 @@ pub(crate) fn walk(
             for parent in &expansion.parents {
                 frontier.push((parent.clone(), label.clone(), id.clone()));
             }
+            reads.expansions.insert(id, expansion);
             continue;
         }
         // An earlier walk can have noted this record and then failed in it.
-        let record_at = object_index
+        let record_at = reads
+            .object_index
             .get(&format!("{}:{id}", ObjectKind::Record.as_str()))
             .copied()
-            .unwrap_or(objects.len());
+            .unwrap_or(reads.objects.len());
         let mut expansion = Expansion {
             record_at,
             ..Expansion::default()
@@ -240,8 +266,8 @@ pub(crate) fn walk(
             // the graph; nothing beyond it can be walked.
             if let Some(side) = lenient.as_deref_mut() {
                 let key = format!("{}:{}", ObjectKind::Record.as_str(), entry.id.as_str());
-                object_index.insert(key.clone(), expansion.record_at);
-                objects.push(ReachableObject {
+                reads.object_index.insert(key.clone(), expansion.record_at);
+                reads.objects.push(ReachableObject {
                     kind: ObjectKind::Record,
                     id: entry.id.as_str().to_string(),
                     bytes: 0,
@@ -253,7 +279,7 @@ pub(crate) fn walk(
                 let gap = format!("what record {} names", entry.id.as_str());
                 side.unwalked.push(gap.clone());
                 expansion.unwalked.push(gap);
-                expansions.insert(id, expansion);
+                reads.expansions.insert(id, expansion);
                 continue;
             }
             // MUTANT:reach-pruned-ends-the-walk
@@ -310,7 +336,7 @@ pub(crate) fn walk(
             if let Some(failed) = note!(
                 ObjectKind::Blob,
                 manifest_hash.as_str(),
-                manifest_size,
+                missing_is_empty(manifest_size),
                 label,
                 marks,
                 expansion
@@ -333,8 +359,8 @@ pub(crate) fn walk(
             // here: the registry carries exactly the three pinned
             // lanes, all of which declare blobRefs.)
 
-            let payload = match read_manifest(stores.blobs, stores.registry, record, lane_name) {
-                Ok(payload) => payload,
+            let lane = match open_lane(stores.blobs, stores.registry, record, lane_name) {
+                Ok(lane) => lane,
                 Err(_) if manifest_missing && lenient.is_some() => {
                     // Listed above as a reached, missing blob; its blob refs
                     // are unknowable.
@@ -357,7 +383,40 @@ pub(crate) fn walk(
                 }
             };
 
-            let refs = lane_blob_refs(lane_name, &payload)?;
+            if let Some(list) = lane.list {
+                match mark_list(
+                    reads,
+                    stores.blobs,
+                    list,
+                    &record_id,
+                    lenient.as_deref_mut(),
+                ) {
+                    Ok(told) => {
+                        for &at in &told.objects {
+                            reads.mark(at, &label, marks);
+                        }
+                        expansion.objects.extend(told.objects);
+                        expansion.unwalked.extend(told.unwalked);
+                    }
+                    Err(Stop::Unreadable(id, code)) => {
+                        return Ok(unreadable(ObjectKind::Blob, &id, code));
+                    }
+                    Err(Stop::List(err)) => {
+                        let mut detail = JsonObject::from([
+                            ("id", JsonValue::from(record_id.as_str())),
+                            ("lane", JsonValue::from(lane_name)),
+                        ]);
+                        if let Some(covers) = err.detail.get("covers") {
+                            detail.set("covers", covers.clone());
+                        }
+                        detail.set("code", JsonValue::from(js_error_code(&err.into())));
+                        return Ok(cannot_tell("lane-manifest-unreadable", detail));
+                    }
+                }
+                continue;
+            }
+
+            let refs = lane_blob_refs(lane_name, &lane.payload)?;
             let Some(refs) = refs else {
                 // `null` is the lane saying it could not tell; an empty
                 // ARRAY is the lane declaring it stores nothing.
@@ -386,7 +445,7 @@ pub(crate) fn walk(
                 if let Some(failed) = note!(
                     ObjectKind::Blob,
                     hash.as_str(),
-                    blob_size(stores.blobs, &hash),
+                    missing_is_empty(blob_size(stores.blobs, &hash)),
                     label,
                     marks,
                     expansion
@@ -429,7 +488,7 @@ pub(crate) fn walk(
             }
             None => {}
         }
-        expansions.insert(id, expansion);
+        reads.expansions.insert(id, expansion);
     }
 
     Ok(WalkOutcome::Complete(Marked {

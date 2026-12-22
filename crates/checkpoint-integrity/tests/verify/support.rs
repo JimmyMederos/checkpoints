@@ -179,6 +179,10 @@ pub(super) fn tip_and_parent(store_root: &Path) -> (String, String) {
 /// Give `main` a new tip: its present one with a `lane` whose manifest holds
 /// `payload`. Every id and hash in it is right.
 pub(super) fn add_lane_to_tip(store_root: &Path, lane: &str, payload: &str) {
+    set_lane_of_tip(store_root, lane, 1, payload);
+}
+
+pub(super) fn set_lane_of_tip(store_root: &Path, lane: &str, codec: i64, payload: &str) {
     let write = |path: PathBuf, text: &str| {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, text).expect("write");
@@ -198,7 +202,7 @@ pub(super) fn add_lane_to_tip(store_root: &Path, lane: &str, payload: &str) {
         checkpoint_format::canonicalize(&JsonValue::Object(object.clone())).expect("canonical")
     };
 
-    let manifest = format!(r#"{{"codec_version":1,"lane":"{lane}","payload":{payload}}}"#);
+    let manifest = format!(r#"{{"codec_version":{codec},"lane":"{lane}","payload":{payload}}}"#);
     let hash = checkpoint_format::sha256_hex(manifest.as_bytes());
     write(
         store_root.join("objects").join(&hash[..2]).join(&hash),
@@ -215,7 +219,7 @@ pub(super) fn add_lane_to_tip(store_root: &Path, lane: &str, payload: &str) {
         .expect("lanes")
         .clone();
     let entry = JsonObject::from([
-        ("codec_version", JsonValue::Int(1)),
+        ("codec_version", JsonValue::Int(codec)),
         ("manifest_hash", JsonValue::from(hash.as_str())),
     ]);
     lanes.set(lane, JsonValue::Object(entry));
@@ -228,4 +232,44 @@ pub(super) fn add_lane_to_tip(store_root: &Path, lane: &str, payload: &str) {
     write(record_path(&id), &canonical(&record));
     head.set("checkpoint_id", JsonValue::from(id.as_str()));
     write(head_path, &canonical(&head));
+}
+
+/// Store `bytes`; returns their id.
+pub(super) fn put(store_root: &Path, bytes: &[u8]) -> String {
+    let hash = checkpoint_format::sha256_hex(bytes);
+    let path = object_path(store_root, &hash);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, bytes).expect("write");
+    hash
+}
+
+pub(super) fn object_path(store_root: &Path, id: &str) -> PathBuf {
+    store_root.join("objects").join(&id[..2]).join(id)
+}
+
+/// Give `main` a new tip with `n` files, whose list is stored in parts.
+/// Returns the ids of the parts.
+pub(super) fn tip_with_list_in_parts(store_root: &Path, n: usize) -> Vec<String> {
+    let rows: Vec<JsonValue> = (0..n)
+        .map(|at| {
+            let content = format!("content {at}");
+            JsonValue::Object(JsonObject::from([
+                ("hash", JsonValue::from(put(store_root, content.as_bytes()))),
+                ("kind", JsonValue::from("file")),
+                ("mode", JsonValue::Int(0o644)),
+                ("path", JsonValue::from(format!("dir/{at:04}"))),
+                ("size", JsonValue::Int(content.len() as i64)),
+            ]))
+        })
+        .collect();
+    let mut parts = Vec::new();
+    let (key, rows) = checkpoint_format::files_list::write_list(&rows, &mut |bytes| {
+        parts.push(put(store_root, bytes));
+        checkpoint_format::ContentHash::new(checkpoint_format::sha256_hex(bytes))
+    })
+    .expect("list");
+    let rows = checkpoint_format::canonicalize(&rows).expect("canonical");
+    let payload = format!(r#"{{"ignore":{{"patterns":[]}},"{key}":{rows}}}"#);
+    set_lane_of_tip(store_root, "files", 2, &payload);
+    parts
 }

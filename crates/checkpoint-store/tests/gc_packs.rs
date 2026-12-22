@@ -205,20 +205,75 @@ fn a_duplicate_across_loose_and_pack_loses_every_copy() {
     assert!(!readable(&root, &a));
 }
 
+/// Damage the bytes of one object inside a pack.
+fn damage(pack: &Path, object: &[u8]) {
+    let mut bytes = std::fs::read(pack).unwrap();
+    let at = bytes
+        .windows(object.len())
+        .position(|window| window == object)
+        .unwrap();
+    bytes[at] ^= 0xff;
+    std::fs::write(pack, bytes).unwrap();
+}
+
+fn remove_loose(root: &Path, object: &[u8]) {
+    let hash = sha256_hex(object);
+    std::fs::remove_file(root.join("objects").join(&hash[..2]).join(&hash)).unwrap();
+}
+
+/// What a save leaves that wrote a damaged object anew. The sweep takes the
+/// good copy, wherever it is, and the damaged one goes.
+#[test]
+fn a_damaged_survivor_is_taken_from_its_good_copy() {
+    for loose in [false, true] {
+        let root = support::fixture();
+        let survivor = reachable_blob(&root);
+        let a = b"old orphan a\n".to_vec();
+        let pack = write_pack(&root, &[(&a, old()), (&survivor, old())]);
+        damage(&pack, &survivor);
+        if !loose {
+            write_pack(&root, &[(&survivor, young())]);
+            remove_loose(&root, &survivor);
+        }
+        assert!(readable(&root, &survivor));
+        gc(&root, true).unwrap();
+        assert!(!pack.exists() && !readable(&root, &a), "loose: {loose}");
+        assert!(readable(&root, &survivor), "loose: {loose}");
+        for left in packs(&root) {
+            let bytes = std::fs::read(&left).unwrap();
+            assert!(bytes.windows(survivor.len()).any(|w| w == survivor));
+        }
+        gc(&root, true).unwrap();
+    }
+}
+
+/// The new pack would have the name of a damaged one that is there already, as
+/// one of a collection that was stopped can be.
+#[test]
+fn a_mended_survivor_does_not_meet_its_damaged_twin() {
+    let root = support::fixture();
+    let survivor = reachable_blob(&root);
+    let a = b"old orphan a\n".to_vec();
+    let pack = write_pack(&root, &[(&survivor, old()), (&a, old())]);
+    let twin = write_pack(&root, &[(&survivor, old())]);
+    damage(&pack, &survivor);
+    damage(&twin, &survivor);
+    write_pack(&root, &[(&survivor, young())]);
+    remove_loose(&root, &survivor);
+    gc(&root, true).unwrap();
+    assert!(!pack.exists() && !readable(&root, &a));
+    assert!(readable(&root, &survivor));
+    gc(&root, true).unwrap();
+}
+
 #[test]
 fn a_damaged_survivor_refuses_the_sweep_before_anything_is_removed() {
     let root = support::fixture();
     let survivor = reachable_blob(&root);
     let a = b"old orphan a\n".to_vec();
     let pack = write_pack(&root, &[(&a, old()), (&survivor, old())]);
-    // Damage the survivor's bytes inside the pack.
-    let mut bytes = std::fs::read(&pack).unwrap();
-    let at = bytes
-        .windows(survivor.len())
-        .position(|w| w == survivor.as_slice())
-        .unwrap();
-    bytes[at] ^= 0xff;
-    std::fs::write(&pack, bytes).unwrap();
+    damage(&pack, &survivor);
+    remove_loose(&root, &survivor);
     let err = gc(&root, true).unwrap_err();
     assert_eq!(err.code, "gc/cannot-assess");
     assert!(pack.exists(), "the damaged pack is untouched");
