@@ -575,6 +575,12 @@ pub fn validate_restore_intent_roots(intent: &JsonValue) -> Result<(), &'static 
         if !lineage.get("target_id").is_some_and(is_id) {
             return Err("lineage.target_id");
         }
+        // The head that a load is loading; what another restore was asked for.
+        let is_load = lineage.get("verb").and_then(JsonValue::as_str) == Some("load");
+        let is_head = |head: &JsonValue| is_name(head) || (!is_load && head.is_null());
+        if !lineage.get("target_head").is_some_and(is_head) {
+            return Err("lineage.target_head");
+        }
         if !lineage.get("rescue_id").is_some_and(is_optional_id) {
             return Err("lineage.rescue_id");
         }

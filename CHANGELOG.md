@@ -37,6 +37,11 @@
   `ws new` do it for an older store, and say so once. A store that Git already tracks is
   named with the command that takes it out of the index. `git clean -fdx` still deletes
   the store. See [docs/CLI.md](docs/CLI.md#the-store-and-git).
+- **A load of a workspace's saves no longer turns the project's rules off.** While a
+  workspace's head was the current one, `ws save` and `ws reclaim` did not find the project's
+  `.ckptignore` and detected no build output, so every other workspace was saved with its
+  `target/` and with what the project excludes. The project's own head is asked now: the
+  current one, or `main` while that is a workspace's or a safety head.
 - **Commands in a workspace name it instead of `ckpt init`.** `save`, `log`, `diff`,
   `show`, `take` and the rest, run in a workspace beside its project, said "no store
   found, run `ckpt init`", and that made a second store inside the workspace. They
@@ -198,6 +203,15 @@
   Windows). Those that `ws reclaim`, `ws save`, `ws release`, `ws list` and others
   print had the bare name of the workspace or the head, so one with a space or a
   quote in it did not work, and they left out a `--store` that the command was given.
+- **`gc` keeps the head that an interrupted `load` is loading.** When that head was an old
+  safety head, `gc --yes` could close it, and `load --continue` then refused
+  (`restore/target-moved`). Its files were never collected. A restore record whose
+  `target_head` is damaged stops `gc`, as its other fields do.
+- **`gc --yes` does not run beside a restore** (HAZARDS R8). A `load`, `take` or
+  `restore-files` that had begun and not yet written its record was not seen: `gc` could
+  close the old safety head that it was loading and collect its files, and it stopped half
+  way. `gc` now refuses while one runs (`restore/another-restore-running`), and a restore
+  while `gc` does.
 
 ## 0.1.1
 

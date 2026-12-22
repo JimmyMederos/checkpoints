@@ -461,13 +461,29 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
     add_rescue_heads(&root, 10);
     let (record, blob) = add_orphans(&root);
     std::fs::create_dir_all(root.join("restore")).unwrap();
-    for malformed in [
-        &b"{"[..],
-        &b"null"[..],
-        &b"{}"[..],
-        &b"{\"rescue_head\":null,\"phase\":\"complete\"}"[..],
-        &b"{\"rescue_head\":null,\"lineage\":{}}"[..],
-    ] {
+    // A load whose head is damaged or missing, and another restore's.
+    let lineage = |head: &str| {
+        let lineage = format!(r#""target_id":"{TIP}","rescue_id":null,"later_rescues":[]{head}"#);
+        format!(r#"{{"rescue_head":null,"phase":"writing","lineage":{{{lineage}}}}}"#)
+    };
+    let heads = [
+        r#","verb":"load","target_head":7"#,
+        r#","verb":"load","target_head":null"#,
+        r#","verb":"load""#,
+        r#","verb":"restore-files","target_head":7"#,
+    ]
+    .map(lineage);
+    let malformed = [
+        "{",
+        "null",
+        "{}",
+        r#"{"rescue_head":null,"phase":"complete"}"#,
+        r#"{"rescue_head":null,"lineage":{}}"#,
+    ];
+    for malformed in malformed
+        .into_iter()
+        .chain(heads.iter().map(String::as_str))
+    {
         std::fs::write(root.join("restore/restore-intent.json"), malformed).unwrap();
         for consented in [false, true] {
             let error = with_clock(CLOCK, || {
@@ -488,6 +504,10 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
             assert!(!root.join("gc").exists());
         }
     }
+    // One that was given a checkpoint and no head is whole.
+    let whole = lineage(r#","verb":"restore-files","target_head":null"#);
+    std::fs::write(root.join("restore/restore-intent.json"), whole).unwrap();
+    gc(&root, false, CLOCK);
 }
 
 #[test]
@@ -521,6 +541,16 @@ fn unknown_head_keys_ride_through_readers_and_the_stamp_survives_a_real_checkpoi
 }
 
 fn open_restore_intent(root: &std::path::Path, phase: &str, ids: [&str; 3], later_head: &str) {
+    open_restore_intent_of("main", root, phase, ids, later_head);
+}
+
+fn open_restore_intent_of(
+    target_head: &str,
+    root: &std::path::Path,
+    phase: &str,
+    ids: [&str; 3],
+    later_head: &str,
+) {
     let finished = if phase == "complete" {
         r#","finished_at":"2026-01-01T00:00:00.000Z""#
     } else {
@@ -531,7 +561,7 @@ fn open_restore_intent(root: &std::path::Path, phase: &str, ids: [&str; 3], late
         root.join("restore/restore-intent.json"),
         format!(
             r#"{{"phase":"{phase}","rescue_head":"gone-head","rescue_ref":"gone-head@x"{finished},
-"lineage":{{"verb":"load","target_id":"{}","target_head":"main","target_ref":"main","scope":null,
+"lineage":{{"verb":"load","target_id":"{}","target_head":"{target_head}","target_ref":"{target_head}","scope":null,
 "rescue_id":"{}","later_rescues":[{{"rescue_ref":"{later_head}@y","rescue_head":"{later_head}","rescue_id":"{}"}}],"attempt":2}}}}"#,
             ids[0], ids[1], ids[2]
         ),
@@ -597,6 +627,31 @@ fn the_rescue_heads_of_later_passes_are_never_closed_while_the_restore_is_open()
     let closed = names(&rescue_report(&outcome), "closed");
     assert!(!closed.contains(&"pre-main-00".to_string()), "{closed:?}");
     assert!(root.join("heads/pre-main-00.json").exists());
+}
+
+/// `ckpt load <rescue head>` that was interrupted: `--continue` refuses
+/// (`restore/target-moved`) when the head it was loading is gone, so the
+/// bound leaves that head alone until the restore is complete.
+#[test]
+fn the_head_an_open_load_is_moving_to_is_never_closed() {
+    let root = fixture();
+    add_rescue_heads(&root, 10);
+    let ids = [
+        checkpoint_store_test_record(&root, 301),
+        checkpoint_store_test_record(&root, 302),
+        checkpoint_store_test_record(&root, 303),
+    ];
+    let ids = [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()];
+    let oldest = "pre-main-00";
+    open_restore_intent_of(oldest, &root, "writing", ids, "gone-too");
+    let outcome = gc(&root, true, CLOCK);
+    let closed = names(&rescue_report(&outcome), "closed");
+    assert!(!closed.contains(&oldest.to_string()), "{closed:?}");
+    assert!(root.join("heads/pre-main-00.json").exists());
+
+    open_restore_intent_of(oldest, &root, "complete", ids, "gone-too");
+    gc(&root, true, CLOCK);
+    assert!(!root.join("heads/pre-main-00.json").exists());
 }
 
 #[test]
