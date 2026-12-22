@@ -15,7 +15,7 @@
 //!   "changes": [ "<what setting up did>" ],
 //!   "last_run_at": "<time>" | null,           // of a run over all of them
 //!   "worktrees": [ { "path", "state": "protected" | "not_protected" | "left_alone",
-//!       "reason", "name", "workspace_id", "checked_at", "checkpoint", "saved_at",
+//!       "reason", "name", "workspace_id", "checkpoint", "saved_at",
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
 //!   "removed": [ { "workspace": { <registry record> }, "recover": [ "ckpt ..." ] } ],
 //!   "registered": n, "saved": n,              // by this run
@@ -26,16 +26,16 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
-use checkpoint_format::{parse_iso_ms_utc, shell_quote, JsonObject, JsonValue};
+use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::{real_path, same_path};
 use checkpoint_reconcile::restore_command::fenced;
-use checkpoint_workspace::protect::{self, Done, Project, Row, RowState, Run, Status};
+use checkpoint_workspace::protect::{self, Done, Project, Row, RowState, Run};
 use checkpoint_workspace::reclaim::{if_removed, require_project_head};
 use checkpoint_workspace::registry::{git_ignores, is_history, Record, Registry, STATE_REMOVED};
 use checkpoint_workspace::starter;
 
 use crate::args::{FlagValue, ParsedArgs};
-use crate::emit::emit;
+use crate::emit::{bytes, emit};
 use crate::log_view::age;
 use crate::store::{
     explicit_store_root, has_default_name, now_ms, resolve_store, CliError, OpenedStore,
@@ -44,8 +44,10 @@ use crate::store::{
 use crate::ws_registry_verbs::{public_record, recover_json};
 
 const SCHEMA: i64 = 1;
-/// How long `status` shows a removed worktree with what brings it back.
-const REMOVED_SHOWN_MS: f64 = 7.0 * 86_400_000.0;
+/// Of how many removed worktrees `status` shows what brings them back.
+const REMOVED_SHOWN: usize = 5;
+/// From here on the plan says of a folder that much will be saved of it.
+const MUCH: f64 = 1024.0 * 1024.0 * 1024.0;
 
 fn refused(code: &'static str, message: String) -> CliError {
     refusal(code, message, JsonObject::new()).into()
@@ -83,16 +85,22 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         };
         let registry = Registry::open(&opened.root);
         if status {
-            return show_status(parsed, &registry, &project, stdout);
+            let look = Run {
+                registry: &registry,
+                project: &project,
+                project_id: opened.config.project_id(),
+                save: None,
+            };
+            return show_status(parsed, &registry, &project, &look.go(None)?, stdout);
         }
         require_project_head(&opened.root)?;
         let done = one_run(&registry, &opened, &project, only.as_deref())?;
-        return show_run(parsed, &registry, &project, &[], &done, stdout);
+        return show_run(parsed, &registry, &project, None, &done, stdout);
     }
     let (opened, project, changes) = set_up(parsed, &cwd, found, stdout)?;
     let registry = Registry::open(&opened.root);
     let done = one_run(&registry, &opened, &project, None)?;
-    show_run(parsed, &registry, &project, &changes, &done, stdout)
+    show_run(parsed, &registry, &project, Some(&changes), &done, stdout)
 }
 
 fn one_run(
@@ -105,7 +113,7 @@ fn one_run(
         registry,
         project,
         project_id: opened.config.project_id(),
-        save: &|record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record),
+        save: Some(&|record| crate::ws_reclaim_verbs::save_one(registry, &opened.config, record)),
     };
     let done = run.go(only)?;
     if let Some(only) = only.filter(|_| done.rows.is_empty()) {
@@ -230,11 +238,11 @@ fn set_up(
             store.display()
         ));
         let no_rules = std::fs::symlink_metadata(project.dir.join(".ckptignore")).is_err();
-        let starter = starter::patterns_of(&starter::detect(&starter::root_names(&project.dir)));
-        if no_rules && !starter.is_empty() {
+        let found = starter::detect(&starter::root_names(&project.dir));
+        if no_rules && starter::leaves_no_mark(&found) {
             plan.push(format!(
                 "write a .ckptignore, so that no save has {}",
-                starter.join(" ")
+                starter::patterns_of(&found).join(" ")
             ));
         }
     }
@@ -248,16 +256,29 @@ fn set_up(
     }
     if !saved {
         plan.push(format!(
-            "save {} once, with files that Git ignores, such as .env",
-            project.dir.display()
+            "save {} once, with files that Git ignores, such as .env: {}",
+            project.dir.display(),
+            how_much(&project, std::slice::from_ref(&project.dir))
         ));
     }
-    let listed = protect::worktrees(&project)?.len();
+    let listed = protect::worktrees(&project)?;
     plan.push(format!(
-        "register each worktree that Git lists ({listed} now) and ckpt does not know yet, with an id \
-         in Git's own folder of it. Nothing is written in the worktree itself"
+        "register each worktree that Git lists ({} now) and ckpt does not know yet, with an id \
+         in Git's own folder of it. Nothing is written in the worktree itself",
+        listed.len()
     ));
-    plan.push("save each of them, with files that Git ignores".to_string());
+    let records = Registry::open(&store).list()?.records;
+    let is_saved = |tree: &PathBuf| {
+        let mut saved = records.iter().filter(|r| r.rescue_head.is_some());
+        saved.any(|r| !is_history(&r.state) && same_path(Path::new(&r.path), tree))
+    };
+    let unsaved = listed.into_iter().filter_map(|at| at.path);
+    let unsaved: Vec<PathBuf> = unsaved.filter(|tree| !is_saved(tree)).collect();
+    plan.push(format!(
+        "save each of them, with files that Git ignores. Not saved yet: {}, {}",
+        unsaved.len(),
+        how_much(&project, &unsaved)
+    ));
     if !parsed.flag_bool("json") {
         writeln!(stdout, "ckpt protect, for {}, will", project.dir.display())?;
         for step in &plan {
@@ -269,7 +290,7 @@ fn set_up(
 
     let mut changes: Vec<String> = Vec::new();
     if found.is_none() {
-        let args = as_command(parsed, "init", &store, &project.dir);
+        let args = as_command(parsed, "protect", &store, &project.dir);
         changes.extend(said(|out| crate::mutations::cmd_init(&args, out))?);
         // Before anything of the project is in it.
         make_private(&store)?;
@@ -302,6 +323,33 @@ fn set_up(
     }
     let opened = resolve_store(&as_command(parsed, "protect", &store, &project.dir))?;
     Ok((opened, project, changes))
+}
+
+/// How much the first save of each of `trees` has, together, and which have
+/// [`MUCH`]. What two of them both have is in the store once.
+fn how_much(project: &Project, trees: &[PathBuf]) -> String {
+    let (mut all, mut large, mut unknown) = (0.0, String::new(), 0);
+    for tree in trees {
+        let Ok(size) = protect::size_of(&project.dir, tree) else {
+            unknown += 1;
+            continue;
+        };
+        all += size.bytes;
+        if size.bytes >= MUCH {
+            let (at, most) = size.most.unwrap_or_default();
+            large += &format!(
+                "\n      {} has {}, {} of it in {at}: what .ckptignore names is not saved",
+                tree.display(),
+                bytes(size.bytes),
+                bytes(most)
+            );
+        }
+    }
+    let unknown = match unknown {
+        0 => String::new(),
+        n => format!(" (and {n} that could not be looked at)"),
+    };
+    format!("{} at most{unknown}{large}", bytes(all))
 }
 
 /// The lines that another command of ckpt's says.
@@ -475,12 +523,13 @@ fn show_run(
     parsed: &ParsedArgs,
     registry: &Registry,
     project: &Project,
-    changes: &[String],
+    set_up: Option<&[String]>,
     done: &Done,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let store = registry.store();
     let mut doc = document(store, project, &done.rows, &done.removed);
+    let changes = set_up.unwrap_or_default();
     let all_changes = changes.iter().map(|line| JsonValue::from(line.as_str()));
     doc.set("changes", JsonValue::Array(all_changes.collect()));
     doc.set("registered", int(done.registered));
@@ -505,10 +554,13 @@ fn show_run(
             .iter()
             .flat_map(|record| removed_lines(store, record)),
     );
-    lines.push(
-        "nothing repeats this by itself: run `ckpt protect --run` to save what changes from here on"
-            .to_string(),
-    );
+    if set_up.is_some() {
+        lines.push(
+            "nothing repeats this by itself: run `ckpt protect --run` to save what changes from \
+             here on"
+                .to_string(),
+        );
+    }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(exit_code(&done.rows))
 }
@@ -530,6 +582,9 @@ fn summary(rows: &[Row]) -> String {
 
 fn row_lines(row: &Row) -> Vec<String> {
     let saved = match &row.saved_at {
+        Some(at) if row.state == RowState::Protected => {
+            format!("saved {}, nothing changed since", age(Some(at), now_ms()))
+        }
         Some(at) => format!("last saved {}", age(Some(at), now_ms())),
         None => "never saved".to_string(),
     };
@@ -586,47 +641,37 @@ fn show_status(
     parsed: &ParsedArgs,
     registry: &Registry,
     project: &Project,
+    seen: &Done,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let store = registry.store();
-    let status = Status::now(registry, project)?;
     let records = registry.list()?.records;
-    let lately = |record: &Record| {
-        let at = record
-            .worktree
-            .as_ref()
-            .and_then(|w| w.removed_at.as_deref());
-        let at = at.and_then(parse_iso_ms_utc);
-        at.is_none_or(|at| now_ms() - (at as f64) < REMOVED_SHOWN_MS)
-    };
-    let removed = records
-        .iter()
-        .filter(|record| record.state == STATE_REMOVED)
-        .cloned();
-    let (lately, earlier): (Vec<_>, Vec<_>) = removed.partition(lately);
+    let (mut removed, others): (Vec<_>, Vec<_>) = records
+        .into_iter()
+        .partition(|record| record.state == STATE_REMOVED);
+    // The newest first.
+    let at = |record: &Record| record.worktree.as_ref().and_then(|w| w.removed_at.clone());
+    removed.sort_by_key(|record| std::cmp::Reverse(at(record)));
     let is_shown = |record: &Record| {
-        let mut ids = status.rows.iter().map(|row| row.workspace_id.as_deref());
+        let mut ids = seen.rows.iter().map(|row| row.workspace_id.as_deref());
         ids.any(|id| id == Some(&record.workspace_id))
     };
-    let live = records.iter().filter(|record| !is_history(&record.state));
-    let others = live.filter(|record| !is_shown(record)).count();
+    let others = others.iter().filter(|record| !is_history(&record.state));
+    let others = others.filter(|record| !is_shown(record)).count();
 
-    let mut doc = document(store, project, &status.rows, &lately);
-    let last = status.last_run_at.as_deref();
+    let mut doc = document(store, project, &seen.rows, &removed);
+    let last = seen.last_run_at.as_deref();
     doc.set("last_run_at", last.map_or(JsonValue::Null, JsonValue::from));
 
     let last = last.map_or("never".to_string(), |at| age(Some(at), now_ms()));
-    let mut lines = vec![format!("{}; last full run: {last}", summary(&status.rows))];
-    lines.extend(status.rows.iter().flat_map(row_lines));
-    lines.extend(
-        lately
-            .iter()
-            .flat_map(|record| removed_lines(store, record)),
-    );
-    if !earlier.is_empty() {
+    let mut lines = vec![format!("{}; last full run: {last}", summary(&seen.rows))];
+    lines.extend(seen.rows.iter().flat_map(row_lines));
+    let newest = removed.iter().take(REMOVED_SHOWN);
+    lines.extend(newest.flat_map(|record| removed_lines(store, record)));
+    if removed.len() > REMOVED_SHOWN {
         lines.push(format!(
-            "{} worktree(s) removed longer ago: `ckpt ws list --all` shows what brings each back",
-            earlier.len()
+            "  removed        +{} older; `ckpt ws list --all` lists them",
+            removed.len() - REMOVED_SHOWN
         ));
     }
     if others > 0 {
@@ -640,5 +685,5 @@ fn show_status(
         project.dir.display()
     ));
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
-    Ok(exit_code(&status.rows))
+    Ok(exit_code(&seen.rows))
 }

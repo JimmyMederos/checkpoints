@@ -25,6 +25,8 @@
 
 use std::path::{Path, PathBuf};
 
+use checkpoint_capture::ignore::{is_ignored, IgnoreSet};
+
 use crate::reclaim::InUse;
 use crate::registry::Registry;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -130,7 +132,7 @@ pub fn observe(
 #[cfg(not(windows))]
 fn observe_here(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) {
     let mut walked = Activity::default();
-    walk(tree, &mut walked);
+    walk(tree, None, &mut walked);
     let (seen, asked) = holders(tree, sudo_scan);
     let activity = Activity {
         holders: seen.holders,
@@ -142,11 +144,12 @@ fn observe_here(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) 
     (activity, asked)
 }
 
-/// The part of [`observe`] that looks at the entries of `tree` alone. Not on
+/// The part of [`observe`] that looks at the entries of `tree` alone, without
+/// what is in a folder that `left_out` names, or a file that it names. Not on
 /// Windows yet: nothing was looked at there, so nothing is known.
-pub(crate) fn look(tree: &Path) -> Activity {
+pub(crate) fn look(tree: &Path, left_out: &IgnoreSet) -> Activity {
     let mut seen = Activity::default();
-    walk(tree, &mut seen);
+    walk(tree, Some(left_out), &mut seen);
     seen
 }
 
@@ -161,7 +164,7 @@ fn digest_of(rel: &Path, meta: &std::fs::Metadata) -> u64 {
 }
 
 #[cfg(unix)]
-fn walk(tree: &Path, activity: &mut Activity) {
+fn walk(tree: &Path, left_out: Option<&IgnoreSet>, activity: &mut Activity) {
     use std::os::unix::fs::MetadataExt;
     let me = current_uid();
     let root_dev = match std::fs::symlink_metadata(tree) {
@@ -188,6 +191,10 @@ fn walk(tree: &Path, activity: &mut Activity) {
                 continue;
             }
         };
+        let is_left_out = left_out.is_some_and(|set| is_ignored(&shown, set));
+        if is_left_out && !meta.is_dir() {
+            continue;
+        }
         activity.entries += 1;
         activity.digest = activity.digest.wrapping_add(digest_of(&rel, &meta));
         let ctime = UNIX_EPOCH
@@ -207,7 +214,9 @@ fn walk(tree: &Path, activity: &mut Activity) {
                 activity.foreign_sample.push((shown.clone(), owner));
             }
         }
-        if !meta.is_dir() {
+        // The folder itself was looked at: what makes it build output is in it,
+        // and to take that away changes the folder.
+        if !meta.is_dir() || is_left_out {
             continue;
         }
         if meta.dev() != root_dev {
@@ -250,7 +259,7 @@ fn note_change(activity: &mut Activity, ctime: SystemTime, path: &str) {
 }
 
 #[cfg(not(unix))]
-fn walk(_tree: &Path, activity: &mut Activity) {
+fn walk(_tree: &Path, _left_out: Option<&IgnoreSet>, activity: &mut Activity) {
     note_unreadable(activity, ".");
 }
 

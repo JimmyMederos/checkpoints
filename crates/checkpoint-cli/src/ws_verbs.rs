@@ -269,7 +269,12 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
     let cwd = std::env::current_dir()?;
     let root = match parsed.positional.get(1) {
         Some(raw) => lexical_resolve(&cwd.join(raw)),
-        None => lexical_resolve(&cwd),
+        // In a folder of a workspace, that workspace.
+        None => {
+            let search = crate::discover::search(&cwd, &crate::discover::home_dirs()).ok();
+            let tree = search.as_ref().and_then(|search| search.workspace());
+            lexical_resolve(tree.unwrap_or(&cwd))
+        }
     };
     refuse_unless_a_directory(&root)?;
     let store: PathBuf = if parsed.flag("store").is_some() {

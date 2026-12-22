@@ -1,7 +1,9 @@
-//! What the last run saw (`workspaces/protect.json`), and what of it still
-//! counts.
+//! What a look says of each worktree, and what the last run saw
+//! (`workspaces/protect.json`).
 
 use super::*;
+
+use checkpoint_capture::IgnoreSet;
 
 const SCHEMA: i64 = 1;
 const FILE: &str = "protect.json";
@@ -9,7 +11,7 @@ const FILE: &str = "protect.json";
 /// What is known of one worktree's files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowState {
-    /// Saved, and nothing changed until the last look.
+    /// Saved, and nothing changed since, as far as the change times say.
     Protected,
     NotProtected,
     /// Another command of ckpt's has it: it was released, say.
@@ -36,8 +38,6 @@ pub struct Row {
     pub reason: Option<String>,
     pub name: Option<String>,
     pub workspace_id: Option<String>,
-    /// When the run looked at it.
-    pub checked_at: String,
     /// The last save, and when it was seen to hold what is in the worktree.
     pub checkpoint: Option<String>,
     pub saved_at: Option<String>,
@@ -49,23 +49,25 @@ pub struct Row {
     pub held: Option<bool>,
     /// Of the look before that save. `None`: not one to rely on.
     pub(super) digest: Option<String>,
+    /// What that save left out, and the look too.
+    pub(super) ignored: IgnoreSet,
 }
 
 impl Row {
-    pub(super) fn new(path: &str, checked_at: String) -> Row {
+    pub(super) fn new(path: &str) -> Row {
         Row {
             path: path.to_owned(),
             state: RowState::NotProtected,
             reason: None,
             name: None,
             workspace_id: None,
-            checked_at,
             checkpoint: None,
             saved_at: None,
             left_out: Vec::new(),
             detached_at: None,
             held: None,
             digest: None,
+            ignored: IgnoreSet::none(),
         }
     }
 
@@ -103,6 +105,7 @@ impl Row {
         if let Some(old) = old.filter(same) {
             self.saved_at = old.saved_at.clone();
             self.digest = old.digest.clone();
+            self.ignored = old.ignored.clone();
             self.left_out = old.left_out.clone();
         }
     }
@@ -116,18 +119,9 @@ impl Row {
             ("reason", text(&self.reason)),
             ("name", text(&self.name)),
             ("workspace_id", text(&self.workspace_id)),
-            ("checked_at", JsonValue::from(self.checked_at.as_str())),
             ("checkpoint", text(&self.checkpoint)),
             ("saved_at", text(&self.saved_at)),
-            (
-                "left_out",
-                JsonValue::Array(
-                    self.left_out
-                        .iter()
-                        .map(|s| JsonValue::from(s.as_str()))
-                        .collect(),
-                ),
-            ),
+            ("left_out", texts(&self.left_out)),
             ("detached_at", text(&self.detached_at)),
             (
                 "commit_held",
@@ -139,6 +133,10 @@ impl Row {
     fn from_json(value: &JsonValue) -> Option<Row> {
         let o = value.as_object()?;
         let text = |key: &str| o.get(key).and_then(JsonValue::as_str).map(str::to_owned);
+        let texts = |key: &str| -> Option<Vec<String>> {
+            let all = o.get(key)?.as_array()?.iter();
+            all.map(|s| s.as_str().map(str::to_owned)).collect()
+        };
         let state = text("state")?;
         let states = [
             RowState::Protected,
@@ -151,28 +149,28 @@ impl Row {
             reason: text("reason"),
             name: text("name"),
             workspace_id: text("workspace_id"),
-            checked_at: text("checked_at")?,
             checkpoint: text("checkpoint"),
             saved_at: text("saved_at"),
-            left_out: {
-                let all = o.get("left_out")?.as_array()?.iter();
-                all.map(|s| s.as_str().map(str::to_owned))
-                    .collect::<Option<_>>()?
-            },
+            left_out: texts("left_out")?,
             // Asked of Git each time.
             detached_at: None,
             held: None,
             digest: text("digest"),
+            ignored: IgnoreSet::explicit(None, texts("ignored")?),
         })
     }
 }
 
+fn texts(all: &[String]) -> JsonValue {
+    JsonValue::Array(all.iter().map(|s| JsonValue::from(s.as_str())).collect())
+}
+
 /// The file that a run writes when it is done.
 #[derive(Debug, Clone, Default)]
-pub struct Status {
+pub(super) struct Status {
     /// When the last run over all worktrees began.
     pub last_run_at: Option<String>,
-    pub(super) rules: Option<String>,
+    pub rules: Option<String>,
     pub rows: Vec<Row>,
 }
 
@@ -196,7 +194,7 @@ impl Status {
                 rows: rows.collect::<Option<_>>()?,
             })
         };
-        parsed().ok_or_else(|| "it is not one that this ckpt can read".to_string())
+        parsed().ok_or_else(|| "what the last run wrote is not for this ckpt".to_string())
     }
 
     pub(super) fn write(&self, registry: &Registry) -> Result<(), CheckpointError> {
@@ -205,6 +203,7 @@ impl Status {
         let rows = self.rows.iter().map(|row| {
             let mut row_json = row.to_json();
             row_json.set("digest", text(&row.digest));
+            row_json.set("ignored", texts(row.ignored.patterns()));
             JsonValue::Object(row_json)
         });
         let doc = JsonValue::Object(JsonObject::from([
@@ -223,79 +222,5 @@ impl Status {
 
     pub(super) fn row(&self, path: &str) -> Option<&Row> {
         self.rows.iter().find(|row| row.path == path) // real-path: as Git wrote both
-    }
-
-    /// What can be said now of every worktree that Git has: what the last run
-    /// saw, where that still counts. Saves and changes nothing.
-    pub fn now(registry: &Registry, project: &Project) -> Result<Status, CheckpointError> {
-        let now = SystemTime::now();
-        let listed = worktrees(project)?;
-        let read = Status::read(registry);
-        let unseen = match &read {
-            Ok(_) => "no run has looked at it yet".to_string(),
-            Err(why) => format!("what the last run saw is not known: {why}"),
-        };
-        let mut status = read.unwrap_or_default();
-        let records = registry.list()?.records;
-        let mut rows: Vec<Row> = Vec::new();
-        for at in &listed {
-            let Some(row) = status.row(&at.shown).cloned() else {
-                rows.push(Row::new(&at.shown, iso(now)).refused(&unseen));
-                continue;
-            };
-            rows.push(row.still(at, &records, now));
-        }
-        for record in records
-            .iter()
-            .filter(|record| unlisted(project, record, &listed))
-        {
-            let mut row = Row::new(&record.path, iso(now));
-            row.is_of(registry, record, None);
-            rows.push(row.refused("Git no longer has it here: it was removed or moved since"));
-        }
-        look_at_detached(project, &listed, &mut rows);
-        status.rows = rows;
-        Ok(status)
-    }
-}
-
-impl Row {
-    /// What the last run saw, unless that is not so any more or too long ago.
-    fn still(self, at: &Listed, records: &[Record], now: SystemTime) -> Row {
-        let Some(tree) = at
-            .path
-            .as_deref()
-            .filter(|_| self.state != RowState::NotProtected)
-        else {
-            return self;
-        };
-        if self.state == RowState::LeftAlone {
-            let is_it = |r: &&Record| self.workspace_id.as_ref() == Some(&r.workspace_id);
-            let still = records.iter().find(is_it).is_some_and(|r| {
-                r.state != STATE_READY || (r.released_at.is_some() && liveness(r).is_ok())
-            });
-            return if still {
-                self
-            } else {
-                self.refused("it changed since the last run")
-            };
-        }
-        if staging::gone(tree) {
-            return self.refused(&not_there(at));
-        }
-        let id = linked(tree).ok().flatten().and_then(|git| git.id);
-        if id != self.workspace_id {
-            return self.refused("another worktree was made here since the last run");
-        }
-        let checked = parse_iso_ms_utc(&self.checked_at);
-        let ago = checked.and_then(|at| u64::try_from(ms(now) - at).ok());
-        match ago.map(Duration::from_millis) {
-            Some(ago) if ago <= FRESH => self,
-            Some(ago) => self.refused(&format!(
-                "ckpt last looked at it {} ago, and does not know what changed since",
-                crate::activity::age(ago)
-            )),
-            None => self.refused("the last look at it is dated later than now"),
-        }
     }
 }

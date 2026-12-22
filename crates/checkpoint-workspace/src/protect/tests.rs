@@ -35,7 +35,7 @@ fn seen(changed_ago: Duration, saved_ago: Duration) -> (Row, Row, Activity, Syst
         digest: 7,
         ..Activity::default()
     };
-    let mut old = Row::new("/w", iso(now - saved_ago));
+    let mut old = Row::new("/w");
     old.workspace_id = Some("ws-1".to_string());
     old.checkpoint = Some("c".to_string());
     old.saved_at = Some(iso(now - saved_ago));
@@ -44,39 +44,40 @@ fn seen(changed_ago: Duration, saved_ago: Duration) -> (Row, Row, Activity, Syst
 }
 
 #[test]
-fn a_save_is_put_off_only_when_nothing_can_have_changed() {
+fn nothing_is_called_the_same_that_can_have_changed() {
     let hours = |n| HOUR * n;
-    let due = |change: &dyn Fn(&mut Row, &mut Row, &mut Activity, &mut SystemTime)| {
+    let why = |change: &dyn Fn(&mut Row, &mut Row, &mut Activity, &mut SystemTime)| {
         let (mut old, mut row, mut look, mut now) = seen(hours(3), hours(1));
         change(&mut old, &mut row, &mut look, &mut now);
-        needs_save(&old, &row, &look, now)
+        unsaved(&old, &row, &look, now).unwrap_or_default()
     };
-    assert!(!due(&|_, _, _, _| {}), "the same as last time");
-    assert!(due(&|_, _, look, _| look.digest = 8), "something changed");
-    assert!(due(&|_, _, look, _| look.unreadable = 1), "not all seen");
-    assert!(due(&|_, _, look, _| look.other_mounts = 1), "a disk in it");
-    assert!(due(&|_, _, look, _| look.newest_change = None), "no time");
-    assert!(due(&|old, _, _, _| old.digest = None), "no look to compare");
-    assert!(due(&|old, _, _, _| old.saved_at = None), "never saved");
-    assert!(
-        due(&|_, row, _, _| row.checkpoint = None),
-        "its save is gone"
-    );
+    assert_eq!(why(&|_, _, _, _| {}), "", "the same as last time");
+    assert!(why(&|_, _, look, _| look.digest = 8).contains("changed since its save, last a"));
+    let blind = |_: &mut Row, _: &mut Row, look: &mut Activity, _: &mut SystemTime| {
+        look.unreadable = 1;
+        look.unreadable_sample = vec!["shut".to_string()];
+    };
+    assert!(why(&blind).contains("cannot be told: shut"));
+    assert!(why(&|_, _, look, _| look.other_mounts = 1).contains("another disk"));
+    assert!(why(&|_, _, look, _| look.newest_change = None).contains("cannot be told"));
+    assert!(why(&|old, _, _, _| old.digest = None).contains("cannot be told"));
+    assert!(why(&|old, _, _, _| old.saved_at = None).contains("cannot be told"));
+    assert!(why(&|_, row, _, _| row.checkpoint = None).contains("never saved"));
     let other = |_: &mut Row, row: &mut Row, _: &mut Activity, _: &mut SystemTime| {
         row.workspace_id = Some("ws-2".to_string());
     };
-    assert!(due(&other), "another worktree at its path");
+    assert!(why(&other).contains("cannot be told"));
     let back = |_: &mut Row, _: &mut Row, _: &mut Activity, now: &mut SystemTime| {
         *now -= HOUR * 2;
     };
-    assert!(due(&back), "the clock was set back");
+    assert!(why(&back).contains("clock"));
 }
 
 #[test]
 fn a_worktree_in_use_is_saved_once_a_day_whatever_its_change_times_say() {
     let due = |changed, saved| {
-        let (old, row, look, now) = seen(changed, saved);
-        needs_save(&old, &row, &look, now)
+        let (_, row, look, now) = seen(changed, saved);
+        is_daily_save_due(&row, &look, now)
     };
     assert!(!due(DAY * 2, HOUR * 23));
     assert!(
@@ -84,8 +85,26 @@ fn a_worktree_in_use_is_saved_once_a_day_whatever_its_change_times_say() {
         "changed this week, saved yesterday"
     );
     assert!(!due(DAY * 8, DAY * 5), "nothing changed for a week");
-    // A change just before the look can be followed by one that looks the same.
-    assert!(due(Duration::from_secs(1), Duration::ZERO));
+}
+
+/// A change just before a look can be followed by one that looks the same.
+#[test]
+fn a_look_so_soon_after_a_change_is_not_relied_on() {
+    let is_settled = |ago: Duration, whole: bool| {
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let secs = Duration::from_secs(since.unwrap().as_secs());
+        let part = Duration::from_millis(if whole { 0 } else { 500 });
+        let at = SystemTime::UNIX_EPOCH + secs + part;
+        let look = Activity {
+            newest_change: Some((at, "a".to_string())),
+            ..Activity::default()
+        };
+        settled(&look, at + ago)
+    };
+    assert!(!is_settled(Duration::from_millis(5), false));
+    assert!(is_settled(Duration::from_millis(50), false));
+    assert!(!is_settled(Duration::from_millis(1500), true));
+    assert!(is_settled(Duration::from_millis(2500), true));
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -181,7 +200,7 @@ impl World {
             registry: &registry,
             project: &self.project(),
             project_id: Some("p"),
-            save: &save,
+            save: Some(&save),
         };
         // A `git` that another test starts has this one's lock from its fork to
         // its exec.
@@ -278,7 +297,7 @@ fn one_run_at_a_time() {
         registry: &registry,
         project: &world.project(),
         project_id: Some("p"),
-        save: &|_| unreachable!("the other run saves"),
+        save: Some(&|_| unreachable!("the other run saves")),
     };
     assert_eq!(run.go(None).unwrap_err().code, "protect/busy");
     drop(held);

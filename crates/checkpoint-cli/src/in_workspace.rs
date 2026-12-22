@@ -16,7 +16,7 @@ use checkpoint_workspace::registry::Record;
 use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
-use crate::discover::{self, NotFound, Search};
+use crate::discover::{self, NotFound};
 use crate::render::is_hidden_or_control;
 use crate::store::{CliError, DEFAULT_STORE_DIR};
 
@@ -70,17 +70,14 @@ pub(crate) fn refuse_init(flags: &ParsedArgs) -> Result<(), CliError> {
         return Ok(());
     }
     let cwd = std::env::current_dir()?;
-    let tree = match discover::search(&cwd, &discover::home_dirs())? {
-        Search::Found(found) => found.workspace_tree.filter(|tree| *tree != found.holder),
-        Search::NotFound { workspace_tree, .. } => workspace_tree,
-    };
-    let Some(tree) = tree else {
+    let search = discover::search(&cwd, &discover::home_dirs())?;
+    let Some(tree) = search.workspace() else {
         return Ok(());
     };
-    match tree_marker(&tree)? {
+    match tree_marker(tree)? {
         TreeMarker::Workspace { store, record } => Err(in_workspace(
             "cli/workspace-tree",
-            &tree,
+            tree,
             &store,
             &record,
             &format!(

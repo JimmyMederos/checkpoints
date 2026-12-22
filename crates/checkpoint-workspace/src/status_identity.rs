@@ -1,6 +1,8 @@
 //! Read-only workspace identity binding for ordinary status. A marker is a
 //! locator, not authority: its store, record, nonce and canonical tree path
-//! must agree before a workspace head can be selected.
+//! must agree before a workspace head can be selected. Where a tree has none,
+//! the id in Git's own folder of a linked worktree
+//! ([`crate::registry::worktree`]) is one, under the same checks.
 
 use std::path::{Path, PathBuf};
 
@@ -8,6 +10,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
+use crate::registry::worktree::linked;
 use crate::registry::{
     canonical_tree, liveness, MarkerState, Record, Registry, MARKER_FILE, REGISTRY_SCHEMA,
     STATE_READY,
@@ -15,7 +18,8 @@ use crate::registry::{
 
 struct StatusMarker {
     workspace_id: String,
-    nonce: String,
+    /// `None`: it is not the file in the tree but the id in Git's folder.
+    nonce: Option<String>,
     store: PathBuf,
 }
 
@@ -23,8 +27,8 @@ fn invalid(message: impl Into<String>) -> CheckpointError {
     refusal("ws/status-identity", message, JsonObject::new())
 }
 
-fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointError> {
-    let Some(bytes) = tree.read_file_bounded(
+fn marker(root: &Path) -> Result<Option<StatusMarker>, CheckpointError> {
+    let Some(bytes) = PlatformRootedDir::open(root)?.read_file_bounded(
         MARKER_FILE,
         ByteBudget {
             role: "workspace-status-marker",
@@ -32,7 +36,12 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
         },
     )?
     else {
-        return Ok(None);
+        let named = linked(root)?.and_then(|git| git.id.zip(git.store));
+        return Ok(named.map(|(workspace_id, store)| StatusMarker {
+            workspace_id,
+            nonce: None,
+            store,
+        }));
     };
     let parse = || {
         let value = parse_json_bytes(&bytes).ok()?;
@@ -48,7 +57,7 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
         }
         Some(StatusMarker {
             workspace_id,
-            nonce,
+            nonce: Some(nonce),
             store,
         })
     };
@@ -65,11 +74,18 @@ fn marker(tree: &PlatformRootedDir) -> Result<Option<StatusMarker>, CheckpointEr
     })
 }
 
+/// Does `dir` say that it is a workspace, by a marker or by the id of a linked
+/// worktree? Also when what it says cannot be read.
+pub fn says_workspace(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(MARKER_FILE)).is_ok()
+        || linked(dir).map_or(true, |git| git.is_some_and(|git| git.id.is_some()))
+}
+
 /// Locate the store named by a valid workspace marker at `root`, if present.
 /// This only discovers a candidate: [`crate::workspace_status`] also checks
 /// its registry before comparing any saved data. Never follows a marker link.
 pub fn workspace_store(root: &Path) -> Result<Option<PathBuf>, CheckpointError> {
-    Ok(marker(&PlatformRootedDir::open(root)?)?.map(|marker| marker.store))
+    Ok(marker(root)?.map(|marker| marker.store))
 }
 
 /// What the marker at the root of a tree says of it.
@@ -87,14 +103,19 @@ pub enum TreeMarker {
 /// Is the tree at `root` a workspace, and which? An error when the marker or
 /// the store that it names cannot say.
 pub fn tree_marker(root: &Path) -> Result<TreeMarker, CheckpointError> {
-    let Some(marker) = marker(&PlatformRootedDir::open(root)?)? else {
+    let Some(marker) = marker(root)? else {
         return Ok(TreeMarker::None);
     };
     let store = marker.store;
     let cannot_tell = |why: String| {
         invalid(format!(
-            "{} has a workspace marker ({MARKER_FILE}) that names the store {}, and {why}",
+            "{} has a workspace marker ({}) that names the store {}, and {why}",
             root.display(),
+            if marker.nonce.is_some() {
+                MARKER_FILE
+            } else {
+                "an id in Git's folder of it"
+            },
             store.display()
         ))
     };
@@ -127,8 +148,7 @@ pub fn tree_marker(root: &Path) -> Result<TreeMarker, CheckpointError> {
 /// head does not yet exist; absence must never fall back to the project head.
 /// The record is returned whole (its id is the head name).
 pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, CheckpointError> {
-    let tree = PlatformRootedDir::open(root)?;
-    let marker = marker(&tree)?;
+    let marker = marker(root)?;
     let canonical_root = canonical_tree(root)?;
     let registry = Registry::open(store);
     let listing = registry.list()?;
@@ -167,8 +187,11 @@ pub(crate) fn registered(root: &Path, store: &Path) -> Result<Option<Record>, Ch
     match (marker, at_path.first()) {
         (Some(marker), Some(record))
             if marker.workspace_id == record.workspace_id
-                && marker.nonce == record.marker_nonce
-                && record.state == STATE_READY =>
+                && record.state == STATE_READY
+                && match &marker.nonce {
+                    Some(nonce) => *nonce == record.marker_nonce,
+                    None => liveness(record).is_ok(),
+                } =>
         {
             Ok(Some((*record).clone()))
         }

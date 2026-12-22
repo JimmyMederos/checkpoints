@@ -59,8 +59,8 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
         Search::Found(found) => {
             if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
                 // A workspace has its project's store, whatever home has.
-                let tree = found.workspace_tree.as_deref();
-                let tree = tree.filter(|tree| *tree != found.holder);
+                let search = Search::Found(found);
+                let tree = search.workspace().map(PathBuf::as_path);
                 return Err(crate::in_workspace::refusal_in(flags, tree).unwrap_or(refusal));
             }
             Ok(StoreLocation {
@@ -97,14 +97,7 @@ fn marker_store(flags: &ParsedArgs, search: &Search) -> Result<Option<StoreLocat
     if flags.command != "ws" {
         return Ok(None);
     }
-    let tree = match search {
-        Search::Found(found) => found
-            .workspace_tree
-            .as_ref()
-            .filter(|tree| **tree != found.holder),
-        Search::NotFound { workspace_tree, .. } => workspace_tree.as_ref(),
-    };
-    let Some(tree) = tree else {
+    let Some(tree) = search.workspace() else {
         return Ok(None);
     };
     Ok(

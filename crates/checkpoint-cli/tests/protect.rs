@@ -63,6 +63,8 @@ impl World {
     }
 
     fn ckpt_in(&self, dir: &Path, args: &[&str]) -> Out {
+        // What a test wrote just before is not of the time of the look.
+        std::thread::sleep(std::time::Duration::from_millis(30));
         let output = self.0.command(args).current_dir(dir).output().unwrap();
         Out {
             code: output.status.code().unwrap_or(-1),
@@ -157,7 +159,8 @@ fn set_mode(path: &Path, mode: u32) {
 #[test]
 fn one_command_sets_a_project_up_and_again_is_harmless() {
     let world = World::new("setup");
-    fs::write(world.app().join("package.json"), "{}").unwrap();
+    // Maven leaves no mark in its `target/`: only a `.ckptignore` can name it.
+    fs::write(world.app().join("pom.xml"), "").unwrap();
     let out = world.ckpt(&["protect"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let (plan, done) = out.stdout.split_once("\n\n").unwrap();
@@ -170,7 +173,11 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     ] {
         assert!(plan.contains(said), "{said}: {plan}");
     }
+    assert!(plan.contains("Not saved yet: 1, 18 B at most"), "{plan}");
     assert!(done.contains("1 worktree(s): 1 protected"), "{done}");
+    assert!(done.contains("nothing repeats this"), "{done}");
+    let run = world.ckpt(&["protect", "--run"]).stdout;
+    assert!(!run.contains("nothing repeats this"), "{run}");
     assert_eq!(mode(&world.store()), 0o700);
     assert_eq!(world.head_file("main", ".env"), "SECRET=app\n");
     let status = world.status(0);
@@ -178,7 +185,7 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     assert_eq!(world.head_file(&one, ".env"), "SECRET=one\n");
     // Git sees nothing of it, in either tree.
     let app = git(&world.app(), &["status", "--porcelain", "-uall"]);
-    assert_eq!(app, "?? .ckptignore\n?? package.json\n");
+    assert_eq!(app, "?? .ckptignore\n?? pom.xml\n");
     assert_eq!(
         git(&world.at("one"), &["status", "--porcelain", "-uall"]),
         ""
@@ -537,22 +544,15 @@ fn status_calls_nothing_protected_that_it_does_not_know() {
     world.set_up();
     let file = world.store().join("workspaces/protect.json");
     let good = fs::read_to_string(&file).unwrap();
-    let doc = world.status(0);
-    let checked = text(row(&doc, "one"), &["checked_at"]).to_string();
     let spoiled = [
         None,
         Some(String::new()),
         Some(good.replace("\"schema\":1", "\"schema\":2")),
-        Some(good.replace(&checked, "2026-01-01T00:00:00.000Z")),
-        Some(good.replace(&checked, "2999-01-01T00:00:00.000Z")),
     ];
     for text_now in spoiled {
         match &text_now {
             None => fs::remove_file(&file).unwrap(),
-            Some(text_now) => {
-                assert_ne!(text_now, &good);
-                fs::write(&file, text_now).unwrap();
-            }
+            Some(text_now) => fs::write(&file, text_now).unwrap(),
         }
         let doc = world.status(1);
         assert_eq!(state(&doc, "one"), "not_protected", "{text_now:?}");
@@ -561,11 +561,187 @@ fn status_calls_nothing_protected_that_it_does_not_know() {
     // And a run mends it.
     world.run(0);
     world.status(0);
+    // Other rules can leave other files out.
+    fs::write(world.app().join(".ckptignore"), "x\n").unwrap();
+    let doc = world.status(1);
+    assert!(text(row(&doc, "one"), &["reason"]).contains(".ckptignore"));
+    world.run(0);
     // A worktree that no run has seen.
     world.add("two");
     let doc = world.status(1);
     assert_eq!(state(&doc, "two"), "not_protected");
     assert_eq!(state(&doc, "one"), "protected");
+}
+
+#[test]
+fn status_looks_itself_and_changes_nothing() {
+    let world = World::new("live");
+    let (one, two) = (world.at("one"), world.add("two"));
+    world.set_up();
+    let kept = || fs::read(world.store().join("workspaces/protect.json")).unwrap();
+    let before = kept();
+    let out = world.ckpt(&["protect", "status"]);
+    assert_eq!(out.code, 0, "{}", out.stdout);
+    assert!(
+        out.stdout.contains("nothing changed since"),
+        "{}",
+        out.stdout
+    );
+    fs::write(one.join("notes"), "1").unwrap();
+    let out = world.ckpt(&["protect", "status"]);
+    assert_eq!(out.code, 1);
+    let said = "changed since its save, last notes; `ckpt protect --run` saves it";
+    assert!(out.stdout.contains(said), "{}", out.stdout);
+    let doc = world.status(1);
+    assert_eq!(state(&doc, "two"), "protected");
+    // The same size, and the change time that every program can set.
+    fs::write(two.join(".env"), "SECRET=TWO\n").unwrap();
+    let old = fs::metadata(two.join("a.txt")).unwrap().modified().unwrap();
+    let env = fs::File::options().write(true).open(two.join(".env"));
+    env.unwrap().set_modified(old).unwrap();
+    assert_eq!(state(&world.status(1), "two"), "not_protected");
+    world.remove("two");
+    let doc = world.status(1);
+    let why = text(row(&doc, "two"), &["reason"]);
+    assert!(why.contains("Git no longer has it"), "{why}");
+    assert_eq!(kept(), before);
+    assert!(world.states().iter().all(|(_, state)| state == "ready"));
+}
+
+/// Agents work in the folder, and no file in it says that it is a workspace.
+#[test]
+fn a_command_inside_a_worktree_knows_which_workspace_it_is_in() {
+    let world = World::new("inside");
+    let one = world.at("one");
+    fs::create_dir(one.join("src")).unwrap();
+    fs::write(one.join("src/x"), "x").unwrap();
+    let id = id(&world.set_up(), "one");
+    let sub = one.join("src");
+    for dir in [&one, &sub] {
+        for args in [&["save"][..], &["log"], &["diff"], &["init"]] {
+            let out = world.ckpt_in(dir, args);
+            assert_eq!(out.code, 1, "{args:?}: {}", out.stdout);
+            assert!(out.stderr.contains("workspace-tree"), "{}", out.stderr);
+            let names = if args[0] == "log" || args[0] == "diff" {
+                &id
+            } else {
+                "ckpt ws save"
+            };
+            assert!(out.stderr.contains(names), "{args:?}: {}", out.stderr);
+        }
+        assert_eq!(world.ckpt_in(dir, &["ws", "list"]).code, 0);
+    }
+    for dir in [&one, &sub] {
+        let out = world.ckpt_in(dir, &["ws", "status"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(!out.stdout.contains("no store"), "{}", out.stdout);
+    }
+    fs::write(one.join("new"), "1").unwrap();
+    let out = world.ckpt_in(&one, &["ws", "save", "."]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(world.head_file(&id, "new"), "1");
+    // Nobody but `ws adopt` puts a marker there, and it is the same workspace.
+    assert!(!one.join(MARKER).exists());
+    let store = ["ws", "status", "--store", "elsewhere"];
+    assert_ne!(world.ckpt_in(&one, &store).code, 0);
+    let out = world.ckpt_in(&one, &["ws", "adopt", ".", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&json(&out), &["workspace", "workspace_id"]), id);
+    // A copy of the folder is none.
+    fs::remove_file(one.join(MARKER)).unwrap();
+    let copy = world.at("copy");
+    let cp = Command::new("cp").arg("-r").args([&one, &copy]).status();
+    assert!(cp.unwrap().success());
+    let out = world.ckpt_in(&copy, &["save"]);
+    assert!(out.stderr.contains("cli/no-project"), "{}", out.stderr);
+}
+
+/// A folder as Cargo makes it, with `size` bytes of output.
+fn built(target: &Path, size: usize) {
+    fs::create_dir_all(target.join("debug")).unwrap();
+    let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# created by cargo.\n";
+    fs::write(target.join("CACHEDIR.TAG"), tag).unwrap();
+    fs::write(target.join("debug/out"), vec![b'x'; size]).unwrap();
+}
+
+#[test]
+fn build_output_is_not_saved_where_no_file_names_it() {
+    let world = World::new("built");
+    let (app, one) = (world.app(), world.at("one"));
+    fs::write(app.join(".git/info/exclude"), "target/\nnode_modules/\n").unwrap();
+    // Its name alone, in the project's own folder, would once have written a
+    // `.ckptignore` that does not know the `target/` below.
+    fs::write(app.join("package.json"), "{}").unwrap();
+    built(&app.join("rs/target"), 3_000_000);
+    built(&one.join("rs/target"), 3_000_000);
+    let out = world.ckpt(&["protect"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(!app.join(".ckptignore").exists());
+    assert!(out.stdout.contains("/rs/target"), "{}", out.stdout);
+    assert!(!out.stdout.contains("MB"), "{}", out.stdout);
+    let one_id = id(&world.status(0), "one");
+    for (head, name) in [("main", "back-app"), (&one_id, "back-one")] {
+        let back = world.at(name);
+        let out = world.ckpt(&["materialize", head, back.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(back.join(".env").exists() && !back.join("rs/target").exists());
+    }
+    // A build is no change of what is saved; what is beside it is one.
+    fs::write(one.join("rs/target/debug/out"), "other").unwrap();
+    assert_eq!(state(&world.status(0), "one"), "protected");
+    fs::write(one.join("rs/lib.rs"), "fn a() {}").unwrap();
+    assert_eq!(state(&world.status(1), "one"), "not_protected");
+    // The project's own save has the same rules, and says so.
+    let out = world.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("/rs/target"), "{}", out.stdout);
+    let diff = world.ckpt(&["diff"]);
+    assert!(!diff.stdout.contains("target"), "{}", diff.stdout);
+    // A file that says something else is asked instead: here, to keep it.
+    fs::write(app.join(".ckptignore"), "").unwrap();
+    let doc = world.doc(&["save"], 0);
+    assert!(doc.as_object().unwrap().get("policy").is_none());
+    let kept = world.at("back-all");
+    let out = world.ckpt(&["materialize", "main", kept.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(kept.join("rs/target/debug/out").exists());
+}
+
+#[test]
+fn the_ckptignore_of_the_main_folder_alone_counts_in_every_worktree() {
+    let world = World::new("inherited");
+    let (app, one) = (world.app(), world.at("one"));
+    fs::write(app.join(".ckptignore"), "/big\n").unwrap();
+    fs::write(app.join(".git/info/exclude"), "/big\n").unwrap();
+    fs::write(one.join("big"), vec![b'x'; 3_000_000]).unwrap();
+    let out = world.ckpt(&["protect"]);
+    assert!(!out.stdout.contains("MB"), "{}", out.stdout);
+    let one_id = id(&world.status(0), "one");
+    let back = world.at("back");
+    let out = world.ckpt(&["materialize", &one_id, back.to_str().unwrap()]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(back.join(".env").exists() && !back.join("big").exists());
+}
+
+#[test]
+fn status_shows_the_newest_removed_worktrees_and_counts_the_rest() {
+    let world = World::new("history");
+    let names = ["t1", "t2", "t3", "t4", "t5", "t6"];
+    names.iter().for_each(|name| drop(world.add(name)));
+    world.set_up();
+    world.remove("one");
+    world.run(0);
+    names.iter().for_each(|name| world.remove(name));
+    let run = world.run(0);
+    assert_eq!(get(&run, &["removed"]).as_array().unwrap().len(), 6);
+    let out = world.ckpt(&["protect", "status"]).stdout;
+    assert_eq!(out.matches("  removed  ").count(), 6, "{out}");
+    let rest = "+2 older; `ckpt ws list --all` lists them";
+    assert!(out.contains(rest), "{out}");
+    let one = world.at("one");
+    assert!(!out.contains(one.to_str().unwrap()), "{out}");
+    let doc = world.status(0);
+    assert_eq!(get(&doc, &["removed"]).as_array().unwrap().len(), 7);
 }
 
 #[test]
