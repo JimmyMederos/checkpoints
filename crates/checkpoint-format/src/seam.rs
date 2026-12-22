@@ -115,6 +115,12 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-adopt:marked-unrecorded",
     "ws-adopt:marker-repaired-record-untouched",
     "ws-adopt:recorded-unexcluded",
+    "ws-adopt:identified-unrecorded",
+    "ws-adopt:old-settled-new-unrecorded",
+    // `protect`: the worktree is saved, or marked removed, and the run's
+    // status is not written. Proven in checkpoint-cli's `protect_crash.rs`.
+    "protect:registered-unsaved",
+    "protect:done-status-unwritten",
     // `ws forget`: the one record that it removes. Proven in checkpoint-cli's
     // `ws_copied_project/forget.rs` (see WS_FORGET_CRASH_POINTS).
     "ws-forget:judged-record-standing",
@@ -318,23 +324,6 @@ pub const WS_CRASH_POINTS: &[&str] = &[
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
     "ws-reclaim:vcs-cleaned-record-unfinished",
-];
-
-/// The `ws adopt` slice of [`CRASH_POINTS`], proven through the compiled
-/// binary in `crates/checkpoint-cli/tests/ws_adopt_crash.rs`: the next
-/// `ws adopt` of the folder finishes, and there is one workspace.
-pub const WS_ADOPT_CRASH_POINTS: &[&str] = &[
-    "ws-adopt:marked-unrecorded",
-    "ws-adopt:marker-repaired-record-untouched",
-    "ws-adopt:recorded-unexcluded",
-];
-
-/// The `ws forget` slice of [`CRASH_POINTS`], proven through the compiled binary
-/// in `crates/checkpoint-cli/tests/ws_copied_project/forget.rs`: the record is there whole or it
-/// is gone, and running the command again finishes.
-pub const WS_FORGET_CRASH_POINTS: &[&str] = &[
-    "ws-forget:judged-record-standing",
-    "ws-forget:record-removed",
 ];
 
 /// The slice of [`CRASH_POINTS`] that only a stale reclaim and its
@@ -990,7 +979,9 @@ pub fn seams_armed() -> bool {
     }
 }
 
+mod registry;
 mod values;
+pub use registry::{PROTECT_CRASH_POINTS, WS_ADOPT_CRASH_POINTS, WS_FORGET_CRASH_POINTS};
 pub use values::{
     forced_win32_error, recalled_for_test, test_boot_id, test_gc_receipt_limit, test_passwd_file,
     test_wait_limit_ms,

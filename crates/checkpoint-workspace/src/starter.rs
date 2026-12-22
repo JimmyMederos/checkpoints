@@ -149,6 +149,13 @@ pub fn patterns_of(detected: &[Detected]) -> Vec<&'static str> {
     out
 }
 
+/// Does one of these toolchains leave no mark in its output? Then only a
+/// `.ckptignore` keeps that out of a save ([`crate::policy::detect`]).
+pub fn leaves_no_mark(detected: &[Detected]) -> bool {
+    let unmarked = ["build.gradle", "build.gradle.kts", "pom.xml"];
+    detected.iter().any(|one| unmarked.contains(&one.marker))
+}
+
 /// The file body for what was detected.
 pub fn render(detected: &[Detected]) -> String {
     let mut text = String::from(

@@ -9,11 +9,14 @@
 pub fn die_without_core() -> ! {
     #[cfg(unix)]
     {
-        let _ =
-            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+        use rustix::process::{getpid, kill_process, Signal};
+        if kill_process(getpid(), Signal::KILL).is_ok() {
+            // Linux handles the signal before kill(2) returns, macOS may do so
+            // a little later: `abort()` must not get there first. The wait
+            // ends because the first process of a PID namespace ignores it.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
     }
-    // A SIGKILL sent to this process is handled before kill(2) returns to it,
-    // so this is reached only where there is no SIGKILL or the call failed.
     std::process::abort()
 }
 

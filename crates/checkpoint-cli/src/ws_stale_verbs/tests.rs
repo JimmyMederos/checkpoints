@@ -17,6 +17,7 @@ fn sample_record(state: &str, due_at: Option<&str>) -> Record {
         last_seen_at: "2026-11-01T00:00:00.000Z".to_string(),
         rescue_head: Some("ws/ws-0123456789abcdef".to_string()),
         released_at: None,
+        worktree: None,
         session: None,
         marker_nonce: "nonce".to_string(),
         reclaim: due_at.map(|due| ReclaimInfo {

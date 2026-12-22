@@ -188,7 +188,7 @@ fn quote_in_a_path(name: &str, value: &str) -> CheckpointError {
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-pub(crate) const BOOLEAN_FLAGS: [&str; 37] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 38] = [
     "json",
     "help",
     "yes",
@@ -226,6 +226,7 @@ pub(crate) const BOOLEAN_FLAGS: [&str; 37] = [
     "files-only",
     "all-foreign",
     "wait",
+    "run",
 ];
 
 /// Every flag some command accepts, and whether it takes a value.

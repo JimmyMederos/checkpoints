@@ -269,6 +269,9 @@ impl Record {
                 ])),
             );
         }
+        if let Some(worktree) = &self.worktree {
+            o.set("worktree", worktree.to_json());
+        }
         if let Some(store) = &self.store {
             o.set("store", JsonValue::from(store.as_str()));
         }
@@ -294,6 +297,10 @@ impl Record {
         let maybe = |key: &str| -> Option<String> {
             o.get(key).and_then(JsonValue::as_str).map(str::to_owned)
         };
+        let name = req("name")?;
+        if reads_as_a_path(&name) {
+            return Err(format!("the name `{name}` reads as a path"));
+        }
         let base = o.get("base").and_then(JsonValue::as_object);
         let base_field = |key: &str| {
             base.and_then(|b| b.get(key))
@@ -302,7 +309,7 @@ impl Record {
         };
         Ok(Record {
             workspace_id: req("workspace_id")?,
-            name: req("name")?,
+            name,
             path: req("path")?,
             project_id: maybe("project_id"),
             base_checkpoint: base_field("checkpoint"),
@@ -338,6 +345,7 @@ impl Record {
             },
             marker_nonce: req("marker_nonce")?,
             store: maybe("store"),
+            worktree: o.get("worktree").and_then(WorktreeInfo::from_json),
             reclaim: match o.get("reclaim") {
                 None | Some(JsonValue::Null) => None,
                 Some(value) => Some(ReclaimInfo::from_json(value)?),

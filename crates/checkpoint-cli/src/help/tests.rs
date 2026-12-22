@@ -156,6 +156,7 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         (include_str!("../ws_restore_verbs.rs"), &["ws restore"]),
         (include_str!("../ws_new_verb.rs"), &["ws new"]),
         (include_str!("../ws_verbs.rs"), &["ws status"]),
+        (include_str!("../protect_verb.rs"), &["protect"]),
         (
             include_str!("../lib.rs"),
             &[

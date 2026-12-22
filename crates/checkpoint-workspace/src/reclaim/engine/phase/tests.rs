@@ -115,6 +115,7 @@ fn record(state: &str, info: Option<ReclaimInfo>) -> Record {
         last_seen_at: "2026-12-06T00:00:00.000Z".into(),
         rescue_head: None,
         released_at: None,
+        worktree: None,
         session: None,
         marker_nonce: "n".into(),
         reclaim: info,
