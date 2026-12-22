@@ -108,12 +108,11 @@ impl Run<'_> {
             )));
         }
         let proof_stamps = self.proof.as_ref().map(|p| &p.stamps);
-        // The stat cache's racy rule: a stamp whose newest time is within the
+        // The racy rule: a stamp whose newest time is within the
         // margin of the proof walk's start may hide a write in the same
         // clock tick, so such a file is read again rather than trusted.
         let racy_from = self.proof.as_ref().map_or(i128::MIN, |p| {
-            p.walked.started_at_ns
-                - checkpoint_capture::stat_cache::DEFAULT_RACY_MARGIN.as_nanos() as i128
+            p.walked.started_at_ns - checkpoint_capture::stat::RACY_MARGIN.as_nanos() as i128
         });
         let mut entries = Vec::with_capacity(want.len() + self.git_tree.gitlinks.len());
         let mut kept = 0u64;

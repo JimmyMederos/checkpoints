@@ -82,8 +82,7 @@ keeps its artifacts and its name reserved; use another name. Other
 commands and workspace modes refuse
 `cli/unsupported-on-macos` (exit 1) before it looks for a store, takes a lock
 or reads a tree. Help is available for all commands. `ws list --stale` is a
-usage error (exit 2). `checkpoint-recover --out` and
-`checkpoint-salvage --dest` refuse there too (`recover/unsupported-on-macos`).
+usage error (exit 2). `checkpoint-recover --out` refuses there too (`recover/unsupported-on-macos`).
 
 On Windows, `fs/link-unsupported` (exit 1) names a symbolic link, junction
 or other reparse point encountered during capture or observation.
@@ -1481,19 +1480,12 @@ them (`ws release`, `ws save`). One that was made before any such command is not
 and both have the workspaces: run `ckpt ws adopt <workspace's folder>` in the one
 that keeps them before you use the other.
 
-## Workspace status and historical stat hints
+## What `ws status` reads and writes
 
-`ws status` and `ws list --status` compare current file bytes without loading,
-creating, repairing or refreshing the store's historical stat cache. Named-head
-and policy-specific library status calls, including reclaim's checks, retain
-their existing cache bookkeeping. Save and diff keep their existing behavior.
-Because status no longer warms those hints, a later capture may need to write a
-derived cache that it previously found ready; capture still reads current bytes
-and verifies content before deduplication.
-
-Both status modes ask Git for repository-wide facts. Checkpoints disables
-Git's optional index refresh. Configured Git clean or process filters may
-run and write when Git rechecks tracked files.
+`ws status` and `ws list --status` compare current file bytes and write nothing
+to the store. `save` and `diff` read every file too: no command takes a file's
+size and times for its content. Older versions kept a table of those in
+`cache/stat-*.bin`; nothing reads or writes it any more, and it may be deleted.
 
 ## `.ckptignore`: what a save leaves out
 

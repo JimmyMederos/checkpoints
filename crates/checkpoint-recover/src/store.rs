@@ -1,7 +1,6 @@
 //! Store-side reads for the recovery tool, derived from the on-disk store
-//! format — independently of `checkpoint-salvage`'s readers
-//! (the record layout, manifest shape, and ref
-//! resolution here are derived from the format, not shared with the engine).
+//! format (the record layout, manifest shape, and ref resolution here are
+//! derived from the format, not shared with the engine).
 //!
 //! On-disk contract:
 //!   `<store>/records/<2>/<id>.json`   a JSON record naming its lanes
@@ -258,7 +257,7 @@ fn absent_member_error(op: &str, path: &str) -> RecoverError {
 /// flatten to their display text — a naive reader has no analog for a contained
 /// hostile store (classified: contract-compatible safety correction, same
 /// exit path 1). A budget refusal additionally NAMES its safe operator
-/// override, mirroring checkpoint-salvage's refusal text.
+/// override.
 fn fs_read_error(err: &CheckpointError, op: &str, path: &str) -> RecoverError {
     if err.kind == ErrorKind::Io {
         return RecoverError::new(node_fs_message(err.code, &err.message, op, path));
@@ -286,7 +285,7 @@ fn is_hex_shard(name: &str) -> bool {
 /// A 64-lowercase-hex content address — the shape of a record id and of a
 /// blob hash (both are filed under `<2-hex>/<64-hex>`; the
 /// engine's ids and object names are sha256 hex). Derived here, not shared
-/// with checkpoint-salvage's copy.
+/// with the engine.
 fn is_hex_address(name: &str) -> bool {
     name.len() == 64
         && name

@@ -204,12 +204,11 @@ fn batched_stats_see_every_file_exactly_once_in_order() {
     assert_eq!(got, expected);
 }
 
-/// On Linux the walk's own stat IS the stat-cache stamp: the tuple a path
-/// probe reads, field for field, so a historical row can be recorded without a
-/// second stat. Links carry none.
+/// On Linux the walk's own stat IS the stamp a stat of the path reads, field
+/// for field. Links carry none.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_walks_stat_is_the_probe_stamp() {
+fn the_walks_stat_is_the_paths_stamp() {
     let temp = TempDir::new("stamps");
     let root = temp.path();
     fs::create_dir_all(root.join("a/b")).unwrap();
@@ -230,7 +229,8 @@ fn the_walks_stat_is_the_probe_stamp() {
             checkpoint_capture::WalkEntryKind::File { size, .. } => {
                 let walked = entry.stamp.expect("a rooted lstat yields a stamp on Linux");
                 assert_eq!(walked.size(), *size);
-                let probed = checkpoint_capture::stat_cache::probe_stamp(root, &entry.path);
+                let meta = fs::symlink_metadata(root.join(&entry.path)).unwrap();
+                let probed = checkpoint_capture::StatStamp::of(&meta);
                 assert_eq!(Some(walked), probed, "{}", entry.path);
             }
             checkpoint_capture::WalkEntryKind::Link { .. } => assert!(entry.stamp.is_none()),

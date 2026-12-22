@@ -116,7 +116,7 @@ impl EntryMeta {
 }
 
 /// What one stat call says besides type, length and permission bits: the
-/// inputs of a stat-cache stamp (the same fields git's index compares).
+/// inputs of a stat stamp (the same fields git's index compares).
 /// Every field is exactly what the kernel reported, nothing derived, so two
 /// observations of an untouched file are field-for-field equal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

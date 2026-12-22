@@ -937,18 +937,10 @@ fn verify_tree(
         return Err(bad(format!("it holds {first}, which no rescue holds")));
     }
     let mut hasher = |paths: &[String]| -> Vec<saved::HashOutcome> {
-        checkpoint_capture::stat_cache::hash_files_cached_stamped(
-            &root,
-            tree,
-            paths,
-            None,
-            ByteBudget::FILES_CONTENT,
-            "ws-restore",
-            None,
-        )
-        .into_iter()
-        .map(|outcome| outcome.map_err(|err| err.code.to_string()))
-        .collect()
+        checkpoint_capture::hash_files(tree, paths, ByteBudget::FILES_CONTENT)
+            .into_iter()
+            .map(|outcome| outcome.map_err(|err| err.code.to_string()))
+            .collect()
     };
     let comparison = saved::compare(&walked.entries, manifest, &policy, &mut hasher);
     if let Some(first) = comparison.unreadable.first() {

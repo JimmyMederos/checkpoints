@@ -123,7 +123,7 @@ fn dedup_across_batches_writes_no_second_pack() {
         .with_batch(|batch| {
             let mut out = Vec::new();
             for i in 0..20 {
-                // The stat-cache fast path asks `holds`: answered by the
+                // The dedup fast path asks `holds`: answered by the
                 // pack index.
                 assert!(batch.holds(&sha256_hex(&payload(i)), payload(i).len() as u64));
                 out.push(batch.publish_bytes("files", &payload(i))?);
