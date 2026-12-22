@@ -24,7 +24,7 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
-use checkpoint_workspace::policy::{self, PolicySource, ResolvedPolicy};
+use checkpoint_workspace::policy::{self, detect::Kind, PolicySource, ResolvedPolicy};
 use checkpoint_workspace::reclaim::{save_command, selector};
 use checkpoint_workspace::{starter, tree_marker, TreeMarker};
 
@@ -257,7 +257,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
     // comes from the one capture helper in checkpoint-store.
-    let detected = detected_output(parsed, &tree, &opened.root);
+    let detected = detected_output(&tree, &opened.root);
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),
         ignore: detected.as_ref().map(|policy| policy.ignore.clone()),
@@ -374,7 +374,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         ("unchanged", JsonValue::Bool(receipt.unchanged)),
         ("root", JsonValue::from(tree.display().to_string())),
     ]);
-    lines.extend(detected.iter().flat_map(|policy| policy.lines()));
+    if let Some(policy) = &detected {
+        lines.extend(policy.lines());
+        lines.push("  that is not saved; with an empty .ckptignore here all of it is".to_string());
+        payload.set("policy", policy.to_json());
+    }
     if let Some(rescue) = &receipt.rescue_head {
         payload.set("rescue_head", JsonValue::from(rescue.as_str()));
     }
@@ -390,14 +394,17 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     Ok(0)
 }
 
-/// The build output in `tree` that the first save of `ckpt protect` leaves out
-/// though no `.ckptignore` says so, by the rules for a workspace. `None`: there is
-/// none, or a file says what is left out.
-fn detected_output(parsed: &ParsedArgs, tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
-    (parsed.command == "protect").then_some(())?;
+/// The build output in `tree` that a save leaves out though no `.ckptignore` says
+/// so, by the rules for a workspace, but for the `bin/` of .NET: settings that
+/// somebody wrote are beside the program there (`appsettings.Local.json`).
+/// `None`: there is none, or a file says what is left out.
+fn detected_output(tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
     std::fs::symlink_metadata(tree.join(checkpoint_capture::IGNORE_FILE)).err()?;
     let policy = policy::resolve(tree, store).ok()?;
-    (policy.source == PolicySource::Auto).then_some(policy)
+    if policy.source != PolicySource::Auto {
+        return None;
+    }
+    policy.without(Kind::DotnetBin)
 }
 
 /// The longest message `save -m` stores, in characters.

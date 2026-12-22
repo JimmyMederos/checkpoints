@@ -201,6 +201,12 @@ impl ResolvedPolicy {
         lines
     }
 
+    /// This detected policy without the roots of `kind`; `None`: there is no other.
+    pub fn without(mut self, kind: detect::Kind) -> Option<ResolvedPolicy> {
+        self.roots.retain(|root| root.kind != kind);
+        (!self.roots.is_empty()).then(|| detected(self.roots, self.note))
+    }
+
     /// The `policy` object of the `--json` documents (additive to schema 1):
     ///
     /// ```text
@@ -345,16 +351,7 @@ pub fn resolve_in(
         Vec::new()
     };
     if !roots.is_empty() {
-        let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
-        return Ok(ResolvedPolicy {
-            hash: Some(auto_hash(&patterns)),
-            ignore: IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), patterns),
-            source: PolicySource::Auto,
-            file: None,
-            roots,
-            note,
-            warning: None,
-        });
+        return Ok(detected(roots, note));
     }
 
     // 4. none.
@@ -368,6 +365,20 @@ pub fn resolve_in(
         warning: toolchain_warning(&tree, &fix_dir),
         note,
     })
+}
+
+/// The policy that leaves out `roots`.
+fn detected(roots: Vec<DetectedRoot>, note: Option<String>) -> ResolvedPolicy {
+    let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
+    ResolvedPolicy {
+        hash: Some(auto_hash(&patterns)),
+        ignore: IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), patterns),
+        source: PolicySource::Auto,
+        file: None,
+        roots,
+        note,
+        warning: None,
+    }
 }
 
 /// The `source` a capture under a detected policy records (where a

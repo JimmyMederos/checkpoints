@@ -710,7 +710,8 @@ make the next `load` delete what is not in it.
   store's workspace when `--root` and `--store` state the pairing.
 
 **It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
-leaves out is skipped; anything else it cannot record refuses the save, naming
+leaves out is skipped, and without that file the [build output](#detected-build-output) that
+is detected, which the output names (`policy` in `--json`); anything else it cannot record refuses the save, naming
 the path, rather than writing a checkpoint that is silently short:
 
 - a file over **256 MiB**: `files/file-too-large` (`details.size`,
@@ -1507,8 +1508,10 @@ root and none exists yet; it never touches an existing file:
 output. There is one file per project (a workspace tree may have its own, see
 below): `.ckptignore` files in subdirectories, `.gitignore` and global ignore
 files are not read. `.git`, `.jj`, `.sl` and the store itself are never saved,
-whatever the file says. Project-level `ckpt save` reads only this file; the
-build output detection below is for workspaces.
+whatever the file says. Where the project has no `.ckptignore`, `ckpt save` leaves out the
+[build output that it detects](#detected-build-output), as `ws save` does, but for the `bin/`
+of .NET, where settings that you wrote can be. It names what it leaves out; an empty
+`.ckptignore` turns that off, and all of it is saved.
 
 One pattern per line. Leading and trailing whitespace is trimmed, and blank
 lines and lines starting with `#` are skipped. **It is not gitignore:**
@@ -1666,8 +1669,8 @@ ckpt protect status                what is protected, and what is not
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
 change, and then does it: a store if there is none; the line that hides the store from
-Git; and one `ckpt save` of the project if it was never saved, without the build output that is detected. (A later
-`ckpt save` detects none: name it in `.ckptignore`.) Again is harmless. A new store has mode 0700 from the
+Git; and one `ckpt save` of the project if it was never saved. Again is harmless. A new
+store has mode 0700 from the
 first moment. The mode of one that is there is never changed: if it lets other accounts in,
 that is said, with the command that closes it. The store is the `.checkpoints` of the
 project's own folder (else `protect/store-elsewhere`: one in a worktree would go with it). Setting up refuses in a subfolder or a

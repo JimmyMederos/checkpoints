@@ -115,7 +115,7 @@ It refuses, and saves nothing, when the directory it found is not the one the
 store's last save was captured from (the project was moved or copied), when
 you are inside a workspace tree (use `ckpt ws save <name>`), or when no store
 is found. A tree identical to the head's tip writes nothing unless you pass
---allow-unchanged. What .ckptignore names is not saved.",
+--allow-unchanged. Not saved: what .ckptignore names, or else build output.",
         flags: &[
             (
                 "-m, --message <text>",

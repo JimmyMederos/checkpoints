@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`ckpt save` leaves out detected build output.** In a project without a `.ckptignore`
+  it saved `target/`, `node_modules/` and the like. It leaves them out now, as `ckpt ws
+  save` does, and names them; the `bin/` of .NET is still saved. An empty `.ckptignore`
+  saves all of it. See [docs/CLI.md](docs/CLI.md#ckptignore-what-a-save-leaves-out).
 - **`ckpt protect` saves every Git worktree of a project** (HAZARDS H213, H214; Linux), so
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and

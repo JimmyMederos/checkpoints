@@ -733,6 +733,44 @@ fn build_output_is_not_saved_where_no_file_names_it() {
 }
 
 #[test]
+fn a_plain_save_names_the_build_output_that_it_leaves_out() {
+    let world = World::new("plain");
+    let app = world.app();
+    let ignored = "target/\nbin/\nobj/\n";
+    fs::write(app.join(".git/info/exclude"), ignored).unwrap();
+    // First, so that no starter `.ckptignore` is written.
+    assert_eq!(world.ckpt(&["init"]).code, 0);
+    built(&app.join("rs/target"), 10);
+    // Settings that somebody wrote can be in the `bin/` of .NET.
+    for dir in ["bin", "obj"] {
+        fs::create_dir(app.join(dir)).unwrap();
+    }
+    fs::write(app.join("a.csproj"), "<Project/>").unwrap();
+    fs::write(app.join("obj/project.assets.json"), "{}").unwrap();
+    fs::write(app.join("bin/appsettings.Local.json"), "{}").unwrap();
+    let saved = |name: &str| {
+        let back = world.at(name);
+        let out = world.ckpt(&["materialize", "main", back.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(back.join("bin/appsettings.Local.json").exists());
+        (back.join("rs/target").exists(), back.join("obj").exists())
+    };
+    let out = world.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for said in ["/rs/target", "/obj", "not saved", "empty .ckptignore"] {
+        assert!(out.stdout.contains(said), "{said}: {}", out.stdout);
+    }
+    assert!(!out.stdout.contains("/bin"), "{}", out.stdout);
+    assert_eq!(saved("back"), (false, false));
+    let diff = world.ckpt(&["diff"]);
+    assert!(!diff.stdout.contains("target"), "{}", diff.stdout);
+    fs::write(app.join(".ckptignore"), "").unwrap();
+    let doc = world.doc(&["save"], 0);
+    assert!(doc.as_object().unwrap().get("policy").is_none());
+    assert_eq!(saved("back-all"), (true, true));
+}
+
+#[test]
 fn the_ckptignore_of_the_main_folder_alone_counts_in_every_worktree() {
     let world = World::new("inherited");
     let (app, one) = (world.app(), world.at("one"));
