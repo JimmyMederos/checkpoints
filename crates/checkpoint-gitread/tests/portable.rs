@@ -3,17 +3,13 @@
 //! Production reads use only the public reader API; Git is the fixture/oracle.
 #![cfg(any(target_os = "linux", windows))]
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use checkpoint_fs::PlatformRootedDir;
-use checkpoint_gitread::{
-    hash_object, ChangeKind, GitRepo, Limits, Oid, ReachOpts, Reason, RefSet, ReflogScope,
-    RepoKind, StatusOptions, WorktreeChangeKind,
-};
+use checkpoint_gitread::{hash_object, GitRepo, Limits, Oid, Reason, RepoKind, Result};
 
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::core::DecompressorOxide;
@@ -154,6 +150,24 @@ impl Fixture {
     }
 }
 
+/// Every `(path, blob)` of HEAD's tree, as the reader gives them.
+fn checkout(repo: &GitRepo) -> Result<Vec<(String, Vec<u8>)>> {
+    let commit = repo.resolve_commit("HEAD")?.expect("a born HEAD");
+    let mut rows = Vec::new();
+    repo.visit_tree(&repo.commit_tree(&commit)?, &mut |row| {
+        rows.push(row);
+        Ok(())
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                String::from_utf8(row.path).unwrap(),
+                repo.read_blob(&row.oid)?,
+            ))
+        })
+        .collect()
+}
+
 fn run(mut command: Command) -> Vec<u8> {
     let description = format!("{command:?}");
     let output = command
@@ -216,10 +230,7 @@ impl Drop for Fixture {
 fn unrepresentable_loose_object_limit_is_a_public_refusal() {
     let f = Fixture::new("loose-limit");
     f.seed();
-    let ordinary = f.open(&f.repo);
-    let staged_answer = ordinary.head_vs_index().unwrap();
-    let (staged, unmerged) = &*staged_answer;
-    assert!(staged.is_empty() && unmerged.is_empty());
+    assert!(f.open(&f.repo).resolve_commit("HEAD").unwrap().is_some());
     let repo = open(
         &f.repo,
         Limits {
@@ -227,7 +238,8 @@ fn unrepresentable_loose_object_limit_is_a_public_refusal() {
             ..Limits::default()
         },
     );
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repo.head_vs_index()));
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| repo.resolve_commit("HEAD")));
     assert!(
         result.is_ok(),
         "loose object limit arithmetic must not panic"
@@ -257,150 +269,24 @@ fn unrepresentable_time_limit_is_a_public_refusal() {
 }
 
 #[test]
-fn status_matches_git_for_staged_modified_deleted_and_untracked_files() {
-    let f = Fixture::new("status");
-    f.seed();
-    std::fs::write(f.repo.join("staged"), b"staged version\n").unwrap();
-    f.git(&f.repo, ["add", "staged"]);
-    std::fs::write(f.repo.join("staged"), b"later worktree version\n").unwrap();
-    std::fs::write(f.repo.join("modified"), b"modified, longer bytes\n").unwrap();
-    std::fs::remove_file(f.repo.join("deleted")).unwrap();
-    std::fs::write(f.repo.join("untracked"), b"unsaved\n").unwrap();
-    let oracle = f.git(
-        &f.repo,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    );
-    assert_eq!(
-        oracle,
-        b" D deleted\0 M modified\0MM staged\0?? untracked\0"
-    );
-    let reader = f.open(&f.repo);
-    let index_before = std::fs::read(f.repo.join(".git/index")).unwrap();
-    let status = reader.status(StatusOptions { untracked: true }).unwrap();
-    assert_eq!(status.staged.len(), 1);
-    assert_eq!(status.staged[0].path, b"staged");
-    assert_eq!(status.staged[0].kind, ChangeKind::Modified);
-    let worktree: Vec<_> = status
-        .worktree
-        .iter()
-        .map(|c| (c.path.as_slice(), c.kind))
-        .collect();
-    assert_eq!(
-        worktree,
-        [
-            (b"deleted".as_slice(), WorktreeChangeKind::Deleted),
-            (b"modified".as_slice(), WorktreeChangeKind::Modified),
-            (b"staged".as_slice(), WorktreeChangeKind::Modified),
-        ]
-    );
-    assert_eq!(status.untracked, Some(vec![b"untracked".to_vec()]));
-    assert!(status.unmerged.is_empty() && status.hidden.is_empty() && status.gitlinks.is_empty());
-    assert!(status.intent_to_add.is_empty());
-    let divergent = reader.staged_divergent().unwrap();
-    assert_eq!(divergent.len(), 1);
-    assert_eq!(divergent[0].path, b"staged");
-    assert_eq!(
-        std::fs::read(f.repo.join(".git/index")).unwrap(),
-        index_before
-    );
-    assert!(!f.repo.join(".git/index.lock").exists());
-}
-
-#[test]
-fn linked_worktree_refs_stash_and_reflog_history_match_git() {
+fn linked_worktree_location_and_head_match_git() {
     let f = Fixture::new("linked");
-    let base = f.seed();
-    std::fs::write(f.repo.join("modified"), b"second commit\n").unwrap();
-    let tip = f.commit(&f.repo, "second");
-    std::fs::write(f.repo.join("modified"), b"stash bytes\n").unwrap();
-    f.git(&f.repo, ["stash", "push", "-qm", "portable stash"]);
-    let stash = f.oid(&f.repo, "refs/stash");
-    let sibling = f.root.join("sibling");
-    let mut add = f.command(&f.repo);
-    add.args(["worktree", "add", "--detach"])
-        .arg(&sibling)
-        .arg("HEAD");
-    run(add);
+    let sibling = linked_fixture(&f);
     std::fs::write(sibling.join("modified"), b"sibling-only commit\n").unwrap();
-    let lost = f.commit(&sibling, "sibling only");
-    f.git(&sibling, ["checkout", "-q", "--detach", &tip.to_hex()]);
-
-    let reader = f.open(&f.repo);
-    assert_eq!(reader.location().kind, RepoKind::Standalone);
-    assert_eq!(reader.head().unwrap().oid, Some(tip));
-    assert_eq!(reader.head().unwrap().branch.as_deref(), Some("main"));
-    assert_eq!(
-        reader.refs().unwrap().get("refs/heads/main").unwrap().oid,
-        tip
-    );
-    assert_eq!(reader.stashes().unwrap()[0].oid, stash);
-    let reach = reader
-        .reach(&[RefSet::Head], &[RefSet::Oid(base)], ReachOpts::default())
-        .unwrap();
-    assert_eq!(reach.count, 1);
-    assert_eq!(reach.ids, [tip]);
-    assert!(!reach.ids_truncated);
-    let head_log = f.git(&f.repo, ["reflog", "show", "--format=%H", "HEAD"]);
-    assert_eq!(
-        reader.reflog("HEAD").unwrap().unwrap().len(),
-        head_log
-            .split(|b| *b == b'\n')
-            .filter(|l| !l.is_empty())
-            .count()
-    );
-    for (scope, args) in [
-        (
-            ReflogScope::Current,
-            vec![
-                "rev-list",
-                "--single-worktree",
-                "--reflog",
-                "--not",
-                "--glob=refs/*",
-            ],
-        ),
-        (
-            ReflogScope::AllWorktrees,
-            vec!["rev-list", "--reflog", "--not", "--glob=refs/*"],
-        ),
-    ] {
-        let oracle = f.git(&f.repo, args);
-        let expected: BTreeSet<_> = oracle
-            .split(|b| *b == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| Oid::from_hex(line).unwrap())
-            .collect();
-        let actual = reader.reflog_only(scope, ReachOpts::default()).unwrap();
-        assert_eq!(actual.count as usize, expected.len());
-        assert_eq!(
-            actual.ids.iter().copied().collect::<BTreeSet<_>>(),
-            expected
-        );
-        assert!(!actual.ids_truncated);
-        if scope == ReflogScope::AllWorktrees {
-            assert!(
-                actual.ids.contains(&lost),
-                "sibling-only history must be observed"
-            );
-        } else {
-            assert!(!actual.ids.contains(&lost));
-        }
-    }
-    let worktrees = reader.worktrees().unwrap();
-    assert_eq!(worktrees.len(), 2);
-    assert_eq!(worktrees.iter().filter(|w| w.is_current).count(), 1);
+    let detached = f.commit(&sibling, "sibling only");
+    let main = f.open(&f.repo);
+    assert_eq!(main.location().kind, RepoKind::Standalone);
+    assert_eq!(main.head().unwrap().oid, Some(f.oid(&f.repo, "HEAD")));
+    assert_eq!(main.head().unwrap().branch.as_deref(), Some("main"));
     let linked = f.open(&sibling);
     assert_eq!(linked.location().kind, RepoKind::Linked);
     assert!(linked.location().linked);
-    assert_eq!(linked.location().common_dir, reader.location().common_dir);
-    assert_eq!(linked.head().unwrap().oid, Some(tip));
+    assert_eq!(linked.location().common_dir, main.location().common_dir);
+    assert_eq!(linked.head().unwrap().oid, Some(detached));
     assert!(linked.head().unwrap().detached);
-    assert!(linked
-        .status(StatusOptions::default())
+    assert!(checkout(&linked)
         .unwrap()
-        .modified()
-        .unwrap()
-        .is_empty());
+        .contains(&("modified".to_string(), b"sibling-only commit\n".to_vec())));
 }
 
 fn linked_fixture(f: &Fixture) -> PathBuf {
@@ -491,9 +377,9 @@ fn linked_common_directory_never_follows_a_symlink_in_the_registry_walk() {
 }
 
 #[test]
-fn packed_objects_and_packed_refs_preserve_exact_history_and_status() {
+fn packed_objects_and_packed_refs_read_as_git_s() {
     let f = Fixture::new("packed");
-    let base = f.seed();
+    f.seed();
     for i in 0..12 {
         let data = format!("{}\nrevision {i}\n", "repeated content\n".repeat(2048));
         std::fs::write(f.repo.join("modified"), data).unwrap();
@@ -517,59 +403,16 @@ fn packed_objects_and_packed_refs_preserve_exact_history_and_status() {
         .any(|e| e.unwrap().path().extension() == Some(OsStr::new("pack"))));
     assert!(f.repo.join(".git/packed-refs").is_file());
     let reader = f.open(&f.repo);
-    assert_eq!(reader.branch_tip("main").unwrap(), Some(tip));
-    assert!(reader.commit_exists(&tip).unwrap());
-    assert_eq!(
-        reader.resolve_set(&RefSet::Tags).unwrap().as_slice(),
-        &[tip]
-    );
-    let actual = reader
-        .reach(&[RefSet::Head], &[RefSet::Oid(base)], ReachOpts::default())
-        .unwrap();
-    let oracle = f.git(
-        &f.repo,
-        ["rev-list", "HEAD", &format!("^{}", base.to_hex())],
-    );
-    let expected: BTreeSet<_> = oracle
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| Oid::from_hex(line).unwrap())
-        .collect();
-    assert_eq!(actual.count, 12);
-    assert_eq!(
-        actual.ids.iter().copied().collect::<BTreeSet<_>>(),
-        expected
-    );
-    assert!(!actual.ids_truncated);
-    assert!(reader.head_vs_index().unwrap().0.is_empty());
-    assert!(reader
-        .status(StatusOptions::default())
-        .unwrap()
-        .modified()
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn damaged_index_checksum_is_a_typed_public_refusal() {
-    let f = Fixture::new("index");
-    f.seed();
-    assert_eq!(f.open(&f.repo).index().unwrap().entries.len(), 4);
-    let index_path = f.repo.join(".git/index");
-    let mut index = std::fs::read(&index_path).unwrap();
-    *index.last_mut().unwrap() ^= 1;
-    std::fs::write(index_path, index).unwrap();
-    assert_eq!(
-        f.open(&f.repo).index().unwrap_err().reason,
-        Reason::CorruptIndex
-    );
-    assert_eq!(
-        f.open(&f.repo)
-            .status(StatusOptions::default())
-            .unwrap_err()
-            .reason,
-        Reason::CorruptIndex
-    );
+    for name in ["main", "refs/heads/main", "fixture-tag"] {
+        assert_eq!(reader.resolve_commit(name).unwrap(), Some(tip), "{name}");
+    }
+    // Every revision's blob, most of them deltas.
+    for back in 0..12 {
+        let name = format!("HEAD~{back}:modified");
+        let bytes = reader.read_blob(&f.oid(&f.repo, &name)).unwrap();
+        assert_eq!(bytes, f.git(&f.repo, ["cat-file", "blob", &name]), "{name}");
+    }
+    assert_eq!(checkout(&reader).unwrap().len(), 4);
 }
 
 #[test]
@@ -592,21 +435,21 @@ fn loose_object_expansion_limit_is_a_typed_public_refusal() {
         },
     );
     assert_eq!(
-        reader.commit_exists(&claimed).unwrap_err().reason,
+        reader.commit_tree(&claimed).unwrap_err().reason,
         Reason::InflateBomb
     );
 }
 
 #[test]
-fn matching_stored_trees_are_still_validated_before_omitting_output() {
+fn damaged_stored_trees_refuse_the_visit() {
     for name in ["HEAD^{tree}", "HEAD:dir"] {
         for remove in [false, true] {
             let f = Fixture::new("tree");
             f.seed();
-            let before = f.open(&f.repo);
-            assert!(before.head_vs_index().unwrap().0.is_empty());
-            assert!(before.staged_divergent().unwrap().is_empty());
-            drop(before);
+            let expected: Vec<_> = ["deleted", "dir/kept", "modified", "staged"]
+                .map(|name| (name.to_string(), format!("base {name}\n").into_bytes()))
+                .into();
+            assert_eq!(checkout(&f.open(&f.repo)).unwrap(), expected);
             let hex = f.oid(&f.repo, name).to_hex();
             let object = f.repo.join(".git/objects").join(&hex[..2]).join(&hex[2..]);
             assert!(object.is_file(), "fixture requires the loose matching tree");
@@ -619,19 +462,8 @@ fn matching_stored_trees_are_still_validated_before_omitting_output() {
                 std::fs::write(&object, b"damaged zlib stream").unwrap();
                 Reason::CorruptObject
             };
-            let reader = f.open(&f.repo);
             assert_eq!(
-                reader.head_vs_index().unwrap_err().reason,
-                reason,
-                "{name}, remove={remove}"
-            );
-            assert_eq!(
-                reader.status(StatusOptions::default()).unwrap_err().reason,
-                reason,
-                "{name}, remove={remove}"
-            );
-            assert_eq!(
-                reader.staged_divergent().unwrap_err().reason,
+                checkout(&f.open(&f.repo)).unwrap_err().reason,
                 reason,
                 "{name}, remove={remove}"
             );
@@ -680,13 +512,9 @@ fn actual_loose_read_uses_caller_budget_and_can_admit_a_small_decode() {
             ..Limits::default()
         },
     );
-    assert!(repo.config().entries().is_empty());
     assert_eq!(repo.location().git_dir_text, ".git");
     assert_eq!(repo.location().common_dir_text, ".git");
-    assert!(
-        !repo.commit_exists(&oid).unwrap(),
-        "known valid blob is not a commit"
-    );
+    assert_eq!(repo.read_blob(&oid).unwrap(), body);
     let repo = open(
         fixture.repo.as_path(),
         Limits {
@@ -695,13 +523,15 @@ fn actual_loose_read_uses_caller_budget_and_can_admit_a_small_decode() {
         },
     );
     assert_eq!(
-        repo.commit_exists(&oid).unwrap_err().reason,
+        repo.read_blob(&oid).unwrap_err().reason,
         Reason::BudgetMemory
     );
-    assert!(!fixture
+    let error = fixture
         .open(fixture.repo.as_path())
-        .commit_exists(&oid)
-        .unwrap());
+        .commit_tree(&oid)
+        .unwrap_err();
+    assert_eq!(error.reason, Reason::CorruptObject);
+    assert!(error.detail.contains("not a commit"), "{error}");
 }
 
 #[test]
@@ -712,7 +542,7 @@ fn checksum_validation_precedes_header_validation_on_public_read() {
     install_loose_object(fixture.repo.as_path(), oid, &compressed);
     let error = fixture
         .open(fixture.repo.as_path())
-        .commit_exists(&oid)
+        .read_blob(&oid)
         .unwrap_err();
     assert_eq!(error.reason, Reason::CorruptObject);
     assert!(error.to_string().contains("no header"));
@@ -720,42 +550,11 @@ fn checksum_validation_precedes_header_validation_on_public_read() {
     install_loose_object(fixture.repo.as_path(), oid, &compressed);
     let error = fixture
         .open(fixture.repo.as_path())
-        .commit_exists(&oid)
+        .read_blob(&oid)
         .unwrap_err();
     assert_eq!(error.reason, Reason::CorruptObject);
     assert!(
         error.to_string().contains("inflate failed"),
         "checksum must fail before header: {error}"
-    );
-}
-
-#[test]
-fn real_git_loose_status_and_history_remain_exact() {
-    let fixture = Fixture::new("loose-inflate");
-    let root = fixture.repo.as_path();
-    std::fs::create_dir(root.join("dir")).unwrap();
-    std::fs::write(root.join("dir/file"), b"tracked\n").unwrap();
-    fixture.git(root, ["add", "."]);
-    fixture.git(root, ["commit", "-qm", "loose fixture"]);
-    let oid = fixture.oid(root, "HEAD");
-    let repo = fixture.open(root);
-    assert!(repo.commit_exists(&oid).unwrap());
-    let staged_answer = repo.head_vs_index().unwrap();
-    let (staged, conflicts) = &*staged_answer;
-    assert!(staged.is_empty() && conflicts.is_empty());
-    assert!(repo
-        .status(StatusOptions::default())
-        .unwrap()
-        .staged
-        .is_empty());
-    let reach = repo.reach_oids(&[oid], &[], ReachOpts::default()).unwrap();
-    assert_eq!(reach.count, 1);
-    std::fs::write(root.join("dir/file"), b"changed\n").unwrap();
-    assert_eq!(
-        repo.status(StatusOptions::default())
-            .unwrap()
-            .worktree
-            .len(),
-        1
     );
 }

@@ -1,6 +1,6 @@
 //! Refusals that need hand-made bytes: decompression bombs, deep delta
 //! chains and cycles in packs git would never write; links planted inside
-//! `.git` and in the work tree; linked-worktree registry tampering; the time
+//! `.git`; linked-worktree registry tampering; the time
 //! and memory budgets.
 #![cfg(target_os = "linux")]
 
@@ -12,7 +12,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use checkpoint_gitread::{GitRepo, Limits, Oid, ReachOpts, Reason, RefSet, StatusOptions};
+use checkpoint_gitread::{GitRepo, Limits, Oid, Reason};
 use common::packgen::*;
 use common::*;
 
@@ -64,7 +64,7 @@ fn pack_index_large_offsets_are_confined_to_their_table() {
         idx.extend(&original[trailer..trailer + 20]);
         idx.extend(checkpoint_gitread::sha1(&idx).unwrap());
         install_pack(&repo, &pack, &idx);
-        let err = open_repo(&repo).unwrap().commit_exists(&id).unwrap_err();
+        let err = open_repo(&repo).unwrap().commit_tree(&id).unwrap_err();
         assert_eq!(err.reason, Reason::CorruptPack);
         assert!(err.detail.ends_with(": large offset out of range"), "{err}");
     }
@@ -75,7 +75,7 @@ fn pack_index_large_offsets_are_confined_to_their_table() {
     idx.extend(&original[trailer..trailer + 20]);
     idx.extend(checkpoint_gitread::sha1(&idx).unwrap());
     install_pack(&repo, &pack, &idx);
-    assert!(open_repo(&repo).unwrap().commit_exists(&id).unwrap());
+    open_repo(&repo).unwrap().commit_tree(&id).unwrap();
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn ofs_delta_base_into_pack_header_is_refused() {
         assert_eq!(offsets[0], 12);
         let idx = build_idx(&pack, &[(id, offsets[0])]);
         install_pack(&repo, &pack, &idx);
-        let err = open_repo(&repo).unwrap().commit_exists(&id).unwrap_err();
+        let err = open_repo(&repo).unwrap().commit_tree(&id).unwrap_err();
         assert_eq!(err.reason, Reason::CorruptPack, "target {target}: {err}");
         assert!(
             err.detail.ends_with(": an ofs-delta base outside the pack"),
@@ -140,13 +140,8 @@ fn a_delta_chain_within_the_limit_resolves_and_verifies() {
     let tip = delta_chain(&repo, 60);
     point_main_at(&repo, &tip);
     let r = open_repo(&repo).unwrap();
-    assert!(r.commit_exists(&tip).unwrap());
-    assert_eq!(
-        r.reach_oids(&[tip], &[], ReachOpts::default())
-            .unwrap()
-            .count,
-        1
-    );
+    assert_eq!(r.resolve_commit("main").unwrap(), Some(tip));
+    r.commit_tree(&tip).unwrap();
 }
 
 #[test]
@@ -168,7 +163,7 @@ fn a_delta_chain_past_the_limit_is_refused() {
     )
     .unwrap();
     assert_eq!(
-        r.commit_exists(&tip).unwrap_err().reason,
+        r.commit_tree(&tip).unwrap_err().reason,
         Reason::DeltaTooDeep
     );
 }
@@ -193,7 +188,7 @@ fn a_ref_delta_cycle_is_refused() {
     );
     point_main_at(&repo, &a);
     let r = open_repo(&repo).unwrap();
-    assert_eq!(r.commit_exists(&a).unwrap_err().reason, Reason::Cycle);
+    assert_eq!(r.commit_tree(&a).unwrap_err().reason, Reason::Cycle);
 }
 
 #[test]
@@ -218,7 +213,7 @@ fn ofs_delta_with_a_base_outside_the_pack_is_refused() {
         point_main_at(&repo, &a);
         let r = open_repo(&repo).unwrap();
         assert_eq!(
-            r.commit_exists(&a).unwrap_err().reason,
+            r.commit_tree(&a).unwrap_err().reason,
             Reason::CorruptPack,
             "distance {distance}"
         );
@@ -246,7 +241,7 @@ fn a_pack_entry_that_expands_past_its_declared_size_is_a_bomb() {
     install_pack(&repo, &pack, &build_idx(&pack, &[(a, offs[0])]));
     point_main_at(&repo, &a);
     let r = open_repo(&repo).unwrap();
-    assert_eq!(r.commit_exists(&a).unwrap_err().reason, Reason::InflateBomb);
+    assert_eq!(r.commit_tree(&a).unwrap_err().reason, Reason::InflateBomb);
 }
 
 #[test]
@@ -266,7 +261,7 @@ fn an_entry_declaring_more_than_the_object_cap_is_refused_unread() {
     install_pack(&repo, &pack, &build_idx(&pack, &[(a, offs[0])]));
     point_main_at(&repo, &a);
     let r = open_repo(&repo).unwrap();
-    assert_eq!(r.commit_exists(&a).unwrap_err().reason, Reason::BudgetSize);
+    assert_eq!(r.commit_tree(&a).unwrap_err().reason, Reason::BudgetSize);
 }
 
 #[test]
@@ -283,7 +278,7 @@ fn an_object_that_does_not_hash_to_its_id_is_corrupt() {
     point_main_at(&repo, &claimed);
     let r = open_repo(&repo).unwrap();
     assert_eq!(
-        r.commit_exists(&claimed).unwrap_err().reason,
+        r.commit_tree(&claimed).unwrap_err().reason,
         Reason::CorruptObject
     );
 }
@@ -313,7 +308,7 @@ fn a_loose_object_that_expands_past_the_cap_is_a_bomb() {
         },
     )
     .unwrap();
-    assert_eq!(r.commit_exists(&a).unwrap_err().reason, Reason::InflateBomb);
+    assert_eq!(r.commit_tree(&a).unwrap_err().reason, Reason::InflateBomb);
 }
 
 #[test]
@@ -328,76 +323,39 @@ fn a_symbolic_ref_loop_is_refused() {
     std::fs::write(repo.join(".git/refs/heads/a"), "ref: refs/heads/b\n").unwrap();
     std::fs::write(repo.join(".git/refs/heads/b"), "ref: refs/heads/a\n").unwrap();
     let r = open_repo(&repo).unwrap();
-    assert_eq!(r.refs().unwrap_err().reason, Reason::Cycle);
-    assert_eq!(r.ref_oid("refs/heads/a").unwrap_err().reason, Reason::Cycle);
+    // HEAD names a healthy branch, but the ref list it is read from does not
+    // resolve.
+    assert_eq!(r.head().unwrap_err().reason, Reason::Cycle);
+    assert_eq!(
+        r.resolve_commit("refs/heads/a").unwrap_err().reason,
+        Reason::Cycle
+    );
 }
 
 #[test]
-fn history_walks_stop_at_their_limits() {
+fn opening_stops_at_the_time_and_memory_limits() {
     if !have_git() {
         println!("SKIPPED (git is not installed)");
         return;
     }
     let s = Scratch::new("limits");
     let repo = init(&s, "r");
-    // 40 commits written with fast-import-free plumbing.
-    std::fs::write(repo.join("f"), b"x").unwrap();
-    assert!(git(&repo, &["add", "f"]).is_some());
-    for i in 0..40 {
-        assert!(git(&repo, &["commit", "-qm", &format!("c{i}"), "--allow-empty"]).is_some());
-    }
-    let tight = Limits {
-        max_commits: 10,
-        ..Limits::default()
-    };
-    let r = open_repo_with(&repo, tight).unwrap();
+    commit(&repo);
+    let refused = |limits| open_repo_with(&repo, limits).err().expect("refused").reason;
     assert_eq!(
-        r.reach(&[RefSet::Head], &[], ReachOpts::default())
-            .unwrap_err()
-            .reason,
-        Reason::BudgetCount
-    );
-    // The same walk under a generous limit is exact, and ids are capped but the count is not.
-    let r = open_repo(&repo).unwrap();
-    let all = r
-        .reach(&[RefSet::Head], &[], ReachOpts { max_ids: 5 })
-        .unwrap();
-    assert_eq!((all.count, all.ids.len(), all.ids_truncated), (40, 5, true));
-    // Bounded file reads enforce the existing per-call time budget during
-    // opening too, before a zero-budget caller can reach the object store.
-    let e = match open_repo_with(
-        &repo,
-        Limits {
+        refused(Limits {
             time: Duration::ZERO,
             ..Limits::default()
-        },
-    ) {
-        Err(e) => e,
-        Ok(_) => panic!("opening must enforce its zero time budget"),
-    };
-    assert_eq!(e.reason, Reason::BudgetTime);
-    // A memory budget too small for the index.
-    let e = match open_repo_with(
-        &repo,
-        Limits {
+        }),
+        Reason::BudgetTime
+    );
+    assert_eq!(
+        refused(Limits {
             memory: 64,
             ..Limits::default()
-        },
-    ) {
-        Err(e) => e,
-        Ok(r) => r.index().unwrap_err(),
-    };
-    assert_eq!(e.reason, Reason::BudgetMemory);
-    // A file cap: an index over the cap.
-    let r = open_repo_with(
-        &repo,
-        Limits {
-            max_index: 10,
-            ..Limits::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(r.index().unwrap_err().reason, Reason::BudgetSize);
+        }),
+        Reason::BudgetMemory
+    );
 }
 
 // ---- links inside .git ----------------------------------------------------
@@ -472,49 +430,18 @@ fn links_inside_the_git_directory_are_never_followed() {
             },
             &[Reason::BadRef, Reason::Layout],
         ),
-        (
-            "index",
-            |g, o| {
-                std::fs::copy(g.join("index"), o.join("index")).unwrap();
-                std::fs::remove_file(g.join("index")).unwrap();
-                symlink(o.join("index"), g.join("index")).unwrap();
-            },
-            &[Reason::Layout],
-        ),
-        (
-            "logs",
-            |g, o| {
-                std::process::Command::new("cp")
-                    .arg("-a")
-                    .arg(g.join("logs"))
-                    .arg(o.join("logs"))
-                    .status()
-                    .unwrap();
-                std::fs::remove_dir_all(g.join("logs")).unwrap();
-                symlink(o.join("logs"), g.join("logs")).unwrap();
-            },
-            &[Reason::Layout],
-        ),
     ];
     for (i, (name, mutate, accepted)) in cases.iter().enumerate() {
         let repo = init(&s, &format!("r{i}"));
         commit(&repo);
-        assert!(git(&repo, &["stash", "list"]).is_some());
-        std::fs::write(repo.join("a.txt"), b"two\n").unwrap();
-        assert!(git(&repo, &["stash", "-q"]).is_some());
         let o = outside.join(format!("o{i}"));
         std::fs::create_dir_all(&o).unwrap();
         mutate(&repo.join(".git"), &o);
         let outcome = match open_repo(&repo) {
             Err(e) => Some(e),
-            Ok(r) => {
-                // Anything that reads the damaged part must refuse; collect
-                // the first refusal over the whole API.
-                ours(&r)
-                    .into_iter()
-                    .find_map(|(_, x)| x.err())
-                    .or_else(|| r.status(StatusOptions::default()).err())
-            }
+            // Anything that reads the damaged part must refuse; take the
+            // first refusal over the whole API.
+            Ok(r) => ours(&r).into_iter().find_map(|(_, x)| x.err()),
         };
         let e = outcome.unwrap_or_else(|| {
             panic!("{name}: a link inside .git was followed (every call answered)")
@@ -546,41 +473,6 @@ fn a_fifo_where_a_git_file_belongs_does_not_hang_and_is_refused() {
         .success());
     let e = open_repo(&repo).err().expect("refused");
     assert_eq!(e.reason, Reason::Layout);
-}
-
-// ---- links inside the work tree ---------------------------------------------
-
-#[test]
-fn a_directory_swapped_for_a_link_is_deleted_not_followed() {
-    if !have_git() {
-        println!("SKIPPED (git is not installed)");
-        return;
-    }
-    let s = Scratch::new("wt-link");
-    let repo = init(&s, "r");
-    std::fs::create_dir_all(repo.join("src")).unwrap();
-    std::fs::write(repo.join("src/b.txt"), b"same bytes\n").unwrap();
-    assert!(git(&repo, &["add", "."]).is_some());
-    assert!(git(&repo, &["commit", "-qm", "c"]).is_some());
-    // An outside directory holding the very same bytes.
-    let outside = s.path().join("outside");
-    std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(outside.join("b.txt"), b"same bytes\n").unwrap();
-    std::fs::remove_dir_all(repo.join("src")).unwrap();
-    symlink(&outside, repo.join("src")).unwrap();
-    let r = open_repo(&repo).unwrap();
-    let st = r.status(StatusOptions::default()).unwrap();
-    assert!(
-        st.worktree.iter().any(|c| c.path == b"src/b.txt"),
-        "the file behind a swapped link must not count as present: {:?}",
-        st.worktree
-    );
-    // And a file swapped for a link to identical bytes is a type change.
-    std::fs::remove_file(repo.join("src")).unwrap();
-    std::fs::create_dir_all(repo.join("src")).unwrap();
-    symlink(outside.join("b.txt"), repo.join("src/b.txt")).unwrap();
-    let st = r.status(StatusOptions::default()).unwrap();
-    assert!(st.worktree.iter().any(|c| c.path == b"src/b.txt"));
 }
 
 // ---- linked-worktree registry tampering -----------------------------------------

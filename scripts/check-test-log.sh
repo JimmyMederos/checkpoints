@@ -10,10 +10,6 @@ plain() { sed -E $'s/\033\\[[0-9;]*m//g; s/\r$//' "$log"; }
 case "$mode" in
     no-skips)
         plain | awk '
-            # These four tests need operator-supplied Git corpora.
-            {
-                sub(/SKIP-LOUD: optional corpus absent for (gitea_matches_git|linux_shallow_matches_git_and_refuses_history|checkpoints_snapshot_matches_git|status_on_the_linux_corpus_against_git)$/, "")
-            }
             # SKIP-BY-GIT describes an expected inapplicable matrix action.
             /SKIP(PED|-LOUD)?([[:space:](:]|$)/ || /WARNING: EACCES test skipped/ {
                 print NR ":" $0

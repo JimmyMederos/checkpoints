@@ -6,10 +6,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
 cat >"$log" <<'LOG'
-test gitea_matches_git ... SKIP-LOUD: optional corpus absent for gitea_matches_git
-SKIP-LOUD: optional corpus absent for linux_shallow_matches_git_and_refuses_history
-SKIP-LOUD: optional corpus absent for checkpoints_snapshot_matches_git
-SKIP-LOUD: optional corpus absent for status_on_the_linux_corpus_against_git
+test sample ... ok
 SKIP-BY-GIT git ["add", "owner-staged.txt"]: index is read-only
 LOG
 "$check" no-skips "$log"
@@ -23,9 +20,7 @@ for marker in \
     'SKIP mount_test: cannot create mount' \
     'SKIP-LOUD: could not create a junction' \
     'SKIP-LOUD: running as root, chmod-based denial is ineffective' \
-    'WARNING: EACCES test skipped — running with privileges that bypass file modes' \
-    'SKIP-LOUD: optional corpus absent for unlisted_test' \
-    'SKIP-LOUD: could not create a symlink SKIP-LOUD: optional corpus absent for gitea_matches_git'
+    'WARNING: EACCES test skipped — running with privileges that bypass file modes'
 do
     printf 'test sample ... \033[1m%s\033[0m\r\n' "$marker" >"$log"
     if "$check" no-skips "$log" >/dev/null; then
