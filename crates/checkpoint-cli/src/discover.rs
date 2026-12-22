@@ -39,7 +39,7 @@ pub(crate) enum Stopped {
 }
 
 impl Stopped {
-    fn describe(&self) -> String {
+    pub(crate) fn describe(&self) -> String {
         match self {
             Stopped::TopOfFilesystem => "the top of the filesystem".to_string(),
             Stopped::AboveHome(home_parent) => format!(
@@ -548,25 +548,14 @@ pub(crate) struct StoreLocation {
     pub path: PathBuf,
     pub origin: Origin,
     /// Set when the search ended without finding a store.
-    pub not_found: Option<(PathBuf, Stopped)>,
+    pub not_found: Option<NotFound>,
 }
 
-/// The refusal for a search that found nothing.
-pub(crate) fn not_found_refusal(start: &Path, stopped: &Stopped) -> CliError {
-    refusal(
-        "cli/no-project",
-        format!(
-            "no store found in {} or the directories above it (the search stopped at {}) \
-             — run `ckpt init --project <id>` in the project directory first, or pass --store <dir>",
-            start.display(),
-            stopped.describe()
-        ),
-        JsonObject::from([
-            ("searched_from", JsonValue::from(start.display().to_string())),
-            ("store", JsonValue::from(start.join(DEFAULT_STORE_DIR).display().to_string())),
-        ]),
-    )
-    .into()
+/// [`Search::NotFound`].
+pub(crate) struct NotFound {
+    pub start: PathBuf,
+    pub stopped: Stopped,
+    pub workspace_tree: Option<PathBuf>,
 }
 
 #[cfg(test)]

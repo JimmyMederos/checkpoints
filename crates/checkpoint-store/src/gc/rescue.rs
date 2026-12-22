@@ -118,6 +118,13 @@ pub(crate) struct RescuePlan {
     pub outside_bound: Vec<OutsideBound>,
 }
 
+impl RescuePlan {
+    /// The names of the heads to close, for a mark as if they were closed.
+    pub(crate) fn closing(&self) -> Vec<String> {
+        self.close.iter().map(|row| row.name.clone()).collect()
+    }
+}
+
 pub(crate) struct Skipped {
     pub name: String,
     pub checkpoint_id: String,

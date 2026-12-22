@@ -34,8 +34,8 @@ use checkpoint_reconcile::execute::{
     RestoreContext,
 };
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
-use checkpoint_reconcile::LiveTreeAuthority;
-use checkpoint_store::verbs::{load_head, LoadArgs};
+use checkpoint_reconcile::{rescue_ref_or_none, LiveTreeAuthority};
+use checkpoint_store::verbs::{load_head, FilesBefore, LoadArgs};
 use checkpoint_store::Publisher;
 
 use crate::interrupted::{
@@ -54,8 +54,8 @@ const RESCUE_BASIS: &str = "load";
 /// A loud-or-quiet note riding back beside the outcome.
 #[derive(Debug, Clone)]
 pub struct Notice {
-    pub level: &'static str,
-    pub code: &'static str,
+    pub level: String,
+    pub code: String,
     pub message: String,
 }
 
@@ -137,6 +137,8 @@ pub struct LoadOutcome {
     pub deleted: Vec<String>,
     pub written: Vec<String>,
     pub verified: Vec<String>,
+    /// The files among `verified` whose mode the run set.
+    pub mode_repaired: Vec<String>,
 }
 
 fn refuse(
@@ -147,10 +149,24 @@ fn refuse(
     error::refusal(code, message, detail)
 }
 
+/// A notice of the store, whatever it is about: it comes after the change was
+/// made, so one this code does not know is passed on and never an error.
+fn notice_from_row(row: JsonObject) -> Notice {
+    let text = |key| {
+        let value = row.get(key).and_then(JsonValue::as_str);
+        value.unwrap_or_default().to_string()
+    };
+    Notice {
+        level: text("level"),
+        code: text("code"),
+        message: text("message"),
+    }
+}
+
 fn notice_value(notice: &Notice) -> JsonValue {
     JsonValue::Object(JsonObject::from([
-        ("level", JsonValue::from(notice.level)),
-        ("code", JsonValue::from(notice.code)),
+        ("level", JsonValue::from(notice.level.as_str())),
+        ("code", JsonValue::from(notice.code.as_str())),
         ("message", JsonValue::from(notice.message.as_str())),
     ]))
 }
@@ -476,6 +492,7 @@ where
                 deleted: vec![],
                 written: vec![],
                 verified: vec![],
+                mode_repaired: vec![],
             });
         }
         // The head move is held against a restore that would start under it
@@ -502,6 +519,7 @@ where
                 name,
                 expect_tip,
                 confirm: yes,
+                files_before: FilesBefore::Untouched,
             },
         )?;
         return Ok(LoadOutcome {
@@ -513,7 +531,12 @@ where
             files_state,
             files: pointer_context,
             current: Some(moved.current),
-            notices: notice.into_iter().collect(),
+            notices: moved
+                .notices
+                .into_iter()
+                .map(notice_from_row)
+                .chain(notice)
+                .collect(),
             sentence: None,
             lines: vec![],
             announcement: None,
@@ -525,6 +548,7 @@ where
             deleted: vec![],
             written: vec![],
             verified: vec![],
+            mode_repaired: vec![],
         });
     }
 
@@ -623,6 +647,7 @@ where
             deleted: vec![],
             written: vec![],
             verified: vec![],
+            mode_repaired: vec![],
         });
     }
 
@@ -705,7 +730,7 @@ where
         thresholds,
         &ctx,
     )?;
-    let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
+    let rescue_ref = rescue_ref_or_none(executed.rescue_ref.clone());
 
     // THE ORDER-LAW WINDOW (declared Rust advantage): files are at the
     // save point and `current` is unmoved. A kill here recovers by simply
@@ -713,6 +738,15 @@ where
     // nothing, and the pointer completes.
     checkpoint_store::seam::crash_point("load:files-restored-current-unmoved");
 
+    // The files from before the load BEGAN: a `--continue` made a rescue of its
+    // own, of the half-loaded files, and the record it finishes has the first.
+    let first = match &run.supersede {
+        Some(begun) => rescue_ref_or_none(Some(begun.rescue_ref.clone())),
+        None => rescue_ref.clone(),
+    };
+    let files_before = first
+        .as_deref()
+        .map_or(FilesBefore::None, FilesBefore::Saved);
     let moved = load_head(
         publisher,
         now,
@@ -720,6 +754,7 @@ where
             name,
             expect_tip: Some(&pinned_tip),
             confirm: true,
+            files_before,
         },
     )?;
 
@@ -768,7 +803,11 @@ where
         files_state: "restored",
         files: files_context,
         current: Some(moved.current),
-        notices: vec![],
+        notices: rescue
+            .notices_and(moved.notices)
+            .into_iter()
+            .map(notice_from_row)
+            .collect(),
         sentence: Some(sentence),
         lines: vec![checkpoint_reconcile::rescue_sentence(
             "pre-load",
@@ -784,6 +823,7 @@ where
         deleted: executed.deleted,
         written: executed.written,
         verified: executed.verified,
+        mode_repaired: executed.mode_repaired,
     })
 }
 
@@ -804,8 +844,8 @@ fn prepare_files(
         let short: String = record_id.as_str().chars().take(8).collect();
         return Ok(FilesHalf::CannotTell {
             notice: Notice {
-                level: "loud",
-                code: "load/files-cannot-tell",
+                level: "loud".to_string(),
+                code: "load/files-cannot-tell".to_string(),
                 message: format!(
                     "the record for {short} has been collected, so whether this \
                      save file held any files is UNKNOWABLE — your working tree \
@@ -833,8 +873,8 @@ fn prepare_files(
             if e.code == "lane/absent" {
                 return Ok(FilesHalf::Absent {
                     notice: Notice {
-                        level: "notice",
-                        code: "load/files-absent",
+                        level: "notice".to_string(),
+                        code: "load/files-absent".to_string(),
                         message: format!(
                             "save file \"{head_name}\" carries no files lane, so \
                              there is nothing to put back — your working tree was \
@@ -889,10 +929,10 @@ fn prepare_files(
     )?;
     planned.plan.source_tip = Some(witness_source(store_root_real, head_name)?);
 
-    // The rescue uses the SOURCE capture's ignore set: paths the capture
-    // ignored were never in the manifest, so they are not at risk from
-    // restoring it.
-    let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?;
+    // The rescue leaves out what the plan leaves alone: what the checkpoint's
+    // rules or this directory's name. What is replaced is in it even so.
+    let ignore = crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Load)?
+        .with_patterns(&planned.plan.current_ignore.patterns);
     let captured = captured_store_paths(store)?;
 
     Ok(FilesHalf::Restored(Box::new(RestoredFiles {
@@ -927,10 +967,14 @@ pub fn load_sentence(
     } else {
         String::new()
     };
+    let mode_clause = match announcement.mode_changes.len() {
+        0 => String::new(),
+        n => format!(", and the mode of {n} file(s) will be set"),
+    };
     format!(
         "Loading save file \"{name}\"{leaving}. This RESTORES YOUR FILES to that \
          save point in {}: {deletes} file(s) will be DELETED ({} bytes) and \
-         {writes} written{overwrite_clause}. The tree you have right now is \
+         {writes} written{overwrite_clause}{mode_clause}. The tree you have right now is \
          rescued onto its own head BEFORE anything is deleted.",
         root.display(),
         announcement.total_bytes()

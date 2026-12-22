@@ -3,7 +3,6 @@
 use checkpoint_format::value::{JsonObject, JsonValue};
 use checkpoint_format::RecordId;
 use checkpoint_history::error::Error;
-use checkpoint_history::records::EntryState;
 use checkpoint_history::store::StoreReader;
 use checkpoint_history::{head_storage, name_is_current, CurrentHead};
 
@@ -84,29 +83,35 @@ pub fn list_heads_answer(store: &StoreReader, against: &str) -> Result<JsonValue
             .checkpoints
             .map(JsonValue::Int)
             .unwrap_or(JsonValue::Null);
-        let tip = store
+        // A damaged tip is a row that says so: it must not hide the others.
+        let tip = match store
             .records
-            .read_if_present(&RecordId::new(checkpoint_id.to_string())?)?;
-        let (short_serial, ts) = match tip.state {
-            EntryState::Present => {
-                let record = tip.record.as_ref().expect("present entry");
-                (
-                    record
-                        .value()
-                        .get("short_serial")
-                        .cloned()
-                        .unwrap_or(JsonValue::Null),
-                    record.value().get("ts").cloned().unwrap_or(JsonValue::Null),
-                )
-            }
-            EntryState::Pruned => (JsonValue::Null, JsonValue::Null),
+            .read_if_present(&RecordId::new(checkpoint_id.to_string())?)
+        {
+            Err(error) if error.is_damaged_record() => None,
+            read => Some(read?),
+        };
+        let tip_state = tip.as_ref().map_or("damaged", |tip| tip.state.as_str());
+        let (short_serial, ts) = match tip.and_then(|tip| tip.record) {
+            Some(record) => (
+                record
+                    .value()
+                    .get("short_serial")
+                    .cloned()
+                    .unwrap_or(JsonValue::Null),
+                record.value().get("ts").cloned().unwrap_or(JsonValue::Null),
+            ),
+            None => (JsonValue::Null, JsonValue::Null),
         };
         let divergence = match &baseline {
             Some(base) if field(base, "name").and_then(JsonValue::as_str) != Some(name) => {
                 let base_id = field(base, "checkpoint_id")
                     .and_then(JsonValue::as_str)
                     .unwrap_or_default();
-                store.divergence(checkpoint_id, base_id, None)?.to_json()
+                match store.divergence(checkpoint_id, base_id, None) {
+                    Err(error) if error.is_damaged_record() => JsonValue::Null,
+                    counted => counted?.to_json(),
+                }
             }
             _ => JsonValue::Null,
         };
@@ -131,7 +136,7 @@ pub fn list_heads_answer(store: &StoreReader, against: &str) -> Result<JsonValue
             ),
             ("checkpoint_id", JsonValue::from(checkpoint_id)),
             ("short_serial", short_serial),
-            ("tip_state", JsonValue::from(tip.state.as_str())),
+            ("tip_state", JsonValue::from(tip_state)),
             ("ts", ts),
             ("divergence", divergence),
         ])));

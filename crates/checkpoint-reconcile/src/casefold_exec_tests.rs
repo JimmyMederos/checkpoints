@@ -83,7 +83,6 @@ fn check(
     entries: &[ManifestEntry],
     delete_paths: &[String],
     announcement: &Announcement,
-    mode_repairs: &[String],
     rewrite_files: bool,
     skipped: &HashSet<&str>,
 ) -> Result<(), CheckpointError> {
@@ -93,7 +92,6 @@ fn check(
             entries,
             delete_paths,
             announcement,
-            mode_repairs,
             blocking_dirs: &[],
             rewrite_files,
             skipped_writes: skipped,
@@ -119,19 +117,19 @@ fn an_unproven_root_judges_only_paths_that_change() {
     ];
     let none = HashSet::new();
     let quiet = Announcement::default();
-    assert!(check(&authority, &entries, &[], &quiet, &[], false, &none).is_ok());
+    assert!(check(&authority, &entries, &[], &quiet, false, &none).is_ok());
     let elsewhere = Announcement {
         overwrites: vec![overwrite("2026/other.txt")],
         ..Announcement::default()
     };
-    assert!(check(&authority, &entries, &[], &elsewhere, &[], false, &none).is_ok());
+    assert!(check(&authority, &entries, &[], &elsewhere, false, &none).is_ok());
     // Changing one of the two spellings is judged, and refused.
     let variant = Announcement {
         overwrites: vec![overwrite("2026/vendor/xt_dscp.h")],
         ..Announcement::default()
     };
     assert_eq!(
-        check(&authority, &entries, &[], &variant, &[], false, &none)
+        check(&authority, &entries, &[], &variant, false, &none)
             .unwrap_err()
             .code,
         CODE
@@ -159,24 +157,24 @@ fn the_execute_time_check_counts_everything_the_executor_changes() {
             Some("box")
         );
     };
-    assert!(check(&authority, &entries, &[], &quiet, &[], false, &none).is_ok());
-    refused(check(&authority, &entries, &[], &quiet, &[], true, &none));
+    assert!(check(&authority, &entries, &[], &quiet, false, &none).is_ok());
+    refused(check(&authority, &entries, &[], &quiet, true, &none));
     let skipped: HashSet<&str> = ["box/a.txt"].into();
-    assert!(check(&authority, &entries, &[], &quiet, &[], true, &skipped).is_ok());
+    assert!(check(&authority, &entries, &[], &quiet, true, &skipped).is_ok());
     let edited = Announcement {
         overwrites: vec![overwrite("box/a.txt")],
         ..Announcement::default()
     };
-    refused(check(&authority, &entries, &[], &edited, &[], false, &none));
-    refused(check(
-        &authority,
-        &entries,
-        &[],
-        &quiet,
-        &["box/a.txt".to_string()],
-        false,
-        &none,
-    ));
+    refused(check(&authority, &entries, &[], &edited, false, &none));
+    let chmodded = Announcement {
+        mode_changes: vec![crate::announce::ModeChange {
+            path: "box/a.txt".into(),
+            from: 0o644,
+            to: 0o755,
+        }],
+        ..Announcement::default()
+    };
+    refused(check(&authority, &entries, &[], &chmodded, false, &none));
     let unplaced = Announcement {
         write_refused: vec![crate::announce::RefusedWrite {
             path: "box/sub/b.txt".into(),
@@ -184,15 +182,7 @@ fn the_execute_time_check_counts_everything_the_executor_changes() {
         }],
         ..Announcement::default()
     };
-    refused(check(
-        &authority,
-        &entries,
-        &[],
-        &unplaced,
-        &[],
-        false,
-        &none,
-    ));
+    refused(check(&authority, &entries, &[], &unplaced, false, &none));
     // A planned delete whose target is already gone: no delete row, no
     // emptied directory measured, and `box/Sub` is still removed as a husk.
     refused(check(
@@ -200,7 +190,6 @@ fn the_execute_time_check_counts_everything_the_executor_changes() {
         &entries,
         &["box/Sub/stray.txt".to_string()],
         &quiet,
-        &[],
         false,
         &none,
     ));

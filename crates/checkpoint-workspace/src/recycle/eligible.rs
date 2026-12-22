@@ -127,7 +127,7 @@ fn plan_inner(
         if let Some(build) = &build {
             // Before the deep look, a gap without the carried output: a
             // tree that loses even so is not looked at.
-            let first = cost::estimate(tracked, considered[index].drift, None, build);
+            let first = cost::estimate(tracked, considered[index].drift, None, 0, build);
             if first.verdict == cost::Verdict::Slower {
                 considered[index].refusal = Some((SLOWER, first.describe()));
                 considered[index].estimate = Some(first);
@@ -155,18 +155,19 @@ fn plan_inner(
                         tracked,
                         drift,
                         Some((found.carried.0, found.carried.1)),
+                        found.unsaved_bytes,
                         build,
                     )
                 });
                 if let Some(e) = &estimate {
                     considered[index].estimate = Some(e.clone());
-                    let code = match e.verdict {
-                        cost::Verdict::Pays => None,
-                        cost::Verdict::NoOutput => Some(NO_OUTPUT),
-                        cost::Verdict::Slower => Some(SLOWER),
+                    let passed_over = match e.verdict {
+                        cost::Verdict::Pays => ask_first(&found.policy).map(|why| (ASK_FIRST, why)),
+                        cost::Verdict::NoOutput => Some((NO_OUTPUT, e.describe())),
+                        cost::Verdict::Slower => Some((SLOWER, e.describe())),
                     };
-                    if let Some(code) = code {
-                        considered[index].refusal = Some((code, e.describe()));
+                    if passed_over.is_some() {
+                        considered[index].refusal = passed_over;
                         continue;
                     }
                 }
@@ -201,6 +202,11 @@ fn plan_inner(
             }
         }
     }
+    let left = considered.iter().find_map(|c| match &c.refusal {
+        Some((ASK_FIRST, why)) => Some(format!("{} was not taken: {why}", c.name)),
+        _ => None,
+    });
+    let only_passed_over = considered.iter().all(Considered::passed_over);
     let reason = if considered.is_empty() {
         format!(
             "no workspace of this project is released ({} releases one)",
@@ -210,7 +216,9 @@ fn plan_inner(
                 "`ckpt ws release <name>`"
             }
         )
-    } else if considered.iter().all(Considered::passed_over) {
+    } else if let (Some(left), true) = (&left, only_passed_over) {
+        left.clone()
+    } else if only_passed_over {
         // No check refused a tree, and none would pay off (some were not
         // checked: they lose even before their build output is counted):
         // the warmest one's estimate says why.
@@ -241,6 +249,14 @@ fn plan_inner(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        if let Some(left) = &left {
+            reason.push_str(&format!(". {left}"));
+        }
+        let refused = |c: &&Considered| !c.passed_over() && !c.needs_sudo_scan();
+        if let Some(first) = considered.iter().find(refused) {
+            let why = first.refusal.as_ref().map_or("", |(_, m)| m.as_str());
+            reason.push_str(&format!(". {}: {why}", first.name));
+        }
         let blocked: Vec<&Considered> = considered.iter().filter(|c| c.needs_sudo_scan()).collect();
         if let Some(first) = blocked.first() {
             let names = blocked
@@ -415,10 +431,31 @@ pub(super) fn drift_of(
 /// What the deep look at a candidate found.
 pub(super) struct Found {
     saved: (u64, u64),
+    /// Of what is saved, what a commit does not hold already.
+    unsaved_bytes: u64,
     carried: (u64, Option<u64>, Vec<String>),
     policy: ResolvedPolicy,
     git: GitRecord,
     notes: Vec<String>,
+}
+
+/// Why the automatic route leaves a tree under `policy` to `--recycle`: it
+/// carries detected output that no tool is known to check again (H154). What
+/// a `.ckptignore` names, its owner chose.
+fn ask_first(policy: &ResolvedPolicy) -> Option<String> {
+    let roots: Vec<&str> = policy
+        .roots
+        .iter()
+        .filter(|root| !root.checked_again)
+        .map(|root| root.path.as_str())
+        .collect();
+    (!roots.is_empty()).then(|| {
+        format!(
+            "it carries {}, which a build may use as the previous agent left it, changes and \
+             settings included; `--recycle` would reuse it",
+            roots.join(", ")
+        )
+    })
 }
 
 /// How the deep look is made.
@@ -507,6 +544,15 @@ pub(super) fn deep_check(
         ));
     }
     staged_check(tree)?;
+    // A lock that a stopped run left on its own workspace goes before the
+    // recycle begins.
+    let own_lock = format!("ckpt {}", record.marker_nonce);
+    judge_worktree_state(tree, &git.git_dir, Some(&own_lock), "run the recycle again")?;
+    // Which way the new commit's files are written was judged by the project's
+    // settings (`plan_source`), which the tree gets. How the old ones were
+    // written does not matter: a file is kept for its content.
+    let project = &source.request.project_root;
+    let settings = clean::dropped_settings(project, &source.common_dir, &git.git_dir)?;
     let roots: Vec<String> = status
         .classification
         .ignored_roots
@@ -530,39 +576,20 @@ pub(super) fn deep_check(
         windows::refuse_losses(tree, &status.policy, registry.store(), streams)?;
     }
     carried_roots_check(
-        tree,
+        (tree, &source.request.project_root),
         &source.common_dir,
         &source.commit,
         &roots,
         registry.store(),
         preview.then_some(protected.as_slice()),
     )?;
-    // The tree's own configuration (its `config.worktree`, say) applies to
-    // what a checkout in it writes: judged as `ws new` judges the project's.
-    let mut check = if preview {
-        crate::create::AttrCheck::start_preview(tree, &protected, new_tree.tree.to_hex())
-    } else {
-        crate::create::AttrCheck::start(tree, registry.store(), new_tree.tree.to_hex())
-    };
-    check.send_paths(new_tree);
-    if let Some(why) =
-        crate::create::checkout_transforms(tree, &source.common_dir, new_tree, Some(check))
-    {
-        return Err(fail(
-            "ws/recycle-git-path",
-            format!(
-                "a checkout in {} would not be the raw blobs ({why}); a recycle never writes \
-                 such a tree",
-                record.path
-            ),
-        ));
-    }
     steps.push(("plan.check", ms(t)));
     let c = &status.classification;
     let mut roots_sorted = roots;
     roots_sorted.sort();
     Ok(Found {
         saved: plan.saved_totals(),
+        unsaved_bytes: c.project_data.bytes,
         carried: (
             c.ignored.files,
             // Counted by name only (Linux), the size is not known, unless
@@ -578,7 +605,7 @@ pub(super) fn deep_check(
             common_dir: Some(git.common_dir.to_string_lossy().into_owned()),
             remote: None,
         },
-        notes: Vec::new(),
+        notes: settings.into_iter().collect(),
     })
 }
 
@@ -587,93 +614,6 @@ pub(super) fn blocker_error(blocker: &Blocker) -> CheckpointError {
     return windows::in_use_error(blocker);
     #[cfg(not(windows))]
     refusal(blocker.code, blocker.message.clone(), JsonObject::new())
-}
-
-/// [`holders_check`] right before the tree is changed, when every handle of
-/// this run's own in it is closed.
-pub(super) fn last_holders_check(tree: &Path, sudo_scan: bool) -> Result<(), CheckpointError> {
-    #[cfg(windows)]
-    {
-        let _ = sudo_scan;
-        windows::holders_check(tree, true, true)
-    }
-    #[cfg(not(windows))]
-    holders_check(tree, sudo_scan)
-}
-
-/// Refuse a tree any process of the user holds, or one where that cannot
-/// be told (unless `--sudo-scan` reads the processes the scan could not).
-#[cfg(not(windows))]
-pub(super) fn holders_check(tree: &Path, sudo_scan: bool) -> Result<(), CheckpointError> {
-    let mut seen = crate::activity::observe_holders(tree);
-    if sudo_scan {
-        if let Err(why) = crate::activity::rescan_with_sudo(tree, &mut seen) {
-            // `why` names the helper's problem and `ckpt ws setup-holder-scan`.
-            return Err(refusal(
-                "ws/cannot-tell",
-                format!(
-                    "--sudo-scan failed: {why}; whether any of {} of your processes ({}) uses \
-                     {} cannot be told",
-                    seen.unreadable_processes.len(),
-                    crate::activity::name_processes(&seen.unreadable_processes),
-                    tree.display()
-                ),
-                uninspectable_detail(&seen.unreadable_processes),
-            ));
-        }
-    }
-    if let Some(holder) = seen.holders.first() {
-        return Err(refusal(
-            "ws/recycle-in-use",
-            format!(
-                "{} (pid {}) is using {} ({} {}): a tree in use is never recycled",
-                if holder.command.is_empty() {
-                    "a process"
-                } else {
-                    &holder.command
-                },
-                holder.pid,
-                tree.display(),
-                holder.how,
-                holder.path
-            ),
-            JsonObject::from([("pid", JsonValue::Int(i64::from(holder.pid)))]),
-        ));
-    }
-    if !seen.process_scan || !seen.unreadable_processes.is_empty() {
-        if seen.unreadable_processes.is_empty() {
-            return Err(fail(
-                "ws/cannot-tell",
-                format!(
-                    "whether any process uses {} cannot be told: the processes could not be \
-                     listed (no /proc)",
-                    tree.display()
-                ),
-            ));
-        }
-        return Err(refusal(
-            "ws/cannot-tell",
-            format!(
-                "whether any process uses {} cannot be told ({} of your processes cannot be \
-                 inspected without privilege: {}). {}",
-                tree.display(),
-                seen.unreadable_processes.len(),
-                crate::activity::name_processes(&seen.unreadable_processes),
-                crate::activity::uninspectable_advice(if sudo_scan {
-                    SudoScan::Ran
-                } else {
-                    SudoScan::Off
-                })
-            ),
-            uninspectable_detail(&seen.unreadable_processes),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn uninspectable_detail(processes: &[(u32, String)]) -> JsonObject {
-    JsonObject::from([(UNINSPECTABLE, uninspectable_json(processes))])
 }
 
 /// Staged changes live only in the worktree's index, which a recycle
@@ -719,7 +659,7 @@ pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
 /// asked after the placing can only stop a half-converted tree (review
 /// round 2, finding 3).
 pub(super) fn carried_roots_check(
-    tree: &Path,
+    (tree, project): (&Path, &Path),
     common: &Path,
     commit: &str,
     roots: &[String],
@@ -764,7 +704,7 @@ pub(super) fn carried_roots_check(
         }
     }
     drop(held);
-    if let Some(root) = root_not_ignored_by(tree, common, commit, roots, store, preview)? {
+    if let Some(root) = root_not_ignored_by(project, common, commit, roots, store, preview)? {
         return Err(fail(
             "ws/recycle-root-not-ignored",
             format!(
@@ -777,7 +717,7 @@ pub(super) fn carried_roots_check(
 }
 
 pub(super) fn root_not_ignored_by(
-    tree: &Path,
+    project: &Path,
     common: &Path,
     commit: &str,
     roots: &[String],
@@ -794,7 +734,7 @@ pub(super) fn root_not_ignored_by(
         )
     };
     let preview_scratch = preview
-        .map(|protected| crate::git::PreviewScratch::new(tree, protected))
+        .map(|protected| crate::git::PreviewScratch::new(project, protected))
         .transpose()
         .map_err(cannot)?;
     let scratch = match &preview_scratch {
@@ -845,10 +785,11 @@ pub(super) fn root_not_ignored_by(
             Err(e) if staging::is_gone(&e) => {}
             Err(e) => return Err(cannot(format!("{}: {e}", exclude.display()))),
         }
-        // The excludes file the tree itself uses (its repository's or its
-        // `config.worktree`'s `core.excludesFile`; else the user's default,
-        // which the scratch reads the same way).
-        let excludes = git_run(tree, &["config", "--path", "--get", "core.excludesFile"])
+        // The excludes file the new workspace will use: the project's
+        // `core.excludesFile` (its `config.worktree` is what a new worktree
+        // gets), not one that the previous agent set for its own; else the
+        // user's default, which the scratch reads the same way.
+        let excludes = git_run(project, &["config", "--path", "--get", "core.excludesFile"])
             .map(crate::create::git_text)
             .ok()
             .filter(|p| !p.is_empty());

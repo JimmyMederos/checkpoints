@@ -175,6 +175,7 @@ fn store_owned_refusal_snapshot_is_exact() {
         "head/rewound-save-overwrites",
         "head/workspace-mismatch",
         "journal/bad-row",
+        "journal/damaged-line",
         "json/invalid-utf8",
         "json/bad-shape",
         "lane/bad-codec-version",
@@ -189,6 +190,8 @@ fn store_owned_refusal_snapshot_is_exact() {
         "pack/existing-unverified",
         "random/entropy-unavailable",
         "record/bad-id",
+        // matched (not raised): a refused save says how to go on without it
+        "record/missing",
         "record/multi-parent-unsupported",
         "record/timeline-reserved",
         "record/unknown-parent",

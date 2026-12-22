@@ -937,6 +937,8 @@ fn pack_provenance_case() {
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter to disturb a holder scan.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--probe") {
         probe(Path::new(args.get(2).expect("probe root")));

@@ -74,11 +74,15 @@ pub fn overwrite_head<F: VerbClock>(
             )
         })?;
         // A head without a real id must not read as an empty history: the
-        // rescue head and the journal row would carry the damage on.
-        let losing_tip = RecordId::from_json_field(before_head.get("checkpoint_id"))?.to_string();
+        // rescue head and the journal row would carry the damage on. Nor is a
+        // damaged record of its own a line that the rescue head preserves.
+        let losing_id = RecordId::from_json_field(before_head.get("checkpoint_id"))?;
+        records.read_if_present(&losing_id).map_err(flatten)?;
+        let losing_tip = losing_id.to_string();
 
-        let losing = records
-            .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
+        // Only counted, so damage in an old record does not refuse here.
+        let (losing, _) = records
+            .traverse_to_damage(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
         // Named for the head whose line it PRESERVES, as a save on a rewound
         // head names it: `overwrite side main` keeps side's old tip in
@@ -147,7 +151,7 @@ pub fn overwrite_head<F: VerbClock>(
 
         crash_point("overwrite:head-moved-journal-unwritten");
 
-        append_command(
+        let damage = append_command(
             &journal,
             "overwrite",
             format!("overwrite of {}", args.name),
@@ -155,7 +159,8 @@ pub fn overwrite_head<F: VerbClock>(
             head_state(heads_r, &[args.name, &rescue])?,
         )?;
 
-        let notices = lock_notice_rows(lock);
+        let mut notices = lock_notice_rows(lock);
+        notices.extend(damage);
         Ok(OverwriteReceipt {
             head,
             from_id: from.id.clone(),

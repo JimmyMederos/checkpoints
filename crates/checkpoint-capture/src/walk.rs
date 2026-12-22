@@ -38,6 +38,11 @@
 //!   [`WalkOutput::mounts`], never silently dropped. A mount table that
 //!   cannot be read refuses a capture (`files/mount-table-unreadable`) and is
 //!   an unreadable path to an observation.
+//! - a NESTED LINKED WORKTREE is never listed further: a directory below the
+//!   root whose `.git` is a file naming `<repository>/worktrees/<id>` is
+//!   another checkout with checkpoints of its own. Each is reported in
+//!   [`WalkOutput::nested_worktrees`]. The root itself may be one, and a
+//!   submodule or a clone is entered like any directory.
 //! - budgets: explicit depth + total-entry ceilings;
 //!   breach refuses `files/walk-budget-exceeded`. Valid small trees are
 //!   unaffected.
@@ -61,6 +66,7 @@ use crate::ignore::{IgnoreSet, IGNORE_FILE};
 use crate::stat_cache::StatStamp;
 
 mod boundary;
+mod nested;
 mod traversal;
 
 pub use boundary::{
@@ -136,10 +142,38 @@ pub struct WalkOutput {
     /// Mount points the walk did not enter (relative paths, sorted): data
     /// that lives on another filesystem and is not part of this tree.
     pub mounts: Vec<String>,
+    /// Directories below the root that are linked Git worktrees, which the
+    /// walk did not enter (relative paths, sorted).
+    pub nested_worktrees: Vec<String>,
+    /// Directories below the root whose `.git` is no directory and cannot be
+    /// told from a linked worktree's (relative paths, sorted). They are
+    /// entered; a reader that acts on what it sees must leave them alone.
+    pub unclear_worktrees: Vec<String>,
     /// Why the mount table could not be read, when a walk that only reads went
     /// on without it. Bind mounts of the same filesystem may then go
     /// undetected on a kernel without `openat2`.
     pub mount_table_unreadable: Option<String>,
+}
+
+impl WalkOutput {
+    /// For a reader that must leave alone what may be somebody else's: what is
+    /// below an unclear worktree goes, and the directory counts as a linked
+    /// one.
+    pub fn without_unclear_worktrees(mut self) -> Self {
+        let unclear = std::mem::take(&mut self.unclear_worktrees);
+        if unclear.is_empty() {
+            return self;
+        }
+        let kept = |path: &str| {
+            !path
+                .match_indices('/')
+                .any(|(at, _)| unclear.iter().any(|worktree| worktree == &path[..at]))
+        };
+        self.entries.retain(|entry| kept(&entry.path));
+        self.skipped.retain(|row| kept(&row.path));
+        self.nested_worktrees.extend(unclear);
+        self
+    }
 }
 
 /// An outermost path the ignore set matched. The walk does not descend into
@@ -175,7 +209,8 @@ pub struct ObservedWalk {
     pub walk: WalkOutput,
     /// Outermost paths matched by the ignore set, in discovery order.
     pub ignored: Vec<PrunedRow>,
-    /// Outermost protected paths (`.git`, the store, floors, extra names).
+    /// Outermost protected paths (`.git`, the store, floors, extra names),
+    /// the `.git` of a nested linked worktree included.
     pub protected: Vec<String>,
     /// Paths that could not be listed, inspected or named portably. A
     /// capture refuses the whole tree on the first of these; an observation
@@ -193,6 +228,26 @@ pub fn walk_tree<D: DirHandle + Sync>(
     budgets: WalkBudgets,
 ) -> Result<WalkOutput, CheckpointError> {
     walk_with(root, boundary, ignore, budgets, WalkRules::default()).map(|observed| observed.walk)
+}
+
+/// [`walk_tree`] that enters and reports only the paths `includes` accepts,
+/// asked before an entry is judged by name or opened.
+pub fn walk_tree_matching<D: DirHandle + Sync>(
+    root: &RootedDir<D>,
+    boundary: &Boundary,
+    budgets: WalkBudgets,
+    includes: &dyn Fn(&str) -> bool,
+) -> Result<WalkOutput, CheckpointError> {
+    let ignore = IgnoreSet::none();
+    restore_walk(
+        root,
+        boundary,
+        &ignore,
+        budgets,
+        false,
+        None,
+        Some(includes),
+    )
 }
 
 /// [`walk_tree`] for a reader that ACTS on what it sees (a restore deletes

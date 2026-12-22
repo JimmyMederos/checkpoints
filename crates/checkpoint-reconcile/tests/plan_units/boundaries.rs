@@ -85,11 +85,9 @@ fn ignored_dest_paths_are_protected_by_the_captured_ignore_set() {
         vec![
             Conflict::ProtectedByIgnore {
                 path: "build/out.o".to_string(),
-                kind: ObservedKind::File,
             },
             Conflict::ProtectedByIgnore {
                 path: "x/error.log".to_string(),
-                kind: ObservedKind::File,
             },
         ]
     );

@@ -165,6 +165,7 @@ fn junction_parent_swap_refuses() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
 
     // THE SWAP, between planning and effect: a TRUE junction (mount-point
@@ -463,6 +464,7 @@ fn case_insensitive_collision_on_real_fs() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -538,6 +540,7 @@ fn locked_file_replacement_semantics() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -667,6 +670,7 @@ fn a_read_only_file_stops_a_direct_execute_before_the_rescue_and_any_change() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");

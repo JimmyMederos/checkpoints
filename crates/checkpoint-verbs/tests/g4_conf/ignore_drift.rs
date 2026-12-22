@@ -36,6 +36,7 @@ fn ignore_drift_executor_half_manifest_is_authoritative() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");

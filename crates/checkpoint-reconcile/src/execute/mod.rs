@@ -19,6 +19,7 @@ mod admission;
 mod apfs;
 mod case_rule;
 mod control;
+mod current_ignore;
 mod delete_pass;
 mod dry_run;
 mod entry;
@@ -30,6 +31,7 @@ mod verify;
 mod write_pass;
 
 pub use control::{ExecuteArgs, RestoreControl};
+pub use current_ignore::CurrentIgnore;
 pub use entry::{execute_restore, execute_restore_abort, execute_restore_with};
 pub use husk_finalize::tree_durability_barriers;
 
@@ -78,6 +80,8 @@ pub struct RestorePlan {
     /// copied into every announcement — the loudest renderer line must be
     /// bound by the receipt like everything else.
     pub root_override: Option<RootOverrideEvidence>,
+    /// What the directory's own `.ckptignore` names now (empty: nothing).
+    pub current_ignore: CurrentIgnore,
 }
 
 /// Typed expected/actual root identities for an accepted override.
@@ -329,7 +333,7 @@ fn confirm_plan_impl(
 ) -> Result<ConsentToken, CheckpointError> {
     let root_id = authority.identity_summary();
     let plan_digest = plan.digest(&root_id)?;
-    let (announcement, _, _, mode_repairs) = build_announcement(
+    let (announcement, _, _) = build_announcement(
         authority,
         plan,
         &plan.skipped_writes(),
@@ -346,11 +350,14 @@ fn confirm_plan_impl(
             } else {
                 "restore/unusual-delete-set"
             },
-            "refusing to confirm without a second confirmation: this delete set is unusual or cannot be assessed",
+            format!(
+                "refusing to go on without a second confirmation: {}",
+                assessment.details()
+            ),
             JsonObject::from([(
                 "recover",
                 JsonValue::from(
-                    "look at what it would delete with --dry-run; if that is what you want, run it \
+                    "look at what it would do with --dry-run; if that is what you want, run it \
                      again with --confirm-unusual (beside --yes)",
                 ),
             )]),
@@ -359,11 +366,7 @@ fn confirm_plan_impl(
     Ok(ConsentToken {
         plan_digest,
         root_identity: root_id,
-        consequence_digest: RestorePlan::consequence_digest_measured(
-            &announcement,
-            &assessment,
-            &mode_repairs,
-        )?,
+        consequence_digest: RestorePlan::consequence_digest(&announcement, &assessment)?,
         confirmed_unusual: accept_unusual,
     })
 }
@@ -564,7 +567,7 @@ fn execute_restore_impl<S: RescueSink>(
     // dry-run uses — computed BEFORE any consent comparison, so the token
     // is judged against what is about to happen, not what once was.
     let skipped_writes = plan.skipped_writes();
-    let (announcement, apfs, blocking_dirs, mode_repairs) = build_announcement(
+    let (announcement, apfs, blocking_dirs) = build_announcement(
         authority,
         plan,
         &skipped_writes,
@@ -589,21 +592,15 @@ fn execute_restore_impl<S: RescueSink>(
         authority,
         plan,
         &skipped_writes,
-        (&announcement, &blocking_dirs.dirs_to_remove, &mode_repairs),
+        (&announcement, &blocking_dirs.dirs_to_remove),
         rewrite_files,
         by_hand.as_deref(),
     )?;
 
     // ---- 1d. CONSENT: verification hands back the VERIFIED receipt, so no
     // phase below ever re-checks for a missing token.
-    let verified = admission::verify_consent(
-        authority,
-        plan,
-        confirmation,
-        &announcement,
-        &assessment,
-        &mode_repairs,
-    )?;
+    let verified =
+        admission::verify_consent(authority, plan, confirmation, &announcement, &assessment)?;
 
     #[cfg(target_os = "macos")]
     let durability_dirs = husk_finalize::durability_dirs(
@@ -928,7 +925,6 @@ fn build_announcement(
         Announcement,
         Option<apfs::Bindings>,
         abort_dirs::ClearableBlockingDirs,
-        Vec<String>,
     ),
     CheckpointError,
 > {
@@ -941,7 +937,7 @@ fn build_announcement(
         plan.store_root_real.as_deref(),
         &plan.floor_paths,
     );
-    let (wd, mode_repairs) = crate::describe::describe_write_set_measured(
+    let wd = crate::describe::describe_write_set(
         authority,
         &plan.entries,
         plan.store_root_real.as_deref(),
@@ -981,6 +977,11 @@ fn build_announcement(
     } else {
         abort_dirs::ClearableBlockingDirs::default()
     };
+    plan.current_ignore.apply_to(
+        &mut announcement,
+        authority.apfs_names(),
+        authority.apfs_names().is_none() && authority.proven_case_insensitive(),
+    );
     // THE DIFFERENT-ROOT FACT rides every announcement — dry run and real
     // run alike — so the operator sees the field they confirmed.
     announcement.root_override =
@@ -990,5 +991,5 @@ fn build_announcement(
                 expected_root_id: ro.expected_root_id.clone(),
                 actual_root_id: ro.actual_root_id.clone(),
             });
-    Ok((announcement, apfs, blocking_dirs, mode_repairs))
+    Ok((announcement, apfs, blocking_dirs))
 }

@@ -85,6 +85,7 @@ mod ops;
 #[cfg(target_os = "macos")]
 pub(crate) use git_exclude::append_marker_at;
 pub(crate) use git_exclude::exclude_marker_from_git;
+pub use git_exclude::{exclude_store, StoreExclusion};
 mod own;
 pub(crate) mod owner;
 mod reclaim_lock;

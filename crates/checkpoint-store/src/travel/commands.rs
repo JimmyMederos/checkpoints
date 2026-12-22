@@ -21,6 +21,7 @@ pub struct UndoReceipt {
     pub target_seq: i64,
     pub command: String,
     pub receipt: ApplyReceipt,
+    pub notices: Vec<JsonObject>,
 }
 
 /// `undo({escalate})`: reverse the LAST STORE COMMAND only —
@@ -126,13 +127,14 @@ pub fn undo<F: VerbClock>(
             JsonValue::from(format!("undo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        journal.append(&entry)?;
+        let notices = Vec::from_iter(journal.append_noting_damage(&entry)?.1);
 
         Ok(UndoReceipt {
             reversed: describe_entry(Some(&JsonValue::Object(target)), now() as f64),
             target_seq: seq,
             command,
             receipt,
+            notices,
         })
     })
 }
@@ -143,6 +145,7 @@ pub struct RedoReceipt {
     pub reapplied: String,
     pub target_seq: i64,
     pub receipt: ApplyReceipt,
+    pub notices: Vec<JsonObject>,
 }
 
 /// `redo()`: re-apply the most recently undone command. Under the
@@ -281,12 +284,13 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             JsonValue::from(format!("redo: {summary}").as_str()),
         );
         entry.set("receipt", JsonValue::Object(receipt.to_json()));
-        journal.append(&entry)?;
+        let notices = Vec::from_iter(journal.append_noting_damage(&entry)?.1);
 
         Ok(RedoReceipt {
             reapplied: describe_entry(Some(&target), now() as f64),
             target_seq: seq,
             receipt,
+            notices,
         })
     })
 }

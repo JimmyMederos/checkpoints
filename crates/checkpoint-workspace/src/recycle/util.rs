@@ -463,21 +463,23 @@ pub(super) fn ref_writing(root: &Path, args: &[&str]) -> Result<Vec<u8>, crate::
     Ok(out)
 }
 
-/// What makes a branch at `at` (nothing: at HEAD) in the worktree `tree`, as a
-/// command; the name is the owner's to choose.
-pub(super) fn branch_command(tree: &Path, at: &str) -> String {
-    let tree = advice::quoted(&tree.to_string_lossy());
-    let at = if at.is_empty() {
-        String::new()
-    } else {
-        format!(" {at}")
-    };
-    if cfg!(windows) {
-        // A `<placeholder>` is a redirection in PowerShell.
-        advice::code(&format!("git -C {tree} branch NAME{at}"))
-    } else {
-        format!("`git -C {tree} branch <name>{at}`")
-    }
+/// The refusal for `lock`, which Git makes while it changes what is beside it.
+pub(super) fn git_locked(lock: &Path, tree: &Path, again: &str) -> CheckpointError {
+    fail(
+        "ws/recycle-git-locked",
+        format!(
+            "{} exists: a git is working in {} now, or one that stopped left it, so nothing more \
+             was changed. If no git process is running there{}, it is stale: remove it, then \
+             {again}",
+            lock.display(),
+            tree.display(),
+            if cfg!(windows) {
+                String::new()
+            } else {
+                format!(" (`ps`, `lsof {}`)", q(&lock.to_string_lossy()))
+            }
+        ),
+    )
 }
 
 /// The worktree (other than `tree`) that has `full` checked out, if any.

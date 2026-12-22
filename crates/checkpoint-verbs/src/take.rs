@@ -81,6 +81,8 @@ pub struct TakeOutcome {
     pub kept_dirs: Vec<(String, String)>,
     pub rescue_ref: Option<String>,
     pub rescue_head: Option<String>,
+    /// What the store said while the rescue was saved.
+    pub notices: Vec<JsonObject>,
     pub written: usize,
     pub verified: usize,
     pub root_override: JsonValue,
@@ -393,7 +395,7 @@ pub fn take_from_store(
             &authority,
             Some(&store_root),
             floor_paths.clone(),
-            RestoreSelection::Explicit(Some(selectors.clone())),
+            RestoreSelection::Explicit(Some(selectors.clone()), run.recorded_ignore()),
             accept_different_root,
         )
         .map_err(|error| {
@@ -496,6 +498,7 @@ pub fn take_from_store(
             kept_dirs: Vec::new(),
             rescue_ref: None,
             rescue_head: None,
+            notices: Vec::new(),
             written: 0,
             verified: 0,
             root_override,
@@ -529,10 +532,9 @@ pub fn take_from_store(
         ));
     }
 
-    // THE RESCUE COVERS EVERYTHING AT RISK, and its ignore set is the
-    // SOURCE checkpoint's rather than this tree's. On macOS the executor
-    // also passes the listed spellings of the affected paths, which can
-    // match an ignore pattern the manifest spelling did not match.
+    // THE RESCUE COVERS EVERYTHING AT RISK: its ignore set is the source
+    // checkpoint's and this tree's, as in the plan, and what is replaced is
+    // in it even so.
     // ONE RESTORE AT A TIME: the guard is taken here, once the person has said
     // yes and just before anything is rescued or changed (a run that only
     // looks or refuses writes nothing to the store). The executor reads the
@@ -549,10 +551,10 @@ pub fn take_from_store(
         store_root: store_root.clone(),
         basis: run.basis.unwrap_or(RESCUE_BASIS).to_string(),
         floor_paths: plan.floor_paths.clone(),
-        ignore: Some(crate::payload::ignore_set(
-            &payload,
-            crate::payload::IgnoreContext::Take,
-        )?),
+        ignore: Some(
+            crate::payload::ignore_set(&payload, crate::payload::IgnoreContext::Take)?
+                .with_patterns(&plan.current_ignore.patterns),
+        ),
     }
     .with_scopes(
         planned.scope_selectors.clone(),
@@ -596,7 +598,7 @@ pub fn take_from_store(
             },
             announcement.overwrite_count(),
             announcement.overwrite_bytes(),
-            taken.verified.len()
+            taken.verified.len() - taken.mode_repaired.len()
         ),
         // SAID ON THE RUN THAT DID IT, not only in the plan nobody re-reads.
         format!(
@@ -617,6 +619,12 @@ pub fn take_from_store(
             "-- {row} is here and NOT in that checkpoint — left alone (`restore-files` is the verb that makes a whole tree match)"
         ));
     }
+    lines.extend(checkpoint_reconcile::announce::render_inert(
+        &announcement.inert_by_boundary,
+    ));
+    lines.extend(checkpoint_reconcile::announce::render_modes_set(
+        &taken.mode_repaired,
+    ));
     lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
         &taken.kept_dirs,
     ));
@@ -674,6 +682,7 @@ pub fn take_from_store(
         kept_dirs: taken.kept_dirs.clone(),
         rescue_ref,
         rescue_head: taken.rescue_head,
+        notices: rescue.notices_and(Vec::new()),
         written: taken.written.len(),
         verified: taken.verified.len(),
         root_override,

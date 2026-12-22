@@ -19,12 +19,16 @@ pub(super) fn take_sentence(
     let overwrites = announcement.overwrite_count();
     let overwrite_bytes = announcement.overwrite_bytes();
     let writes = (announcement.creates.len() + announcement.relinks.len()) as u64;
+    let mode_clause = match announcement.mode_changes.len() {
+        0 => String::new(),
+        n => format!(" The mode of {n} file(s) will be set."),
+    };
     // BYTE-EXACT — one clause for both
     // create and relink counts.
     format!(
         "Taking {taking} file(s) out of \"{reference}\" into {}. \
          {writes} will be written where nothing is now and {overwrites} will OVERWRITE \
-         {overwrite_bytes} bytes of content that is there today. NOTHING IS DELETED by a take. \
+         {overwrite_bytes} bytes of content that is there today.{mode_clause} NOTHING IS DELETED by a take. \
          The tree you have right now is rescued onto its own head BEFORE anything is written.",
         root.display()
     )
@@ -147,12 +151,14 @@ pub(super) fn render_take(
             }
         ));
     }
-    for row in &announcement.inert_by_boundary {
-        lines.push(format!(
-            "-- skipped: protected boundary — {} is in the checkpoint but will NOT be written ({})",
-            row.0, row.1
-        ));
-    }
+    lines.extend(checkpoint_reconcile::announce::render_inert(
+        &announcement.inert_by_boundary,
+    ));
+    lines.extend(
+        checkpoint_reconcile::announce::render_left_by_current_ignore(
+            announcement.left_by_current_ignore,
+        ),
+    );
     if let Some(override_row) = &announcement.root_override {
         // THE LOUDEST LINE — the ordinary case for this verb, because two
         // worktrees have two absolute paths by definition.
@@ -166,11 +172,14 @@ pub(super) fn render_take(
     for reason in &assessment.reasons {
         lines.push(format!("!! UNUSUAL: {}", reason.1));
     }
+    lines.extend(checkpoint_reconcile::announce::render_mode_changes(
+        &announcement.mode_changes,
+    ));
     lines.push(format!(
         "Writing {} new file(s), {} link(s); {} already match and will not be touched.",
         announcement.creates.len(),
         announcement.relinks.len(),
-        announcement.verified_count
+        announcement.untouched_count()
     ));
     lines
 }

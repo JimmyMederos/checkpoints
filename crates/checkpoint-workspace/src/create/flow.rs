@@ -426,29 +426,9 @@ fn restart(
 /// rewrites it).
 fn build_private(run: &mut Run<'_>, index: Option<&[u8]>) -> Result<(), CheckpointError> {
     let info = run.register_info();
-    use crate::register::gitio::{config_bool, Answer};
-    // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered stops.
-    let worktree_config = match config_bool(&run.plan.common_dir, "extensions.worktreeconfig") {
-        Answer::Yes(()) => {
-            // The invoking worktree's own git directory; not finding it is
-            // unanswered, never "no config.worktree".
-            let out = crate::git::run(
-                &run.plan.request.project_root,
-                &["rev-parse", "--absolute-git-dir"],
-            )
-            .map_err(|e| engine::unanswered(engine::Verb::New, &e.reason()))?;
-            let dir = git_text(out);
-            if dir.is_empty() {
-                return Err(engine::unanswered(
-                    engine::Verb::New,
-                    "git named no git directory for the project",
-                ));
-            }
-            Some(PathBuf::from(dir).join("config.worktree"))
-        }
-        Answer::No => None,
-        Answer::Unknown(why) => return Err(engine::unanswered(engine::Verb::New, &why)),
-    };
+    let worktree_config =
+        admin::worktree_config_source(&run.plan.request.project_root, &run.plan.common_dir)
+            .map_err(|why| engine::unanswered(engine::Verb::New, &why))?;
     #[cfg(target_os = "macos")]
     {
         run.check_authorities(false)?;

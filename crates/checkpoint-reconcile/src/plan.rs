@@ -11,7 +11,8 @@
 //!
 //! Per manifest entry:
 //!
-//! - **protected at plan time** (store root, state floor, protected dir name) →
+//! - **protected at plan time** (store root, state floor, protected dir name,
+//!   a linked Git worktree that is there now) →
 //!   `inert_by_boundary` — the manifest *claims* the path but the plan refuses
 //!   to touch it.
 //! - **absent on disk** → `create`. A missing parent directory is
@@ -42,9 +43,9 @@
 //! - **scope active** → `left_alone` when the path is inside the selection,
 //!   silent otherwise. A scoped restore never deletes: the
 //!   delete class is disarmed structurally, not by policy.
-//! - **matches the manifest's captured ignore set** → `protected_by_ignore`
-//!   The ignore patterns used are the ones captured *with the
-//!   manifest*, never the machine's current ignore configuration
+//! - **matches the manifest's captured ignore set, or the destination's own
+//!   ([`ReconcilePolicy::current_ignore`])** → `protected_by_ignore`, unless
+//!   the manifest needs a directory where the entry is.
 //! - **otherwise** → `delete`.
 //!
 //! # Deliberate rules (all recorded in DESIGN-NOTES.md)
@@ -177,6 +178,8 @@ pub enum Boundary {
     CheckpointStore,
     /// Inside a state floor (session floor, runtime floor).
     StateFloor,
+    /// In the linked Git worktree at this path, or in the way of it.
+    NestedWorktree(String),
 }
 
 /// A non-effect plan row: something the planner reports in its auxiliary
@@ -195,8 +198,10 @@ pub enum Conflict {
     /// outside its selection.
     ProtectedByBoundary { path: String, boundary: Boundary },
     /// On disk, not in the manifest, matched by the manifest's captured
-    /// ignore set (`protected_by_ignore`).
-    ProtectedByIgnore { path: String, kind: ObservedKind },
+    /// ignore set or the destination's own (`protected_by_ignore`). An
+    /// observation that did not look below an ignored directory has one row
+    /// for all of it.
+    ProtectedByIgnore { path: String },
     /// Inside the active selection, on disk, not claimed, not ignored: kept
     /// (deletes are disarmed under a scope) (`left_alone`).
     LeftAlone { path: String },
@@ -338,6 +343,27 @@ fn file_matches(
     observed_hash.as_str() == hash
 }
 
+/// Is what is there exactly what `entry` says?
+fn holds(there: Option<&ObservedEntry>, entry: &ManifestEntry) -> bool {
+    match (there, entry) {
+        (
+            Some(ObservedEntry::File { size, hash, .. }),
+            ManifestEntry::File {
+                hash: claimed,
+                size: claimed_size,
+                ..
+            },
+        ) => file_matches(claimed.as_deref(), *claimed_size, *size, hash.as_ref()),
+        (
+            Some(ObservedEntry::Link { target, .. }),
+            ManifestEntry::Link {
+                target: claimed, ..
+            },
+        ) => target == claimed,
+        _ => false,
+    }
+}
+
 fn sort_effects(effects: &mut [Effect]) {
     effects.sort_by(|a, b| utf16_cmp(a.path(), b.path()).then(a.rank().cmp(&b.rank())));
 }
@@ -417,7 +443,7 @@ pub fn plan_reconcile_with_scoped_undo(
     let is_written = |e: &&ManifestEntry| {
         scope.is_none_or(|selectors| in_selection_for(selectors, e.path(), policy.apfs_names))
     };
-    let boundary = BoundaryPolicy::new(policy);
+    let boundary = BoundaryPolicy::new(policy).with_nested_worktrees(&dest.nested_worktrees);
     // Admission and effect classification may ask about the same path.
     // Reuse its boundary result across passes on an APFS destination.
     let apfs_checks = policy.apfs_names.map(|_| RefCell::new(HashMap::new()));
@@ -595,13 +621,8 @@ pub fn plan_reconcile_with_scoped_undo(
     let observed = dest.index();
     let folded = DestinationMatcher::new(policy, source, dest);
     let mut claimed = std::collections::HashSet::new();
-    let ignore = {
-        let set = checkpoint_capture::IgnoreSet::explicit(None, source.ignore_patterns().to_vec());
-        match policy.apfs_names {
-            Some(apfs) => set.for_apfs(apfs),
-            None => set,
-        }
-    };
+    let ignore = crate::ignored::rules(source.ignore_patterns(), policy.apfs_names)
+        .with_patterns(&policy.current_ignore);
 
     // --- pass 1: selected manifest entries, in manifest order
     for entry in source.entries().iter().filter(is_written) {
@@ -734,6 +755,12 @@ pub fn plan_reconcile_with_scoped_undo(
     let mut dest_paths: Vec<&str> = dest.entries.iter().map(|e| e.path()).collect();
     dest_paths.sort_by(|a, b| utf16_cmp(a, b));
     let mut ignored_dirs: HashMap<&str, bool> = HashMap::new();
+    let undo_written: HashMap<&str, &ManifestEntry> = policy
+        .undo_written
+        .iter()
+        .map(|entry| (entry.path(), entry))
+        .collect();
+    let mut created_dirs: Option<std::collections::HashSet<String>> = None;
 
     for rel in dest_paths {
         if observed_scope
@@ -772,15 +799,23 @@ pub fn plan_reconcile_with_scoped_undo(
             Some(ObservedEntry::Link { .. }) => ObservedKind::Link,
             None => continue,
         };
-        // The ignore set captured WITH THE MANIFEST — never the machine's
-        // current configuration. Check ancestor directories top-down the way
-        // the capture walker prunes them, so the planner never deletes beneath
-        // an ignored directory even independently of the matcher's tail.
-        if is_pruned_or_ignored(rel, &ignore, &mut ignored_dirs) {
+        // The ignore set captured WITH THE MANIFEST, and the destination's own.
+        // Check ancestor directories top-down the way the capture walker
+        // prunes them, so the planner never deletes beneath an ignored
+        // directory even independently of the matcher's tail. An ignored file
+        // where the manifest needs a directory has to go like any other, and
+        // so has what a stopped restore wrote where the manifest has a file.
+        if is_pruned_or_ignored(rel, &ignore, &mut ignored_dirs)
+            && !created_dirs
+                .get_or_insert_with(|| created_dirs_of(&effects))
+                .contains(rel)
+            && !undo_written
+                .get(rel)
+                .is_some_and(|entry| holds(observed.get(rel).copied(), entry))
+        {
             summary.protected += 1;
             conflicts.push(Conflict::ProtectedByIgnore {
                 path: rel.to_string(),
-                kind,
             });
             continue;
         }
@@ -798,6 +833,21 @@ pub fn plan_reconcile_with_scoped_undo(
             path: rel.to_string(),
             kind,
         });
+    }
+    for rel in &dest.ignored {
+        let selected = observed_scope
+            .is_none_or(|selectors| in_selection_for(selectors, rel, policy.apfs_names));
+        if !selected || check_boundary(rel).is_some() {
+            continue;
+        }
+        let path = rel.clone();
+        if scoped {
+            summary.left_alone += 1;
+            conflicts.push(Conflict::LeftAlone { path });
+        } else {
+            summary.protected += 1;
+            conflicts.push(Conflict::ProtectedByIgnore { path });
+        }
     }
     if let Some(apfs) = policy.apfs_names {
         crate::apfs::validate_paths(
@@ -855,6 +905,24 @@ pub fn plan_reconcile_with_scoped_undo(
         conflicts,
         summary,
     })
+}
+
+/// Every directory a planned create needs.
+fn created_dirs_of(effects: &[Effect]) -> std::collections::HashSet<String> {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                Effect::CreateFile { .. } | Effect::CreateLink { .. }
+            )
+        })
+        .flat_map(|effect| {
+            let path = effect.path();
+            path.match_indices('/')
+                .map(|(at, _)| path[..at].to_string())
+        })
+        .collect()
 }
 
 fn nullable_str(value: Option<&str>) -> JsonValue {

@@ -353,6 +353,7 @@ fn write_interrupted_intent(
             durability_unconfirmed: false,
             durability_dirs: None,
             resolved_planned_paths: false,
+            current_ignore: Default::default(),
         }),
     };
     record_intent(&temp.0.join(".checkpoints/restore"), &intent).unwrap();

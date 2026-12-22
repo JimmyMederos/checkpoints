@@ -2,7 +2,7 @@
 
 use super::{CliError, DEFAULT_STORE_DIR};
 use crate::args::ParsedArgs;
-use crate::discover::{self, Origin, Search, StoreLocation};
+use crate::discover::{self, NotFound, Origin, Search, StoreLocation};
 use std::path::{Component, PathBuf};
 
 /// `path.resolve(store ?? ".checkpoints")` — lexical only (no symlink
@@ -58,7 +58,10 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
     match search {
         Search::Found(found) => {
             if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
-                return Err(refusal);
+                // A workspace has its project's store, whatever home has.
+                let tree = found.workspace_tree.as_deref();
+                let tree = tree.filter(|tree| *tree != found.holder);
+                return Err(crate::in_workspace::refusal_in(flags, tree).unwrap_or(refusal));
             }
             Ok(StoreLocation {
                 path: found.store.clone(),
@@ -66,10 +69,18 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
                 not_found: None,
             })
         }
-        Search::NotFound { start, stopped, .. } => Ok(StoreLocation {
+        Search::NotFound {
+            start,
+            stopped,
+            workspace_tree,
+        } => Ok(StoreLocation {
             path: explicit_store_root(flags)?,
             origin: Origin::Default,
-            not_found: Some((start, stopped)),
+            not_found: Some(NotFound {
+                start,
+                stopped,
+                workspace_tree,
+            }),
         }),
     }
 }

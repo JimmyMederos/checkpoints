@@ -233,6 +233,15 @@ pub(crate) fn emit_with_notice_text(
     Ok(())
 }
 
+/// `notices` in a payload that has the key only when there are any; [`emit`]
+/// prints them.
+pub(crate) fn set_notices(payload: &mut JsonObject, notices: &[JsonObject]) {
+    if !notices.is_empty() {
+        let rows = notices.iter().cloned().map(JsonValue::Object).collect();
+        payload.set("notices", JsonValue::Array(rows));
+    }
+}
+
 fn io_error(err: std::io::Error) -> CheckpointError {
     CheckpointError::io(err, "writing to stdout failed", JsonObject::new())
 }

@@ -690,6 +690,7 @@ fn a_completed_save_left_pending_survives_a_later_load_of_another_head() {
             name: "feature",
             expect_tip: None,
             confirm: true,
+            files_before: crate::verbs::FilesBefore::Unsaid,
         },
     )
     .unwrap();

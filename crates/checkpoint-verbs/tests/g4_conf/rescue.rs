@@ -25,6 +25,7 @@ fn rescue_rule_no_sink_no_deletion() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -80,6 +81,7 @@ fn rescue_rule_real_bytes_captured_and_independently_recoverable() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&project);
     // Control lives OUTSIDE the project root so the rescue manifest holds

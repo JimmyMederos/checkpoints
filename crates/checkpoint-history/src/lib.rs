@@ -65,6 +65,8 @@ extern crate self as checkpoint_history;
 #[path = "../tests/common/mod.rs"]
 mod test_fixtures;
 
+#[cfg(test)]
+mod counted;
 pub mod error;
 pub mod graph;
 mod head_storage;
@@ -93,8 +95,8 @@ pub use horizon::{
     JOURNAL_HORIZON_MS,
 };
 pub use journal::{
-    assert_reversible, describe_entry, human_age, HistoryView, JournalReader, JournalRow,
-    JournalScan, JOURNAL_FILE, JOURNAL_LINE_BUDGET,
+    assert_reversible, describe_entry, human_age, HistoryView, JournalDamage, JournalReader,
+    JournalRow, JournalScan, JOURNAL_FILE, JOURNAL_LINE_BUDGET,
 };
 pub use lanes::{
     decode_lane_payload, lane_blob_refs, normalize_scope_selectors, plan_restore, read_manifest,
@@ -106,9 +108,7 @@ pub use reachability::{
     collect_roots, reachable_objects, total_bytes, CollectedRoots, ObjectKind, ReachableObject,
     ReachableSet, Root, RootKind, WalkOutcome, WalkStores, JOURNAL_SNAPSHOT_KEYS,
 };
-pub use records::{
-    assert_acyclic_chain, EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT,
-};
+pub use records::{EntryState, ReadEntry, RecordStoreReader, TraverseResult, TRAVERSE_LIMIT};
 pub use store::{Resolution, ResolutionKind, StoreReader};
 pub use store_fs::{StoreFs, StreamedLines};
 pub use window::{

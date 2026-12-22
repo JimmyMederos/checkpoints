@@ -17,8 +17,8 @@ fn nullable(value: Option<&str>) -> JsonValue {
 
 fn notice_json(notice: &Notice) -> JsonValue {
     JsonValue::Object(JsonObject::from([
-        ("level", JsonValue::from(notice.level)),
-        ("code", JsonValue::from(notice.code)),
+        ("level", JsonValue::from(notice.level.as_str())),
+        ("code", JsonValue::from(notice.code.as_str())),
         ("message", JsonValue::from(notice.message.as_str())),
     ]))
 }
@@ -170,7 +170,15 @@ pub(super) fn render_load(
             lines.push(format!(
                 "deleted {} file(s), wrote {} ({} of them OVERWRITING {} bytes of changed content), verified {} already correct",
                 count("deleted"), count("written"), count("announced_overwrites"),
-                count("announced_overwrite_bytes"), count("verified")
+                count("announced_overwrite_bytes"), count("verified") - count("mode_repaired")
+            ));
+            if let Some(announcement) = &outcome.announcement {
+                lines.extend(checkpoint_reconcile::announce::render_inert(
+                    &announcement.inert_by_boundary,
+                ));
+            }
+            lines.extend(checkpoint_reconcile::announce::render_modes_set(
+                &outcome.mode_repaired,
             ));
             lines.extend(checkpoint_reconcile::announce::render_kept_by_run(
                 &outcome.kept_dirs,

@@ -21,6 +21,7 @@ fn stale_or_missing_confirmation_refuses() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let control = t.0.join("control");
@@ -114,6 +115,7 @@ fn renamed_root_after_acquisition_blocks_rescue_and_mutation() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(
@@ -172,6 +174,7 @@ fn destination_change_after_confirmation_stales_the_token() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(
@@ -224,6 +227,7 @@ fn new_uncaptured_file_in_plan_scope_stales_the_token() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(
@@ -297,6 +301,7 @@ fn source_tip_movement_stales_the_token() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let token = checkpoint_reconcile::execute::confirm_plan(
         &auth,
@@ -341,6 +346,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
         floor_paths: vec![PathBuf::from("/somewhere/floor")],
         protected_by_boundary: vec![],
         inert_by_boundary: inert,
+        current_ignore: Default::default(),
     };
     let control = t.0.join("control");
     std::fs::create_dir_all(&control).unwrap();
@@ -367,6 +373,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
             floor_paths: vec![PathBuf::from("/elsewhere/floor")],
             protected_by_boundary: vec![],
             inert_by_boundary: vec![("skip.txt".into(), "boundary".into())],
+            current_ignore: Default::default(),
         },
         // Different store boundary.
         RestorePlan {
@@ -378,6 +385,7 @@ fn boundary_policy_is_part_of_the_plan_identity() {
             floor_paths: vec![PathBuf::from("/somewhere/floor")],
             protected_by_boundary: vec![],
             inert_by_boundary: vec![("skip.txt".into(), "boundary".into())],
+            current_ignore: Default::default(),
         },
     ] {
         let err = checkpoint_reconcile::execute::execute_restore::<FakeRescue>(
@@ -415,6 +423,7 @@ fn equal_total_delete_substitution_stales_the_token() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(
@@ -489,6 +498,7 @@ fn moved_source_head_refuses_with_old_token() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let auth = authority(&t.0);
     let token = checkpoint_reconcile::execute::confirm_plan(
@@ -565,6 +575,7 @@ fn legacy_js_intent_is_inspectable_and_blocks_a_fresh_run() {
         floor_paths: vec![],
         protected_by_boundary: vec![],
         inert_by_boundary: vec![],
+        current_ignore: Default::default(),
     };
     let err = run(
         &t,

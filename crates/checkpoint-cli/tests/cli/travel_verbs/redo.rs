@@ -11,7 +11,8 @@ fn redo_immediately_after_undo_recreates_a_fork() {
     assert!(world.head("side").is_none());
     let result = world.json(&["redo", "--json"]);
     let object = result.as_object().unwrap();
-    assert_eq!(object.len(), 4);
+    assert_eq!(object.len(), 5);
+    assert_eq!(object.get("files_changed"), Some(&JsonValue::Bool(false)));
     assert_eq!(object.get("target_seq"), Some(&JsonValue::Int(2)));
     assert!(object.get("command").is_none());
     assert_eq!(object.get("notices"), Some(&JsonValue::Array(Vec::new())));

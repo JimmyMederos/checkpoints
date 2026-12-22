@@ -24,6 +24,8 @@ use checkpoint_store::save::{
     checkpoint_onto_existing_head, CheckpointArgs,
 };
 use checkpoint_store::Publisher;
+use checkpoint_workspace::reclaim::{save_command, selector};
+use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
 use crate::discover::{Origin, StoreLocation};
@@ -32,6 +34,7 @@ use crate::store::{
     explicit_store_root, has_default_name, init_hint, locate_store, resolve_store, CliError,
     OpenedStore, DEFAULT_STORE_DIR,
 };
+use crate::store_exclude::keep_from_git;
 use checkpoint_format::layout::WORKSPACE_MARKER;
 
 /// The mutation verbs' default head.
@@ -65,6 +68,7 @@ fn lexical_root(raw: &str) -> PathBuf {
 pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     // `init` creates a store where it stands (or where --store says): it
     // never adopts a store found further up.
+    crate::in_workspace::refuse_init(parsed)?;
     let store_root = explicit_store_root(parsed)?;
     let hint = init_hint(&store_root)?;
     let project = parsed
@@ -108,7 +112,8 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         format!("project: {project}"),
     ];
     offer_starter_ignore(parsed, &mut payload, &mut lines)?;
-    let payload = JsonValue::Object(payload);
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&store_root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
@@ -330,26 +335,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // structured in the --json payload) — unchanged rendering.
     let mut notice_rows: Vec<JsonValue> = Vec::new();
     for n in &file_notices {
-        if n.code == "files/mount-table-unreadable" {
-            // Not a skip: one line saying what could not be detected.
-            let why = n.rows.first().map_or("", |(_, kind)| kind.as_str());
-            lines.push(format!("!! {}: {why}", n.code));
-        } else {
-            lines.push(format!(
-                "!! {}: skipped {} entr{}",
-                n.code,
-                n.total_skipped,
-                if n.total_skipped == 1 { "y" } else { "ies" }
-            ));
-        }
-        lines.extend(notice_detail_lines(
-            &n.code,
-            n.total_skipped,
-            n.rows.iter().map(|(path, _)| path.as_str()),
-        ));
+        lines.extend(notice_lines(&n.code, n.total_skipped, &n.rows));
         let mut row = JsonObject::from([
             ("level", JsonValue::from(n.level.as_str())),
             ("code", JsonValue::from(n.code.as_str())),
+            ("total_skipped", JsonValue::from(n.total_skipped as i64)),
         ]);
         row.set(
             "rows",
@@ -367,20 +357,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         );
         notice_rows.push(JsonValue::Object(row));
     }
-    notice_rows.extend(
-        receipt
-            .notices
-            .iter()
-            .filter(|notice| {
-                let code = notice.get("code").and_then(JsonValue::as_str);
-                matches!(
-                    code,
-                    Some("save/journal-repaired" | "save/journal-repair-uncertain")
-                )
-            })
-            .cloned()
-            .map(JsonValue::Object),
-    );
+    notice_rows.extend(receipt.notices.iter().cloned().map(JsonValue::Object));
 
     let mut payload = JsonObject::from([
         ("record", JsonValue::Object(record.value().clone())),
@@ -398,7 +375,9 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     if !notice_rows.is_empty() {
         payload.set("notices", JsonValue::Array(notice_rows));
     }
-    emit(parsed, &JsonValue::Object(payload), &lines, stdout)?;
+    let mut payload = JsonValue::Object(payload);
+    keep_from_git(&opened.root, &mut payload, &mut lines);
+    emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
 
@@ -521,11 +500,17 @@ fn save_root(
         } else if cfg!(windows) {
             // Of the store the tree belongs to, which this one need not be.
             let store = checkpoint_workspace::workspace_store(&tree).ok().flatten();
-            let command = checkpoint_workspace::reclaim::save_command(
+            let command = save_command(
                 store.as_deref().unwrap_or(&opened.root),
                 &tree.to_string_lossy(),
             );
             format!("{command} saves the tree onto the workspace's own head.")
+        } else if let Ok(TreeMarker::Workspace { store, record }) = tree_marker(&tree) {
+            format!(
+                "It is the workspace {}: {} saves the tree onto the workspace's own head.",
+                record.name,
+                save_command(&store, selector(&record))
+            )
         } else {
             "Use `ckpt ws save <name>` (`ckpt ws list` shows the names): \
              it saves the tree onto the workspace's own head."
@@ -689,30 +674,32 @@ fn recorded_root_id(opened: &OpenedStore) -> Result<Option<String>, CliError> {
         }
     };
     let record_id = checkpoint_format::RecordId::new(&resolved.id)?;
-    let tip = opened
-        .store
-        .records
-        .read_if_present(&record_id)
-        .map_err(flatten)?;
-    let Some(record) = tip.record else {
-        return Err(refusal(
-            "record/missing",
-            format!(
-                "the current head's checkpoint {} is absent, so the directory to save cannot \
-                 be confirmed; pass --root <dir> together with --store <dir>",
-                resolved.id.chars().take(8).collect::<String>()
-            ),
-            JsonObject::new(),
+    let record = opened.store.records.read(&record_id).map_err(|error| {
+        checkpoint_store::save::unreadable_tip(
+            &opened.store.heads,
+            &opened.store.records,
+            resolved.head.as_deref().unwrap_or(DEFAULT_HEAD),
+            error,
         )
-        .into());
-    };
+    })?;
     let payload = read_manifest(
         &opened.store.blobs,
         &opened.store.registry,
         &record,
         FILES_LANE,
     )
-    .map_err(flatten)?;
+    .map_err(|error| {
+        // The record itself is fine, so a save onto it works once the
+        // directory does not have to be confirmed from the damaged list.
+        let mut error = flatten(error);
+        error.message = format!(
+            "{}. The file list of the current head's checkpoint cannot be read, so the directory \
+             to save cannot be confirmed from it. Nothing was saved; to state it yourself, pass \
+             --root <dir> together with --store <dir>",
+            error.message
+        );
+        error
+    })?;
     Ok(payload
         .as_object()
         .and_then(|object| object.get("root_id"))
@@ -726,23 +713,40 @@ fn flatten(err: checkpoint_history::error::Error) -> CheckpointError {
     err.into_checkpoint("store read")
 }
 
-/// The lines that say WHAT a capture notice skipped, for the notices whose
-/// rows a person must see to act on (a mount point's contents are not saved;
-/// naming the directory is the point). Other notices keep their count line.
-pub(crate) fn notice_detail_lines<'a>(
-    code: &str,
-    total: usize,
-    paths: impl Iterator<Item = &'a str>,
-) -> Vec<String> {
-    if code != "files/mount-point-skipped" {
-        return Vec::new();
+/// The lines of one capture notice of a save: how much was skipped, and WHAT,
+/// for the notices whose rows a person must see to act on (the contents of a
+/// mount point or of a nested worktree are not saved; naming the directory is
+/// the point).
+pub(crate) fn notice_lines(code: &str, total: usize, rows: &[(String, String)]) -> Vec<String> {
+    let more = |shown: usize| if total > shown { ", ..." } else { "" };
+    match code {
+        // Not a skip: one line saying what could not be detected.
+        "files/mount-table-unreadable" => {
+            let why = rows.first().map_or("", |(_, kind)| kind.as_str());
+            return vec![format!("!! {code}: {why}")];
+        }
+        "files/nested-worktree-skipped" => {
+            let shown: Vec<&str> = rows.iter().take(3).map(|(path, _)| path.as_str()).collect();
+            return vec![format!(
+                "!! {code}: {total} nested Git worktree(s) not saved here: {}{}; each is saved \
+                 on its own, with `ckpt ws adopt <path>` once and then `ckpt ws save <path>`",
+                shown.join(", "),
+                more(shown.len()),
+            )];
+        }
+        _ => {}
     }
-    let mut lines: Vec<String> = Vec::new();
-    for path in paths {
-        lines.push(format!("   not saved: {path} is a separate filesystem"));
-    }
-    if total > lines.len() {
-        lines.push(format!("   and {} more (see --json)", total - lines.len()));
+    let mut lines = vec![format!(
+        "!! {code}: skipped {total} entr{}",
+        if total == 1 { "y" } else { "ies" }
+    )];
+    if code == "files/mount-point-skipped" {
+        for (path, _) in rows {
+            lines.push(format!("   not saved: {path} is a separate filesystem"));
+        }
+        if total > rows.len() {
+            lines.push(format!("   and {} more (see --json)", total - rows.len()));
+        }
     }
     lines
 }

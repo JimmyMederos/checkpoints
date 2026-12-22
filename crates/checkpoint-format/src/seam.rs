@@ -19,13 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "test-seams")]
 use std::sync::OnceLock;
 
-/// Exhaustive production list; extend only with the capability that fires it.
-/// The one exhaustive production register: the verb-owned names
-/// (`checkpoint_store::verbs::VERB_CRASH_POINTS`, whose wrapper delegates
-/// to this leaf) are registered here too — the
-/// `checkpoint_store::verbs::crash_point` wrapper delegates to this function for any
-/// registered name, so arming/announce semantics stay byte-identical across
-/// the whole surface.
+/// The one exhaustive production list; extend only with the capability that
+/// fires it. The verb-owned names (`checkpoint_store::verbs::VERB_CRASH_POINTS`)
+/// are here too: that module's wrapper delegates to [`crash_point`].
 pub const CRASH_POINTS: &[&str] = &[
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
@@ -188,6 +184,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:config-renewed",
+    "ws-recycle:worktree-refs-dropped",
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
@@ -278,10 +276,9 @@ pub const WS_NEW_ABANDON_CRASH_POINTS: &[&str] = &[
 ];
 
 /// The `ws new --recycle` slice of [`CRASH_POINTS`]: proven in exactly one
-/// suite (`crates/checkpoint-cli/tests/ws_recycle_crash.rs`), each killed in a
-/// real process and recovered: the tree is the old one (its rescue proven and
-/// recorded) or, once files were removed, the exact new one after
-/// `--continue`; no byte the rescue does not hold is ever removed.
+/// suite (checkpoint-cli's `ws_recycle_crash.rs`), each killed in a real process
+/// and recovered: the tree is the old one (its rescue proven and recorded) or,
+/// once files were removed, the exact new one after `--continue`.
 pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:intent-recorded",
     "ws-recycle:staged-tree-untouched",
@@ -290,6 +287,8 @@ pub const WS_RECYCLE_CRASH_POINTS: &[&str] = &[
     "ws-recycle:cleared-unplaced",
     "ws-recycle:mid-place",
     "ws-recycle:placed-git-unswitched",
+    "ws-recycle:config-renewed",
+    "ws-recycle:worktree-refs-dropped",
     "ws-recycle:head-moved-index-unwritten",
     "ws-recycle:switched-unmarked",
     "ws-recycle:marked-records-unfinished",
@@ -548,10 +547,9 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-owner:before-gate",
     "ws-reclaim:moved-before-second-look",
     "ws-reclaim:move-back-before-rename",
-    // `ws new --recycle`: the tree is proven and staged; the last checks and
-    // the clearing are next. Proven through the compiled CLI in
-    // `crates/checkpoint-cli/tests/ws_recycle.rs` (see WS_RECYCLE_PAUSE_POINTS).
+    // `ws new --recycle` (see WS_RECYCLE_PAUSE_POINTS).
     "ws-recycle:staged-before-last-checks",
+    "ws-recycle:worktree-state-judged",
     // ws restore: the intent is recorded (and the restore lock held) and
     // nothing is staged; the verified tree is staged and about to be renamed
     // into place. Proven through the compiled CLI in
@@ -743,10 +741,12 @@ pub const WS_ADOPT_PAUSE_POINTS: &[&str] = &[
     "ws-adopt:marked-before-record",
 ];
 
-/// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file
-/// written into the tree after its proof, met right before the first
-/// removal, is kept and stops the run.
-pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &["ws-recycle:staged-before-last-checks"];
+/// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file written
+/// after the proof, and a ref made after the last look, are kept.
+pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &[
+    "ws-recycle:staged-before-last-checks",
+    "ws-recycle:worktree-state-judged",
+];
 
 /// The `ws restore` pause-seam slice of [`PAUSE_POINTS`]: a second restore,
 /// a reclaim, and a target that appears, each met while a restore holds one

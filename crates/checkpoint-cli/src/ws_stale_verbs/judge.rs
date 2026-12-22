@@ -171,17 +171,17 @@ pub(super) fn judge(
             ),
         ));
     }
-    let mut seen = activity::observe(registry, Path::new(&record.path));
-    let mut scan = activity::SudoScan::Off;
-    if sudo_scan {
-        scan = activity::SudoScan::Ran;
-        if let Err(why) = activity::rescan_with_sudo(Path::new(&record.path), &mut seen) {
-            scan = activity::SudoScan::Failed;
+    let (seen, asked) = activity::observe(registry, Path::new(&record.path), sudo_scan);
+    let scan = match asked {
+        _ if !sudo_scan => activity::SudoScan::Off,
+        Ok(()) => activity::SudoScan::Ran,
+        Err(why) => {
             judged
                 .reasons
                 .push(Reason::unknown("stale/sudo-scan-failed", why));
+            activity::SudoScan::Failed
         }
-    }
+    };
     let now = on_windows::after_the_look(now);
     judged.idle_for = seen.idle_for(now);
     activity_reasons(&seen, now, idle, scan, &mut judged.reasons);

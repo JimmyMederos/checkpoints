@@ -84,6 +84,7 @@ fn load(
             name,
             expect_tip,
             confirm,
+            files_before: FilesBefore::Unsaid,
         },
     )
 }
@@ -157,6 +158,7 @@ fn unconfirmed_load_refuses_the_ceremony_sentence_with_the_leaving_clause() {
             name: "side",
             expect_tip: None,
             confirm: false,
+            files_before: FilesBefore::Unsaid,
         },
     )
     .unwrap_err();

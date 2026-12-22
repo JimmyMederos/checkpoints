@@ -48,6 +48,7 @@ mod gc_verb;
 mod head_verbs;
 mod heads_view;
 pub mod help;
+mod in_workspace;
 mod log_view;
 mod materialize_verb;
 pub mod mutations;
@@ -57,6 +58,7 @@ pub mod render;
 mod report_verbs;
 mod restore_files_verb;
 pub mod store;
+mod store_exclude;
 mod travel_verbs;
 mod upgrade_verb;
 mod version;
@@ -306,10 +308,18 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
             // The `history` key is kept for --json consumers that already
             // read it; the window rides alongside rather than reshaping what
             // was there.
-            let payload = JsonValue::Object(JsonObject::from([
+            let mut payload = JsonObject::from([
                 ("history", JsonValue::Array(view.entries)),
                 ("window", view.window.to_json()),
-            ]));
+            ]);
+            if !view.damaged_lines.is_empty() {
+                let lines = view.damaged_lines.iter();
+                payload.set(
+                    "damaged_lines",
+                    JsonValue::Array(lines.map(|line| JsonValue::Int(*line as i64)).collect()),
+                );
+            }
+            let payload = JsonValue::Object(payload);
             emit(parsed, &payload, &render::journal_lines(&payload), stdout)?;
             Ok(0)
         }

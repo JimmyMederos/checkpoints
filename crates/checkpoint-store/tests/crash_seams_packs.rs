@@ -4,7 +4,7 @@
 //! `tmp/`, then fsyncs it, renames it no-replace into `objects/pack/`, and
 //! fsyncs the directory, all before the manifest or record is published.
 //! Each case spawns this executable as a real save, kills it at one pack
-//! boundary (SIGABRT, no destructors), and asserts from the wreckage:
+//! boundary (SIGKILL, no destructors), and asserts from the wreckage:
 //!
 //! - the crash-safety law: NO record exists at any pack boundary;
 //! - before the rename the pack is only a staged file in `tmp/` and
@@ -205,14 +205,14 @@ fn armed(seam: &str) -> [(&str, &str); 2] {
 
 static PROVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-fn assert_abort_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
+fn assert_killed_at(seam: &str, status: std::process::ExitStatus, stdout: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6),
-            "probe must die by abort at {seam}, got {status}"
+            Some(9),
+            "probe must die by SIGKILL at {seam}, got {status}"
         );
     }
     #[cfg(not(unix))]
@@ -311,7 +311,7 @@ fn recover_and_verify(root: &TempRoot, seam: &str) {
 fn death_before_rename(seam: &'static str) -> Result<(), String> {
     let root = TempRoot::new("pre-rename");
     let (status, stdout) = run_journey(&root, &armed(seam));
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
     let store = root.store();
     assert!(pack_files(&store).is_empty(), "{seam}: no pack visible");
     assert_eq!(tmp_count(&store), 1, "{seam}: the pack is only staged");
@@ -325,7 +325,7 @@ fn death_before_rename(seam: &'static str) -> Result<(), String> {
 fn death_after_rename(seam: &'static str) -> Result<(), String> {
     let root = TempRoot::new("post-rename");
     let (status, stdout) = run_journey(&root, &armed(seam));
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
     let store = root.store();
     assert_eq!(pack_files(&store).len(), 1, "{seam}: exactly one pack");
     assert_packs_whole(&store);
@@ -358,7 +358,7 @@ fn death_in_merge(seam: &'static str, inputs_remain: bool) -> Result<(), String>
     let root = TempRoot::new("merge");
     let crossing = PACK_MERGE_TRIGGER + 1;
     let (status, stdout) = run_merge(&root, 0, crossing, &armed(seam));
-    assert_abort_at(seam, status, &stdout);
+    assert_killed_at(seam, status, &stdout);
     let store = root.store();
     let packs = pack_files(&store);
     if inputs_remain {
@@ -421,7 +421,7 @@ fn dedup_only_save_syncs_the_pack_directory() -> Result<(), String> {
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(
             status.signal(),
-            Some(6),
+            Some(9),
             "a dedup-only save must reach the directory barrier, got {status}"
         );
     }
@@ -466,6 +466,9 @@ fn executed_equals_declared() -> Result<(), String> {
 }
 
 fn main() {
+    // SIGKILL, not abort(): no crash reporter that a holder scan running
+    // beside this suite could not inspect.
+    checkpoint_format::seam::set_crash_death(checkpoint_fs::process::die_without_core);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 4 && args[1] == "--journey-probe" {
         journey_probe(Path::new(&args[2]), Path::new(&args[3]));

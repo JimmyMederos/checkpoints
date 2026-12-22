@@ -704,6 +704,8 @@ seams! {
     cleared: "ws-recycle:cleared-unplaced",
     mid_place: "ws-recycle:mid-place",
     placed: "ws-recycle:placed-git-unswitched",
+    config_renewed: "ws-recycle:config-renewed",
+    refs_dropped: "ws-recycle:worktree-refs-dropped",
     head_moved: "ws-recycle:head-moved-index-unwritten",
     switched: "ws-recycle:switched-unmarked",
     marked: "ws-recycle:marked-records-unfinished",

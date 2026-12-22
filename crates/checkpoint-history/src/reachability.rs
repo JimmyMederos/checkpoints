@@ -26,7 +26,7 @@ use crate::js::{js_field, js_string, js_truthy};
 use crate::lanes::LaneRegistryReader;
 use crate::records::RecordStoreReader;
 
-mod walk;
+pub(crate) mod walk;
 use walk::reachable_objects_with;
 
 /// Object kinds this walk can name. The wire strings build the
@@ -646,7 +646,7 @@ pub struct LenientReach {
 }
 
 #[derive(Default)]
-struct LenientSide {
+pub(crate) struct LenientSide {
     referrers: std::collections::HashMap<String, String>,
     unwalked: Vec<String>,
 }
