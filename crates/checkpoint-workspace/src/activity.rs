@@ -191,7 +191,8 @@ fn walk(tree: &Path, left_out: Option<&IgnoreSet>, activity: &mut Activity) {
                 continue;
             }
         };
-        let is_left_out = left_out.is_some_and(|set| is_ignored(&shown, set));
+        let is_left_out = left_out.is_some_and(|set| is_ignored(&shown, set))
+            && shown != checkpoint_capture::IGNORE_FILE;
         if is_left_out && !meta.is_dir() {
             continue;
         }

@@ -103,7 +103,7 @@ pub use owner::Owner;
 pub use session::{Session, SessionEnd};
 pub use state::RecordState;
 pub use streams::{StreamRecord, StreamsFound};
-pub use worktree::WorktreeInfo;
+pub use worktree::{is_linked, unknown_id, WorktreeInfo};
 
 use records::*;
 

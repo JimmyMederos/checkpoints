@@ -12,8 +12,13 @@
 //! says so too, and no id was ever written for that workspace: that is how one
 //! that an older ckpt registered, or that `ws new` made, gets its id. Any other
 //! is a new one.
+//!
+//! Anybody can have written the file, and a copy of a repository has it too: it
+//! is a hint, and the registry of the store that it names decides ([`by_id`]).
 
 use super::*;
+
+use checkpoint_fs::ntfs::{real_path, same_path};
 
 use crate::register::gitio::read_small;
 use crate::saved::load_manifest;
@@ -83,7 +88,7 @@ pub(crate) fn linked(tree: &Path) -> Result<Option<Linked>, CheckpointError> {
         let text = read_small(&dotgit).ok()??;
         let named = tree.join(text.trim().strip_prefix("gitdir:")?.trim());
         let common = read_small(&named.join("commondir")).ok()??;
-        let common = checkpoint_fs::ntfs::real_path(&named.join(common.trim())).ok()?;
+        let common = real_path(&named.join(common.trim())).ok()?;
         let git_dir = crate::restore::git::registration_of(&dotgit, &common)?;
         Some((git_dir, common))
     };
@@ -108,6 +113,39 @@ pub(crate) fn linked(tree: &Path) -> Result<Option<Linked>, CheckpointError> {
         id,
         store,
     }))
+}
+
+/// The workspace that the worktree at `tree` is by its id, and the store that has
+/// it. `None`, as if there were no id, unless the store's registry has the
+/// workspace with this very folder of Git's: then it is this worktree, also where
+/// Git has moved it.
+pub(crate) fn by_id(tree: &Path) -> Option<(PathBuf, Record)> {
+    let git = linked(tree).ok()??;
+    let store = git.store.clone().filter(|store| store.is_absolute())?;
+    let (at, id) = (store.clone(), git.id.clone()?);
+    let record = owner::in_time(move || Registry::open(at).read(&id))??;
+    let is_it = !is_history(&record.state) && git.is_folder_of(&record);
+    is_it.then_some((store, record))
+}
+
+/// The file with the id of the worktree at `tree`, where that is of no use: the
+/// repository is a copy, say.
+pub fn unknown_id(tree: &Path) -> Option<PathBuf> {
+    let git = linked(tree).ok()??;
+    let file = git.git_dir.join(ID_FILE);
+    (git.id.is_some() && by_id(tree).is_none()).then_some(file)
+}
+
+/// `path` as the registry has paths: Git can have written one with links in it.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    let real = real_path(path).ok();
+    let real = real.or_else(|| crate::restore::git::place_of(path));
+    real.unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Is `dir` the folder of one of Git's linked worktrees?
+pub fn is_linked(dir: &Path) -> bool {
+    !matches!(linked(dir), Ok(None))
 }
 
 /// The id that Git's folder `git_dir` of a worktree has, and the store it names.
@@ -147,7 +185,7 @@ pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, CheckpointErr
         let dotgit = crate::restore::git::gitdir_of(git_dir);
         let dotgit = dotgit.map(|dotgit| checkpoint_fs::lexical_resolve(&dotgit));
         let tree = dotgit.as_deref().and_then(Path::parent);
-        tree.map(|tree| Some(tree.to_path_buf()))
+        tree.map(|tree| Some(resolved(tree)))
             .ok_or_else(|| format!("{} does not say it", git_dir.display()))
     };
     found().map_err(|why: String| {
@@ -173,7 +211,7 @@ impl Linked {
 
     pub(super) fn is_folder_of(&self, record: &Record) -> bool {
         let known = record.worktree.as_ref().and_then(|w| w.git_dir.as_deref());
-        known.is_some_and(|known| checkpoint_fs::ntfs::same_path(Path::new(known), &self.git_dir))
+        known.is_some_and(|known| same_path(Path::new(known), &self.git_dir))
     }
 
     /// Give the worktree the id of `record`, which says so from now on. The id

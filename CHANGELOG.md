@@ -9,9 +9,7 @@
   again for what changed; nothing repeats it by itself yet. A worktree that Git removed gets
   the new state `removed` and the command that brings its files back, and `ckpt protect
   status` looks at each worktree, and says what is not protected and why. A new worktree at
-  the path of an old one no longer goes on with that one's saves. `ckpt save` in a project
-  without a `.ckptignore` leaves out detected build output now, as `ckpt ws save` does, and
-  names it. See
+  the path of an old one no longer goes on with that one's saves. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted

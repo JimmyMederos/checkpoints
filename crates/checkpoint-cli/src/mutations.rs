@@ -275,7 +275,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
     // comes from the SAME capture implementation the full journey uses
     // (one shared helper in checkpoint-store).
-    let detected = detected_output(&tree, &opened.root);
+    let detected = detected_output(parsed, &tree, &opened.root);
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),
         ignore: detected.as_ref().map(|policy| policy.ignore.clone()),
@@ -392,10 +392,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         ("unchanged", JsonValue::Bool(receipt.unchanged)),
         ("root", JsonValue::from(tree.display().to_string())),
     ]);
-    if let Some(policy) = &detected {
-        lines.extend(policy.lines());
-        payload.set("policy", policy.to_json());
-    }
+    lines.extend(detected.iter().flat_map(|policy| policy.lines()));
     if let Some(rescue) = &receipt.rescue_head {
         payload.set("rescue_head", JsonValue::from(rescue.as_str()));
     }
@@ -411,10 +408,11 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
     Ok(0)
 }
 
-/// The build output in `tree` that a save leaves out though no `.ckptignore`
-/// says so, by the rules for a workspace. `None`: there is none, or a file
-/// says what is left out.
-fn detected_output(tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
+/// The build output in `tree` that the first save of `ckpt protect` leaves out
+/// though no `.ckptignore` says so, by the rules for a workspace. `None`: there is
+/// none, or a file says what is left out.
+fn detected_output(parsed: &ParsedArgs, tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
+    (parsed.command == "protect").then_some(())?;
     std::fs::symlink_metadata(tree.join(checkpoint_capture::IGNORE_FILE)).err()?;
     let policy = policy::resolve(tree, store).ok()?;
     (policy.source == PolicySource::Auto).then_some(policy)

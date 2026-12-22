@@ -11,6 +11,21 @@ pub(super) fn same_place(a: &str, b: &str) -> bool {
     same_path(Path::new(a), Path::new(b))
 }
 
+/// The record of the workspace `id`, or why it cannot be read.
+fn read_record(store: &PlatformRootedDir, id: &str) -> Result<Option<Record>, String> {
+    let bytes = store.read_file_bounded(&Registry::rel(id), RECORD_BUDGET);
+    let Some(bytes) = bytes.map_err(|err| err.message)? else {
+        return Ok(None);
+    };
+    let value = parse_json_bytes(&bytes).map_err(|err| err.message)?;
+    let record = Record::from_json(&value)?;
+    if record.workspace_id != id {
+        let says = &record.workspace_id;
+        return Err(format!("file is named {id} but the record says {says}"));
+    }
+    Ok(Some(record))
+}
+
 impl Registry {
     pub fn open(store: impl Into<PathBuf>) -> Registry {
         Registry {
@@ -25,6 +40,11 @@ impl Registry {
 
     pub(crate) fn rel(id: &str) -> String {
         format!("{REGISTRY_DIR}/{id}.json")
+    }
+
+    /// The record of the workspace `id`. `None`: there is none that can be read.
+    pub(crate) fn read(&self, id: &str) -> Option<Record> {
+        read_record(&PlatformRootedDir::open(&self.store).ok()?, id).ok()?
     }
 
     /// Every record, without taking the lock. A store with no registry is an
@@ -67,23 +87,11 @@ impl Registry {
                 continue;
             };
             let rel = format!("{REGISTRY_DIR}/{name}");
-            let outcome = match authority.read_file_bounded(&rel, RECORD_BUDGET) {
-                Ok(Some(bytes)) => parse_json_bytes(&bytes)
-                    .map_err(|e| e.message)
-                    .and_then(|v| Record::from_json(&v))
-                    .and_then(|r| {
-                        if r.workspace_id == stem {
-                            Ok(r)
-                        } else {
-                            Err(format!(
-                                "file is named {stem} but the record says {}",
-                                r.workspace_id
-                            ))
-                        }
-                    }),
+            let outcome = match read_record(&authority, stem) {
                 // Vanished between listing and reading (a concurrent reclaim).
                 Ok(None) => continue,
-                Err(err) => Err(err.message),
+                Ok(Some(record)) => Ok(record),
+                Err(reason) => Err(reason),
             };
             match outcome {
                 Ok(record) => listing.records.push(record),

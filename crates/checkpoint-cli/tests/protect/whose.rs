@@ -39,6 +39,9 @@ fn a_worktree_at_the_path_of_a_tree_that_waits_elsewhere_is_saved() {
         assert_eq!(out.code, 0, "{waits}: {}{}", out.stdout, out.stderr);
         let out = world.ckpt_in(&world.at("one"), &["ws", "save", ".", "--json"]);
         assert_eq!(out.code, 0, "{waits}: {}{}", out.stdout, out.stderr);
+        let out = world.ckpt(&["ws", "adopt", world.at("one").to_str().unwrap(), "--json"]);
+        assert_eq!(out.code, 0, "{waits}: {}{}", out.stdout, out.stderr);
+        assert_eq!(text(&json(&out), &["workspace", "workspace_id"]), new);
         assert!(world.states().contains(&(old, waits.to_string())));
     }
 }
@@ -109,6 +112,112 @@ fn a_worktree_that_another_one_took_the_path_of_is_told_as_removed() {
     let removed = get(&run, &["removed"]).as_array().unwrap();
     assert_eq!(removed.len(), 1);
     assert_eq!(text(&removed[0], &["workspace", "workspace_id"]), old);
+}
+
+#[test]
+fn a_worktree_that_git_moved_below_a_link_is_followed_to_its_real_place() {
+    let world = World::new("moved-link");
+    let old = id(&world.set_up(), "one");
+    fs::create_dir(world.at("real")).unwrap();
+    std::os::unix::fs::symlink(world.at("real"), world.at("link")).unwrap();
+    let (one, two) = (world.at("one"), world.at("link/two"));
+    let paths = [one.to_str().unwrap(), two.to_str().unwrap()];
+    git(&world.app(), &["worktree", "move", paths[0], paths[1]]);
+    // Git can have written either path down.
+    fs::write(git_dir(&two).join("gitdir"), format!("{}/.git\n", paths[1])).unwrap();
+    world.add("one");
+    // The new one at the old path is all that this run looks at.
+    world.doc(&["protect", "--run", "--path", paths[0]], 0);
+    let record = fs::read_to_string(world.record_file(&old)).unwrap();
+    assert!(record.contains("/real/two\""), "{record}");
+    let out = world.ckpt(&["ws", "save", &old]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(id(&world.run(0), "two"), old);
+}
+
+/// What a save leaves out is not looked into, so what it leaves out is asked
+/// again each time.
+#[test]
+fn what_is_build_output_no_more_is_a_change() {
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 4] = [
+        ("tracked", |tree| {
+            drop(git(tree, &["add", "-f", "target/debug/out"]))
+        }),
+        ("untagged", |tree| {
+            fs::write(tree.join("target/CACHEDIR.TAG"), "mine").unwrap()
+        }),
+        ("repository", |tree| {
+            fs::write(tree.join("target/debug/deps/HEAD"), "x").unwrap();
+            fs::create_dir(tree.join("target/debug/deps/.jj")).unwrap();
+        }),
+        ("rules", |tree| {
+            fs::write(tree.join(".ckptignore"), ".ckptignore\n/other\n").unwrap()
+        }),
+    ];
+    for (what, change) in changes {
+        let world = World::new(what);
+        let one = world.at("one");
+        fs::write(world.app().join(".git/info/exclude"), "target/\n").unwrap();
+        built(&one.join("target"), 10);
+        fs::create_dir(one.join("target/debug/deps")).unwrap();
+        if what == "rules" {
+            fs::write(one.join(".ckptignore"), ".ckptignore\n/target\n").unwrap();
+        }
+        let it = id(&world.set_up(), "one");
+        change(&one);
+        fs::write(one.join("target/debug/out"), "work").unwrap();
+        assert_eq!(state(&world.status(1), "one"), "not_protected", "{what}");
+        assert_eq!(state(&world.run(0), "one"), "protected", "{what}");
+        assert_eq!(world.head_file(&it, "target/debug/out"), "work", "{what}");
+    }
+}
+
+/// A notice names eight of them and counts the rest.
+#[test]
+fn a_nested_worktree_of_another_repository_is_named_beside_many_own_ones() {
+    let world = World::new("nested");
+    let one = world.at("one");
+    let nested: Vec<String> = (0..9).map(|n| format!("one/in{n}")).collect();
+    nested.iter().for_each(|name| drop(world.add(name)));
+    let ignored = world.add("one/ignored/in");
+    let other = world.at("other");
+    git(&world.app(), &["clone", "-q", ".", other.to_str().unwrap()]);
+    let foreign = one.join("zz");
+    let add = ["worktree", "add", "-q", "--detach"];
+    git(&other, &[&add[..], &[foreign.to_str().unwrap()]].concat());
+    fs::write(one.join(".ckptignore"), "/ignored\n").unwrap();
+    let left_out = |doc: &JsonValue| {
+        let said = get(row(doc, "one"), &["left_out"]).as_array().unwrap();
+        said.iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let said = left_out(&world.set_up());
+    assert_eq!(said, ["1 more [files/nested-worktree-skipped]"]);
+    // One that is away is not among those that the save met.
+    fs::remove_dir_all(world.at("one/in3")).unwrap();
+    fs::remove_dir_all(&ignored).unwrap();
+    let said = left_out(&world.run(1));
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
+#[test]
+fn status_in_a_nested_worktree_that_nobody_registered_is_about_that_one() {
+    let world = World::new("nested-status");
+    world.set_up();
+    let sub = world.add("one/in").join("sub");
+    fs::create_dir(&sub).unwrap();
+    for dir in [&world.at("one/in"), &sub] {
+        let out = world.ckpt_in(dir, &["ws", "status"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        let first = out.stdout.lines().next().unwrap();
+        assert!(first.ends_with("one/in"), "{}", out.stdout);
+        assert!(out.stdout.contains("not registered"), "{}", out.stdout);
+    }
+    world.run(0);
+    let out = world.ckpt_in(&sub, &["ws", "status"]);
+    assert!(!out.stdout.contains("not registered"), "{}", out.stdout);
 }
 
 /// HAZARDS H214.

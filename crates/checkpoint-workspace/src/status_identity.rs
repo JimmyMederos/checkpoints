@@ -10,7 +10,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{parse_json_bytes, CheckpointError, JsonObject};
 use checkpoint_fs::{ByteBudget, PlatformRootedDir};
 
-use crate::registry::worktree::linked;
+use crate::registry::worktree::by_id;
 use crate::registry::{
     canonical_tree, liveness, MarkerState, Record, Registry, MARKER_FILE, REGISTRY_SCHEMA,
     STATE_READY,
@@ -36,9 +36,8 @@ fn marker(root: &Path) -> Result<Option<StatusMarker>, CheckpointError> {
         },
     )?
     else {
-        let named = linked(root)?.and_then(|git| git.id.zip(git.store));
-        return Ok(named.map(|(workspace_id, store)| StatusMarker {
-            workspace_id,
+        return Ok(by_id(root).map(|(store, record)| StatusMarker {
+            workspace_id: record.workspace_id,
             nonce: None,
             store,
         }));
@@ -74,11 +73,10 @@ fn marker(root: &Path) -> Result<Option<StatusMarker>, CheckpointError> {
     })
 }
 
-/// Does `dir` say that it is a workspace, by a marker or by the id of a linked
-/// worktree? Also when what it says cannot be read.
+/// Is `dir` a workspace, by a marker, also one that cannot be read, or by the id
+/// of a linked worktree?
 pub fn says_workspace(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir.join(MARKER_FILE)).is_ok()
-        || linked(dir).map_or(true, |git| git.is_some_and(|git| git.id.is_some()))
+    std::fs::symlink_metadata(dir.join(MARKER_FILE)).is_ok() || by_id(dir).is_some()
 }
 
 /// Locate the store named by a valid workspace marker at `root`, if present.

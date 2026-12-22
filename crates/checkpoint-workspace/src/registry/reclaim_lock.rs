@@ -7,7 +7,8 @@ impl Registry {
     /// The lock one reclaim of `workspace_id` holds from before its plan until
     /// it returns (`workspaces/.reclaim-<id>.lock`): `ws reclaim <ws> --yes`,
     /// each workspace a `ws reclaim --stale --yes` acts on (purge included),
-    /// and `--move-back`. A second run refuses `ws/busy` before it looks,
+    /// and `--move-back`. A `ckpt protect` holds it while it looks at the
+    /// worktree and saves it. A second run refuses `ws/busy` before it looks,
     /// instead of resuming the first run's operation under it (HAZARDS
     /// H170). Left in place when the run ends (see [`Self::create_lock`]).
     ///
@@ -75,8 +76,8 @@ fn reclaim_busy(workspace_id: &str, why: &str) -> CheckpointError {
     refusal(
         "ws/busy",
         format!(
-            "another reclaim of {workspace_id} is running ({why}); nothing was done. Wait for \
-             it, then look with `ckpt ws list`"
+            "another reclaim of {workspace_id} is running, or a `ckpt protect` that looks at it \
+             ({why}); nothing was done. Wait for it, then look with `ckpt ws list`"
         ),
         detail([("workspace_id", JsonValue::from(workspace_id))]),
     )

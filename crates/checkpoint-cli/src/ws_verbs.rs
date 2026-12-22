@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use checkpoint_format::error::refusal;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_fs::lexical_resolve;
+use checkpoint_workspace::registry::is_linked;
 use checkpoint_workspace::saved::Saved;
 use checkpoint_workspace::{workspace_status, workspace_store, Vcs, WorkspaceStatus};
 
@@ -267,13 +268,17 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
         .into());
     }
     let cwd = std::env::current_dir()?;
+    let mut nested = None;
     let root = match parsed.positional.get(1) {
         Some(raw) => lexical_resolve(&cwd.join(raw)),
-        // In a folder of a workspace, that workspace.
+        // In a folder of a workspace, that workspace, but for a worktree in it.
         None => {
             let search = crate::discover::search(&cwd, &crate::discover::home_dirs()).ok();
             let tree = search.as_ref().and_then(|search| search.workspace());
-            lexical_resolve(tree.unwrap_or(&cwd))
+            let tree = tree.unwrap_or(&cwd);
+            let mut below = cwd.ancestors().take_while(|dir| dir != tree);
+            nested = below.find(|dir| is_linked(dir));
+            lexical_resolve(nested.unwrap_or(tree))
         }
     };
     refuse_unless_a_directory(&root)?;
@@ -283,12 +288,14 @@ fn cmd_ws_status(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cl
         workspace_store(&root)?.unwrap_or_else(|| root.join(DEFAULT_STORE_DIR))
     };
     let status = workspace_status(&root, &store)?;
-    emit(
-        parsed,
-        &status.to_json(),
-        &status_lines(&status, &store),
-        stdout,
-    )?;
+    let mut lines = status_lines(&status, &store);
+    if nested.is_some() {
+        lines.push(row(
+            "workspace",
+            "not registered: `ckpt ws adopt .` in its folder does that".into(),
+        ));
+    }
+    emit(parsed, &status.to_json(), &lines, stdout)?;
     Ok(if status.is_cannot_tell() { 3 } else { 0 })
 }
 

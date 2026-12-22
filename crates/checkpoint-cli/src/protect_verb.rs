@@ -142,14 +142,9 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
         let mut stores = above
             .map(|dir| dir.join(DEFAULT_STORE_DIR))
             .filter(is_store);
-        let is_ours = |store: &PathBuf| matches!(whose(store), Some(Some((theirs, _))) if same_path(&theirs, common));
-        // The id of one that a run registered names a store that is beside
-        // the repository: a bare one's, or a submodule's.
-        let marked = || {
-            let named = protect::registered_in(at);
-            named.filter(|store| is_ours(store) || matches!(whose(store), Some(None)))
-        };
-        stores.find(is_ours).or_else(marked)
+        stores.find(
+            |store| matches!(whose(store), Some(Some((theirs, _))) if same_path(&theirs, common)),
+        )
     };
     let Some(store) = store else {
         return Ok(None);

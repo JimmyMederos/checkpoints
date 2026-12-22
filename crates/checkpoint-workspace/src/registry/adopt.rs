@@ -291,19 +291,20 @@ impl Registry {
         if let (MarkerRead::Valid(marker), Some(named)) = (&marker, &named) {
             let known = |r: &Record| r.workspace_id == marker.workspace_id;
             let known = listing.records.iter().any(known);
-            self.refuse_anothers_tree(marker, named, tree_text, known)?;
+            self.refuse_anothers_tree(marker, named, tree_text, known, None)?;
         }
         // So does the id of a worktree, which has no marker perhaps.
-        if let Some((id, named)) = linked
-            .as_ref()
-            .and_then(|git| git.id.clone().zip(git.store.clone()))
-        {
+        let with_id = linked.as_ref().and_then(|git| {
+            let named = git.store.clone().filter(|store| store.is_absolute());
+            git.id.clone().zip(named).map(|named| (git, named))
+        });
+        if let Some((git, (id, named))) = with_id {
             let known = listing.records.iter().any(|r| r.workspace_id == id);
             let as_marker = Marker {
                 workspace_id: id,
                 marker_nonce: String::new(),
             };
-            self.refuse_anothers_tree(&as_marker, &named, tree_text, known)?;
+            self.refuse_anothers_tree(&as_marker, &named, tree_text, known, Some(git))?;
         }
         let outcome = |record: Record, kind: AdoptKind| AdoptOutcome {
             record,
@@ -313,14 +314,23 @@ impl Registry {
             changeable_by: None,
         };
 
+        let has_id_of = |r: &Record| {
+            let id = linked.as_ref().and_then(|git| git.id.as_deref());
+            id == Some(&r.workspace_id)
+        };
+        let is_known = |r: &Record| r.state == STATE_READY && has_id_of(r);
+        // Nobody is there to say that this project has one that cannot be told.
+        let is_ours = |r: &Record| match mark {
+            true => self.refuse_anothers(r),
+            false => self.refuse_unless_ours(r),
+        };
+        let is_new = !mark || listing.records.iter().any(is_known);
         if let Some(retained) = listing.records.iter().find(|record| {
             // Git makes a worktree at a path that is free: the preserved one is not
             // there any more, unless the tree says that it is that one.
             record.state == STATE_PRESERVED
-                && (mark && same_place(&record.path, tree_text)
-                    || linked
-                        .as_ref()
-                        .is_some_and(|git| git.id.as_deref() == Some(&record.workspace_id))
+                && (!is_new && same_place(&record.path, tree_text)
+                    || has_id_of(record)
                     || matches!(&marker, MarkerRead::Valid(m)
                         if m.workspace_id == record.workspace_id
                             && m.marker_nonce == record.marker_nonce))
@@ -427,10 +437,7 @@ impl Registry {
         let ready_here = match &linked {
             None => at_path,
             Some(git) => {
-                let its_own = |r: &&Record| {
-                    r.state == STATE_READY && git.id.as_deref() == Some(&r.workspace_id)
-                };
-                let by_id = listing.records.iter().find(its_own);
+                let by_id = listing.records.iter().find(|r| is_known(r));
                 // Its own folder has the id too: this one is a copy.
                 let copied = match by_id.filter(|r| !git.is_folder_of(r)) {
                     Some(r) => worktree::place_of(r)?.map(|_| r.workspace_id.clone()),
@@ -444,10 +451,10 @@ impl Registry {
         let another = |r: &&Record| ready_here.is_none_or(|it| it.workspace_id != r.workspace_id);
         let gone = at_path.filter(another);
         if let Some(gone) = gone {
-            self.refuse_anothers(gone)?;
+            is_ours(gone)?;
         }
         if let Some(existing) = ready_here {
-            self.refuse_anothers(existing)?;
+            is_ours(existing)?;
             no_other_workspaces_marker(&listing, existing, &marker, tree_text)?;
             let agrees = marked_as(existing);
             let moved = !same_place(&existing.path, tree_text);
@@ -506,7 +513,7 @@ impl Registry {
                     // The marker was copied here from a worktree that is gone:
                     // one that was moved would have its id.
                 } else {
-                    self.refuse_anothers(old)?;
+                    is_ours(old)?;
                     does_not_hold_it(old, tree_text)?;
                     let named = named.as_deref();
                     if mark && named.is_none_or(|named| !same_path(named, store_real)) {

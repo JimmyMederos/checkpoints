@@ -300,3 +300,88 @@ fn a_reclaim_of_a_workspace_a_stale_run_is_quarantining_is_busy() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_eq!(text(&sb.record(&id), &["state"]), "quarantined");
 }
+
+/// A saved Git project with a worktree beside it that `ws adopt` marked and
+/// `ckpt protect` knows, released: its id and its folder.
+#[cfg(target_os = "linux")]
+fn protected_and_released(sb: &Sandbox) -> (String, std::path::PathBuf) {
+    let git = ws_sandbox::git;
+    let (project, tree) = (sb.project(), sb.ws_dir().join("alpha"));
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(&project, &["add", "README.md"]);
+    git(&project, &["commit", "-q", "-m", "one"]);
+    let at = tree.to_str().unwrap();
+    git(&project, &["worktree", "add", "-q", at, "-b", "alpha"]);
+    let id = sb.adopt(&tree);
+    let run = sb.ckpt(&["protect", "--run"]);
+    assert_eq!(run.code, 0, "{}{}", run.stdout, run.stderr);
+    assert_eq!(sb.ckpt(&["ws", "release", "alpha"]).code, 0);
+    (id, tree)
+}
+
+#[cfg(target_os = "linux")]
+fn row_of_alpha(out: &ws_sandbox::Out) -> (String, String) {
+    let doc = json(out);
+    let rows = get(&doc, &["worktrees"]).as_array().unwrap();
+    let [row] = rows else {
+        panic!("{}", out.stdout);
+    };
+    let reason = get(row, &["reason"]).as_str().unwrap_or_default();
+    (text(row, &["state"]).to_string(), reason.to_string())
+}
+
+/// `ckpt protect` leaves a worktree to the reclaim that has it: a save would
+/// move the head under it, and a file that is held open reads as "in use".
+#[cfg(target_os = "linux")]
+#[test]
+fn a_protect_run_leaves_a_worktree_to_the_reclaim_that_has_it() {
+    let sb = Sandbox::new("protect-busy");
+    let (id, tree) = protected_and_released(&sb);
+    fs::write(tree.join("late"), "x").unwrap();
+    let out = reclaim_paused_at(&sb, "alpha", PAUSE_LOCKED, || {
+        let before = (sb.record(&id), sb.head(&id));
+        for args in [
+            &["protect", "--run", "--json"][..],
+            &["protect", "status", "--json"],
+        ] {
+            let (state, why) = row_of_alpha(&sb.ckpt(args));
+            assert_eq!(state, "left_alone", "{args:?}: {why}");
+        }
+        assert_eq!((sb.record(&id), sb.head(&id)), before);
+    });
+    assert!(text(&sb.record(&id), &["released_at"]).len() > 1);
+    assert!(!out.stderr.contains("ws/busy"), "{}", out.stderr);
+}
+
+/// And the other way round: a reclaim waits for its turn, and the release
+/// stands.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reclaim_while_a_protect_run_saves_is_busy_and_the_release_stands() {
+    let sb = Sandbox::new("protect-saves");
+    let (id, tree) = protected_and_released(&sb);
+    fs::write(tree.join("late"), "x").unwrap();
+    let released = text(&sb.record(&id), &["released_at"]).to_string();
+    let run = ["protect", "--run", "--json"];
+    let out = ckpt_paused_at(&sb, &run, "save:captured-before-lock", || {
+        let args = ["ws", "reclaim", "alpha", "--yes", "--keep-branch", "--json"];
+        refused_busy_changing_nothing(&sb, &id, &tree, &args);
+        if sudo_ok("a stale reclaim beside a run") {
+            let stale = [
+                "ws",
+                "reclaim",
+                "--stale",
+                "--yes",
+                "--released-only",
+                "--sudo-scan",
+            ];
+            sb.ckpt(&stale);
+        }
+        assert_eq!(text(&sb.record(&id), &["released_at"]), released);
+        assert!(tree.join("late").exists());
+    });
+    assert_eq!(row_of_alpha(&out).0, "protected", "{}", out.stdout);
+    let record = sb.record(&id);
+    assert_eq!(text(&record, &["state"]), "ready");
+    assert_eq!(text(&record, &["released_at"]), released);
+}

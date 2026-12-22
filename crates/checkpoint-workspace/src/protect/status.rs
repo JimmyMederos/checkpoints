@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use checkpoint_capture::IgnoreSet;
-
 use super::*;
 
 const SCHEMA: i64 = 1;
@@ -129,11 +127,10 @@ pub(super) struct Saw {
     pub checkpoint: String,
     pub saved_at: String,
     pub left_out: Vec<String>,
-    /// What the save left out by a rule, and the look too.
-    pub ignored: IgnoreSet,
     /// Of the look before the save. `None`: not one to rely on.
     pub digest: Option<String>,
-    pub rules: Option<String>,
+    /// What the save left out by a rule, in short.
+    pub rules: String,
 }
 
 /// The file that a run writes when it is done. It is only to compare with, and
@@ -194,9 +191,8 @@ impl Saw {
             ("checkpoint", JsonValue::from(self.checkpoint.as_str())),
             ("saved_at", JsonValue::from(self.saved_at.as_str())),
             ("left_out", texts(&self.left_out)),
-            ("ignored", texts(self.ignored.patterns())),
             ("digest", text(&self.digest)),
-            ("rules", text(&self.rules)),
+            ("rules", JsonValue::from(self.rules.as_str())),
         ]))
     }
 
@@ -211,9 +207,8 @@ impl Saw {
             checkpoint: text("checkpoint")?,
             saved_at: text("saved_at")?,
             left_out: texts("left_out")?,
-            ignored: IgnoreSet::explicit(None, texts("ignored")?),
             digest: text("digest"),
-            rules: text("rules"),
+            rules: text("rules")?,
         })
     }
 }

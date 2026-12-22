@@ -32,12 +32,18 @@ fn a_listing_is_read_with_any_name_and_every_word_about_it() {
 /// A notice names eight of what a save has not.
 #[test]
 fn what_a_save_has_not_is_named_or_counted() {
-    let listed: Vec<Listed> = (0..10)
-        .map(|n| Listed {
-            path: Some(PathBuf::from(format!("/w/in/{n}"))),
+    let world = World::new("left-out");
+    let tree = &world.one();
+    let nested = |n: usize| {
+        let path = tree.join(format!("in/{n}"));
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), "").unwrap();
+        Listed {
+            path: Some(path),
             ..Listed::default()
-        })
-        .collect();
+        }
+    };
+    let listed: Vec<Listed> = (0..10).map(nested).collect();
     let said = |code: &str, total_skipped: usize| {
         let named = (0..8).map(|n| (format!("in/{n}"), "nested worktree".to_string()));
         let notice = reclaim::SaveNotice {
@@ -54,7 +60,7 @@ fn what_a_save_has_not_is_named_or_counted() {
             notices: vec![notice],
             store_notices: Vec::new(),
         };
-        left_out(Path::new("/w"), &listed, &saved)
+        left_out(tree, &listed, &IgnoreSet::none(), &saved)
     };
     let nested = "files/nested-worktree-skipped";
     assert_eq!(said(nested, 10), Vec::<String>::new(), "each has a row");
@@ -75,9 +81,8 @@ fn seen(changed_ago: Duration, saved_ago: Duration) -> (Saw, Row, Activity, Syst
         checkpoint: "c".to_string(),
         saved_at: iso(now - saved_ago),
         left_out: Vec::new(),
-        ignored: checkpoint_capture::IgnoreSet::none(),
         digest: Some(digest(&look)),
-        rules: Some("r".to_string()),
+        rules: "r".to_string(),
     };
     let mut row = Row::new("/w");
     row.checkpoint = Some("c".to_string());
@@ -89,7 +94,7 @@ fn nothing_is_called_the_same_that_can_have_changed() {
     let why = |change: &dyn Fn(&mut Saw, &mut Row, &mut Activity, &mut SystemTime)| {
         let (mut saw, mut row, mut look, mut now) = seen(HOUR * 3, HOUR);
         change(&mut saw, &mut row, &mut look, &mut now);
-        unsaved(&saw, &row, &look, &Some("r".to_string()), now).unwrap_or_default()
+        unsaved(&saw, &row, &look, "r", now).unwrap_or_default()
     };
     assert_eq!(why(&|_, _, _, _| {}), "", "the same as last time");
     assert!(why(&|_, _, look, _| look.digest = 8).contains("changed since its save, last a"));
@@ -102,7 +107,7 @@ fn nothing_is_called_the_same_that_can_have_changed() {
     assert!(why(&|_, _, look, _| look.newest_change = None).contains("cannot be told"));
     assert!(why(&|saw, _, _, _| saw.digest = None).contains("cannot be told"));
     assert!(why(&|saw, _, _, _| saw.saved_at = String::new()).contains("cannot be told"));
-    assert!(why(&|saw, _, _, _| saw.rules = None).contains(".ckptignore"));
+    assert!(why(&|saw, _, _, _| saw.rules = String::new()).contains(".ckptignore"));
     let other = |_: &mut Saw, row: &mut Row, _: &mut Activity, _: &mut SystemTime| {
         row.checkpoint = Some("d".to_string());
     };
@@ -111,8 +116,6 @@ fn nothing_is_called_the_same_that_can_have_changed() {
         *now -= HOUR * 2;
     };
     assert!(why(&back).contains("clock"));
-    let (saw, row, look, now) = seen(HOUR * 3, HOUR);
-    assert!(unsaved(&saw, &row, &look, &None, now).is_some());
 }
 
 #[test]

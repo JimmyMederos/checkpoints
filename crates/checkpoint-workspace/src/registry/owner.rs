@@ -565,13 +565,19 @@ impl Registry {
     /// to take it from the project of that store, where it is a workspace. A
     /// copy of the workspace's folder is nobody's. One that cannot be told is for
     /// its owner to say, which is a project that has a record of it: `known`.
+    /// `git`: the marker is the id of this worktree of Git's, which that project has
+    /// only if its record says so.
     pub(super) fn refuse_anothers_tree(
         &self,
         marker: &Marker,
         named: &Path,
         tree: &str,
         known: bool,
+        git: Option<&worktree::Linked>,
     ) -> Result<(), CheckpointError> {
+        let file = git.map(|git| git.git_dir.join(worktree::ID_FILE));
+        let file = file.unwrap_or_else(|| Path::new(tree).join(MARKER_FILE));
+        let git = git.cloned();
         let (here, id) = (self.clone(), marker.workspace_id.clone());
         let (store, at) = (named.to_path_buf(), PathBuf::from(tree));
         // All of it in time, for it is the other project's disk: whether it is
@@ -587,6 +593,7 @@ impl Registry {
             let theirs = records.find(|r| r.workspace_id == id);
             let copied = |r: &Record| {
                 is_history(&r.state)
+                    || git.as_ref().is_some_and(|git| !git.is_folder_of(r))
                     || (same_directory(Path::new(&r.path), &at) == Some(false)
                         && liveness(r).is_ok())
             };
@@ -599,7 +606,7 @@ impl Registry {
             Ok(None) => return Ok(()),
             Ok(Some(name)) => name,
             Err(_) if known => return Ok(()),
-            Err(why) => return Err(unknown_tree(marker, Path::new(tree), named, &why)),
+            Err(why) => return Err(unknown_tree(marker, Path::new(tree), &file, named, &why)),
         };
         Err(refusal(
             "ws/other-store",
@@ -813,16 +820,17 @@ impl Registry {
     }
 }
 
-/// Whether the folder `tree`, whose `marker` names the store `named`, is a
+/// Whether the folder `tree`, whose `marker` (in `file`) names the store `named`, is a
 /// workspace of another project cannot be told.
 pub(super) fn unknown_tree(
     marker: &Marker,
     tree: &Path,
+    file: &Path,
     named: &Path,
     why: &str,
 ) -> CheckpointError {
     use crate::reclaim::advice;
-    let remove = advice::remove_file(&tree.join(MARKER_FILE).to_string_lossy());
+    let remove = advice::remove_file(&file.to_string_lossy());
     refusal(
         "ws/cannot-tell",
         format!(

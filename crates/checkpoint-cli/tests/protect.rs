@@ -6,6 +6,8 @@
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
+#[path = "protect/trust.rs"]
+mod trust;
 #[path = "protect/whose.rs"]
 mod whose;
 
@@ -732,20 +734,6 @@ fn build_output_is_not_saved_where_no_file_names_it() {
     assert_eq!(state(&world.status(0), "one"), "protected");
     fs::write(one.join("rs/lib.rs"), "fn a() {}").unwrap();
     assert_eq!(state(&world.status(1), "one"), "not_protected");
-    // The project's own save has the same rules, and says so.
-    let out = world.ckpt(&["save"]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("/rs/target"), "{}", out.stdout);
-    let diff = world.ckpt(&["diff"]);
-    assert!(!diff.stdout.contains("target"), "{}", diff.stdout);
-    // A file that says something else is asked instead: here, to keep it.
-    fs::write(app.join(".ckptignore"), "").unwrap();
-    let doc = world.doc(&["save"], 0);
-    assert!(doc.as_object().unwrap().get("policy").is_none());
-    let kept = world.at("back-all");
-    let out = world.ckpt(&["materialize", "main", kept.to_str().unwrap()]);
-    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(kept.join("rs/target/debug/out").exists());
 }
 
 #[test]
