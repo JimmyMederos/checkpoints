@@ -21,7 +21,8 @@
 - **A load of a workspace's saves no longer turns the project's rules off.** While a
   workspace's head was the current one, `ws save` and `ws reclaim` did not find the project's
   `.ckptignore` and detected no build output, so every other workspace was saved with its
-  `target/` and with what the project excludes.
+  `target/` and with what the project excludes. The project's own head is asked now: the
+  current one, or `main` while that is a workspace's or a safety head.
 - **Commands in a workspace name it instead of `ckpt init`.** `save`, `log`, `diff`,
   `show`, `take` and the rest, run in a workspace beside its project, said "no store
   found, run `ckpt init`", and that made a second store inside the workspace. They
@@ -182,7 +183,8 @@
   quote in it did not work, and they left out a `--store` that the command was given.
 - **`gc` keeps the head that an interrupted `load` is loading.** When that head was an old
   safety head, `gc --yes` could close it, and `load --continue` then refused
-  (`restore/target-moved`). Its files were never collected.
+  (`restore/target-moved`). Its files were never collected. A restore record whose
+  `target_head` is damaged stops `gc`, as its other fields do.
 
 ## 0.1.1
 

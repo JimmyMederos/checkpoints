@@ -461,13 +461,29 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
     add_rescue_heads(&root, 10);
     let (record, blob) = add_orphans(&root);
     std::fs::create_dir_all(root.join("restore")).unwrap();
-    for malformed in [
-        &b"{"[..],
-        &b"null"[..],
-        &b"{}"[..],
-        &b"{\"rescue_head\":null,\"phase\":\"complete\"}"[..],
-        &b"{\"rescue_head\":null,\"lineage\":{}}"[..],
-    ] {
+    // A load whose head is damaged or missing, and another restore's.
+    let lineage = |head: &str| {
+        let lineage = format!(r#""target_id":"{TIP}","rescue_id":null,"later_rescues":[]{head}"#);
+        format!(r#"{{"rescue_head":null,"phase":"writing","lineage":{{{lineage}}}}}"#)
+    };
+    let heads = [
+        r#","verb":"load","target_head":7"#,
+        r#","verb":"load","target_head":null"#,
+        r#","verb":"load""#,
+        r#","verb":"restore-files","target_head":7"#,
+    ]
+    .map(lineage);
+    let malformed = [
+        "{",
+        "null",
+        "{}",
+        r#"{"rescue_head":null,"phase":"complete"}"#,
+        r#"{"rescue_head":null,"lineage":{}}"#,
+    ];
+    for malformed in malformed
+        .into_iter()
+        .chain(heads.iter().map(String::as_str))
+    {
         std::fs::write(root.join("restore/restore-intent.json"), malformed).unwrap();
         for consented in [false, true] {
             let error = with_clock(CLOCK, || {
@@ -488,6 +504,10 @@ fn unreadable_restore_intent_refuses_before_closing_rescues_or_sweeping() {
             assert!(!root.join("gc").exists());
         }
     }
+    // One that was given a checkpoint and no head is whole.
+    let whole = lineage(r#","verb":"restore-files","target_head":null"#);
+    std::fs::write(root.join("restore/restore-intent.json"), whole).unwrap();
+    gc(&root, false, CLOCK);
 }
 
 #[test]

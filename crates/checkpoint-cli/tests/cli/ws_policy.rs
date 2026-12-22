@@ -222,27 +222,166 @@ fn reclaim_rescues_measures_and_frees_under_the_same_inherited_policy() {
     );
 }
 
-/// A load moves the current head to a workspace's: the project is still the project.
+fn ok(sb: &Sandbox, args: &[&str]) -> super::ws_sandbox::Out {
+    let out = sb.ckpt(args);
+    assert_eq!(out.code, 0, "{args:?} {}{}", out.stdout, out.stderr);
+    out
+}
+
+/// Copy the store into `dir`, whose `.ckptignore` names the source as output,
+/// and look at a tree from there: that file is not the project's, for `why`.
+fn lends_nothing_from(w: &World, dir: &Path, why: &str) -> (PathBuf, String) {
+    write(dir, ".ckptignore", "src/\n");
+    let copy = dir.join(".checkpoints");
+    copy_dir(&w.sb.store(), &copy);
+    let store = copy.to_str().unwrap().to_string();
+    let tree = w.bare_tree(&format!("beside-{}", dir.file_name().unwrap().display()));
+    let shown = tree.to_str().unwrap();
+    let doc = json(
+        &w.sb
+            .ckpt(&["ws", "status", shown, "--store", &store, "--json"]),
+    );
+    assert_eq!(text(&doc, &["policy", "source"]), "none", "{doc:?}");
+    let note = text(&doc, &["policy", "note"]);
+    assert!(note.contains(why), "{note}");
+    (tree, store)
+}
+
+/// A rescue is of the folder that was restored into, which need not be the
+/// project: its `.ckptignore` would free source that no save has.
+#[test]
+fn a_rescue_of_another_folder_does_not_make_it_the_project() {
+    let w = World::new("policy-rescue-head");
+    let other = w.sb.0.join("other");
+    write(&other, "own.txt", "of the other folder\n");
+    let root = other.to_str().unwrap();
+    let into = [
+        "--root",
+        root,
+        "--accept-different-root",
+        "--confirm-unusual",
+        "--yes",
+    ];
+    ok(&w.sb, &[&["restore-files", "main"], &into[..]].concat());
+    let heads = fs::read_dir(w.sb.store().join("heads")).unwrap();
+    let mut heads = heads.map(|head| head.unwrap().file_name().into_string().unwrap());
+    let rescue = heads.find(|name| name.starts_with("pre-restore-")).unwrap();
+
+    let why = "head \"main\" was saved from a different root";
+    let (tree, store) = lends_nothing_from(&w, &other, why);
+    let shown = tree.to_str().unwrap();
+    let doc = json(&ok(
+        &w.sb,
+        &["ws", "adopt", shown, "--store", &store, "--json"],
+    ));
+    let id = text(&doc, &["workspace", "workspace_id"]).to_string();
+    ok(&w.sb, &["ws", "reclaim", &id, "--store", &store, "--yes"]);
+    assert!(!tree.exists());
+    let back = w.sb.0.join("back");
+    fs::create_dir(&back).unwrap();
+    let into = [
+        "--root",
+        back.to_str().unwrap(),
+        "--accept-different-root",
+        "--yes",
+    ];
+    ok(
+        &w.sb,
+        &[&["restore-files", &id, "--store", &store], &into[..]].concat(),
+    );
+    assert!(
+        back.join("src/lib.rs").exists(),
+        "the source was freed unsaved"
+    );
+
+    // Nor while it is the current head.
+    let rescue = rescue.trim_end_matches(".json");
+    let head = format!("{{\"name\":\"{rescue}\"}}");
+    fs::write(w.sb.store().join("current-head.json"), head).unwrap();
+    fs::remove_dir_all(other.join(".checkpoints")).unwrap();
+    fs::remove_dir_all(&back).unwrap();
+    lends_nothing_from(&w, &other, why);
+}
+
+#[test]
+fn an_old_branch_does_not_make_the_place_the_project_moved_from_the_project() {
+    let w = World::new("policy-moved-project");
+    ok(&w.sb, &["fork", "main", "old-branch", "--yes"]);
+    let (old, new) = (w.sb.project(), w.sb.0.join("moved"));
+    let store = new.join(".checkpoints");
+    let (store, root) = (store.to_str().unwrap(), new.to_str().unwrap());
+    fs::rename(&old, &new).unwrap();
+    fs::create_dir(&old).unwrap();
+    ok(
+        &w.sb,
+        &["save", "--files", "--root", root, "--store", store],
+    );
+    copy_dir(&new.join(".checkpoints"), &w.sb.store());
+    write(&old, ".ckptignore", "src/\n");
+    let doc = json(&w.status(&w.bare_tree("one")));
+    assert_eq!(text(&doc, &["policy", "source"]), "none", "{doc:?}");
+    let note = text(&doc, &["policy", "note"]);
+    assert!(
+        note.contains("head \"main\" was saved from a different root"),
+        "{note}"
+    );
+}
+
+/// A killed `ws save` leaves the workspace's head without its `workspace`.
+#[test]
+fn an_untagged_head_of_a_workspace_is_not_the_projects() {
+    let w = World::new("policy-untagged");
+    let (one, two) = (w.bare_tree("one"), w.bare_tree("two"));
+    let id = w.sb.adopt(&one);
+    let died =
+        w.sb.ckpt_crash("ws-save:saved-head-untagged", &["ws", "save", "one"]);
+    assert_ne!(died.code, 0, "{}", died.stdout);
+    let head = w.sb.head(&id).expect("the head was saved");
+    assert!(
+        head.as_object().unwrap().get("workspace").is_none(),
+        "{head:?}"
+    );
+    let head = format!("{{\"name\":\"{id}\"}}");
+    fs::write(w.sb.store().join("current-head.json"), head).unwrap();
+    let doc = json(&w.status(&two));
+    assert_eq!(text(&doc, &["policy", "source"]), "project", "{doc:?}");
+    lends_nothing_from(&w, &one, "head \"main\" was saved from a different root");
+    // Nor when the project has no head of its own.
+    fs::remove_file(w.sb.store().join("heads/main.json")).unwrap();
+    fs::remove_dir_all(one.join(".checkpoints")).unwrap();
+    lends_nothing_from(&w, &one, "no saved project yet");
+}
+
+/// A load moves the current head to a workspace's: the project is still the
+/// project, also with a damaged head beside its own.
 #[test]
 fn the_policy_does_not_depend_on_which_head_is_current() {
     let w = World::new("policy-current");
     let (one, two) = (w.bare_tree("one"), w.bare_tree("two"));
     let (one_id, _) = (w.sb.adopt(&one), w.sb.adopt(&two));
-    let ok = |args: &[&str]| {
-        let out = w.sb.ckpt(args);
-        assert_eq!(out.code, 0, "{args:?} {}{}", out.stdout, out.stderr);
-        out
-    };
+    let ok = |args: &[&str]| ok(&w.sb, args);
     ok(&["ws", "save", "one"]);
     let root = one.to_str().unwrap();
     ok(&["load", &one_id, "--root", root, "--yes"]);
     let doc = json(&ok(&["ws", "save", "two", "--json"]));
+    assert_eq!(text(&doc, &["policy", "source"]), "project", "{doc:?}");
+    let heads = w.sb.store().join("heads");
+    fs::write(heads.join("broken.json"), "{").unwrap();
+    let doc = json(&w.status(&two));
     assert_eq!(text(&doc, &["policy", "source"]), "project", "{doc:?}");
     // Nor is detection turned off, where the project has no file.
     fs::remove_file(w.policy_file()).unwrap();
     let doc = json(&w.status(&two));
     let note = text(&doc, &["policy", "note"]);
     assert!(note.contains("none at the project root"), "{note}");
+    // The project's own head cannot be passed over, and is named.
+    fs::write(heads.join("main.json"), "{").unwrap();
+    let doc = json(&w.status(&two));
+    let note = text(&doc, &["policy", "note"]);
+    assert!(
+        note.contains("the project's head \"main\" could not be read"),
+        "{note}"
+    );
 }
 
 #[test]
