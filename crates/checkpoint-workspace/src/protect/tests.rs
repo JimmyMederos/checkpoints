@@ -340,3 +340,29 @@ fn one_run_at_a_time() {
     drop(held);
     assert_eq!(world.run(&|| {}, &|| {}).saved, 1);
 }
+
+/// A look at many worktrees takes time, and reads the records before it.
+#[test]
+fn a_worktree_released_since_the_records_were_read_is_held_during_a_look() {
+    let world = World::new("released");
+    world.run(&|| {}, &|| {});
+    let registry = world.registry();
+    let mut records = registry.list().unwrap().records;
+    let id = records[0].workspace_id.clone();
+    let now = |record: &mut Record| {
+        record.released_at = Some(iso(SystemTime::now()));
+        Ok(())
+    };
+    registry.update("test", &id, now).unwrap();
+    let look = Run {
+        registry: &registry,
+        project: &world.project(),
+        project_id: Some("p"),
+        save: None,
+    };
+    let mut held = Vec::new();
+    let row = Row::new("one");
+    look.hold(&mut records, |_| true, &mut held, &row).unwrap();
+    assert!(records[0].released_at.is_some());
+    assert!(matches!(&held[..], [(_, Some(_))]));
+}

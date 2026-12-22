@@ -54,7 +54,13 @@ impl Registry {
 
     /// The record of the workspace `id`. `None`: there is none that can be read.
     pub(crate) fn read(&self, id: &str) -> Option<Record> {
-        read_record(&PlatformRootedDir::open(&self.store).ok()?, id).ok()?
+        self.try_read(id).ok()?
+    }
+
+    /// `Err`: there is one that cannot be read, and why.
+    pub(super) fn try_read(&self, id: &str) -> Result<Option<Record>, String> {
+        let store = PlatformRootedDir::open(&self.store).map_err(|err| err.message)?;
+        read_record(&store, id)
     }
 
     /// Every record, without taking the lock. A store with no registry is an

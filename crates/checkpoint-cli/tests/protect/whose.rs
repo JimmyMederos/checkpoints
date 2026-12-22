@@ -431,12 +431,17 @@ fn a_folder_with_any_name_gets_one_record_that_can_be_read() {
     for name in ["foo\\bar", "--.", "--..", "-m", long.as_str()] {
         world.add(name);
     }
+    // Two of one name get a number, which must not make a flag of it.
+    for dir in ["a", "b"] {
+        fs::create_dir(world.at(dir)).unwrap();
+        world.add(&format!("{dir}/-"));
+    }
     let first = world.set_up();
-    assert_eq!(get(&first, &["protected"]).as_int(), Some(6));
+    assert_eq!(get(&first, &["protected"]).as_int(), Some(8));
     let again = world.run(0);
     assert_eq!(get(&again, &["registered"]).as_int(), Some(0));
     // Which ends with 3 for a damaged record.
-    assert_eq!(world.states().len(), 6);
+    assert_eq!(world.states().len(), 8);
 }
 
 /// The marker of `ws adopt` still names the store of before.
@@ -495,4 +500,22 @@ fn a_look_makes_no_lock_file() {
     fs::remove_file(&lock).unwrap();
     assert_eq!(state(&world.status(0), "one"), "protected");
     assert!(!lock.exists());
+}
+
+#[test]
+fn a_store_named_through_a_link_is_the_projects_each_time() {
+    let world = World::new("linked-store");
+    let link = world.at("link-app");
+    std::os::unix::fs::symlink(world.app(), &link).unwrap();
+    let store = link.join(".checkpoints");
+    let named = ["--store", store.to_str().unwrap()];
+    for args in [
+        &["protect"][..],
+        &["protect"],
+        &["protect", "--run"],
+        &["protect", "status"],
+    ] {
+        let doc = world.doc(&[args, &named].concat(), 0);
+        assert_eq!(state(&doc, "one"), "protected", "{args:?}");
+    }
 }

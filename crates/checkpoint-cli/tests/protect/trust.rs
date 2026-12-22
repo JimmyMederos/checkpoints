@@ -284,3 +284,19 @@ fn a_worktree_whose_own_store_cannot_be_read_is_not_adopted_by_another_project()
     assert!(!tree.join(MARKER).exists());
     drop(guard);
 }
+
+/// The store is there and has a record of it, and what that says is not known.
+#[test]
+fn a_worktree_whose_own_record_cannot_be_read_is_not_adopted_by_another_project() {
+    let world = World::new("unread-record");
+    let one = id(&world.set_up(), "one");
+    let other = World::new("record-taker");
+    other.set_up();
+    fs::write(world.record_file(&one), "{damaged").unwrap();
+    let tree = world.at("one");
+    let out = other.ckpt(&["ws", "adopt", tree.to_str().unwrap()]);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("ws/cannot-tell"), "{}", out.stderr);
+    assert_eq!(id_file(&tree), Some(one));
+    assert!(!tree.join(MARKER).exists());
+}

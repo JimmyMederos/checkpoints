@@ -148,7 +148,8 @@ fn find(parsed: &ParsedArgs, at: &Path) -> Result<Option<(OpenedStore, Project)>
         return Ok(None);
     };
     let dir = store.parent().filter(|_| has_default_name(&store));
-    let Some(dir) = dir.map(Path::to_path_buf) else {
+    // As Git says its folders, which `dir` is compared with.
+    let Some(dir) = dir.map(|dir| real_path(dir).unwrap_or(dir.to_path_buf())) else {
         return Err(store_elsewhere(&store));
     };
     let theirs = protect::repository(&dir)?;

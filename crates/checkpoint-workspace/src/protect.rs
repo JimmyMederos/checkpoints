@@ -282,11 +282,11 @@ impl Run<'_> {
                 row.is_of(self.registry, record);
                 row.left_alone(&err.message)
             })?;
+            *record = self.registry.read(&id).unwrap_or(record.clone());
             // A reclaim that met a look would take back the release. Any other lock is
             // let go of at once, for a run passes over a worktree that it cannot lock.
             let keeps = self.save.is_some() || record.released_at.is_some();
-            held.push((id.clone(), lock.filter(|_| keeps)));
-            *record = self.registry.read(&id).unwrap_or(record.clone());
+            held.push((id, lock.filter(|_| keeps)));
         }
         Ok(())
     }

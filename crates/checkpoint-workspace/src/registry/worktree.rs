@@ -260,7 +260,12 @@ impl Registry {
         let Some((id, store)) = asked.filter(|(id, _)| self.read(id).is_none()) else {
             return Ok(());
         };
-        let owner::Named::Unknown(why) = self.ask(&store, id) else {
+        let why = match self.ask(&store, id) {
+            owner::Named::Unknown(why) => Some(why),
+            owner::Named::Another => Registry::open(&store).try_read(id).err(),
+            _ => None,
+        };
+        let Some(why) = why else {
             return Ok(());
         };
         let message = format!(

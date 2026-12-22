@@ -959,7 +959,7 @@ fn derived_name(tree: &Path) -> String {
     } else {
         &cleaned
     };
-    if name.is_empty() || reads_as_a_path(name) {
+    if ["", "-"].contains(&name) || reads_as_a_path(name) {
         "workspace".to_string()
     } else {
         name.to_string()
