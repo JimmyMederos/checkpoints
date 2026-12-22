@@ -130,6 +130,9 @@ pub(crate) fn append_marker_at(root: &PlatformRootedDir, durable: bool) -> Resul
     append_line_at(root, MARKER_FILE.as_bytes(), durable)
 }
 
+/// What a write through a handle that was opened to read fails with on Unix.
+const EBADF: i32 = 9;
+
 /// How long a writer that does not have to be durable waits for another ckpt
 /// that is adding a line.
 const EXCLUDE_WAIT: Duration = Duration::from_secs(1);
@@ -147,7 +150,7 @@ fn lock_briefly(file: &std::fs::File) -> std::io::Result<()> {
 }
 
 /// Add `line` to `info/exclude` below the Git directory `root`
-/// holds, unless the file has it already. The check and the append run under
+/// holds, unless the file has it already and no later line can undo it. The check and the append run under
 /// the file's lock, through one append handle, and the file's bytes are
 /// compared as bytes: it may hold any encoding. A file with more than one
 /// link is left alone. `durable`: wait for the lock instead of giving up, and
@@ -186,12 +189,19 @@ fn append_line_at(root: &PlatformRootedDir, line: &[u8], durable: bool) -> Resul
     if current.len() as u64 > EXCLUDE_LIMIT {
         return Err(format!("{EXCLUDE} is larger than {EXCLUDE_LIMIT} bytes"));
     }
-    if current.split(|&b| b == b'\n').any(|there| {
-        let there = there.strip_suffix(b"\r").unwrap_or(there);
-        there
-            .strip_prefix(line)
-            .is_some_and(|trailing| trailing.iter().all(|&b| b == b' '))
-    }) {
+    // The last line that matches decides, so one that takes paths back (`!`)
+    // makes an earlier one not count. Ours is then added again, once.
+    let decides = current
+        .split(|&b| b == b'\n')
+        .rev()
+        .map(|there| there.strip_suffix(b"\r").unwrap_or(there))
+        .take_while(|there| !there.starts_with(b"!"))
+        .any(|there| {
+            there
+                .strip_prefix(line)
+                .is_some_and(|trailing| trailing.iter().all(|&b| b == b' '))
+        });
+    if decides {
         return Ok(());
     }
     #[cfg(any(unix, windows))]
@@ -222,6 +232,13 @@ fn append_line_at(root: &PlatformRootedDir, line: &[u8], durable: bool) -> Resul
     match file.write(&suffix) {
         Ok(n) if n == suffix.len() => {}
         Ok(n) => return Err(format!("appending to {EXCLUDE}: wrote {n} bytes")),
+        // A file that may not be written was opened to be read.
+        Err(err)
+            if err.kind() == ErrorKind::PermissionDenied
+                || (cfg!(unix) && err.raw_os_error() == Some(EBADF)) =>
+        {
+            return Err(format!("{EXCLUDE} is not writable"))
+        }
         Err(err) => return Err(format!("appending to {EXCLUDE}: {err}")),
     }
     if durable {
@@ -312,7 +329,8 @@ fn try_exclude(store: &Path, done: &mut StoreExclusion) -> Result<(), String> {
     let shown = String::from_utf8_lossy(&line).into_owned();
     if ignores(&dir, &by_rule)? != Some(true) {
         return Err(format!(
-            "{EXCLUDE} has the line {shown}, and a rule in a .gitignore takes it back"
+            "{EXCLUDE} has the line {shown}, and a later rule takes it back{}",
+            deciding_rule(&dir, &here).map_or(String::new(), |rule| format!(" ({rule})"))
         ));
     }
     done.added = Some(shown);
@@ -333,6 +351,15 @@ fn ignores(dir: &Path, args: &[&str]) -> Result<Option<bool>, String> {
         }
         _ => Err(crate::git::failure_line(&out.stderr).to_string()),
     }
+}
+
+/// The rule that decides for `path`, as Git names it: `<file>:<line>:<rule>`.
+fn deciding_rule(dir: &Path, path: &str) -> Option<String> {
+    let args = ["check-ignore", "-v", "--no-index", "--", path];
+    let out = crate::git::run_raw(dir, &[], &[], None, None, &args).ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let (rule, _) = said.trim_end().rsplit_once('\t')?;
+    Some(rule.replace(char::is_control, "?"))
 }
 
 /// The ignore rule for exactly `<prefix><name>`, from the top of the

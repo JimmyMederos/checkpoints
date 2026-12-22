@@ -17,13 +17,18 @@ use checkpoint_workspace::{tree_marker, TreeMarker};
 
 use crate::args::ParsedArgs;
 use crate::discover::{self, NotFound, Search};
+use crate::render::is_hidden_or_control;
 use crate::store::{CliError, DEFAULT_STORE_DIR};
 
 /// The refusal for a search that found no store.
 pub(crate) fn not_found_refusal(flags: &ParsedArgs, not_found: &NotFound) -> CliError {
-    let Some(tree) = &not_found.workspace_tree else {
-        return no_store(not_found);
-    };
+    refusal_in(flags, not_found.workspace_tree.as_deref()).unwrap_or_else(|| no_store(not_found))
+}
+
+/// What to say instead of "no store here" when the working directory is in
+/// `tree`, which has a workspace marker. `None`: it is no workspace.
+pub(crate) fn refusal_in(flags: &ParsedArgs, tree: Option<&Path>) -> Option<CliError> {
+    let tree = tree?;
     match tree_marker(tree) {
         Ok(TreeMarker::Workspace { store, record }) => {
             let code = if flags.command == "save" {
@@ -32,10 +37,10 @@ pub(crate) fn not_found_refusal(flags: &ParsedArgs, not_found: &NotFound) -> Cli
                 "cli/workspace-tree"
             };
             let advice = advice(flags, tree, &store, &record);
-            in_workspace(code, tree, &store, &record, &advice)
+            Some(in_workspace(code, tree, &store, &record, &advice))
         }
-        Ok(TreeMarker::None | TreeMarker::Unlisted { .. }) => no_store(not_found),
-        Err(err) => err.into(),
+        Ok(TreeMarker::None | TreeMarker::Unlisted { .. }) => None,
+        Err(err) => Some(err.into()),
     }
 }
 
@@ -165,8 +170,15 @@ fn advice(flags: &ParsedArgs, tree: &Path, store: &Path, record: &Record) -> Str
             let Some(shell) = command.copyable() else {
                 return command.plain();
             };
-            let paths: Vec<String> = flags.rest.iter().map(|path| shell_quote(path)).collect();
-            format!("Use {}", fenced(&format!("{shell} -- {}", paths.join(" "))))
+            let hidden = |path: &String| path.contains(|c| c == '\n' || is_hidden_or_control(c));
+            // `take` needs paths, and one that a terminal acts on is not repeated.
+            let paths = if flags.rest.is_empty() || flags.rest.iter().any(hidden) {
+                "<path>...".to_string()
+            } else {
+                let quoted: Vec<String> = flags.rest.iter().map(|path| shell_quote(path)).collect();
+                quoted.join(" ")
+            };
+            format!("Use {}", fenced(&format!("{shell} -- {paths}")))
         }
         // `load` moves the head that the project's own saves go to.
         "load" | "restore-files" => command("restore-files", &["--dry-run"], true)

@@ -58,7 +58,10 @@ pub(crate) fn locate_store(flags: &ParsedArgs) -> Result<StoreLocation, CliError
     match search {
         Search::Found(found) => {
             if let Some(refusal) = discover::home_store_refusal(&found, &cwd, &homes) {
-                return Err(refusal);
+                // A workspace has its project's store, whatever home has.
+                let tree = found.workspace_tree.as_deref();
+                let tree = tree.filter(|tree| *tree != found.holder);
+                return Err(crate::in_workspace::refusal_in(flags, tree).unwrap_or(refusal));
             }
             Ok(StoreLocation {
                 path: found.store.clone(),

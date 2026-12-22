@@ -18,7 +18,8 @@
 - **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
   left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
   too), and names the `ckpt restore-files` command that brings back the files from
-  before the load without moving the current head (`before_load`).
+  before the load without moving the current head (`before_load`). `load` records its
+  copy of those files in its journal row for this (`files_before`).
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

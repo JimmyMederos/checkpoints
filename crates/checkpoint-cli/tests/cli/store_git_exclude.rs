@@ -274,3 +274,74 @@ fn h204_a_save_whose_line_cannot_be_written_succeeds_and_warns() {
     let why = told.get("error").unwrap().as_str().unwrap();
     assert!(why.contains(".gitignore"), "{why}");
 }
+
+#[test]
+fn h204_a_later_line_that_takes_the_store_back_is_overruled_once() {
+    let repo = Repo::unexcluded("gx-undone");
+    let undone = "/.checkpoints\n!.checkpoints\n";
+    fs::write(repo.exclude(), undone).unwrap();
+    let said = ckpt(&repo.top, &["save"]);
+    assert_eq!(said.matches(ADDED).count(), 1, "{said}");
+    assert!(!said.contains("warning"), "{said}");
+    out_of_reach(&repo.top, &repo.top.join(".checkpoints"));
+    ckpt(&repo.top, &["save", "--allow-unchanged"]);
+    assert_eq!(
+        fs::read_to_string(repo.exclude()).unwrap(),
+        format!("{undone}\n/.checkpoints\n")
+    );
+    // Against a .gitignore no line helps: one is added, not one per save.
+    fs::write(repo.top.join(".gitignore"), "*.log\n!.checkpoints\n").unwrap();
+    fs::write(repo.exclude(), undone).unwrap();
+    for _ in 0..3 {
+        let said = ckpt(&repo.top, &["save", "--allow-unchanged"]);
+        assert!(said.contains(".gitignore:2:!.checkpoints"), "{said}");
+    }
+    assert_eq!(
+        fs::read_to_string(repo.exclude()).unwrap(),
+        format!("{undone}\n/.checkpoints\n")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn h204_a_read_only_exclude_file_is_said_to_be_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::unexcluded("gx-read-only");
+    fs::set_permissions(repo.exclude(), fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new()
+        .append(true)
+        .open(repo.exclude())
+        .is_ok()
+    {
+        return; // root writes it anyway
+    }
+    let said = ckpt(&repo.top, &["save"]);
+    assert!(said.contains("info/exclude is not writable"), "{said}");
+    assert!(!said.contains("os error"), "{said}");
+}
+
+/// Git follows a link at `.git`, so its repository is the one to add the line
+/// to. A link at `info/exclude` itself leads to a file of somebody else's.
+#[cfg(unix)]
+#[test]
+fn h204_a_linked_repository_is_used_and_a_linked_exclude_file_is_not() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new("gx-linked");
+    let real = repo.top.with_file_name("real.git");
+    fs::rename(repo.top.join(".git"), &real).unwrap();
+    symlink(&real, repo.top.join(".git")).unwrap();
+    let said = ckpt(&repo.top, &["init", "--project", "p"]);
+    assert_eq!(said.matches(ADDED).count(), 1, "{said}");
+    out_of_reach(&repo.top, &repo.top.join(".checkpoints"));
+
+    let other = repo.top.with_file_name("other");
+    fs::write(&other, "theirs\n").unwrap();
+    fs::remove_file(repo.exclude()).unwrap();
+    symlink(&other, repo.exclude()).unwrap();
+    let said = ckpt(&repo.top, &["save"]);
+    assert!(
+        said.contains("warning: Git may not ignore the store"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&other).unwrap(), "theirs\n");
+}

@@ -250,6 +250,15 @@ fn verbs_in_a_workspace_beside_the_project_name_it_and_the_command_that_works() 
         .to_string();
     let take = told(&w, &src, code, &["take", &id, "--yes", "--", "src/lib.rs"]);
     pasted(&w, &src, &take);
+    // Without paths `take` refuses, so what it says has a place for them; an
+    // argument that a terminal would act on is not repeated.
+    for paths in [
+        vec!["take", &id],
+        vec!["take", &id, "--", "a\u{1b}[31m\u{7}"],
+    ] {
+        let take = told(&w, &src, code, &paths);
+        assert!(take.ends_with(" -- <path>..."), "{take:?}");
+    }
     let load = told(&w, &src, code, &["load", &id, "--yes"]);
     assert!(load.starts_with("ckpt restore-files"), "{load}");
     pasted(&w, &src, &load);
@@ -301,6 +310,22 @@ fn init_in_a_workspace_refuses_and_a_stated_store_is_made() {
             out.stderr
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_store_in_home_does_not_hide_the_workspace() {
+    let w = World::initialised_and_saved("ws-below-home");
+    let tree = w.home().join("agent1");
+    fs::create_dir(&tree).unwrap();
+    let adopt = ["ws", "adopt", tree.to_str().unwrap(), "--name", "agent1"];
+    assert_eq!(w.run(&w.proj(), &adopt).code, 0);
+    assert_eq!(w.run(&w.home(), &["init"]).code, 0);
+    let code = "cli/workspace-tree";
+    assert_eq!(told(&w, &tree, code, &["log"]), "ckpt ws save agent1");
+    assert_eq!(told(&w, &tree, code, &["init"]), "ckpt ws save agent1");
+    let save = told(&w, &tree, "save/workspace-tree", &["save"]);
+    assert_eq!(save, "ckpt ws save agent1");
 }
 
 // ------------------------------- H65: the directory must be the one that was saved

@@ -8,8 +8,9 @@ A command the journal marks (not reversible) cannot be undone.
 
 FILES ARE NOT CHANGED: undo moves heads only. After the undo of a `load` the
 directory still holds what the load wrote. undo prints the `ckpt restore-files`
-command that brings back the files from before the load, which that load saved
-first; it does not move the current head.";
+command for the copy that load made of the files first, or says why there is
+none. The command shows its plan, and acts with --yes added; it does not move
+the current head.";
 
 pub(super) const REDO_ABOUT: &str = "\
 Re-applies the entry the last `ckpt undo` reversed. Like undo, it moves

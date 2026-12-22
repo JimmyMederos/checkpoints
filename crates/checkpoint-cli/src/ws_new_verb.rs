@@ -241,12 +241,12 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
             sudo_scan,
         )
         .map_err(|err| with_next(parsed, sudo_scan, err))?;
-        emit(
-            parsed,
-            &report.to_json(),
-            &recycle_lines(registry.store(), &report),
-            stdout,
-        )?;
+        let mut doc = report.to_json();
+        let mut lines = recycle_lines(registry.store(), &report);
+        if !report.abandoned {
+            keep_from_git(registry.store(), &mut doc, &mut lines);
+        }
+        emit(parsed, &doc, &lines, stdout)?;
         return Ok(0);
     }
     let mut route = Route::of_asked(asked);

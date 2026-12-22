@@ -591,8 +591,9 @@ older version made, and say so in the run that does.
   and `ws new` warn and name the `git rm --cached` command that takes it out of
   the index and leaves it on disk. They do not change the index. Commits made
   before still hold what was saved.
-- When the line cannot be written, or a `.gitignore` takes it back, the command
-  warns and still does its own work.
+- When a later `!` line of `info/exclude` takes the store back, the line is added
+  again below it. When the line cannot be written, or a `.gitignore` takes it back,
+  the command warns, naming the rule, and still does its own work.
 
 `--json` says it in `store_exclude`, present only when there is something to say:
 `added` (the line, or `null`), `tracked`, `untrack_command` and `error`.
@@ -758,9 +759,13 @@ and `ckpt show`.
 - **`undo` and `redo` move heads and change no files**, and say so (`files_changed`
   is always `false` in `--json`). After the undo of a `load` the directory still holds
   what the load wrote. `undo` then prints the `ckpt restore-files` command for the
-  checkpoint that load made of the files first; it does not move the current head, so
-  the next save goes where it went before the load. `--json` has it in `before_load`:
-  `checkpoint` and `command`, `null` where it cannot be told.
+  copy that this load made of the files before it began (for one finished with
+  `--continue`, the first copy). As printed it shows the plan; with `--yes` added it
+  acts. It does not move the current head, so the next save goes where it went before
+  the load. `--json` has it in `before_load`: `checkpoint`, `command` and `reason`,
+  which says why there is no command: the directory held no files, the load changed
+  none, the copy is no longer in the store, or an older ckpt made the load and did
+  not record its copy.
 - **`delete`** reports the bytes that may become collectible after retention
   in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
   the estimate is `null` in JSON and `unknown` in text; the delete itself still

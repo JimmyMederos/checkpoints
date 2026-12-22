@@ -65,7 +65,7 @@ wherever `--store` points).
 | `records/` | Created by writers. Readers MUST treat an absent directory or shard as empty. |
 | `objects/` | Created by writers. `objects/<hh>/<64-hex>` are loose objects; `objects/pack/<64-hex>.pack` are pack files (schema 2.x, §11). An absent object is `cas/missing-object` at read time, a verdict about that object and not a layout violation. |
 | `tmp/` | Created by writers. Orphan staging files are legal and swept by GC; never damage. |
-| `journal.jsonl` | LAZY. Absent = empty journal. An unreadable journal propagates; it never reads as empty. |
+| `journal.jsonl` | LAZY. Absent = empty journal. An unreadable journal propagates; it never reads as empty. A `load` row may carry `files_before`: `{state: "saved", rescue_ref: "<head>@<serial>"}`, or `state` `"none"` (the directory held nothing to save) or `"untouched"` (no file changed); absent in rows of 0.1.1 and older. |
 | `journal-pending/<encoded-head>.json` | OPTIONAL. A save records its before and after head snapshots and a digest of the preceding journal row here before publishing the head. An unchanged retry uses it to repair the journal when the live snapshots and journal agree. |
 | `quarantine/` | LAZY. Created only after an actual quarantine. A reader MUST NOT require it. |
 | `lock.guard` | Long-lived, empty. Never renamed or removed. Its OS advisory lock (`flock` / `LockFileEx`) serialises changes to `lock.json`. Presence is never damage; absence is recreated on first use. |

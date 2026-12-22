@@ -9,7 +9,7 @@ use crate::emit::emit;
 use crate::mutations::now_epoch_ms;
 use crate::store::CliError;
 
-use super::{files_after_undo, notices_json, receipt_json};
+use super::{notices_json, receipt_json};
 
 pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let (opened, _) = crate::open(parsed)?;
@@ -32,7 +32,7 @@ pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         format!("undone: {}", outcome.reversed),
         format!("receipt: {}", stringify_json(&receipt)?),
     ];
-    files_after_undo(
+    super::files::after_undo(
         parsed,
         &opened.store,
         &outcome.command,
