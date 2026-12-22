@@ -56,6 +56,9 @@ impl KeptClass {
 /// the picker's default limit is the limit the escalation refusals actually
 /// use.
 pub fn offered_seqs(journal: &JournalReader) -> Result<HashSet<i64>, Error> {
+    // The whole journal or no answer: undo offers less behind a damaged line,
+    // and a collection must not take that for retired history.
+    journal.scan()?;
     let mut offered = HashSet::new();
     // `take` only admits ECMAScript integers (safe-range; the parser guarantees it).
     let mut take = |entry: Option<&JsonValue>| {

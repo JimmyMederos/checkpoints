@@ -21,10 +21,6 @@ pub enum Reason {
     /// Something in the git directory has a type we do not expect (a symlink
     /// where a directory belongs, a socket, ...).
     Layout,
-    /// `extensions.splitIndex` / a `link` index extension.
-    SplitIndex,
-    /// A sparse index (`sdir` extension or a directory entry in the index).
-    SparseIndex,
     /// SHA-256 repository.
     Sha256,
     /// reftable ref storage.
@@ -41,8 +37,6 @@ pub enum Reason {
     ReplaceRefs,
     /// `info/grafts` exists.
     Grafts,
-    /// A shallow repository, for a question that walks history.
-    Shallow,
     /// `objects/info/alternates`.
     Alternates,
     /// `HEAD` is not a ref line or an object id.
@@ -51,18 +45,12 @@ pub enum Reason {
     BadRef,
     /// `packed-refs` does not parse.
     BadPackedRefs,
-    /// A reflog line does not parse.
-    BadReflog,
     /// An object that must exist does not.
     MissingObject,
     /// An object does not hash to its id, or does not parse.
     CorruptObject,
     /// SHA-1 collision detection reported a supported attack condition.
     HashCollision,
-    /// The index does not parse or fails its checksum.
-    CorruptIndex,
-    /// An index shape we do not read (version, extension, flags, mode).
-    UnsupportedIndex,
     /// A pack or its index does not parse.
     CorruptPack,
     /// A pack's checksum does not match its index.
@@ -107,8 +95,6 @@ impl Reason {
             BadGitFile => "gitread/bad-gitfile",
             Worktree => "gitread/worktree-registry",
             Layout => "gitread/layout",
-            SplitIndex => "gitread/split-index",
-            SparseIndex => "gitread/sparse-index",
             Sha256 => "gitread/sha256",
             Reftable => "gitread/reftable",
             PartialClone => "gitread/partial-clone",
@@ -117,17 +103,13 @@ impl Reason {
             BareRepository => "gitread/bare",
             ReplaceRefs => "gitread/replace-refs",
             Grafts => "gitread/grafts",
-            Shallow => "gitread/shallow",
             Alternates => "gitread/alternates",
             GarbageHead => "gitread/garbage-head",
             BadRef => "gitread/bad-ref",
             BadPackedRefs => "gitread/bad-packed-refs",
-            BadReflog => "gitread/bad-reflog",
             MissingObject => "gitread/missing-object",
             CorruptObject => "gitread/corrupt-object",
             HashCollision => "gitread/hash-collision",
-            CorruptIndex => "gitread/corrupt-index",
-            UnsupportedIndex => "gitread/unsupported-index",
             CorruptPack => "gitread/corrupt-pack",
             PackChecksum => "gitread/pack-checksum",
             InflateBomb => "gitread/inflate-bomb",

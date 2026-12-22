@@ -6,7 +6,7 @@
 //! JavaScript engine with the pinned conformance key. It opens in Rust with
 //! the expected plaintexts. Hostile vectors cover bit flips, truncated tags,
 //! label rebinding, cross-capture replay, key versions, and KDF parameters.
-//! The ordinary no-Node failure regression from the cross-open harness remains.
+//! The ordinary no-Node failure regression remains.
 
 use std::path::PathBuf;
 use std::process::Command;

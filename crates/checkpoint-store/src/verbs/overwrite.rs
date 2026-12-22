@@ -80,8 +80,9 @@ pub fn overwrite_head<F: VerbClock>(
             .unwrap_or_default()
             .to_string();
 
-        let losing = records
-            .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
+        // Only counted, so damage in an old record does not refuse here.
+        let (losing, _) = records
+            .traverse_to_damage(&losing_tip, Some(REWIND_CONFIRM_LIMIT))
             .map_err(flatten)?;
         // Named for the head whose line it PRESERVES, as a save on a rewound
         // head names it: `overwrite side main` keeps side's old tip in
@@ -191,7 +192,7 @@ pub fn overwrite_head<F: VerbClock>(
 
         crash_point("overwrite:head-moved-journal-unwritten");
 
-        append_command(
+        let damage = append_command(
             &journal,
             "overwrite",
             format!("overwrite of {}", args.name),
@@ -200,6 +201,7 @@ pub fn overwrite_head<F: VerbClock>(
         )?;
 
         let mut notices = lock_notice_rows(lock);
+        notices.extend(damage);
         notices.extend(
             capture_notices
                 .into_iter()

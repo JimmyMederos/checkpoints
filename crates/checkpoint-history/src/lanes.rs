@@ -173,6 +173,8 @@ pub fn read_manifest(
     record: &CheckpointRecord,
     lane_name: &str,
 ) -> Result<JsonValue, Error> {
+    #[cfg(test)]
+    crate::counted::note(crate::counted::Read::Manifest);
     let entry = record.lanes().and_then(|lanes| lanes.get(lane_name));
     let Some(entry) = entry else {
         return Err(refusal(

@@ -97,7 +97,7 @@ linux_tests() {
     local status=0
     # A passing test's stdout is otherwise discarded, and the SKIPPED lines
     # are printed by passing tests.
-    RUST_TEST_NOCAPTURE=1 CKPT_GITREAD_CORPORA="$PWD/$out/no-corpora" \
+    RUST_TEST_NOCAPTURE=1 \
         cargo_ test --locked --workspace --no-fail-fast >"$out/test.log" 2>&1 || status=$?
     # Only Cargo's test/build failure exit can carry a completed failure
     # summary. An interrupted command must fail even after a known test failed.

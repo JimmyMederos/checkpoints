@@ -291,15 +291,116 @@ fn torn_interior_refuses_journal_torn_interior() {
     assert!(err.message.contains("unparseable line at position 2 of 3"));
     // Every read refuses the same way rather than reading as anything else.
     assert_eq!(journal.entries().unwrap_err().code, "journal/torn-interior");
-    assert_eq!(
-        journal.undo_target().unwrap_err().code,
-        "journal/torn-interior"
-    );
+    // What was done after the damage can be undone; nothing before it can.
+    let target = journal.undo_target().unwrap().unwrap();
+    assert_eq!(field(&target, "summary").as_str(), Some("B"));
+}
 
-    // Nothing was appended past the refusal: the file still holds exactly
-    // its three raw lines (garbage included).
-    let raw = std::fs::read_to_string(root.path().join(JOURNAL_FILE)).unwrap();
-    assert_eq!(raw.lines().count(), 3);
+/// The heads are the authority on store state, so damage in the journal must
+/// not stop a writer. It goes on after the damage, whose bytes stay exactly
+/// where they are, and gives the number of a lost row to nobody else.
+#[test]
+fn an_append_goes_on_past_damage_and_keeps_every_byte_of_it() {
+    let first = r#"{"kind":"command","seq":1,"summary":"A"}"#;
+    let third = r#"{"kind":"command","seq":3,"summary":"C"}"#;
+    // (the journal, the seq of the next row)
+    let cases: [(&str, Vec<u8>, i64); 5] = [
+        (
+            "interior",
+            format!("{first}\n{TAIL_GARBAGE}\n{third}\n").into_bytes(),
+            4,
+        ),
+        // A last line that kept its newline was written whole: it is not
+        // what a crash leaves, and the heal must not drop it.
+        (
+            "last-terminated",
+            format!("{first}\n{TAIL_GARBAGE}\n").into_bytes(),
+            3,
+        ),
+        // The heal rewrites the file from the lines that parse. With damage
+        // in it, the torn tail is terminated and kept instead.
+        (
+            "damage-and-torn-tail",
+            format!("{TAIL_GARBAGE}\n{third}\n{{\"seq\":4").into_bytes(),
+            5,
+        ),
+        (
+            "not-utf8",
+            [first.as_bytes(), b"\n{\"seq\":2,\"x\":\"\xff\"}\n"].concat(),
+            3,
+        ),
+        ("nothing-parses", b"\0\0\0\n".to_vec(), 2),
+    ];
+    for (tag, bytes, next_seq) in cases {
+        let root = TempRoot::new(tag);
+        let path = root.path().join(JOURNAL_FILE);
+        std::fs::write(&path, &bytes).unwrap();
+        let (now, _) = clock();
+        let journal = journal_at(root.path(), now);
+        for more in 0..2 {
+            let row = journal.append(&command("after", true)).unwrap();
+            assert_eq!(field(&row, "seq").as_int(), Some(next_seq + more), "{tag}");
+        }
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(&bytes), "{tag}: nothing is rewritten");
+        assert!(after.ends_with(b"\n"), "{tag}");
+        let added = after.iter().filter(|b| **b == b'\n').count()
+            - bytes.iter().filter(|b| **b == b'\n').count();
+        assert_eq!(added, 2 + usize::from(!bytes.ends_with(b"\n")), "{tag}");
+        // The damage stays visible to whoever needs the whole journal.
+        assert!(journal.scan().is_err(), "{tag}");
+    }
+}
+
+/// Undo and redo act on the rows after the last damaged line only. Where
+/// those do not answer, the damage is the answer, never "nothing to undo".
+#[test]
+fn undo_and_redo_never_reach_back_past_damage() {
+    let root = TempRoot::new("undo-damage");
+    let path = root.path().join(JOURNAL_FILE);
+    let rows = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        let (now, _) = clock();
+        journal_at(root.path(), now)
+    };
+    let command = |seq: i64| {
+        format!(r#"{{"inverse":{{}},"kind":"command","seq":{seq},"summary":"c{seq}"}}"#) + "\n"
+    };
+    let rewind = |kind: &str, seq: i64, target: i64| {
+        format!(r#"{{"kind":"{kind}","seq":{seq},"target_seq":{target}}}"#) + "\n"
+    };
+    let bad = format!("{TAIL_GARBAGE}\n");
+    let seq = |row: Option<checkpoint_format::JsonValue>| {
+        row.map(|row| field(&row, "seq").as_int().unwrap())
+    };
+    let damaged = "journal/torn-interior";
+
+    // The last thing that was done is not known.
+    let journal = rows(&[command(1), command(2), bad.clone()].concat());
+    assert_eq!(journal.undo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.redo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.is_consecutive_undo().unwrap_err().code, damaged);
+
+    // One command after it, and that one undone: the next is before it.
+    let journal = rows(&[command(1), bad.clone(), command(3)].concat());
+    assert_eq!(seq(journal.undo_target().unwrap()), Some(3));
+    let undone = [command(1), bad.clone(), command(3), rewind("undo", 4, 3)].concat();
+    let journal = rows(&undone);
+    assert!(journal.is_consecutive_undo().unwrap());
+    assert_eq!(journal.undo_target().unwrap_err().code, damaged);
+    assert_eq!(seq(journal.redo_target().unwrap()), Some(3));
+    let picker = journal.picker(None).unwrap();
+    assert_eq!(picker.len(), 1, "only what can be chosen: {picker:?}");
+
+    // The undo itself was before the damage: redo does not repeat it.
+    let journal = rows(&[command(1), rewind("undo", 2, 1), bad, command(4)].concat());
+    assert_eq!(journal.redo_target().unwrap_err().code, damaged);
+
+    // An unfinished line after it may be a newer command.
+    let journal = rows(&(undone + "{\"kind\":\"comm"));
+    assert_eq!(journal.undo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.redo_target().unwrap_err().code, damaged);
+    assert_eq!(journal.is_consecutive_undo().unwrap_err().code, damaged);
 }
 
 #[test]

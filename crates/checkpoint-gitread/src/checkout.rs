@@ -136,7 +136,7 @@ impl GitRepo {
             let object = self.odb.read(&oid, &b)?;
             match object.kind {
                 Kind::Commit => {
-                    crate::objects::parse_commit(&object.data, &b)?;
+                    crate::objects::parse_commit(&object.data)?;
                     return Ok(Some(oid));
                 }
                 Kind::Tag => {
@@ -167,7 +167,7 @@ impl GitRepo {
                 format!("{commit} is a {}, not a commit", object.kind.name()),
             );
         }
-        Ok(crate::objects::parse_commit(&object.data, &b)?.tree)
+        crate::objects::parse_commit(&object.data)
     }
 
     /// Every non-directory entry of `tree`, in git's index order (byte order
@@ -180,19 +180,13 @@ impl GitRepo {
         visit: &mut dyn FnMut(TreeRow) -> Result<()>,
     ) -> Result<()> {
         let b = self.budget();
-        walk_tree(
-            &self.odb,
-            tree,
-            &b,
-            &mut |_, _| false,
-            &mut |path, mode, oid| {
-                visit(TreeRow {
-                    path: path.to_vec(),
-                    mode,
-                    oid,
-                })
-            },
-        )
+        walk_tree(&self.odb, tree, &b, &mut |path, mode, oid| {
+            visit(TreeRow {
+                path: path.to_vec(),
+                mode,
+                oid,
+            })
+        })
     }
 
     /// The bytes of the blob `oid`, verified against the id. A blob larger

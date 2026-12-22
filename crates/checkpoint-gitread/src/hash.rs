@@ -13,12 +13,6 @@ use crate::error::{ct, Reason, Result};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Oid(pub [u8; 20]);
 
-/// The id of the empty blob.
-pub const EMPTY_BLOB: Oid = Oid([
-    0xe6, 0x9d, 0xe2, 0x9b, 0xb2, 0xd1, 0xd6, 0x43, 0x4b, 0x8b, 0x29, 0xae, 0x77, 0x5a, 0xd8, 0xc2,
-    0xe4, 0x8c, 0x53, 0x91,
-]);
-
 impl Oid {
     /// Parse exactly 40 lowercase-or-uppercase hex digits.
     pub fn from_hex(s: &[u8]) -> Option<Oid> {
@@ -45,10 +39,6 @@ impl Oid {
             pair[1] = DIGITS[usize::from(byte & 15)];
         }
         out
-    }
-
-    pub fn is_null(&self) -> bool {
-        self.0 == [0u8; 20]
     }
 }
 
@@ -175,7 +165,10 @@ mod tests {
     #[test]
     fn git_object_ids_match_git() {
         // `git hash-object` of the empty blob and of "hello\n".
-        assert_eq!(hash_object("blob", b"").unwrap(), EMPTY_BLOB);
+        assert_eq!(
+            hash_object("blob", b"").unwrap().to_hex(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
         assert_eq!(
             hash_object("blob", b"hello\n").unwrap().to_hex(),
             "ce013625030ba8dba906f756967f9e9ca394464a"

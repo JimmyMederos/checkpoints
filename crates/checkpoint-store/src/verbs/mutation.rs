@@ -2,7 +2,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::heads::MAX_HEAD_NAME_LEN;
 use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
 use checkpoint_history::heads::{CurrentHead, HeadStoreReader};
-use checkpoint_history::records::{EntryState, RecordStoreReader};
+use checkpoint_history::records::RecordStoreReader;
 
 use crate::heads::HeadStore;
 use crate::journal::CommandJournal;
@@ -119,22 +119,22 @@ pub(crate) fn lock_notice_rows(lock: &crate::lock::StoreLock) -> Vec<JsonObject>
 }
 
 /// Append one command row (`{kind:"command", command, summary, inverse,
-/// forward}`); seq/ts come from the journal itself.
+/// forward}`); seq/ts come from the journal itself. Returns the notice for
+/// the receipt when the journal has damaged lines.
 pub(crate) fn append_command(
     journal: &CommandJournal,
     command: &str,
     summary: String,
     inverse: JsonObject,
     forward: JsonObject,
-) -> Result<(), CheckpointError> {
+) -> Result<Option<JsonObject>, CheckpointError> {
     let mut entry = JsonObject::new();
     entry.set("kind", JsonValue::from("command"));
     entry.set("command", JsonValue::from(command));
     entry.set("summary", JsonValue::from(summary.as_str()));
     entry.set("inverse", JsonValue::Object(inverse));
     entry.set("forward", JsonValue::Object(forward));
-    journal.append(&entry)?;
-    Ok(())
+    Ok(journal.append_noting_damage(&entry)?.1)
 }
 
 /// `pre-<basis>-<MMDD>`, sanitized to `[A-Za-z0-9._/-]`, disambiguated with
@@ -261,7 +261,8 @@ pub(crate) fn default_fork_name<F: VerbClock>(
 /// The tip a save on this head would DISPLACE, or none when nothing is at
 /// risk (`#displacedTip`):
 ///
-/// 1. needs `previous_checkpoint_id` (a moved head) or nothing is displaced;
+/// 1. needs `previous_checkpoint_id` (a moved head) that is not the tip's
+///    own parent (an ordinary save), or nothing is displaced;
 /// 2. the O(1) ORDER test: a FORWARD save leaves `previous` OLDER than the
 ///    tip; only a REWIND leaves `previous` NEWER (string compare of the two
 ///    record timestamps, exactly the ECMAScript `<=`);
@@ -270,6 +271,10 @@ pub(crate) fn default_fork_name<F: VerbClock>(
 /// 4. NOTHING IS DISPLACED IF SOMETHING STILL NAMES THE TIP — the clone
 ///    case: another head AT the previous tip, or reaching it by ancestry,
 ///    means no rescue and no loss.
+///
+/// A damaged record can hide the answer to 2, 3 or 4. It must not stop the
+/// save, and "cannot tell" is never "nothing is lost": the previous tip is
+/// then taken for displaced and gets a head of its own.
 pub(crate) fn displaced_tip(
     head_name: &str,
     head_before: &JsonObject,
@@ -289,22 +294,28 @@ pub(crate) fn displaced_tip(
     let tip_id = checkpoint_format::RecordId::new(tip.to_string())?;
     let previous_id = checkpoint_format::RecordId::new(previous.to_string())?;
     let here = records.read_if_present(&tip_id).map_err(flatten)?;
-    let there = records.read_if_present(&previous_id).map_err(flatten)?;
-    if here.state != EntryState::Present || there.state != EntryState::Present {
+    let Some(here) = here.record else {
+        return Ok(None);
+    };
+    let parents = here.value().get("parents").and_then(JsonValue::as_array);
+    if parents.is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(previous))) {
         return Ok(None);
     }
-    let here_ts = here.record.as_ref().and_then(|r| r.ts()).unwrap_or("");
-    let there_ts = there.record.as_ref().and_then(|r| r.ts()).unwrap_or("");
-    // A parent is older than its child. Only a rewind leaves `previous` NEWER.
-    if there_ts <= here_ts {
-        return Ok(None);
-    }
-
-    let back = records
-        .traverse(previous, Some(REWIND_CONFIRM_LIMIT))
-        .map_err(flatten)?;
-    if !back.entries.iter().any(|entry| entry.id.as_str() == tip) {
-        return Ok(None);
+    match records.read_if_present(&previous_id) {
+        Err(error) if error.is_damaged_record() => {}
+        there => {
+            let Some(there) = there.map_err(flatten)?.record else {
+                return Ok(None);
+            };
+            // A parent is older than its child. Only a rewind leaves
+            // `previous` NEWER.
+            if there.ts().unwrap_or("") <= here.ts().unwrap_or("") {
+                return Ok(None);
+            }
+            if on_line(records, previous, tip)? == Some(false) {
+                return Ok(None);
+            }
+        }
     }
 
     for other in heads_reader.list().map_err(flatten)? {
@@ -324,18 +335,29 @@ pub(crate) fn displaced_tip(
         if other_tip == previous {
             return Ok(None);
         }
-        let line = records
-            .traverse(other_tip, Some(REWIND_CONFIRM_LIMIT))
-            .map_err(flatten)?;
-        if line
-            .entries
-            .iter()
-            .any(|entry| entry.id.as_str() == previous)
-        {
+        if on_line(records, other_tip, previous)? == Some(true) {
             return Ok(None);
         }
     }
     Ok(Some(previous.to_string()))
+}
+
+/// Whether the line that ends at `tip` has `id` on it. `None` when a damaged
+/// record cuts the line before `id` was met.
+fn on_line(
+    records: &RecordStoreReader,
+    tip: &str,
+    id: &str,
+) -> Result<Option<bool>, CheckpointError> {
+    let (line, damage) = records
+        .traverse_to_damage(tip, Some(REWIND_CONFIRM_LIMIT))
+        .map_err(flatten)?;
+    let found = line.entries.iter().any(|entry| entry.id.as_str() == id);
+    Ok(if found || damage.is_none() {
+        Some(found)
+    } else {
+        None
+    })
 }
 
 // ---------------------------------------------------------------------------
