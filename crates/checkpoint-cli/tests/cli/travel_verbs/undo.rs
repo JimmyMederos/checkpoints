@@ -72,7 +72,8 @@ fn undo_fork_load_restores_current_and_deletes_created_head() {
     assert_eq!(world.current().as_deref(), Some("playing"));
     let result = world.json(&["undo", "--json"]);
     let object = result.as_object().unwrap();
-    assert_eq!(object.len(), 5);
+    assert_eq!(object.len(), 6);
+    assert_eq!(object.get("files_changed"), Some(&JsonValue::Bool(false)));
     assert_eq!(object.get("command"), Some(&JsonValue::from("fork")));
     assert_eq!(object.get("notices"), Some(&JsonValue::Array(Vec::new())));
     let receipt = object
@@ -447,4 +448,88 @@ fn undo_text_and_journal_row_are_exactly_projected() {
     );
     assert!(row.get("inverse").is_none());
     assert!(row.get("forward").is_none());
+}
+
+#[test]
+fn undo_of_a_load_says_the_files_stay_and_its_command_brings_them_back() {
+    let temp = TempDir::new("undo-load-files");
+    // A quote and a space: the command goes through a shell.
+    let project = temp.0.join("it's mine");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(project.join(name), text).unwrap();
+    let ckpt = |cwd: &std::path::Path, args: &[&str]| {
+        let out = run(cwd, args);
+        assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+        out.stdout
+    };
+    write("a.txt", "one\n");
+    ckpt(&project, &["init", "--project", "p"]);
+    ckpt(&project, &["save"]);
+    ckpt(&project, &["fork", "main", "old", "--yes"]);
+    write("a.txt", "two\n");
+    ckpt(&project, &["save"]);
+    write("a.txt", "unsaved\n");
+    write("sub/new.txt", "unsaved too\n");
+    #[cfg(unix)]
+    let sub = super::support::tree_bytes(&project.join("sub"));
+    let load = ["load", "old", "--yes", "--confirm-unusual"];
+
+    // Two rounds: the second load has its own rescue.
+    for (round, cwd) in [project.clone(), project.join("sub")].iter().enumerate() {
+        write("a.txt", &format!("unsaved {round}\n"));
+        ckpt(&project, &load);
+        std::fs::create_dir_all(cwd).unwrap();
+        let said = ckpt(cwd, &["undo"]);
+        assert!(said.contains("files were not changed"), "{said}");
+        assert_eq!(std::fs::read(project.join("a.txt")).unwrap(), b"one\n");
+        let command = said
+            .split('`')
+            .find(|part| part.starts_with("ckpt restore-files"))
+            .unwrap_or_else(|| panic!("no command: {said}"));
+        assert!(command.ends_with(" --yes"), "{command}");
+        #[cfg(unix)]
+        {
+            let bin = std::path::Path::new(env!("CARGO_BIN_EXE_ckpt"))
+                .parent()
+                .unwrap();
+            let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+            // From anywhere: it names the store and the directory.
+            let out = std::process::Command::new("sh")
+                .args(["-c", command])
+                .current_dir(&temp.0)
+                .env("PATH", path)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(0), "{command}: {err}");
+            let text = std::fs::read_to_string(project.join("a.txt")).unwrap();
+            assert_eq!(text, format!("unsaved {round}\n"));
+            assert_eq!(super::support::tree_bytes(&project.join("sub")), sub);
+        }
+        // The next save goes where it went before the load.
+        let said = ckpt(&project, &["save", "--allow-unchanged"]);
+        assert!(said.contains("onto head main"), "{said}");
+    }
+
+    ckpt(&project, &load);
+    let doc = checkpoint_format::parse_json(ckpt(&project, &["undo", "--json"]).trim()).unwrap();
+    let doc = doc.as_object().unwrap();
+    assert_eq!(doc.get("files_changed"), Some(&JsonValue::Bool(false)));
+    let told = doc.get("before_load").unwrap().as_object().unwrap();
+    let command = told.get("command").unwrap().as_str().unwrap();
+    let checkpoint = told.get("checkpoint").unwrap().as_str().unwrap();
+    assert!(
+        command.starts_with(&format!("ckpt restore-files {checkpoint} ")),
+        "{command}"
+    );
+
+    // A load that had nothing to rescue names no older rescue.
+    std::fs::remove_file(project.join("a.txt")).unwrap();
+    let _ = std::fs::remove_dir_all(project.join("sub"));
+    ckpt(&project, &["load", "old", "--yes"]);
+    let said = ckpt(&project, &["undo"]);
+    assert!(said.contains("no checkpoint of the files"), "{said}");
+    assert!(run(&project, &["help", "undo"])
+        .stdout
+        .contains("FILES ARE NOT CHANGED"));
 }

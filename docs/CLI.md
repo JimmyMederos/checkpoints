@@ -755,6 +755,12 @@ and `ckpt show`.
   If any head's reachable set is incomplete, `exclusive_bytes` is `null` for
   every head. A head with a complete reachable set still reports its own
   retained bytes and count.
+- **`undo` and `redo` move heads and change no files**, and say so (`files_changed`
+  is always `false` in `--json`). After the undo of a `load` the directory still holds
+  what the load wrote. `undo` then prints the `ckpt restore-files` command for the
+  checkpoint that load made of the files first; it does not move the current head, so
+  the next save goes where it went before the load. `--json` has it in `before_load`:
+  `checkpoint` and `command`, `null` where it cannot be told.
 - **`delete`** reports the bytes that may become collectible after retention
   in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
   the estimate is `null` in JSON and `unknown` in text; the delete itself still

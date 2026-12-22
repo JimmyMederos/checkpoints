@@ -15,6 +15,10 @@
   refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
   the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
   where the store goes.
+- **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
+  left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
+  too), and names the `ckpt restore-files` command that brings back the files from
+  before the load without moving the current head (`before_load`).
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

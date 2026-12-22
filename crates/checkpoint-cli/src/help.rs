@@ -582,12 +582,9 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
     Verb {
         name: "undo",
         group: Group::Travel,
-        summary: "reverse the last command that moved a head",
+        summary: "reverse the last command that moved a head (not the files)",
         usage: &["ckpt undo [--escalate]"],
-        about: "Reverses the last command that created, moved or deleted a head (one step:
-a safety net, not history navigation). Undoing twice in a row refuses and
-shows `ckpt journal` so you choose deliberately; --escalate undoes anyway.
-A command the journal marks (not reversible) cannot be undone.",
+        about: travel::UNDO_ABOUT,
         flags: &[(
             "--escalate",
             "undo again even though the last entry was already an undo",
@@ -600,7 +597,7 @@ A command the journal marks (not reversible) cannot be undone.",
         group: Group::Travel,
         summary: "re-apply what `ckpt undo` reversed",
         usage: &["ckpt redo"],
-        about: "Re-applies the entry the last `ckpt undo` reversed.",
+        about: travel::REDO_ABOUT,
         flags: &[],
         exit: "",
         examples: &["ckpt redo"],
@@ -1044,6 +1041,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
 mod options;
 mod reclaim;
 mod restore;
+mod travel;
 mod workspace;
 use options::OPTIONS_PAGE;
 
