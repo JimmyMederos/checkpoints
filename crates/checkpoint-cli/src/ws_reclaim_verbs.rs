@@ -111,7 +111,8 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
 ///   "head": "<workspace head>", "checkpoint_id": "<id>", "serial": "<short>",
 ///   "unchanged": bool, "files": n, "bytes": n,
 ///   "policy": { "source", "file", "inherited", "hash", .. },  // the .ckptignore used
-///   "notices": [ { "level", "code", "rows": [ { "path", "kind" } ] } ] }
+///   "notices": [ { "level", "code", "rows": [ { "path", "kind" } ] }
+///                | { "level", "code", "message" } ] }
 /// ```
 fn saved_json(outcome: &SaveOutcome) -> JsonValue {
     let receipt = &outcome.receipt;
@@ -165,6 +166,7 @@ fn saved_json(outcome: &SaveOutcome) -> JsonValue {
                             ),
                         ]))
                     })
+                    .chain(receipt.store_notices.iter().cloned().map(JsonValue::Object))
                     .collect(),
             ),
         ),

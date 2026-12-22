@@ -99,7 +99,7 @@ pub fn delete_head<F: VerbClock>(
 
         crash_point("delete:head-removed-journal-unwritten");
 
-        append_command(
+        let damage = append_command(
             &journal,
             "delete",
             format!("delete of head \"{name}\""),
@@ -107,12 +107,14 @@ pub fn delete_head<F: VerbClock>(
             head_state(heads_r, &[name])?,
         )?;
 
+        let mut notices = lock_notice_rows(lock);
+        notices.extend(damage);
         Ok(DeleteReceipt {
             deleted,
             freed_bytes_after_retention: freed,
             safety_net: "the checkpoints this head reached remain on disk and reachable by id \
                          until retention collects them",
-            notices: lock_notice_rows(lock),
+            notices,
         })
     })
 }

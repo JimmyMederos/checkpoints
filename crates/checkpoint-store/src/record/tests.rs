@@ -34,38 +34,51 @@ impl Drop for TempRoot {
     }
 }
 
-#[test]
-fn a_later_mint_refuses_corruption_in_an_ancestor_it_already_verified() {
-    let root = TempRoot::new("ancestor-corruption");
-    let publisher = root.publisher();
-    let writer = RecordWriter::new(&publisher);
-    let args = MintArgs::new("p", "r", "2026-08-20T00:00:00.000Z");
-    let ancestor = writer.mint(&args).unwrap().record.id();
-    let parent = writer
-        .mint(&MintArgs {
-            parents: vec![ancestor.to_string()],
-            ..args.clone()
-        })
-        .unwrap()
-        .record
-        .id();
-
+/// Rewrite `id`'s record so that it still parses and no longer verifies.
+fn damage_record(publisher: &Publisher, id: &checkpoint_format::RecordId) {
     let path = publisher
         .paths()
         .records_dir
-        .join(ancestor.shard())
-        .join(format!("{ancestor}.json"));
+        .join(id.shard())
+        .join(format!("{id}.json"));
     let original = std::fs::read_to_string(&path).unwrap();
     let damaged = original.replace("2026-08-20", "2026-08-21");
     assert_ne!(original, damaged);
     std::fs::write(path, damaged).unwrap();
+}
 
-    let error = writer
-        .mint(&MintArgs {
-            parents: vec![parent.to_string()],
-            ..args
-        })
-        .unwrap_err();
+/// A mint opens its direct parent and no older record. Damage in an old
+/// record is `verify`'s to report: refusing here would leave the files of
+/// today unsaved and mend nothing. Every ancestor but the parent is damaged,
+/// so this also fails if a mint reads the ancestry again (a cost that grows
+/// with every save, under the store lock).
+#[test]
+fn a_mint_reads_its_direct_parent_and_no_older_record() {
+    let root = TempRoot::new("ancestor-corruption");
+    let publisher = root.publisher();
+    let writer = RecordWriter::new(&publisher);
+    let args = MintArgs::new("p", "r", "2026-08-20T00:00:00.000Z");
+    let child_of = |parent: &checkpoint_format::RecordId| MintArgs {
+        parents: vec![parent.to_string()],
+        ..args.clone()
+    };
+    let mut chain = vec![writer.mint(&args).unwrap().record.id()];
+    for _ in 0..40 {
+        let next = writer.mint(&child_of(chain.last().unwrap())).unwrap();
+        chain.push(next.record.id());
+    }
+    let (parent, ancestors) = chain.split_last().unwrap();
+    for ancestor in ancestors {
+        damage_record(&publisher, ancestor);
+    }
+    let minted = writer.mint(&child_of(parent)).unwrap();
+    assert!(minted.created);
+
+    // The direct parent must verify, not only be present.
+    damage_record(&publisher, parent);
+    let mut again = child_of(parent);
+    again.message = Some("another child");
+    let error = writer.mint(&again).unwrap_err();
     assert_eq!(error.code, "record/id-mismatch");
 }
 

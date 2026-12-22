@@ -300,5 +300,6 @@ fn consequence_payload(
             ])),
         );
     }
+    crate::emit::set_notices(&mut o, &outcome.notices);
     Ok(JsonValue::Object(o))
 }

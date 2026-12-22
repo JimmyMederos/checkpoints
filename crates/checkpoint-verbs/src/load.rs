@@ -54,8 +54,8 @@ const RESCUE_BASIS: &str = "load";
 /// A loud-or-quiet note riding back beside the outcome.
 #[derive(Debug, Clone)]
 pub struct Notice {
-    pub level: &'static str,
-    pub code: &'static str,
+    pub level: String,
+    pub code: String,
     pub message: String,
 }
 
@@ -147,35 +147,24 @@ fn refuse(
     error::refusal(code, message, detail)
 }
 
+/// A notice of the store, whatever it is about: it comes after the change was
+/// made, so one this code does not know is passed on and never an error.
 fn notice_from_row(row: JsonObject) -> Notice {
-    let level = match row.get("level").and_then(JsonValue::as_str) {
-        Some("loud") => "loud",
-        Some("notice") => "notice",
-        other => unreachable!("capture provenance returned unknown notice level: {other:?}"),
+    let text = |key| {
+        let value = row.get(key).and_then(JsonValue::as_str);
+        value.unwrap_or_default().to_string()
     };
-    let code = match row.get("code").and_then(JsonValue::as_str) {
-        Some("env/capture-unreadable") => "env/capture-unreadable",
-        Some("env/evidence-pruned") => "env/evidence-pruned",
-        Some("env/capture-shared-ambiguous-order") => "env/capture-shared-ambiguous-order",
-        Some("env/capture-reused") => "env/capture-reused",
-        other => unreachable!("capture provenance returned unknown notice code: {other:?}"),
-    };
-    let message = row
-        .get("message")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default()
-        .to_string();
     Notice {
-        level,
-        code,
-        message,
+        level: text("level"),
+        code: text("code"),
+        message: text("message"),
     }
 }
 
 fn notice_value(notice: &Notice) -> JsonValue {
     JsonValue::Object(JsonObject::from([
-        ("level", JsonValue::from(notice.level)),
-        ("code", JsonValue::from(notice.code)),
+        ("level", JsonValue::from(notice.level.as_str())),
+        ("code", JsonValue::from(notice.code.as_str())),
         ("message", JsonValue::from(notice.message.as_str())),
     ]))
 }
@@ -798,7 +787,11 @@ where
         files_state: "restored",
         files: files_context,
         current: Some(moved.current),
-        notices: moved.notices.into_iter().map(notice_from_row).collect(),
+        notices: rescue
+            .notices_and(moved.notices)
+            .into_iter()
+            .map(notice_from_row)
+            .collect(),
         sentence: Some(sentence),
         lines: vec![checkpoint_reconcile::rescue_sentence(
             "pre-load",
@@ -834,8 +827,8 @@ fn prepare_files(
         let short: String = record_id.as_str().chars().take(8).collect();
         return Ok(FilesHalf::CannotTell {
             notice: Notice {
-                level: "loud",
-                code: "load/files-cannot-tell",
+                level: "loud".to_string(),
+                code: "load/files-cannot-tell".to_string(),
                 message: format!(
                     "the record for {short} has been collected, so whether this \
                      save file held any files is UNKNOWABLE — your working tree \
@@ -863,8 +856,8 @@ fn prepare_files(
             if e.code == "lane/absent" {
                 return Ok(FilesHalf::Absent {
                     notice: Notice {
-                        level: "notice",
-                        code: "load/files-absent",
+                        level: "notice".to_string(),
+                        code: "load/files-absent".to_string(),
                         message: format!(
                             "save file \"{head_name}\" carries no files lane, so \
                              there is nothing to put back — your working tree was \

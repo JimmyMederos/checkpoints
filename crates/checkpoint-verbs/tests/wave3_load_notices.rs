@@ -56,7 +56,11 @@ fn pointer_only_load_orders_provenance_before_files_notice() {
         DEFAULT_DELETE_THRESHOLDS,
     )
     .unwrap();
-    let codes: Vec<_> = outcome.notices.iter().map(|notice| notice.code).collect();
+    let codes: Vec<_> = outcome
+        .notices
+        .iter()
+        .map(|notice| notice.code.as_str())
+        .collect();
     assert_eq!(
         codes,
         vec![

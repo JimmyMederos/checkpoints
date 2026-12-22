@@ -705,6 +705,23 @@ and `ckpt show`.
   [`STORE-FORMAT.md`](STORE-FORMAT.md) §3.1). The same tree saved with a different
   message is a different checkpoint.
 
+**When the history is damaged**, the files of today can still be saved:
+
+- A damaged checkpoint older than the current one stops no save. `verify` names it,
+  `log` ends at it (`DAMAGED`, `stop_reason: "damaged"` in `--json`), and `heads` says
+  `size unknown` for every head whose history has it.
+- If the current checkpoint itself is damaged or missing, a save has no parent to
+  name and refuses. The message has the commands that save the files and keep the
+  older history: for the current head, `ckpt fork <the one before> --yes --load`, then
+  `ckpt save`.
+- A damaged line in `journal.jsonl` stops no command that adds to the journal. The
+  line is left as it is and a notice says so (`journal/damaged-line`). `undo` and `redo`
+  do not go back past it (`journal/torn-interior`), `journal` says which line is missing
+  from its list (`damaged_lines` in `--json`), and `gc` refuses, before it closes or
+  deletes anything, until the file is put back from a copy, or the line is deleted from
+  it by hand. If a crash also left the last line unfinished, the next command ends it
+  and the notice names it as damaged too; `undo` and `redo` refuse until then.
+
 ## Other commands
 
 - **`diff`** reports changed paths and limits line hunks to text files whose
@@ -715,8 +732,10 @@ and `ckpt show`.
   its parent, the heads naming it, and the first line of the message
   (`3fa9c1d2  3h ago    1 file changed        (main)  before the refactor`). It
   shows the newest 20 entries within a 30-day window; `--all` lifts the window,
-  `--limit` shortens the list and says so. `--json` is unchanged apart from a
-  `message` key on entries that have one.
+  `--limit` shortens the list and says so. In `--json` an entry has a `message` key
+  if it was saved with one. A damaged checkpoint is the last entry, with
+  `state: "damaged"`, the `code` of what is wrong, and `null` for `short_serial`, `ts`,
+  `lanes` and `parents`; `stop_reason` is then `"damaged"` and `complete` is `false`.
 - **`heads`** leaves out safety heads: the ones ckpt makes before it overwrites
   something (`pre-load-*`, `pre-take-*`, `pre-restore-*`, `pre-abort-*`, a reclaimed workspace's
   rescue). A head counts as one only by the `rescue` stamp ckpt wrote, never by
@@ -724,8 +743,11 @@ and `ckpt show`.
   many are hidden and `--all` lists them. The `--json` document and `gc`'s
   retention are unaffected. If `current-head.json` is malformed JSON, `heads`
   and `save` refuse `json/malformed` naming `current-head.json`.
-  If any head's reachable set is incomplete, `exclusive_bytes` is `null` for
-  every head. A head with a complete reachable set still reports its own
+  If any head's reachable set is incomplete, `exclusive_bytes` is `null`
+  (`unknown only here`) for every head. A head whose own checkpoint is damaged is
+  listed with `tip_state: "damaged"`, and `short_serial` and `ts` are `null`. `divergence`
+  is `null` for the head that the others are compared with, and for every head where
+  damage keeps the two histories from being compared. A head with a complete reachable set still reports its own
   retained bytes and count.
 - **`delete`** reports the bytes that may become collectible after retention
   in `freed_bytes_after_retention`. When a head's reachable set is incomplete,
