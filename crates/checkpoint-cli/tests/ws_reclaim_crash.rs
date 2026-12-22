@@ -357,6 +357,26 @@ fn rescue_stamped_deleting_unrecorded() {
     assert_eq!(f.phase.as_deref(), Some("intent"));
     assert!(f.trash_tree.is_some() && f.stamped);
     finish_reclaim(&w, true);
+    stamped_and_moved_back();
+}
+
+/// The next run finds a commit that is nowhere else and moves the tree back:
+/// the saves of a live workspace are not a rescue that `gc` closes.
+fn stamped_and_moved_back() {
+    let w = git_world("k-stamped-back");
+    let seam = "ws-reclaim:rescue-stamped-deleting-unrecorded";
+    crash(&w, seam, &reclaim_args(&w));
+    let f = facts(&w);
+    assert!(f.stamped);
+    let trash = f.trash_tree.expect("the tree is in the trash area");
+    git(&trash, &["commit", "-q", "-a", "-m", "not pushed"]);
+    let out = w.sb.ckpt(&reclaim_args(&w));
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    let f = facts(&w);
+    assert!(f.tree && f.state == "ready", "{}{}", out.stdout, out.stderr);
+    assert!(f.head_exists && f.head_tagged && !f.stamped);
+    let head = w.sb.head(&w.id).unwrap();
+    assert!(head.as_object().unwrap().get("reclaimed_at").is_none());
 }
 
 fn deleting_recorded_nothing_deleted() {

@@ -197,6 +197,11 @@ impl World {
         assert_eq!(out.code, 0, "{seam}: {}{}", out.stdout, out.stderr);
         self.whole(true, seam);
         assert_eq!(self.state(), "ready", "{seam}");
+        // Its saves are not a rescue that `gc` closes after 30 days.
+        let head = self.sb.head(&self.id).unwrap();
+        for stamp in ["rescue", "reclaimed_at"] {
+            assert!(head.as_object().unwrap().get(stamp).is_none(), "{seam}");
+        }
         let admin = self.main.join(".git/worktrees/wt1");
         assert!(admin.exists() && !admin.join("locked").exists(), "{seam}");
         let status = git(&self.tree, &["status", "--porcelain"]);

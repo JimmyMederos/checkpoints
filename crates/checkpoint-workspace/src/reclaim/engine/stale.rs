@@ -758,6 +758,7 @@ fn called_back_record(
     let now = now_iso();
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
         if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {
+            phase::unstamp(registry.store(), &r.workspace_id)?;
             r.state = STATE_READY.to_string();
             r.reclaim = None;
             // Taken back: no longer released, or a later run would take it

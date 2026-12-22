@@ -4,6 +4,21 @@
 
 use super::*;
 
+/// Take the rescue stamp off the head of a workspace that is about to be
+/// `ready` again, as `ws restore` does. A run can be killed, or stop, after it
+/// stamped the head and before it deleted anything; with the stamp `gc` would
+/// close the live workspace's saves 30 days later. BEFORE the record, under
+/// the same store lock: killed between the two, the record is not `ready` yet,
+/// and a reclaim that goes on stamps the head again.
+pub(super) fn unstamp(store: &Path, workspace_id: &str) -> Result<(), CheckpointError> {
+    let publisher = Publisher::open(store)?;
+    let head = super::super::rescue::head_name(workspace_id);
+    match HeadStore::new(&publisher).unstamp_workspace_rescue(head, workspace_id) {
+        Err(err) if err.code != "head/missing" => Err(err),
+        _ => Ok(()),
+    }
+}
+
 impl Run<'_> {
     /// Put the record back to `ready` after a rename that did not happen, or
     /// one undone. Only while this run's own intent stands and nothing has
@@ -29,6 +44,7 @@ impl Run<'_> {
                         "it was not put back to ready",
                     ));
                 }
+                unstamp(&self.store, &r.workspace_id)?;
                 let cleanup = r.reclaim.as_ref().and_then(|i| i.vcs_cleanup.clone());
                 r.state = STATE_READY.to_string();
                 r.reclaim = None;

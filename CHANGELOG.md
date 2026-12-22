@@ -11,6 +11,10 @@
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
+- **`gc` no longer deletes the saves of a workspace that came back from the trash area.**
+  Where a reclaim was killed just before its first delete, and `ckpt ws reclaim --move-back`
+  or the next run then moved the tree back, the workspace was `ready` but its head still
+  counted as the rescue of a reclaimed one: `ckpt gc --yes` closed it after 30 days.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.
