@@ -1,5 +1,6 @@
 use super::support::{
-    field, findings, first_blob, fixture_copy, manifest_blob, state_of, tip_and_parent,
+    add_lane_to_tip, field, findings, first_blob, fixture_copy, manifest_blob, state_of,
+    tip_and_parent,
 };
 use checkpoint_format::JsonValue;
 use checkpoint_history::store::StoreReader;
@@ -37,6 +38,69 @@ fn sealed_values_are_said_once_and_called_neither_damaged_nor_intact() {
         ).as_str())
     );
     let _ = std::fs::remove_dir_all(store_copy.parent().expect("parent"));
+}
+
+/// Every hash is right here; only the manifest's shape is not one ckpt ever
+/// wrote. What verify cannot follow it must not call intact.
+#[test]
+fn a_retired_lane_manifest_it_cannot_follow_is_never_intact() {
+    let row = |row: &str| format!(r#"{{"providers":[{row}]}}"#);
+    let env = |entries: &str| {
+        row(&format!(
+            r#"{{"provider":"process","scope":"process","entries":{entries}}}"#
+        ))
+    };
+    let bad = "env/bad-manifest";
+    for (tag, lane, payload, code) in [
+        ("env-entries", "env", env(r#""not-an-array""#), Some(bad)),
+        ("env-entry", "env", env("[null]"), Some(bad)),
+        ("env-row", "env", row("42"), Some(bad)),
+        (
+            "env-no-entries",
+            "env",
+            row(r#"{"provider":"process","scope":"process"}"#),
+            Some(bad),
+        ),
+        ("env-empty", "env", env("[]"), None),
+        (
+            "state-row",
+            "state",
+            r#"{"floors":[42]}"#.to_string(),
+            Some("state/bad-manifest"),
+        ),
+        (
+            "state-no-path",
+            "state",
+            r#"{"floors":[{"name":"a"}]}"#.to_string(),
+            Some("state/bad-manifest"),
+        ),
+        (
+            "state-good",
+            "state",
+            r#"{"floors":[{"name":"a","path":"/a"}]}"#.to_string(),
+            None,
+        ),
+    ] {
+        let store_copy = fixture_copy("single-files", tag);
+        add_lane_to_tip(&store_copy, lane, &payload);
+        let verdict = verify_store(&StoreReader::new(&store_copy), true, || 0.0).expect("verify");
+        let rows = findings(&verdict);
+        let Some(code) = code else {
+            assert_eq!(state_of(&verdict), VERIFY_INTACT, "{tag}: {rows:?}");
+            continue;
+        };
+        assert_eq!(state_of(&verdict), VERIFY_DAMAGED, "{tag}: {rows:?}");
+        assert!(
+            rows.iter().any(|row| {
+                field(row, "q").and_then(JsonValue::as_str) == Some("lane-manifest-decodes")
+                    && field(row, "lane").and_then(JsonValue::as_str) == Some(lane)
+                    && field(row, "detail")
+                        .and_then(JsonValue::as_str)
+                        .is_some_and(|detail| detail.starts_with(code))
+            }),
+            "{tag}: {rows:?}"
+        );
+    }
 }
 
 #[test]

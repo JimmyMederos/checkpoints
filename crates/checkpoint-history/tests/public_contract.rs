@@ -120,6 +120,7 @@ fn history_protocol_code_vocabulary_is_exact() {
         "cas/missing-object",
         "cas/object-unreadable",
         "env/bad-manifest",
+        "env/bad-scope",
         "files/bad-manifest",
         "files/bad-scope",
         "files/empty-scope",

@@ -262,18 +262,24 @@ scalars_render`, `containers_render_compactly`, `keys_sort_by_utf16_not_bytes`,
 
 ### 4.4 ENV and STATE lanes (retired)
 
-No command writes these lanes. A reader accepts a record that has them, checks
-their manifest objects like any other, and needs of the payload only
-`{providers: [{entries: [...]}]}` (ENV) and `{floors: [{path}]}` (STATE). Neither
+No command writes these lanes. A reader accepts a record that has them and checks
+their manifest objects like any other. The payloads are
+`{providers: [{provider, scope, entries: [{name, envelope}]}]}` (ENV; `scope` is
+`process`, `shell`, `user`, `machine` or `toolchain`) and `{floors: [{path}]}`
+(STATE). One that lacks any of these is damaged (`env/bad-manifest`,
+`env/bad-scope`, `state/bad-manifest`), never read as an empty lane. Neither
 references objects of its own. A path named as a STATE floor is still protected
 from a restore of that checkpoint. ENV entries hold environment values sealed
 under a key that was never in the store; ckpt does not open them (0.1.1 is the
 last version that does, and its STORE-FORMAT has the envelope). `store.json` keeps
 `settings.env_key_kdf`, the salt they were sealed with, and `init` still writes it:
 older versions refuse a store without it (C5). Tests:
-`history/src/lanes.rs :: env_decoder_asks_only_that_it_is_an_env_payload`,
+`history/src/lanes.rs :: env_decoder_rejects_scope_authority_confusion_and_bad_rows`,
+`state_decoder_refuses_a_floor_without_a_path`,
 `plan_restore_applies_the_files_lane_alone`;
 `store/tests/save_lanes.rs :: an_old_store_with_sealed_values_still_reads`;
+`integrity/tests/verify/evidence.rs ::
+a_retired_lane_manifest_it_cannot_follow_is_never_intact`;
 `cli/tests/cli/sealed_lanes.rs`; `recover/tests/behavior.rs ::
 the_files_of_a_checkpoint_with_retired_lanes_come_back`.
 
@@ -352,8 +358,7 @@ retired ones.
 - V11. **Pruned (retired) ancestors**: reading one yields state `pruned`, and
   walks report `complete: false`. **Format-locked.** Tests:
   `store/src/verbs/load/tests.rs :: pruned_tip_says_so_in_the_ceremony_sentence`,
-  `verbs/tests/load_verb.rs :: a_pruned_tip_is_cannot_tell_and_the_pointer_still_moves`,
-  `history/tests/lane_honesty.rs :: evidence_is_complete_for_a_readable_manifest_with_nothing_pruned`.
+  `verbs/tests/load_verb.rs :: a_pruned_tip_is_cannot_tell_and_the_pointer_still_moves`.
 - V12. **A stale `lock.json`** is reclaimed per the lock law, never damage.
   Tests: see [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2.
 - V13. **A present `restore/restore-intent.json`** is interrupted-restore state;
