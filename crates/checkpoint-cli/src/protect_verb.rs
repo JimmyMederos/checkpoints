@@ -413,9 +413,13 @@ fn is_open_to_others(store: &Path) -> bool {
 /// Make the folder of a new store. One that is there already, of a run that was
 /// stopped, stays as it is.
 fn make_private(store: &Path) -> Result<(), CliError> {
-    let mut make = std::fs::DirBuilder::new();
+    let make = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    let make = {
+        let mut make = make;
+        std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+        make
+    };
     match make.create(store) {
         Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(refused(
             "protect/no-store",

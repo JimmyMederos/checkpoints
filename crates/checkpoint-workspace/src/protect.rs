@@ -479,9 +479,8 @@ impl Run<'_> {
                 Ok(None) => {}
                 // It was moved, and that was not followed: its row says why.
                 Ok(Some(_)) => continue,
-                Err(why) => {
-                    let why = format!("whether Git still has it cannot be told: {why}");
-                    done.rows.push(row.refused(&why));
+                Err(err) => {
+                    done.rows.push(row.refused(&err.message));
                     continue;
                 }
             }

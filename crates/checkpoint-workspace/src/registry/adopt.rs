@@ -433,7 +433,7 @@ impl Registry {
                 let by_id = listing.records.iter().find(its_own);
                 // Its own folder has the id too: this one is a copy.
                 let copied = match by_id.filter(|r| !git.is_folder_of(r)) {
-                    Some(r) => worktree::place_or_refuse(r)?.map(|_| r.workspace_id.clone()),
+                    Some(r) => worktree::place_of(r)?.map(|_| r.workspace_id.clone()),
                     None => None,
                 };
                 copy_of = copied;
@@ -556,7 +556,7 @@ impl Registry {
         crash_point("ws-adopt:identified-unrecorded");
         if let Some(gone) = gone {
             let mut gone = gone.clone();
-            match worktree::place_or_refuse(&gone)? {
+            match worktree::place_of(&gone)? {
                 Some(tree) => gone.path = tree.to_string_lossy().into_owned(),
                 None => self.set_removed(&mut gone),
             }
@@ -583,7 +583,7 @@ impl Registry {
         // A reclaimed workspace gives its name back, and so does one that was
         // here and that Git has nowhere else.
         let ends = match (linked, gone) {
-            (Some(_), Some(gone)) if worktree::place_or_refuse(gone)?.is_none() => Some(gone),
+            (Some(_), Some(gone)) if worktree::place_of(gone)?.is_none() => Some(gone),
             _ => None,
         };
         let taken = |name: &str| {

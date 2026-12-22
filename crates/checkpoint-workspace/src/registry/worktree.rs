@@ -135,24 +135,22 @@ fn read_id(git_dir: &Path) -> Result<Option<(String, Option<PathBuf>)>, String> 
 /// Where Git has the worktree of `record` now, by the id in Git's folder of it.
 /// `None`: that folder is gone, or is another worktree's, or no id was ever
 /// written for `record`.
-pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, String> {
+pub(crate) fn place_of(record: &Record) -> Result<Option<PathBuf>, CheckpointError> {
     let git_dir = record.worktree.as_ref().and_then(|w| w.git_dir.as_deref());
     let Some(git_dir) = git_dir.map(Path::new) else {
         return Ok(None);
     };
-    if read_id(git_dir)?.is_none_or(|(id, _)| id != record.workspace_id) {
-        return Ok(None);
-    }
-    let dotgit = crate::restore::git::gitdir_of(git_dir);
-    let dotgit = dotgit.map(|dotgit| checkpoint_fs::lexical_resolve(&dotgit));
-    let tree = dotgit.as_deref().and_then(Path::parent);
-    tree.map(|tree| Some(tree.to_path_buf()))
-        .ok_or_else(|| format!("{} does not say where its worktree is", git_dir.display()))
-}
-
-/// [`place_of`] as a typed refusal.
-pub(super) fn place_or_refuse(record: &Record) -> Result<Option<PathBuf>, CheckpointError> {
-    place_of(record).map_err(|why| {
+    let found = || {
+        if read_id(git_dir)?.is_none_or(|(id, _)| id != record.workspace_id) {
+            return Ok(None);
+        }
+        let dotgit = crate::restore::git::gitdir_of(git_dir);
+        let dotgit = dotgit.map(|dotgit| checkpoint_fs::lexical_resolve(&dotgit));
+        let tree = dotgit.as_deref().and_then(Path::parent);
+        tree.map(|tree| Some(tree.to_path_buf()))
+            .ok_or_else(|| format!("{} does not say it", git_dir.display()))
+    };
+    found().map_err(|why: String| {
         refusal(
             "ws/cannot-tell",
             format!(
