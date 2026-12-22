@@ -73,11 +73,9 @@ pub fn overwrite_head<F: VerbClock>(
                 JsonObject::new(),
             )
         })?;
-        let losing_tip = before_head
-            .get("checkpoint_id")
-            .and_then(JsonValue::as_str)
-            .unwrap_or_default()
-            .to_string();
+        // A head without a real id must not read as an empty history: the
+        // rescue head and the journal row would carry the damage on.
+        let losing_tip = RecordId::from_json_field(before_head.get("checkpoint_id"))?.to_string();
 
         let losing = records
             .traverse(&losing_tip, Some(REWIND_CONFIRM_LIMIT))

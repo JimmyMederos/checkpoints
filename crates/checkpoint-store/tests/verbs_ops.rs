@@ -732,6 +732,49 @@ fn overwrite_ceremony_refuses_unconfirmed_then_confirmed_flow_rescues_and_moves(
     drop(store);
 }
 
+/// A head whose `checkpoint_id` is not an id is not a head with no history:
+/// going on would copy the damage into a rescue head and a journal row that
+/// `undo` cannot reverse.
+#[test]
+fn overwrite_of_a_head_without_a_real_id_refuses_and_writes_nothing() {
+    let (store, a, b) = rewound_store("overwrite-bad-id");
+    let head_path = store.root.join("heads/main.json");
+    for bad in [
+        None,
+        Some(JsonValue::Null),
+        Some(JsonValue::from("")),
+        Some(JsonValue::from("not-an-id")),
+        Some(JsonValue::Int(7)),
+    ] {
+        let mut head = store.read_head_json("main").unwrap();
+        head.remove("checkpoint_id");
+        if let Some(value) = &bad {
+            head.set("checkpoint_id", value.clone());
+        }
+        let text = checkpoint_format::stringify_json(&JsonValue::Object(head)).unwrap();
+        std::fs::write(&head_path, &text).unwrap();
+        let journal = std::fs::read(store.root.join("journal.jsonl")).unwrap();
+
+        for target in [&a, &b] {
+            for confirm in [false, true] {
+                let error = overwrite_head(
+                    &store.publisher(),
+                    || FIXED_MS,
+                    &OverwriteArgs::new("main", target, confirm),
+                )
+                .expect_err("a damaged head must refuse");
+                assert_eq!(error.code, "record/bad-id", "{bad:?} confirm={confirm}");
+            }
+        }
+        assert_eq!(store.head_names_on_disk(), ["main"], "{bad:?}");
+        assert_eq!(std::fs::read_to_string(&head_path).unwrap(), text);
+        assert_eq!(
+            std::fs::read(store.root.join("journal.jsonl")).unwrap(),
+            journal
+        );
+    }
+}
+
 #[test]
 fn every_verb_wraps_in_the_real_store_lock() {
     // While a lock is held under another LIVE owner, every verb refuses
