@@ -399,27 +399,33 @@ jobs:
       build: ${{ steps.build-no-skips.outcome }}
       apfs: ${{ steps.apfs-insensitive.outcome == 'success' && steps.apfs-sensitive.outcome == 'success' && 'success' || 'failure' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - &toolchain
+        run: rustup toolchain install
+      - &cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         id: ready
         with:
-          key: macos-arm64
+          key: macos
 
-      - name: "clippy: lints"
+      - &clippy
+        name: "clippy: lints"
         id: clippy
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         timeout-minutes: 10
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-      - name: "build: every target"
+      - &build
+        name: "build: every target"
         id: build
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         timeout-minutes: 10
         run: cargo build --locked --workspace --all-targets
-      - name: "build: tests that do not need the filesystem backend"
+      - &build-tests
+        name: "build: tests that do not need the filesystem backend"
         id: build-tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 10
@@ -440,7 +446,8 @@ jobs:
           cargo test --locked -p checkpoint-reconcile --lib \
             execute::apfs::tests:: 2>&1 | tee -a test.log || status=1
           exit $status
-      - name: "build: fail if any test skipped"
+      - &build-no-skips
+        name: "build: fail if any test skipped"
         id: build-no-skips
         if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
         run: scripts/check-test-log.sh no-skips test.log
@@ -461,6 +468,23 @@ jobs:
         id: apfs-sensitive
         if: ${{ !cancelled() && steps.apfs-volumes.outcome == 'success' }}
         run: scripts/macos-staged-tests.sh /Volumes/ckpt-s/t sensitive
+
+  # The newest macOS: the parts `clippy` and `build` of the job above, step for
+  # step, on GitHub's current image. After a merge only, to leave the machines
+  # to pull requests; it is no required check, so look at it when main is red.
+  macos-latest:
+    name: macos-latest, main only (clippy, build)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - *clippy
+      - *build
+      - *build-tests
+      - *build-no-skips
 
   # One required check for each part of macos-arm64. Branch protection knows
   # them by these names. Only the word `success` passes: a part that failed,
