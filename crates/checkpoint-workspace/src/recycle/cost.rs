@@ -9,7 +9,8 @@
 //!
 //! 1. a tree carrying fewer than [`MIN_CARRIED_ENTRIES`] entries of build
 //!    output is never recycled (a cost and no benefit);
-//! 2. the gap `G = T_rec − T_fresh` is estimated with the coefficients below;
+//! 2. the gap `G = T_rec − T_fresh` is estimated with the coefficients below,
+//!    plus the time to save the R bytes that no commit holds;
 //! 3. the saving is `S = build_seconds × (1 − D/N)`, `build_seconds` being
 //!    `ckpt.buildSeconds` from the project's git configuration, or
 //!    [`DEFAULT_BUILD_SECONDS`];
@@ -31,6 +32,9 @@
 //!   no slope in N was measured there (only this repository ran), so none
 //!   is assumed. The per-entry cost is a straight line through 4k and 567k
 //!   carried entries, the safe side for large trees.
+//! - Saving what the previous agent left took 7.1 s for 573 MB and 82 s for
+//!   6 GiB of git-ignored data on that Linux machine: 13 ms × R in MiB. It
+//!   was not measured on Windows, which takes the same.
 //! - macOS was not measured: it takes the Linux numbers (and the automatic
 //!   route does not recycle there yet).
 //! - The cold build of this repository took 39–47 s (Linux) and 20–50 s
@@ -89,6 +93,9 @@ const WINDOWS: Gap = Gap {
 };
 
 const GAP: Gap = if cfg!(windows) { WINDOWS } else { LINUX };
+
+/// To save one MiB that no commit holds and prove it saved, in microseconds.
+const PER_RESCUED_MIB_US: u64 = 13_000;
 
 /// How long builds take in this project, as far as the route knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,6 +165,9 @@ pub struct Estimate {
     /// them: reported, never decided on); `None` before the tree was looked
     /// at, when the gap is a lower bound.
     pub carried: Option<(u64, Option<u64>)>,
+    /// Bytes to save first that no commit holds (R); 0 before the tree was
+    /// looked at.
+    pub rescue_bytes: u64,
     /// `G`, in milliseconds.
     pub gap_ms: u64,
     /// `S`, in milliseconds.
@@ -167,14 +177,15 @@ pub struct Estimate {
 }
 
 /// The estimate for a tree. With `carried` unknown the gap leaves out the
-/// carried term, so `Slower` is already certain and `Pays` is provisional.
+/// carried and the rescue terms, so `Slower` is already certain and `Pays` is provisional.
 pub fn estimate(
     tracked: u64,
     drift: Option<u64>,
     carried: Option<(u64, Option<u64>)>,
+    rescue_bytes: u64,
     build: &BuildSeconds,
 ) -> Estimate {
-    estimate_with(GAP, tracked, drift, carried, build)
+    estimate_with(GAP, tracked, drift, carried, rescue_bytes, build)
 }
 
 fn estimate_with(
@@ -182,6 +193,7 @@ fn estimate_with(
     tracked: u64,
     drift: Option<u64>,
     carried: Option<(u64, Option<u64>)>,
+    rescue_bytes: u64,
     build: &BuildSeconds,
 ) -> Estimate {
     let changed = drift.unwrap_or(tracked);
@@ -190,7 +202,8 @@ fn estimate_with(
         .base_us
         .saturating_add(gap.per_tracked_us.saturating_mul(tracked))
         .saturating_add(gap.per_changed_us.saturating_mul(changed))
-        .saturating_add(gap.per_carried_ns.saturating_mul(entries) / 1_000);
+        .saturating_add(gap.per_carried_ns.saturating_mul(entries) / 1_000)
+        .saturating_add(rescue_bytes.saturating_mul(PER_RESCUED_MIB_US) >> 20);
     // The unchanged fraction; an empty commit has nothing to build.
     let unchanged = if tracked == 0 {
         0.0
@@ -210,6 +223,7 @@ fn estimate_with(
         tracked,
         drift,
         carried,
+        rescue_bytes,
         gap_ms,
         saving_ms,
         build: build.clone(),
@@ -242,13 +256,19 @@ impl Estimate {
             None => "how many paths differ is unknown, so all count".to_string(),
         };
         let switch = format!(
-            "recycling costs {} {} s more than a fresh tree",
+            "recycling costs {} {} s more than a fresh tree{}",
             if self.carried.is_none() {
                 "at least"
             } else {
                 "about"
             },
-            seconds(self.gap_ms)
+            seconds(self.gap_ms),
+            if self.rescue_bytes < 1 << 20 {
+                String::new()
+            } else {
+                let mib = self.rescue_bytes as f64 / f64::from(1 << 20);
+                format!(" ({mib:.1} MiB to save first)")
+            }
         );
         let saving = format!(
             "a warm build saves about {} s ({build}; {changed})",
@@ -279,6 +299,11 @@ impl Estimate {
             ("drift", self.drift.map_or(JsonValue::Null, int)),
             ("carried_files", files),
             ("carried_bytes", bytes),
+            (
+                "rescue_bytes",
+                self.carried
+                    .map_or(JsonValue::Null, |_| int(self.rescue_bytes)),
+            ),
             ("gap_ms", int(self.gap_ms)),
             ("saving_ms", int(self.saving_ms)),
             ("build_seconds", int(self.build.seconds)),
@@ -316,6 +341,7 @@ mod tests {
             1422,
             Some(0),
             Some((30_000, Some(900 * MIB))),
+            0,
             &default(),
         );
         assert_eq!(linux.verdict, Verdict::Pays, "{linux:?}");
@@ -326,6 +352,7 @@ mod tests {
             1422,
             Some(0),
             Some((30_000, Some(900 * MIB))),
+            0,
             &default(),
         );
         assert_eq!(windows.verdict, Verdict::Pays, "{windows:?}");
@@ -339,6 +366,7 @@ mod tests {
             1422,
             Some(0),
             Some((567_188, Some(9_000 * MIB))),
+            0,
             &default(),
         );
         // ~46 s: a recycle wins only when the build saves more.
@@ -358,6 +386,7 @@ mod tests {
             97_000,
             Some(10),
             Some((50_000, Some(500 * MIB))),
+            0,
             &default(),
         );
         assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
@@ -368,6 +397,7 @@ mod tests {
             97_000,
             Some(10),
             Some((50_000, Some(500 * MIB))),
+            0,
             &quick,
         );
         assert_eq!(e.verdict, Verdict::Slower, "{e:?}");
@@ -378,7 +408,7 @@ mod tests {
         // The count decides, whatever the bytes are, or when they are not
         // measured (Linux lists the carried output by name only).
         for carried in [(0, Some(0)), (15, Some(900 * MIB)), (3, None)] {
-            let e = estimate_with(LINUX, 100, Some(0), Some(carried), &default());
+            let e = estimate_with(LINUX, 100, Some(0), Some(carried), 0, &default());
             assert_eq!(e.verdict, Verdict::NoOutput, "{e:?}");
             assert!(
                 e.describe().contains("fewer than the 16"),
@@ -387,10 +417,10 @@ mod tests {
             );
         }
         for carried in [(16, Some(10)), (16, None)] {
-            let e = estimate_with(LINUX, 100, Some(0), Some(carried), &default());
+            let e = estimate_with(LINUX, 100, Some(0), Some(carried), 0, &default());
             assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
         }
-        let unmeasured = estimate_with(LINUX, 100, Some(0), Some((40, None)), &default());
+        let unmeasured = estimate_with(LINUX, 100, Some(0), Some((40, None)), 0, &default());
         let JsonValue::Object(o) = unmeasured.to_json() else {
             panic!("an object")
         };
@@ -405,25 +435,56 @@ mod tests {
             1000,
             Some(500),
             Some((100, Some(10 * MIB))),
+            0,
             &default(),
         );
         assert_eq!(e.saving_ms, 10_000);
         assert_eq!(e.gap_ms, 1_200 + 37 + 200);
         assert_eq!(e.verdict, Verdict::Pays);
         // More paths differ than the commit has: nothing is saved.
-        let e = estimate_with(LINUX, 10, Some(40), Some((100, Some(10 * MIB))), &default());
+        let e = estimate_with(
+            LINUX,
+            10,
+            Some(40),
+            Some((100, Some(10 * MIB))),
+            0,
+            &default(),
+        );
         assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
         // Unknown drift counts as all of it.
-        let e = estimate_with(LINUX, 10, None, Some((100, Some(10 * MIB))), &default());
+        let e = estimate_with(LINUX, 10, None, Some((100, Some(10 * MIB))), 0, &default());
         assert_eq!((e.saving_ms, e.verdict), (0, Verdict::Slower));
         // An empty commit saves nothing.
-        let e = estimate_with(LINUX, 0, Some(0), Some((100, Some(10 * MIB))), &default());
+        let e = estimate_with(
+            LINUX,
+            0,
+            Some(0),
+            Some((100, Some(10 * MIB))),
+            0,
+            &default(),
+        );
         assert_eq!(e.verdict, Verdict::Slower);
     }
 
     #[test]
+    fn what_must_be_saved_first_costs_its_time() {
+        let with =
+            |bytes| estimate_with(LINUX, 1422, Some(0), Some((100, None)), bytes, &default());
+        // 573 MB took 7.1 s more, 6 GiB 82 s.
+        let e = with(573_000_000);
+        assert!((8_000..8_700).contains(&e.gap_ms), "{e:?}");
+        assert_eq!(e.verdict, Verdict::Pays);
+        assert!(e.describe().contains("(546.5 MiB to save first)"));
+        let e = with(6 << 30);
+        assert!((80_000..83_000).contains(&e.gap_ms), "{e:?}");
+        assert_eq!(e.verdict, Verdict::Slower);
+        assert!(!with(4096).describe().contains("to save first"));
+        assert_eq!(with(u64::MAX).verdict, Verdict::Slower);
+    }
+
+    #[test]
     fn before_the_tree_is_looked_at_the_gap_is_a_lower_bound() {
-        let e = estimate_with(LINUX, 1422, Some(0), None, &default());
+        let e = estimate_with(LINUX, 1422, Some(0), None, 0, &default());
         assert_eq!(e.verdict, Verdict::Pays, "{e:?}");
         assert!(
             e.describe().contains("costs at least 1.2 s more"),
@@ -443,7 +504,7 @@ mod tests {
         }
         // 0: never worth it.
         let zero = BuildSeconds::from_config(Some("0"));
-        let e = estimate_with(LINUX, 1422, Some(0), Some((100, Some(10 * MIB))), &zero);
+        let e = estimate_with(LINUX, 1422, Some(0), Some((100, Some(10 * MIB))), 0, &zero);
         assert_eq!(e.verdict, Verdict::Slower);
     }
 }

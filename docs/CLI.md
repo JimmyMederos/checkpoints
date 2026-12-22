@@ -1677,7 +1677,9 @@ only when none of these apply:
   `stale/process-scan-unavailable`, `stale/sudo-scan-failed` (cannot tell):
   an entry, or one of the user's processes, could not be looked at. A process
   that marks itself not dumpable (`ssh-agent`, `systemd --user`, Codex) cannot
-  be inspected without privilege and is listed in `uninspectable`;
+  be inspected without privilege and is listed in `uninspectable` (ckpt looks
+  again for up to two seconds while each of them began less than ten seconds
+  before it, as a `sudo` that is over soon did);
   `--sudo-scan` runs the read-only `ckpt-holder-scan` helper through
   `/usr/bin/sudo -n`. It requires a trusted helper at
   `/usr/local/libexec/ckpt-holder-scan` or at the absolute path in
@@ -1694,7 +1696,10 @@ only when none of these apply:
   got no answer for them, `ckpt ws setup-holder-scan` alone. The text ends
   with the same lines, after the actions. `next` is empty otherwise.
 - any blocker of the `ws reclaim` plan (`ws/...`), whose `saves` and `frees`
-  sizes the row also carries. A stale reclaim never keeps a branch: a linked
+  sizes the row also carries: among them, for a linked worktree, commits that
+  only its detached HEAD (`ws/detached-commits`) or a ref of its own
+  (`refs/worktree/*` and the like: `ws/worktree-ref-commits`) holds, which
+  `--keep-branch` does not keep either. A stale reclaim never keeps a branch: a linked
   worktree with unpushed commits stays `ws/unpushed-commits` until they are
   pushed, and `--keep-branch` with `--stale` is refused (`cli/usage`).
 
@@ -2312,7 +2317,7 @@ workspace IN PLACE, so its build output (`target/`, `node_modules/`, whatever
 `.ckptignore` names) is warm for the next agent. A plain `ckpt ws new <name>`
 does the same when the estimate below says it pays off. The protocol, its phases and
 crash seams are in `checkpoint_workspace::recycle`; the hazards are H150-H154
-in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
+and H205 in [HAZARDS.md](HAZARDS.md#recycling-a-released-workspace-ws-new---recycle).
 Two flags rather than an optional value, because no flag takes an optional
 value (a bare `--recycle <x>` would read `<x>` as a second name):
 `--recycle` picks, `--recycle-from <workspace|slot>` names one (by name, id,
@@ -2323,17 +2328,26 @@ path, or a slot folder of `<project>.ws`).
   with no running `ws run` session (`ws/session-active`), its tree and marker
   in place (`ws/marker-mismatch`, `ws/tree-missing`, ...), a linked worktree
   of the project's repository (`ws/recycle-not-linked`; never the project's
-  own tree, `ws/recycle-project-tree`), that no process of yours uses (the
+  own tree, `ws/recycle-project-tree`) that nobody has locked (`git worktree
+  lock`: `ws/worktree-locked`, also when the lock comes after the plan), that no process of yours uses (the
   holder scan of `ws reclaim --stale`: `ws/recycle-in-use`; a process it
   cannot inspect makes it `ws/cannot-tell`, exit 3, unless `--sudo-scan`
-  reads those through `sudo -n`), with nothing `ws reclaim` would refuse
+  reads those through `sudo -n`; one that began less than ten seconds before
+  ckpt may be over soon, so ckpt looks again for up to two seconds), with nothing `ws reclaim` would refuse
   (unreadable paths, nested repositories, mounts, an operation in progress,
   commits only a detached HEAD holds, `ws/...`), no staged changes (the
-  index is replaced: `ws/recycle-staged`), and no path of the new commit
+  index is replaced: `ws/recycle-staged`), nothing in the worktree's Git
+  directory that a new worktree does not have and that is not known to be safe
+  to drop (a submodule's `modules/`, a `sequencer/`, another tool's folder:
+  `ws/recycle-git-entry`, which names it; a lock file: `ws/recycle-git-locked`),
+  no ref of the worktree's own (`refs/worktree/*`, `refs/bisect/*`,
+  `refs/rewritten/*`) that alone names something (`ws/worktree-ref-commits`:
+  make a branch for it), and no path of the new commit
   inside or above a carried-forward root (`ws/recycle-path-conflict`). Any
   other state refuses `ws/recycle-not-ready`. A commit the fast path of `ws
-  new` would not write, judged with the tree's own configuration too
-  (`config.worktree`), is never recycled into (`ws/recycle-git-path`).
+  new` would not write, by the project's configuration, is never recycled into
+  (`ws/recycle-git-path`); the previous agent's own (`config.worktree`, a
+  sparse checkout) does not count, as the tree does not keep it.
   `--recycle` takes the eligible tree whose commit differs from the new one
   in the fewest paths (the warmest), and passes over the others with their
   reason (the document's `considered`). When none qualifies, a fresh `ws
@@ -2420,6 +2434,15 @@ path, or a slot folder of `<project>.ws`).
   programs keep by the folder's path (Claude Code's
   `~/.claude/projects/<path>`, editors' workspace storage, direnv) is outside
   the workspace and the store: it is listed (`tool_state`), never cleared.
+- **What Git keeps for the one worktree starts anew.** `config.worktree` (what
+  `git config --worktree` wrote: an identity, `core.hooksPath`) becomes what a
+  fresh `ws new` gives. What the previous agent set there is in no rescue: a
+  note in the plan and the report (`notes` in `--json`) names the settings
+  that go, not their values. The worktree's own refs go, named in a note; a
+  branch, tag or remote holds what they named, or the tree was refused. So do
+  sparse-checkout patterns, `ORIG_HEAD`, `FETCH_HEAD` and texts that Git's
+  commands left for an editor. The reflogs of HEAD and of `ORIG_HEAD` and its
+  like stay: they can be the last name of a commit.
 - **Generated build configuration.** An ignored local `.cargo/config.toml`
   is rescued and cleared like other local settings. Keeping the slot path
   preserves path-keyed build output, but does not preserve the configuration
@@ -2546,9 +2569,10 @@ says the recycle pays off:
    files, and real build output thousands.
 2. The extra time of the switch over a fresh tree is estimated from what
    the plan knows: the new commit's entries N, the paths D that differ
-   from the tree's commit, the carried entries C, and the platform
-   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C; Windows:
-   about 0.4 s + 0.5 ms × D + 0.081 ms × C). These are measured, and change
+   from the tree's commit, the carried entries C, the MiB R to save first that
+   no commit holds, and the platform
+   (Linux: about 1.2 s + 0.037 ms × N + 0.4 ms × D + 2.5 µs × C + 13 ms × R;
+   Windows: about 0.4 s + 0.5 ms × D + 0.081 ms × C + 13 ms × R). These are measured, and change
    as the recycle gets faster.
 3. The build a warm tree saves is estimated as `ckpt.buildSeconds`
    (default 20) times the unchanged share, 1 − D/N.
@@ -2556,6 +2580,14 @@ says the recycle pays off:
    otherwise it is passed over (`ws/recycle-slower`), and the next one is
    judged. A tree whose switch alone, before its build output is counted,
    costs more is passed over without the deep look (no holder scan).
+5. A tree that pays off is still passed over (`ws/recycle-ask-first`) when it
+   carries [detected](#detected-build-output) output other than Cargo's:
+   `node_modules/`, a CMake build, a Python environment, .NET's `bin/` and
+   `obj/`, or a cache that another tool tagged. Cargo checks what is in
+   `target/` before it uses it; the others may use a package patched by hand or
+   an option of the previous agent's as it is. The `route` line names it, and
+   `--recycle` takes such a tree. What a `.ckptignore` names is carried on this
+   route too: there the owner chose.
 
 `ckpt.buildSeconds` is a git configuration value, so it is set per
 project (`git config ckpt.buildSeconds 90` in the project, shared by its
@@ -2589,15 +2621,15 @@ reason, estimate, warm_build_lost, considered, next}`: `taken` is
 `--recycle-from` did, `reason` says why in words (with the estimate),
 `estimate` is the taken tree's (`null` otherwise), `warm_build_lost` is
 `true` when released trees were there and one was refused by a check
-rather than passed over by the estimate, `considered` lists the trees
+rather than passed over, `considered` lists the trees
 looked at, and `next` what would let a refused recycle go ahead. A
 `considered` row has `estimate` (or `null`): `{tracked, drift,
-carried_files, carried_bytes, gap_ms, saving_ms, build_seconds,
+carried_files, carried_bytes, rescue_bytes, gap_ms, saving_ms, build_seconds,
 build_seconds_configured, verdict}`, `verdict` `pays`, `no-output` or
-`slower`, `carried_*` `null` when the tree was passed over before its
+`slower`, `carried_*` and `rescue_bytes` `null` when the tree was passed over before its
 deep look, and `carried_bytes` `null` too when the plan did not measure the
-sizes (they are reported where known, never decided on). A row passed over by the estimate has the code
-`ws/recycle-no-output` or `ws/recycle-slower`; its `eligible` is `true` when
+sizes (they are reported where known, never decided on). A row passed over has the code
+`ws/recycle-no-output`, `ws/recycle-slower` or `ws/recycle-ask-first`; its `eligible` is `true` when
 every check passed first and `null` when it was passed over before its
 checks ran (whether they would have refused it is not known). A row a check
 refused is `eligible: false`. A recycle plan's

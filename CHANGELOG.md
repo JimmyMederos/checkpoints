@@ -74,6 +74,28 @@
   [docs/CLI.md](docs/CLI.md#ws-new---recycle-on-windows).
 - **Windows: a workspace that was recycled comes back** with `ws restore` and `--to`
   a new folder.
+- **A recycled workspace starts with the Git state of a fresh one** (HAZARDS H205).
+  The previous agent's `git config --worktree` settings (an identity,
+  `core.hooksPath`), `refs/worktree/*`, sparse checkout and leftover commit
+  message no longer reach the next agent; a note names the settings that are
+  dropped. Anything else in the worktree's Git directory that a new worktree does
+  not have, such as a submodule's repository, refuses the recycle and is named
+  (`ws/recycle-git-entry`), and so does a ref of the worktree's own that alone
+  names a commit (`ws/worktree-ref-commits`). `ws new` on its own then makes a
+  fresh workspace.
+- **`ws reclaim` refuses a linked worktree whose own ref alone names a commit**
+  (`refs/worktree/*`, `refs/bisect/*`, `refs/rewritten/*`:
+  `ws/worktree-ref-commits`). It went with the worktree, without a word.
+- **`ws new` on its own reuses only build output that is checked again**: what a
+  `.ckptignore` names, and Cargo's `target/`. A released tree with other detected
+  output (`node_modules/`, a CMake build, a Python environment, .NET) is left alone
+  (`ws/recycle-ask-first`); the `route` line says that `--recycle` would reuse it.
+- **The estimate of `ws new` counts what must be saved first**: 6 GiB of git-ignored
+  data was estimated at a second and took 83. `estimate.rescue_bytes` in `--json`.
+- **A process that cannot be inspected and is over soon** (`sudo`, `apport`,
+  `sshd-session`) no longer makes a recycle or a stale reclaim refuse with
+  `ws/cannot-tell`: ckpt looks again for up to two seconds. One that stays still does.
+  `--continue` of a recycle looks before it saves anything, too.
 - **`ws new --recycle` is faster**: about 10% on Linux (15–19% on large trees) and
   6–15% on Windows. Its durability barriers run in parallel, the
   rescue and the last records take fewer store-lock rounds, no pass over the tree

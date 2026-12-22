@@ -203,6 +203,7 @@ fn resume_run(
         registry,
         ident: ident.clone(),
         store: store.clone(),
+        project: request.project_root.clone(),
         old,
         new,
         tree_path,
@@ -226,7 +227,7 @@ fn resume_run(
             synced: 0,
         },
         timings: Vec::new(),
-        notes: Vec::new(),
+        notes: info.note.iter().cloned().collect(),
         sudo_scan,
     };
     if !abandon && info.no_sync != (request.durability != Durability::Durable) {
@@ -559,6 +560,15 @@ pub(super) fn git_left(run: &Run<'_>) -> Option<String> {
                 branch_command(tree, &at)
             ));
         }
+    }
+    // So with what a ref of this worktree alone names, and what else a new
+    // worktree does not have.
+    if let Some(admin) = registration_of(&tree.join(".git"), common) {
+        let refused = match look_at_worktree_state(tree, &admin, "go on") {
+            Ok((_, refused)) => refused,
+            Err(err) => vec![err],
+        };
+        first_steps.extend(refused.into_iter().map(|err| err.message));
     }
     // Git-ignored files `git worktree remove` would delete without a word,
     // beyond the carried build output (review round 3, finding 4).

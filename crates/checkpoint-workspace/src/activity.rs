@@ -104,32 +104,39 @@ impl Activity {
     }
 }
 
-/// Only the process half of [`observe`]: which of the user's processes hold
-/// `tree` (and which could not be looked at), without walking the tree.
-pub fn observe_holders(tree: &Path) -> Activity {
-    let mut activity = Activity::default();
-    scan_processes(tree, &mut activity);
-    activity
-}
-
 /// Gather the activity evidence for `tree` (an absolute, canonical path) of a
-/// workspace in `registry`.
-pub fn observe(registry: &Registry, tree: &Path) -> Activity {
+/// workspace in `registry`; the processes as [`holders`] does.
+pub fn observe(
+    registry: &Registry,
+    tree: &Path,
+    sudo_scan: bool,
+) -> (Activity, Result<(), String>) {
     #[cfg(windows)]
-    return windows::observe(registry, tree, windows::Part::Whole);
+    {
+        let _ = sudo_scan;
+        let seen = windows::observe(registry, tree, windows::Part::Whole);
+        (seen, Ok(()))
+    }
     #[cfg(not(windows))]
     {
         let _ = registry;
-        observe_here(tree)
+        observe_here(tree, sudo_scan)
     }
 }
 
 #[cfg(not(windows))]
-fn observe_here(tree: &Path) -> Activity {
-    let mut activity = Activity::default();
-    walk(tree, &mut activity);
-    scan_processes(tree, &mut activity);
-    activity
+fn observe_here(tree: &Path, sudo_scan: bool) -> (Activity, Result<(), String>) {
+    let mut walked = Activity::default();
+    walk(tree, &mut walked);
+    let (seen, asked) = holders(tree, sudo_scan);
+    let activity = Activity {
+        holders: seen.holders,
+        unreadable_processes: seen.unreadable_processes,
+        other_account_processes: seen.other_account_processes,
+        process_scan: seen.process_scan,
+        ..walked
+    };
+    (activity, asked)
 }
 
 #[cfg(unix)]
@@ -307,6 +314,7 @@ fn command_of(dir: &Path) -> String {
 #[cfg(target_os = "linux")]
 const SUDO_PATH: &str = "/usr/bin/sudo";
 
+mod again;
 mod age;
 mod helper;
 pub mod journal;
@@ -314,6 +322,7 @@ mod setup;
 #[cfg(windows)]
 pub(crate) mod windows;
 
+pub use again::holders;
 pub use age::{age, age_blocker};
 pub use journal::Quiet;
 #[cfg(windows)]
@@ -488,20 +497,18 @@ impl StaleBlock {
 /// reclaim's quarantine and purge ask before they act.
 #[cfg(not(windows))]
 pub(crate) fn stale_blocker(path: &Path, sudo_scan: bool) -> Option<StaleBlock> {
-    let mut seen = observe_here(path);
-    if sudo_scan {
-        if let Err(why) = rescan_with_sudo(path, &mut seen) {
-            return Some(StaleBlock {
-                why: format!(
-                    "--sudo-scan failed: {why}; whether {} uninspectable processes ({}) use it \
-                     cannot be told",
-                    seen.unreadable_processes.len(),
-                    name_processes(&seen.unreadable_processes)
-                ),
-                uninspectable: seen.unreadable_processes,
-                ..StaleBlock::new(String::new(), "ws/cannot-tell")
-            });
-        }
+    let (seen, asked) = observe_here(path, sudo_scan);
+    if let Err(why) = asked {
+        return Some(StaleBlock {
+            why: format!(
+                "--sudo-scan failed: {why}; whether {} uninspectable processes ({}) use it \
+                 cannot be told",
+                seen.unreadable_processes.len(),
+                name_processes(&seen.unreadable_processes)
+            ),
+            uninspectable: seen.unreadable_processes,
+            ..StaleBlock::new(String::new(), "ws/cannot-tell")
+        });
     }
     if let Some(holder) = seen.holders.first() {
         return Some(StaleBlock::new(
@@ -704,7 +711,7 @@ mod tests {
         let tree = dir.join("tree");
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(tree.join("src/new.rs"), "fn b() {}\n").unwrap();
-        let seen = observe_here(&tree);
+        let seen = observe_here(&tree, false).0;
         assert!(seen.process_scan);
         assert!(seen.holders.is_empty(), "{:?}", seen.holders);
         assert_eq!(seen.entries, 4);
@@ -741,7 +748,7 @@ mod tests {
                 .unwrap(),
         );
         std::thread::sleep(Duration::from_millis(200));
-        let seen = observe_here(&tree);
+        let seen = observe_here(&tree, false).0;
         let _ = cwd.0.kill();
         let _ = fd.0.kill();
         let _ = cwd.0.wait();
@@ -754,7 +761,7 @@ mod tests {
         assert_eq!(f.how, "fd");
         assert!(f.path.ends_with("/tree/src/lib.rs"), "{}", f.path);
         // A sibling directory is not the tree.
-        let sibling = observe_here(&dir.join("tree-other"));
+        let sibling = observe_here(&dir.join("tree-other"), false).0;
         assert!(sibling.holders.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -809,7 +816,7 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        let seen = observe_here(&tree);
+        let seen = observe_here(&tree, false).0;
         let _ = child.0.kill();
         let _ = child.0.wait();
         let held = seen
@@ -829,10 +836,10 @@ mod tests {
     fn the_marker_write_is_not_activity_but_a_later_change_is() {
         let dir = scratch("own-write");
         let tree = dir.join("tree");
-        let before = observe_here(&tree).newest_change.unwrap();
+        let before = observe_here(&tree, false).0.newest_change.unwrap();
         std::thread::sleep(Duration::from_millis(30));
         std::fs::write(tree.join(crate::registry::MARKER_FILE), "{}").unwrap();
-        let after = observe_here(&tree).newest_change.unwrap();
+        let after = observe_here(&tree, false).0.newest_change.unwrap();
         assert_eq!(
             after, before,
             "the marker and the root it changed are left out"
@@ -840,15 +847,15 @@ mod tests {
 
         std::thread::sleep(OWN_WRITE_SLACK + Duration::from_millis(200));
         std::fs::remove_file(tree.join("src/lib.rs")).unwrap();
-        let (_, path) = observe_here(&tree).newest_change.unwrap();
+        let (_, path) = observe_here(&tree, false).0.newest_change.unwrap();
         assert_eq!(path, "src", "a later delete changes its directory");
 
         std::thread::sleep(OWN_WRITE_SLACK + Duration::from_millis(200));
         std::fs::write(tree.join("top.txt"), "x").unwrap();
-        let (_, path) = observe_here(&tree).newest_change.unwrap();
+        let (_, path) = observe_here(&tree, false).0.newest_change.unwrap();
         assert_eq!(path, "top.txt");
         std::fs::remove_file(tree.join("top.txt")).unwrap();
-        let (_, path) = observe_here(&tree).newest_change.unwrap();
+        let (_, path) = observe_here(&tree, false).0.newest_change.unwrap();
         assert_eq!(path, ".", "a later change to the root itself counts");
         let _ = std::fs::remove_dir_all(&dir);
     }

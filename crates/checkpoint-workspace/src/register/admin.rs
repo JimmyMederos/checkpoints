@@ -23,7 +23,6 @@ mod files;
 mod lock;
 #[cfg(test)]
 mod sync_tests;
-#[cfg(any(test, target_os = "macos"))]
 mod worktree_config;
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::{build_private_on_apfs, manifest_on_apfs, publish_on_apfs};
@@ -203,7 +202,9 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     }
     sync_all_of(written)?;
     if let Some(source) = &b.worktree_config {
-        copy_worktree_config(source, &b.private.join("config.worktree"))?;
+        if let Some(text) = copied_worktree_config(source)? {
+            write_file(&b.private.join("config.worktree"), text.as_bytes())?;
+        }
     }
     if b.index.is_none() {
         gitio::write(
@@ -221,41 +222,47 @@ pub(crate) fn build_private(b: &Build<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// The invoking worktree's `config.worktree`, as `git worktree add` copies
-/// it: the file, then `core.bare` and `core.worktree` unset in the copy.
-fn copy_worktree_config(source: &Path, dest: &Path) -> Result<(), String> {
-    let text = match gitio::read_small(source) {
-        Ok(Some(text)) => text,
-        Ok(None) => return Ok(()),
-        Err(why) => return Err(why),
-    };
-    write_file(dest, text.as_bytes())?;
-    filter_worktree_config(dest)
+/// The invoking worktree's `config.worktree` at `source`, as `git worktree
+/// add` copies it: without `core.bare` and `core.worktree`. `Ok(None)`: it has
+/// none.
+fn copied_worktree_config(source: &Path) -> Result<Option<String>, String> {
+    gitio::read_small(source)?
+        .map(|text| worktree_config::without_bare_and_worktree(&text))
+        .transpose()
 }
 
-/// Unset `core.bare` and `core.worktree` in the copied `config.worktree`.
-fn filter_worktree_config(dest: &Path) -> Result<(), String> {
-    let file = dest.to_string_lossy().into_owned();
-    for key in ["core.bare", "core.worktree"] {
-        let out = crate::git::run_raw(
-            dest.parent().unwrap_or(dest),
-            &[],
-            &[],
-            None,
-            None,
-            &["config", "--file", &file, "--unset-all", key],
-        )
-        .map_err(|e| e.reason())?;
-        // 5: the key was not set.
-        if out.code != 0 && out.code != 5 {
-            return Err(format!(
-                "filtering {key} out of {} failed: {}",
-                dest.display(),
-                crate::git::failure_line(&out.stderr)
-            ));
-        }
+/// Where the `config.worktree` is that a new worktree made from `project` gets
+/// a copy of. `Ok(None)`: `extensions.worktreeConfig` is off.
+pub(crate) fn worktree_config_source(
+    project: &Path,
+    common: &Path,
+) -> Result<Option<PathBuf>, String> {
+    // Typed boolean (finding 5): `yes`, `1`, `on` are on; unanswered stops.
+    match gitio::config_bool(common, "extensions.worktreeconfig") {
+        Answer::Yes(()) => {}
+        Answer::No => return Ok(None),
+        Answer::Unknown(why) => return Err(why),
     }
-    Ok(())
+    // The invoking worktree's own git directory; not finding it is
+    // unanswered, never "no config.worktree".
+    let out =
+        crate::git::run(project, &["rev-parse", "--absolute-git-dir"]).map_err(|e| e.reason())?;
+    let dir = crate::create::git_text(out);
+    if dir.is_empty() {
+        return Err("git named no git directory for the project".to_string());
+    }
+    Ok(Some(PathBuf::from(dir).join("config.worktree")))
+}
+
+/// The `config.worktree` that a new worktree made from `project` gets, if any.
+pub(crate) fn fresh_worktree_config(
+    project: &Path,
+    common: &Path,
+) -> Result<Option<String>, String> {
+    match worktree_config_source(project, common)? {
+        Some(source) => copied_worktree_config(&source),
+        None => Ok(None),
+    }
 }
 
 /// The private checkout of the slow path (step 2): `GIT_DIR=P
