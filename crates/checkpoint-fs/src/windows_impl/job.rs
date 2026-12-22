@@ -45,6 +45,8 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
 
+use super::process::{process_probe, ProcessProbe};
+
 /// A command running in a job of its own.
 #[derive(Debug)]
 pub struct JobChild {
@@ -207,8 +209,10 @@ impl JobChild {
         }
     }
 
-    /// How many processes are in the job now (the command included while it
-    /// runs).
+    /// How many processes are in the job now, as Windows counts them. One that
+    /// has exited can still be counted for a moment, the command too; `0`
+    /// therefore says that the job is empty, and any other number says only
+    /// that it may not be. [`Self::running`] says what runs.
     pub fn active_processes(&self) -> io::Result<u32> {
         // SAFETY: a counted query into a zeroed local of the size passed.
         unsafe {
@@ -227,8 +231,23 @@ impl JobChild {
         }
     }
 
-    /// The ids of the processes in the job now.
-    pub fn process_ids(&self) -> io::Result<Vec<u32>> {
+    /// The processes of the job that have not exited. The job can list one
+    /// that has: the command, when a wait for it has just returned.
+    ///
+    /// Each one listed is asked, whatever it is, and left out only when
+    /// Windows says that it has exited or that there is no such process; one
+    /// that cannot be asked is kept. The command's id cannot have become
+    /// another process's, because this holds its handle. Another member's can,
+    /// between the list and the question: the member is gone then, and the
+    /// answer is about a process that is not in the job. At worst it is kept.
+    pub fn running(&self) -> io::Result<Vec<u32>> {
+        let mut pids = self.process_ids()?;
+        pids.retain(|&pid| process_probe(pid) != ProcessProbe::Absent);
+        Ok(pids)
+    }
+
+    /// The ids the job lists now.
+    fn process_ids(&self) -> io::Result<Vec<u32>> {
         // JOBOBJECT_BASIC_PROCESS_ID_LIST: two u32 counts in the first usize
         // (64-bit Windows), then one usize per id.
         const _: () = assert!(size_of::<usize>() == 8);
