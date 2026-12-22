@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Checkpoints whose file list is stored in parts can be read** by every command, by
+  `verify`, `gc` and by `checkpoint-recover`. A part that is missing or damaged costs the
+  files it lists and is reported with them, not the whole checkpoint. See
+  [docs/STORE-FORMAT.md](docs/STORE-FORMAT.md) §13.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
   repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
   every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.

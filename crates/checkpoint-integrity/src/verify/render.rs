@@ -69,7 +69,9 @@ fn short(finding: &JsonValue) -> String {
     let path = field(finding, "path").and_then(JsonValue::as_str);
     let lane = field(finding, "lane").and_then(JsonValue::as_str);
     let references = field(finding, "references").and_then(JsonValue::as_int);
-    let suffix = if let Some(path) = path {
+    let suffix = if let Some(covers) = field(finding, "covers").and_then(JsonValue::as_str) {
+        format!(" (file list: {covers})")
+    } else if let Some(path) = path {
         if references.is_some_and(|count| count > 1) {
             format!(
                 " {path} (+{} more path(s) with these exact bytes)",

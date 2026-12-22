@@ -2,6 +2,8 @@
 
 #[path = "verify/evidence.rs"]
 mod evidence;
+#[path = "verify/list.rs"]
+mod list;
 #[path = "verify/receipts.rs"]
 mod receipts;
 #[path = "verify/support.rs"]

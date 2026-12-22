@@ -86,6 +86,7 @@
 pub mod canonical;
 pub mod config;
 pub mod error;
+pub mod files_list;
 pub mod heads;
 pub mod ids;
 pub mod js;

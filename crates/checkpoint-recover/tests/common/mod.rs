@@ -105,8 +105,12 @@ pub fn build_valid_record(
 
 /// Build a `lanes` object carrying one files lane pointing at `manifest_hash`.
 pub fn files_lanes(manifest_hash: &str) -> JsonObject {
+    files_lanes_of(manifest_hash, 1)
+}
+
+fn files_lanes_of(manifest_hash: &str, codec: i64) -> JsonObject {
     let files = JsonObject::from([
-        ("codec_version", JsonValue::Int(1)),
+        ("codec_version", JsonValue::Int(codec)),
         ("manifest_hash", JsonValue::from(manifest_hash)),
     ]);
     JsonObject::from([("files", JsonValue::Object(files))])
@@ -115,9 +119,13 @@ pub fn files_lanes(manifest_hash: &str) -> JsonObject {
 /// Mint and write a valid record carrying a files lane for `manifest_hash`.
 /// Returns the computed 64-hex record id.
 pub fn mint_record(store: &Path, manifest_hash: &str) -> String {
+    mint_record_with_codec(store, manifest_hash, 1)
+}
+
+pub fn mint_record_with_codec(store: &Path, manifest_hash: &str, codec: i64) -> String {
     let (id, json) = build_valid_record(
         "2026-08-21T02:00:01.000Z",
-        files_lanes(manifest_hash),
+        files_lanes_of(manifest_hash, codec),
         Some("0042"),
         &[],
     );

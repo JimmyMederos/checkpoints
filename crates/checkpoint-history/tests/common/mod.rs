@@ -304,3 +304,28 @@ pub fn files_payload(entries: &[(&str, &str)]) -> JsonValue {
         ),
     ]))
 }
+
+/// A files lane whose list is stored in parts: the lane entry, and the ids of
+/// the parts in the order they were written. `entries` must be sorted.
+pub fn write_files_v2(
+    paths: &StorePaths,
+    entries: &[(String, String)],
+) -> (JsonValue, Vec<String>) {
+    let rows: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(path, hash)| (path.as_str(), hash.as_str()))
+        .collect();
+    let mut payload = files_payload(&rows).into_object().unwrap();
+    let rows = payload.remove("entries").unwrap();
+    let mut parts = Vec::new();
+    let (key, rows) =
+        checkpoint_format::files_list::write_list(rows.as_array().unwrap(), &mut |bytes| {
+            let hash = write_blob(paths, bytes);
+            parts.push(hash.clone());
+            checkpoint_format::ContentHash::new(hash)
+        })
+        .unwrap();
+    payload.set(key, rows);
+    let entry = write_manifest(paths, "files", 2, JsonValue::Object(payload));
+    (entry, parts)
+}

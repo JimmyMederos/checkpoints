@@ -50,7 +50,13 @@ pub(super) fn classify_checkpoint_error(error: &CheckpointError) -> &'static str
 
 pub(super) fn classify_error(error: &Error) -> &'static str {
     match error {
-        Error::Checkpoint(error) if error.code == "record/unknown-schema-major" => {
+        // Written by a newer ckpt. That is no statement about the bytes.
+        Error::Checkpoint(error)
+            if matches!(
+                error.code,
+                "record/unknown-schema-major" | "lane/codec-too-new"
+            ) =>
+        {
             VERIFY_UNKNOWN_SCHEMA
         }
         Error::Checkpoint(error) => classify_checkpoint_error(error),
