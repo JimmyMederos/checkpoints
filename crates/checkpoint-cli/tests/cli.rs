@@ -22,6 +22,8 @@ mod restore;
 mod save_unchanged;
 #[path = "cli/size_report.rs"]
 mod size_report;
+#[path = "cli/store_git_exclude.rs"]
+mod store_git_exclude;
 #[path = "cli/support.rs"]
 mod support;
 #[path = "cli/travel_verbs.rs"]

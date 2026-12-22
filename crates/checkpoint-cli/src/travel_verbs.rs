@@ -4,6 +4,7 @@
 //! the store, invoke the typed engine, and project its result onto the
 //! CLI JSON/text surface.
 
+mod files;
 mod redo;
 mod undo;
 

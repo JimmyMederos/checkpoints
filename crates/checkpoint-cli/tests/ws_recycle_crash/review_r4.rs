@@ -224,3 +224,26 @@ fn review_r4_a_resume_past_the_clearing_scans_for_holders_first() {
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert_exact(&w, &ws, &c2, "after the holder went");
 }
+
+/// H204: a recycle that is continued leaves the store out of Git's reach, as
+/// any `ws new` does. One that is abandoned adds nothing to the repository.
+#[test]
+fn a_continued_recycle_excludes_the_store_and_an_abandoned_one_adds_nothing() {
+    for (flag, added) in [("--continue", true), ("--abandon", false)] {
+        let (w, _, c2) = setup("review4-exclude");
+        kill(&w, "ws-recycle:intent-recorded", &c2);
+        let exclude = w.proj().join(".git/info/exclude");
+        // As an older ckpt left it. (The marker's line is not the store's.)
+        fs::write(&exclude, "/.ckptignore\n.checkpoint-workspace\n").unwrap();
+        let mut args = vec!["ws", "new", "agent-2", flag];
+        if added {
+            args.push("--sudo-scan");
+        }
+        let out = ck(&w, &args);
+        assert_eq!(out.code, 0, "{flag}: {}{}", out.stdout, out.stderr);
+        let text = fs::read_to_string(&exclude).unwrap();
+        assert_eq!(text.contains("\n/.checkpoints\n"), added, "{flag}: {text}");
+        let said = out.stdout.contains("added /.checkpoints to");
+        assert_eq!(said, added, "{flag}: {}", out.stdout);
+    }
+}

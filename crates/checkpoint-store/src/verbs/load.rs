@@ -10,6 +10,37 @@ use crate::record::flatten;
 
 use super::mutation::{head_state, heads_reader, heads_store, journal, records_reader, VerbClock};
 
+/// What became of the files that were there before the load, for the journal
+/// row (`files_before`): `undo` names the copy to go back to from it, and from
+/// nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesBefore<'a> {
+    /// The caller moved no files, or does not say: nothing is recorded.
+    Unsaid,
+    /// Saved as this rescue (`<head>@<serial>`) before the first one changed.
+    Saved(&'a str),
+    /// There was nothing to save.
+    None,
+    /// The load changed no file.
+    Untouched,
+}
+
+impl FilesBefore<'_> {
+    fn to_json(self) -> Option<JsonValue> {
+        let (state, rescue) = match self {
+            FilesBefore::Unsaid => return None,
+            FilesBefore::Saved(rescue) => ("saved", Some(rescue)),
+            FilesBefore::None => ("none", None),
+            FilesBefore::Untouched => ("untouched", None),
+        };
+        let mut object = JsonObject::from([("state", JsonValue::from(state))]);
+        if let Some(rescue) = rescue {
+            object.set("rescue_ref", JsonValue::from(rescue));
+        }
+        Some(JsonValue::Object(object))
+    }
+}
+
 /// Arguments of [`load_head`]: the head name, the tip the
 /// caller saw when picking (the §1a stable-identity pin — absent/empty means
 /// skip the check), and the ceremony confirmation.
@@ -17,6 +48,7 @@ pub struct LoadArgs<'a> {
     pub name: &'a str,
     pub expect_tip: Option<&'a str>,
     pub confirm: bool,
+    pub files_before: FilesBefore<'a>,
 }
 
 /// What [`load_head`] hands back. Notices come only
@@ -166,6 +198,9 @@ pub fn load_head<F: VerbClock>(
             },
         );
         entry.set("forward", JsonValue::Object(head_state(&heads_r, &[])?));
+        if let Some(files_before) = args.files_before.to_json() {
+            entry.set("files_before", files_before);
+        }
         notices.extend(journal(&root, now.clone()).append_noting_damage(&entry)?.1);
 
         Ok(LoadReceipt {

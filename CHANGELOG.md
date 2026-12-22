@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
+  repository left `.checkpoints/` untracked and not ignored: `git clean -fd` deleted
+  every checkpoint, and `git add -A` staged what ckpt had saved, `.env` files included.
+  `init` now adds the store to the repository's local `info/exclude`; `save` and
+  `ws new` do it for an older store, and say so once. A store that Git already tracks is
+  named with the command that takes it out of the index. `git clean -fdx` still deletes
+  the store. See [docs/CLI.md](docs/CLI.md#the-store-and-git).
+- **Commands in a workspace name it instead of `ckpt init`.** `save`, `log`, `diff`,
+  `show`, `take` and the rest, run in a workspace beside its project, said "no store
+  found, run `ckpt init`", and that made a second store inside the workspace. They
+  refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
+  the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
+  where the store goes.
+- **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
+  left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
+  too), and names the `ckpt restore-files` command that brings back the files from
+  before the load without moving the current head (`before_load`). `load` records its
+  copy of those files in its journal row for this (`files_before`).
 - **Damage in the history no longer stops saves** (HAZARDS H210, H211). One damaged old
   record, or one damaged line in `journal.jsonl`, made every later `ckpt save` refuse.
   Now the save is made and the damage is shown: by `verify`, `log`, `heads`, `journal`,

@@ -72,7 +72,8 @@ fn undo_fork_load_restores_current_and_deletes_created_head() {
     assert_eq!(world.current().as_deref(), Some("playing"));
     let result = world.json(&["undo", "--json"]);
     let object = result.as_object().unwrap();
-    assert_eq!(object.len(), 5);
+    assert_eq!(object.len(), 6);
+    assert_eq!(object.get("files_changed"), Some(&JsonValue::Bool(false)));
     assert_eq!(object.get("command"), Some(&JsonValue::from("fork")));
     assert_eq!(object.get("notices"), Some(&JsonValue::Array(Vec::new())));
     let receipt = object

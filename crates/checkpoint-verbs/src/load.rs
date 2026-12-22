@@ -34,8 +34,8 @@ use checkpoint_reconcile::execute::{
     RestoreContext,
 };
 use checkpoint_reconcile::restore_command::{preview_hint, Destination, Root};
-use checkpoint_reconcile::LiveTreeAuthority;
-use checkpoint_store::verbs::{load_head, LoadArgs};
+use checkpoint_reconcile::{rescue_ref_or_none, LiveTreeAuthority};
+use checkpoint_store::verbs::{load_head, FilesBefore, LoadArgs};
 use checkpoint_store::Publisher;
 
 use crate::interrupted::{
@@ -516,6 +516,7 @@ where
                 name,
                 expect_tip,
                 confirm: yes,
+                files_before: FilesBefore::Untouched,
             },
         )?;
         return Ok(LoadOutcome {
@@ -724,7 +725,7 @@ where
         thresholds,
         &ctx,
     )?;
-    let rescue_ref = checkpoint_reconcile::rescue_ref_or_none(executed.rescue_ref.clone());
+    let rescue_ref = rescue_ref_or_none(executed.rescue_ref.clone());
 
     // THE ORDER-LAW WINDOW (declared Rust advantage): files are at the
     // save point and `current` is unmoved. A kill here recovers by simply
@@ -732,6 +733,15 @@ where
     // nothing, and the pointer completes.
     checkpoint_store::seam::crash_point("load:files-restored-current-unmoved");
 
+    // The files from before the load BEGAN: a `--continue` made a rescue of its
+    // own, of the half-loaded files, and the record it finishes has the first.
+    let first = match &run.supersede {
+        Some(begun) => rescue_ref_or_none(Some(begun.rescue_ref.clone())),
+        None => rescue_ref.clone(),
+    };
+    let files_before = first
+        .as_deref()
+        .map_or(FilesBefore::None, FilesBefore::Saved);
     let moved = load_head(
         publisher,
         now,
@@ -739,6 +749,7 @@ where
             name,
             expect_tip: Some(&pinned_tip),
             confirm: true,
+            files_before,
         },
     )?;
 
