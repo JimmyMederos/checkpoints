@@ -53,6 +53,7 @@ mod log_view;
 mod materialize_verb;
 pub mod mutations;
 mod platform_scope;
+mod protect_timer;
 mod protect_verb;
 pub mod refusal;
 pub mod render;

@@ -1677,6 +1677,8 @@ ckpt protect                       set the project up, then do one run
 ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 ckpt protect status                what is protected, and what is not
 ckpt protect --keep-removed <n>    days that the saves of a removed worktree are kept, or never
+ckpt protect --auto                let systemd do a run every 2 minutes
+ckpt protect off                   end that
 ```
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
@@ -1744,6 +1746,36 @@ other disks, worktrees in it that are not protected themselves), and when a deta
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
 
+**`--auto`: every 2 minutes, by itself.** Nothing repeats a run until this is asked for. It
+writes a `.timer` and a `.service`, `ckpt-protect-<16 hex digits>`, to
+`~/.config/systemd/user/` (`$XDG_CONFIG_HOME`), shows both, and starts the timer as `systemctl
+--user enable --now` does. The digits are of the store's path, so a project has one timer
+however it is reached, and a copy of the project has none until it asks. A run has the lowest
+priority for processor and disk; while one is at work no other begins; one that takes an hour
+is stopped. `ckpt protect off` stops the timer and deletes both files. Every save stays.
+
+- The timer stops when you log out, unless `loginctl enable-linger` is set, and goes on at the
+  next login. After a sleep it catches up with one run.
+- When the project's folder is not there, no run begins, and they go on once it is back. The
+  timer of a project that was deleted or moved stays, and `status` in any project names it:
+  `ckpt protect off --store <its store>`, which needs no folder.
+- It runs the ckpt that wrote it, by its name in `PATH` where it has one. An update in the same
+  place is used from then on. If that file is moved or deleted no run can start; `status` says
+  so, and `--auto` from the new place mends it.
+- A file that is not as ckpt wrote it (each has a checksum of its rest) is never written over
+  (`protect/auto-edited`) or deleted: `off` stops the timer, and names it. For changes of your
+  own use `systemctl --user edit`, which writes beside it.
+- Without a systemd of your account that answers (a container, `sudo`, some `ssh` sessions)
+  `--auto` refuses (`protect/no-systemd`) and leaves nothing behind. So does `off` when it
+  cannot be told that the timer stopped. A path that a unit file cannot hold is refused
+  (`protect/auto-path`), and so is a bare repository (`protect/bare`), whose store can be
+  that of several.
+
+The first line of `status` says whether runs come by themselves (`by_itself` in `--json`,
+`null`: it cannot be told). `THE LAST RUN DID NOT FINISH` (`by_itself_problem`): systemd began
+one after the last that ckpt finished, on a full disk for example, and the command that shows
+why is there too.
+
 **`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
 not in the journal, so `ckpt undo` is about the last thing that a person did, however many
 runs came since. Where that moved, made or deleted a workspace's head and a run has saved
@@ -1783,9 +1815,8 @@ same workspace, unless another one has its name by now: then it is a new one.
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.
 
-**Not covered.** Nothing repeats a run by itself yet: a timer or a script has to. What
-changed since the last run is lost with a worktree. The project's own folder is saved by
-`ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
+**Not covered.** What changed since the last run is lost with a worktree: with `--auto` that
+is a little over two minutes. The project's own folder is saved by `ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
 first run, stays `missing`: nothing says which one it was.
 
 ## Stale workspaces: `ws release` and `ws reclaim --stale`

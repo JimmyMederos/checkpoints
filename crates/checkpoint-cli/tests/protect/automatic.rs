@@ -24,7 +24,7 @@ fn run_saves(world: &World, env: &str) {
 
 /// `args`, killed at `seam`.
 fn killed(world: &World, seam: &str, args: &[&str]) {
-    let mut child = world.0.command(args);
+    let mut child = world.command(args);
     child.current_dir(world.app());
     child.env("CHECKPOINT_ALLOW_CRASH_POINTS", "1");
     let out = child.env("CHECKPOINT_CRASH_AT", seam).output().unwrap();

@@ -6,6 +6,8 @@
 //! ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 //! ckpt protect status                what is protected, and what is not
 //! ckpt protect --keep-removed <n>    how many days gc keeps the saves of a removed one
+//! ckpt protect --auto                let systemd do a run every 2 minutes
+//! ckpt protect off                   end that
 //! ```
 //!
 //! Exit 0 when every worktree is protected or left to another command, 1 when
@@ -20,9 +22,15 @@
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
 //!   "removed": [ { "workspace": { <registry record> }, "recover": "ckpt ..." | null } ],
 //!   "keep_removed_days": n | null,            // `status` alone; null: for ever
+//!   "by_itself": true | false | null,         // `status` alone; null: it cannot be told
+//!   "by_itself_problem": "<text>" | null,
 //!   "registered": n, "saved": n,              // by this run
 //!   "protected": n, "not_protected": n, "left_alone": n }
 //! ```
+//!
+//! That of `--auto` and `off`:
+//! `{ "schema": 1, "store", "by_itself": true | false, "files": [ "<path>" ] }`, the files
+//! of the timer that are there now.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -40,6 +48,7 @@ use checkpoint_workspace::starter;
 use crate::args::{FlagValue, ParsedArgs};
 use crate::emit::emit;
 use crate::log_view::age;
+use crate::protect_timer::{self, Timer};
 use crate::store::{
     explicit_store_root, has_default_name, now_ms, resolve_store, CliError, OpenedStore,
     DEFAULT_STORE_DIR,
@@ -56,27 +65,33 @@ fn refused(code: &'static str, message: String) -> CliError {
 
 pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let run = parsed.flag_bool("run");
+    let auto = parsed.flag_bool("auto");
     let status = parsed.positional == ["status"];
+    let off = parsed.positional == ["off"];
     let keep = parsed.flag("keep-removed");
-    if (!status && !parsed.positional.is_empty())
+    let forms = [run, auto, status, off, keep.is_some()];
+    if (!status && !off && !parsed.positional.is_empty())
         || !parsed.rest.is_empty()
-        || (status && run)
+        || forms.iter().filter(|form| **form).count() > 1
         || (parsed.flag("path").is_some() && !run)
-        || (keep.is_some() && (run || status))
     {
         return Err(refused(
             "cli/usage",
-            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]`, `ckpt protect status` \
-             and `ckpt protect --keep-removed <days|never>`"
+            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]`, `ckpt protect status`, \
+             `ckpt protect --auto`, `ckpt protect off` and `ckpt protect --keep-removed \
+             <days|never>`"
                 .to_string(),
         ));
     }
     let cwd = std::env::current_dir()?;
+    if off {
+        return switch_off(parsed, &cwd, stdout);
+    }
     let only = parsed.flag("path").map(|path| cwd.join(path));
     let only = only.map(|path| real_path(&path).unwrap_or(path));
     let at = only.as_deref().unwrap_or(&cwd);
     let found = find(parsed, at)?;
-    if status || run || keep.is_some() {
+    if status || run || auto || keep.is_some() {
         let Some((opened, project)) = found else {
             return Err(refused(
                 "protect/not-set-up",
@@ -94,6 +109,9 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
             return keep_removed(parsed, &opened, keep, stdout);
         }
         require_project_head(&opened.root)?;
+        if auto {
+            return switch_on(parsed, &project, stdout);
+        }
         return show_run(parsed, &opened, &project, only.as_deref(), None, stdout);
     }
     let (opened, project, changes) = set_up(parsed, &cwd, found, stdout)?;
@@ -139,6 +157,91 @@ fn keep_removed(
         ("keep_removed_days", days),
     ]);
     emit(parsed, &JsonValue::Object(doc), &[said], stdout)?;
+    Ok(0)
+}
+
+/// `--auto`: write the two files, start the timer, and show what was written.
+fn switch_on(
+    parsed: &ParsedArgs,
+    project: &Project,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    // Its store can be that of several, of which a timer would save one.
+    if protect::repository(&project.dir)?.is_none() {
+        return Err(refused(
+            "protect/bare",
+            format!(
+                "{} is a bare repository, for which `ckpt protect --auto` makes no timer. Let \
+                 something of yours repeat `ckpt protect --run --store {}` in one of its worktrees",
+                project.common.display(),
+                shell_quote(&project.dir.join(DEFAULT_STORE_DIR).to_string_lossy())
+            ),
+        ));
+    }
+    let timer = Timer::of(&project.dir)?;
+    let files = timer.switch_on()?;
+    let mut lines = Vec::new();
+    for (file, text) in &files {
+        lines.push(format!("wrote {}", file.display()));
+        lines.extend(
+            text.lines()
+                .map(|line| format!("  {line}").trim_end().to_string()),
+        );
+    }
+    lines.push(format!(
+        "\nBy these systemd saves the worktrees of {} every 2 minutes, while you are logged in; \
+         after `loginctl enable-linger` always. `ckpt protect off` ends that and deletes both files",
+        project.dir.display()
+    ));
+    let files: Vec<_> = files.iter().map(|(file, _)| *file).collect();
+    timer_said(parsed, &timer, &files, &lines, stdout)
+}
+
+/// `off`, which needs neither the store nor the project to be there.
+fn switch_off(parsed: &ParsedArgs, cwd: &Path, stdout: &mut impl Write) -> Result<i32, CliError> {
+    let dir = if let Some(store) = parsed.flag("store").map(|store| cwd.join(store)) {
+        let dir = store.parent().filter(|_| has_default_name(&store));
+        dir.ok_or_else(|| store_elsewhere(&store))?.to_path_buf()
+    } else {
+        let (common, is_linked) = protect::repository(cwd)?.ok_or_else(|| no_git(cwd))?;
+        main_folder(cwd, &common, is_linked).ok_or_else(|| {
+            let what = "which project is meant cannot be told here: name its store with --store";
+            refused("protect/not-set-up", what.to_string())
+        })?
+    };
+    let dir = real_path(&dir).unwrap_or(dir);
+    let timer = Timer::of(&dir)?;
+    let left = timer.switch_off()?;
+    let mut lines = vec![format!(
+        "nothing saves the worktrees of {} by itself. What was saved stays",
+        dir.display()
+    )];
+    let yours = |file: &PathBuf| format!("left, not as ckpt wrote it: {}", file.display());
+    lines.extend(left.iter().map(yours));
+    let left: Vec<_> = left.iter().map(PathBuf::as_path).collect();
+    timer_said(parsed, &timer, &left, &lines, stdout)
+}
+
+fn timer_said(
+    parsed: &ParsedArgs,
+    timer: &Timer,
+    files: &[&Path],
+    lines: &[String],
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let files = files
+        .iter()
+        .map(|f| JsonValue::from(f.to_string_lossy().as_ref()));
+    let doc = JsonObject::from([
+        ("schema", JsonValue::Int(SCHEMA)),
+        (
+            "store",
+            JsonValue::from(timer.store.to_string_lossy().as_ref()),
+        ),
+        ("by_itself", JsonValue::Bool(parsed.flag_bool("auto"))),
+        ("files", JsonValue::Array(files.collect())),
+    ]);
+    emit(parsed, &JsonValue::Object(doc), lines, stdout)?;
     Ok(0)
 }
 
@@ -530,11 +633,7 @@ fn show_run(
             .flat_map(|record| removed_lines(store, record)),
     );
     if set_up.is_some() {
-        lines.push(
-            "nothing repeats this by itself: run `ckpt protect --run` to save what changes from \
-             here on"
-                .to_string(),
-        );
+        lines.push(protect_timer::state(&project.dir).said);
     }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(exit_code(&done.rows))
@@ -620,6 +719,8 @@ fn show_status(
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let store = &opened.root;
+    // Before the look, which reads when the last run was.
+    let by_itself = protect_timer::state(&project.dir);
     let seen = go(opened, project, None, false)?;
     let records = Registry::open(store).list()?.records;
     let (mut removed, others): (Vec<_>, Vec<_>) = records
@@ -641,8 +742,21 @@ fn show_status(
     let (days, kept) = kept_for(opened)?;
     doc.set("keep_removed_days", days);
 
+    doc.set(
+        "by_itself",
+        by_itself.on.map_or(JsonValue::Null, JsonValue::Bool),
+    );
+    let problem = by_itself.problem(last);
+    let said = problem.as_deref();
+    doc.set(
+        "by_itself_problem",
+        said.map_or(JsonValue::Null, JsonValue::from),
+    );
+
     let last = last.map_or("never".to_string(), |at| age(Some(at), now_ms()));
-    let mut lines = vec![format!("{}; last full run: {last}", summary(&seen.rows))];
+    let mut lines = vec![by_itself.said];
+    lines.extend(problem);
+    lines.push(format!("{}; last full run: {last}", summary(&seen.rows)));
     lines.extend(seen.rows.iter().flat_map(row_lines));
     let newest = removed.iter().take(REMOVED_SHOWN);
     lines.extend(newest.flat_map(|record| removed_lines(store, record)));
@@ -663,6 +777,7 @@ fn show_status(
         "{} itself is not looked at here: `ckpt save` saves it",
         project.dir.display()
     ));
+    lines.extend(protect_timer::strays());
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
     Ok(exit_code(&seen.rows))
 }

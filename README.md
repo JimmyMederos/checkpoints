@@ -130,6 +130,7 @@ ckpt ws restore agent-1 --dry-run    # bring a reclaimed tree back (--yes to do 
 
 ckpt ws adopt ../existing-tree --name agent-3   # register a tree made elsewhere
 ckpt protect                         # save every Git worktree of this project (Linux)
+ckpt protect --auto                  # and again every 2 minutes, by a systemd timer
 ckpt ws list                         # every registered tree
 ```
 

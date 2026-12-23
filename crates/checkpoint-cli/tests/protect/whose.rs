@@ -421,6 +421,11 @@ fn two_repositories_with_one_store_do_not_forget_each_other() {
         assert!(said.contains("1 protected"), "{name}: {said}");
         assert!(!said.contains("run: never"), "{name}: {said}");
     }
+    // One timer would save the worktrees of one of them.
+    let args = ["protect", "--auto", "--store", store.to_str().unwrap()];
+    let out = world.ckpt_in(&above.join("a"), &args);
+    assert!(out.stderr.contains("protect/bare"), "{}", out.stderr);
+    assert_eq!(world.units(), Vec::<PathBuf>::new());
 }
 
 /// No name that ckpt makes up is one that it would refuse to read.

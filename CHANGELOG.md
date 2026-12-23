@@ -12,13 +12,17 @@
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and
   saves each worktree that Git lists, whichever app made it. `ckpt protect --run` does that
-  again for what changed; nothing repeats it by itself yet. A worktree that Git removed gets
+  again for what changed. A worktree that Git removed gets
   the new state `removed` and the command that brings its files back, and `ckpt protect
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. What the runs save is
   not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
   head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
+- **`ckpt protect --auto` does that every 2 minutes** (HAZARDS H220), with a systemd timer of
+  your account for the project. It is off until you ask for it, shows the two files that it
+  writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
+  whether anything runs by itself, and whether the last run came to its end.
 - **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
   refused `restore/another-restore-running` when a save of the same store was at work just
   then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is
