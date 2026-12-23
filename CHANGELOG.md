@@ -8,6 +8,9 @@
   saves all of it. `load`, `restore-files` and `take` leave that output alone when the
   checkpoint is from before, and ask for `--confirm-unusual` before they replace any.
   See [docs/CLI.md](docs/CLI.md#ckptignore-what-a-save-leaves-out).
+- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
+  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
+  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **`ckpt protect` saves every Git worktree of a project** (HAZARDS H213, H214; Linux), so
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and
@@ -19,20 +22,6 @@
   not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
   head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
-- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
-  H218). A reclaim that stopped just before its first delete had already marked the head as
-  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
-  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
-  is now set when the delete begins, and one that an older ckpt left comes off when the
-  workspace is held or moved back.
-- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
-  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
-  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
-  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
-  tree then.
-- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
-  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
-  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **A checkpoint stores only the part of its file list that changed.** Each save wrote the
   whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
   Saves, `gc` and `verify` take less time on large projects and long histories. A part of
@@ -50,10 +39,6 @@
 - **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
   can be in a pack with something to collect; the collection refused then, each time, while
   `verify` said intact. It takes the good copy now, as does the merge of small packs.
-- **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
-  save` at the same time, the one that had read its files first could be the last to store
-  them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
-  a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
 - **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
   changed line takes a third less time and half the memory.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
@@ -74,6 +59,21 @@
   refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
   the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
   where the store goes.
+- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
+  H218). A reclaim that stopped just before its first delete had already marked the head as
+  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
+  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
+  is now set when the delete begins, and one that an older ckpt left comes off when the
+  workspace is held or moved back.
+- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
+  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
+  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
+  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
+  tree then.
+- **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
+  save` at the same time, the one that had read its files first could be the last to store
+  them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
+  a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
 - **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
   left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
   too), and names the `ckpt restore-files` command that brings back the files from
