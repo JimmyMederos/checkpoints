@@ -177,8 +177,9 @@ impl Timer {
         let timer =
             "[Timer]\nOnCalendar=*:0/2\nAccuracySec=15s\n\n[Install]\nWantedBy=timers.target";
         // Exit 1: a worktree is not protected, often because Git is just making it.
+        // stderr goes where stdout does unless it is told otherwise.
         let limits = "SuccessExitStatus=1\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=1h\n\
-                      StandardOutput=null";
+                      StandardOutput=null\nStandardError=journal";
         let service = format!(
             "ConditionPathIsDirectory={store}\n\n[Service]\nType=oneshot\n\
              WorkingDirectory={store}\nEnvironment={}\n\

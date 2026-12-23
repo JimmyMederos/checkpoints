@@ -173,6 +173,7 @@ fn a_timer_is_made_only_when_asked_for_and_goes_without_a_trace() {
         "Nice=19\n",
         "IOSchedulingClass=idle\n",
         "StandardOutput=null\n",
+        "StandardError=journal\n",
     ] {
         assert!(text.contains(said), "{said}: {text}");
     }
