@@ -40,6 +40,7 @@ use crate::emit::{bytes, emit};
 use crate::store::{has_default_name, resolve_store, CliError};
 use crate::store_exclude::keep_from_git;
 use crate::ws_new_route::{next_steps, row, with_next, Asked, Route};
+use crate::ws_reclaim_verbs::beside_a_restore;
 use crate::ws_verbs::short;
 
 fn usage(message: impl Into<String>, got: String) -> CliError {
@@ -223,16 +224,26 @@ pub(crate) fn cmd_ws_new(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result
         ));
     }
     let asked = Asked::of(parsed, recycle);
-    let interrupted = resume != Resume::No && recycle::is_interrupted(&registry, &request.name)?;
+    let interrupted = match resume {
+        Resume::No => None,
+        _ => recycle::interrupted(&registry, &request.name)?,
+    };
     // Only a recycle, or the --continue of one, scans processes, so only
     // they read CKPT_SUDO_SCAN (--abandon does not). The automatic route
     // reads it once it found a released workspace (below).
-    let sudo_scan = if recycle || (interrupted && resume == Resume::Continue) {
+    let sudo_scan = if recycle || (interrupted.is_some() && resume == Resume::Continue) {
         crate::ws_sudo_scan::sudo_scan_requested(parsed.flag_bool("sudo-scan"))?
     } else {
         parsed.flag_bool("sudo-scan")
     };
-    if interrupted {
+    if let Some(new) = interrupted {
+        // It saves what changed since onto the old workspace's head.
+        let _restore_hold = match &new.recycled_from {
+            Some(from) if resume == Resume::Continue => {
+                Some(beside_a_restore(&registry, &new.path, &from.workspace_id)?)
+            }
+            _ => None,
+        };
         let report = recycle::resume(
             &registry,
             &ident,
@@ -550,7 +561,13 @@ fn try_recycle(
                 return Ok(Tried::Done);
             }
             let old = plan.old.workspace_id.clone();
-            let report = match recycle::execute_or_stop(registry, ident, *plan) {
+            let run = beside_a_restore(registry, &plan.old.path, &old)
+                .map_err(|error| recycle::Stopped {
+                    error,
+                    untouched: true,
+                })
+                .and_then(|_restore_hold| recycle::execute_or_stop(registry, ident, *plan));
+            let report = match run {
                 Ok(report) => report,
                 // Stopped while nothing was changed or recorded (execute
                 // says so, from what it held under its locks): a fresh tree.

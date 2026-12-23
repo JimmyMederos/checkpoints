@@ -9,17 +9,17 @@ const BEFORE_RENAME: &str = "ws-reclaim:intent-recorded-before-rename";
 const BEFORE_DELETE: &str = "ws-reclaim:deleting-recorded-before-delete";
 
 /// Every seam at which the tree is still whole, and where it then stands.
-const WHOLE: [(&str, bool); 7] = [
+const WHOLE: [(&str, bool); 6] = [
     ("ws-reclaim:rescue-saved-unverified", false),
     ("ws-reclaim:rescue-verified-intent-unwritten", false),
     ("ws-reclaim:intent-recorded-tree-in-place", false),
     ("ws-reclaim:renamed-to-trash-unverified", true),
     ("ws-reclaim:trash-verified-rescue-unstamped", true),
-    ("ws-reclaim:rescue-stamped-deleting-unrecorded", true),
     ("ws-reclaim:deleting-recorded-nothing-deleted", true),
 ];
-/// And those after the first file went.
-const PARTLY: [&str; 4] = [
+/// And those after the delete began.
+const PARTLY: [&str; 5] = [
+    "ws-reclaim:delete-started-rescue-unstamped",
     "ws-reclaim:mid-delete",
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",

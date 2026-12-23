@@ -13,6 +13,17 @@
   not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
   head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
+- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
+  H218). A reclaim that stopped just before its first delete had already marked the head as
+  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
+  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
+  is now set when the delete begins, and one that an older ckpt left comes off when the
+  workspace is held or moved back.
+- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
+  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
+  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
+  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
+  tree then.
 - **A checkpoint stores only the part of its file list that changed.** Each save wrote the
   whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
   Saves, `gc` and `verify` take less time on large projects and long histories. A part of

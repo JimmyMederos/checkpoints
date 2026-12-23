@@ -186,6 +186,24 @@ impl Sandbox {
             .map(|t| checkpoint_format::parse_json(&t).unwrap())
     }
 
+    /// The head of a workspace has the stamp of a rescue, or a part of it:
+    /// `gc` closes it when it is old enough.
+    pub fn stamped(&self, id: &str) -> bool {
+        let head = self.head(id).unwrap();
+        let head = head.as_object().unwrap();
+        head.get("rescue").is_some() || head.get("reclaimed_at").is_some()
+    }
+
+    /// Put the stamp on, as ckpt 0.1.1 did before its last look at the tree.
+    pub fn stamp_as_0_1_1(&self, id: &str) {
+        let file = checkpoint_format::heads::head_filename(id).unwrap();
+        let path = self.store().join("heads").join(file);
+        let head = fs::read_to_string(&path).unwrap();
+        let stamp = r#"{"rescue":true,"reclaimed_at":"2026-01-01T00:00:00Z","#;
+        fs::write(&path, head.replacen('{', stamp, 1)).unwrap();
+        assert!(self.stamped(id));
+    }
+
     /// Restore `head` into `dir` (created) with the different-root consent
     /// and return every regular file there as `(relative path, content)`.
     pub fn restored(&self, head: &str, dir: &Path) -> Vec<(String, String)> {

@@ -343,20 +343,23 @@ fn trash_verified_rescue_unstamped() {
     );
     assert_in_trash_unstamped_intent(&w);
     finish_reclaim(&w, true);
+    moved_back_unstamped();
 }
 
-fn rescue_stamped_deleting_unrecorded() {
-    let w = plain_world("k-stamped");
-    crash(
-        &w,
-        "ws-reclaim:rescue-stamped-deleting-unrecorded",
-        &reclaim_args(&w),
-    );
+/// The next run finds a commit that is nowhere else and moves the tree back:
+/// the saves of a live workspace are not a rescue that `gc` closes.
+fn moved_back_unstamped() {
+    let w = git_world("k-moved-back");
+    let seam = "ws-reclaim:trash-verified-rescue-unstamped";
+    crash(&w, seam, &reclaim_args(&w));
+    w.sb.stamp_as_0_1_1(&w.id);
+    let trash = facts(&w).trash_tree.expect("the tree is in the trash area");
+    git(&trash, &["commit", "-q", "-a", "-m", "not pushed"]);
+    let out = w.sb.ckpt(&reclaim_args(&w));
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     let f = facts(&w);
-    assert!(!f.tree && f.state == "reclaiming");
-    assert_eq!(f.phase.as_deref(), Some("intent"));
-    assert!(f.trash_tree.is_some() && f.stamped);
-    finish_reclaim(&w, true);
+    assert!(f.tree && f.state == "ready", "{}{}", out.stdout, out.stderr);
+    assert!(f.head_tagged && !w.sb.stamped(&w.id));
 }
 
 fn deleting_recorded_nothing_deleted() {
@@ -368,8 +371,26 @@ fn deleting_recorded_nothing_deleted() {
         &reclaim_args(&w),
     );
     let f = facts(&w);
-    assert!(!f.tree && f.state == "reclaiming" && f.stamped);
+    assert!(!f.tree && f.state == "reclaiming" && !w.sb.stamped(&w.id));
     assert_eq!(f.phase.as_deref(), Some("deleting"));
+    let trash = f.trash_tree.expect("still in the trash area");
+    assert_eq!(count_files(&trash), total, "nothing was deleted yet");
+    finish_reclaim(&w, true);
+}
+
+/// From here the tree only goes, and the run that goes on stamps the head.
+fn delete_started_rescue_unstamped() {
+    let w = plain_world("k-started");
+    let total = count_files(&w.tree);
+    crash(
+        &w,
+        "ws-reclaim:delete-started-rescue-unstamped",
+        &reclaim_args(&w),
+    );
+    let f = facts(&w);
+    assert!(!f.tree && f.state == "reclaiming" && !w.sb.stamped(&w.id));
+    let started = ["reclaim", "delete_started"];
+    assert!(get(&w.sb.record(&w.id), &started).as_bool().unwrap());
     let trash = f.trash_tree.expect("still in the trash area");
     assert_eq!(count_files(&trash), total, "nothing was deleted yet");
     finish_reclaim(&w, true);
@@ -567,12 +588,12 @@ const CASES: &[(&str, fn())] = &[
         trash_verified_rescue_unstamped,
     ),
     (
-        "ws-reclaim:rescue-stamped-deleting-unrecorded",
-        rescue_stamped_deleting_unrecorded,
-    ),
-    (
         "ws-reclaim:deleting-recorded-nothing-deleted",
         deleting_recorded_nothing_deleted,
+    ),
+    (
+        "ws-reclaim:delete-started-rescue-unstamped",
+        delete_started_rescue_unstamped,
     ),
     ("ws-reclaim:mid-delete", mid_delete),
     (
