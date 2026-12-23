@@ -1783,8 +1783,8 @@ runs came since. Where that moved, made or deleted a workspace's head and a run 
 onto it since, `undo` and `redo` leave that head where it is, with every rescue head that the
 same command made for it. They say so, with the checkpoint that it would have gone to (action
 `kept` in the `receipt`), and the next `undo --escalate` goes on from there. A workspace's
-head that is gone since, closed by `gc` or deleted, is not made again (action `absent`). `redo` makes one only if the
-`undo` before it deleted it.
+head that is gone since, closed by `gc` or deleted, is not made again (action `absent`).
+`redo` makes one only if the `undo` before it deleted it.
 
 ckpt 0.1.1 and older do not know this rule, so update every machine that uses the store. Their
 `undo` moves the head back all the same, or deletes it, off what the runs saved. `gc` keeps the
