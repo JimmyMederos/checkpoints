@@ -285,6 +285,36 @@ fn redo_of_a_first_save_makes_a_head_again_only_if_undo_deleted_it() {
     stays_gone(&store, &redone(&store), Some(&first));
 }
 
+#[test]
+fn redo_does_not_make_a_head_again_that_undo_kept_and_that_is_gone_since() {
+    let store = store("auto-kept-gone");
+    let mut saves = Saves(&store, 0);
+    let first = saves.hand("one");
+    saves.run("two");
+    assert_eq!(kept(&undone(&store)), Some(None));
+    closed(&store);
+    stays_gone(&store, &redone(&store), Some(&first));
+}
+
+/// It was the current head then: the pointer stays where it is.
+#[test]
+fn undo_goes_on_past_a_save_on_a_current_head_that_is_gone() {
+    let store = store("auto-gone-current");
+    let publisher = store.publisher();
+    let heads = HeadStore::new(&publisher);
+    let mut saves = Saves(&store, 0);
+    let first = saves.hand("one");
+    heads.set_current(HEAD).unwrap();
+    let second = saves.hand("two");
+    heads.set_current("main").unwrap();
+    closed(&store);
+    stays_gone(&store, &undone(&store), Some(&first));
+    stays_gone(&store, &undone(&store), None);
+    stays_gone(&store, &redone(&store), Some(&first));
+    stays_gone(&store, &redone(&store), Some(&second));
+    assert_eq!(heads.current().unwrap().as_deref(), Some("main"));
+}
+
 /// An older ckpt moves the head back all the same, and no row has the save of the
 /// run: `gc` keeps it for the head that it was on.
 #[test]

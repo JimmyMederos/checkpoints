@@ -81,9 +81,10 @@ impl Registry {
 
     /// The workspaces whose tree is not known to be reclaimed, whatever the stamp on
     /// their head says: `gc` does not close it for its age (HAZARDS H218). A removed
-    /// worktree is one: [`Self::expiring`] says when its saves go.
+    /// worktree is one: [`Self::expiring`] says when its saves go. So is a `damaged`
+    /// one: its rescue is not whole, and a person has to look at what is left.
     pub fn not_reclaimed(&self) -> Result<Vec<String>, CheckpointError> {
-        let gone = [STATE_RECLAIMED, STATE_RECYCLED, STATE_DAMAGED];
+        let gone = [STATE_RECLAIMED, STATE_RECYCLED];
         let all = self.list()?;
         let records = all.records.into_iter();
         let records = records.filter(|record| !gone.contains(&record.state.as_str()));

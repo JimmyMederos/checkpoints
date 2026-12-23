@@ -425,6 +425,13 @@ pub(crate) fn plan_with_pins(
             workspace_stamped += 1;
             workspace_retained += 1;
             stamped -= 1;
+            let since = workspace_rescue_since(object);
+            if since.is_none_or(|since| now_ms - since > workspace_days as f64 * DAY_MS) {
+                outside_bound.push(OutsideBound {
+                    name: name.to_string(),
+                    reason: "not-reclaimed",
+                });
+            }
             continue;
         }
         if workspace.is_some_and(|id| !id.is_empty()) {

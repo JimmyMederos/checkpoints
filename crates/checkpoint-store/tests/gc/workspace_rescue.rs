@@ -242,7 +242,9 @@ fn a_stamped_head_of_a_workspace_that_is_not_reclaimed_stays() {
             checkpoint_store::garbage_collect_with(request, &ask).unwrap()
         })
     };
-    let named = names(&rescue_report(&run(false)), "will_close");
+    let preview = rescue_report(&run(false));
+    assert_eq!(names(&preview, "outside_bound"), not_reclaimed);
+    let named = names(&preview, "will_close");
     assert_eq!(named.len(), 2, "{named:?}");
     assert!(named.iter().all(|name| name.starts_with("pre-")));
     assert_eq!(names(&rescue_report(&run(true)), "closed"), named);

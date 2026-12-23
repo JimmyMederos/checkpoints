@@ -1180,8 +1180,9 @@ else is a miss (the tree is imported again).
 Workspace rescue heads are collected by age (30 days from reclaim by default,
 configurable in `store.json`). `rescue: true` alone does not say that the tree is gone: ckpt
 0.1.1 could leave it on the head of a live workspace. So a head whose workspace has a record
-goes by its age only if the state there is `reclaimed`, `recycled` or `damaged`; one without
-a record goes by the head. Tests: `store/tests/gc/workspace_rescue.rs` (all),
+goes by its age only if the state there is `reclaimed` or `recycled`; past its age, `gc` names
+it under `outside_bound` (`not-reclaimed`). `damaged` keeps the head: its rescue is not whole.
+One without a record goes by the head. Tests: `store/tests/gc/workspace_rescue.rs` (all),
 `cli/tests/cli/ws_reclaim/closed_heads.rs`.
 
 ## 13. The file list in parts (FILES codec 2)

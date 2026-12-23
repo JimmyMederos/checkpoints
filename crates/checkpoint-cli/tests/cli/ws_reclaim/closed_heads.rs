@@ -29,6 +29,14 @@ fn a_reclaim_after_an_old_stamp_keeps_the_saves_for_their_time() {
     let out = sb.ckpt(&["ws", "reclaim", "w1", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     assert!(!sb.gc_closes(&id, 29));
+    // Of one whose rescue is not whole a person has to look at what is left.
+    let file = sb.store().join(format!("workspaces/{id}.json"));
+    let record = fs::read_to_string(&file).unwrap();
+    let damaged = record.replace(r#""state":"reclaimed""#, r#""state":"damaged""#);
+    assert_ne!(damaged, record);
+    fs::write(&file, damaged).unwrap();
+    assert!(!sb.gc_closes(&id, 60));
+    fs::write(&file, record).unwrap();
     assert!(sb.gc_closes(&id, 31));
 
     // An undo of the save does not make the head again.

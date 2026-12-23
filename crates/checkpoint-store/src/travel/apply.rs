@@ -79,7 +79,7 @@ pub fn apply_head_state(
         // Ask about the spelling even if no pointer change would be needed.
         // Resolve existence against the plan before applying any of it.
         let exists_after = match steps.iter().find(|step| step.head == current) {
-            Some(step) => step.action != StepAction::Deleted,
+            Some(step) => !matches!(step.action, StepAction::Deleted | StepAction::Absent),
             None => match heads.exists(current) {
                 // After a forced deletion the old current spelling can be
                 // dangling. If its only alias is being removed by this

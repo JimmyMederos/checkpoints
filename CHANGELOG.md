@@ -64,7 +64,8 @@
   the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
   the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
   is now set when the delete begins, and `gc` asks the workspace's record whether the tree is
-  gone, so a mark that an older ckpt left closes nothing. The 30 days begin when the reclaim
+  gone, so a mark that an older ckpt left closes nothing. Nor does it close the head of a
+  `damaged` reclaim any more: what is left of that rescue is for a person to look at. The 30 days begin when the reclaim
   is through, also for one that was stopped and went on later.
 - **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
   refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move

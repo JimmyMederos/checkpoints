@@ -152,8 +152,8 @@ fn travel(
     apply_head_state(heads, &reader.heads, &reader.records, root, to, Some(left))
 }
 
-/// The heads that the last undo of the entry `seq` found gone.
-fn absent_when_undone(rows: &[JsonValue], seq: i64) -> Vec<String> {
+/// The heads that the last undo of the entry `seq` deleted.
+fn deleted_by_undo(rows: &[JsonValue], seq: i64) -> Vec<String> {
     let text = |row: &JsonObject, key| row.get(key).and_then(JsonValue::as_str).map(str::to_owned);
     let mut undos = rows.iter().rev().filter_map(JsonValue::as_object);
     let undo = undos.find(|row| {
@@ -162,8 +162,8 @@ fn absent_when_undone(rows: &[JsonValue], seq: i64) -> Vec<String> {
     });
     let steps = undo.and_then(|row| row.get("receipt")?.as_object()?.get("applied")?.as_array());
     let steps = steps.into_iter().flatten().filter_map(JsonValue::as_object);
-    let absent = steps.filter(|step| text(step, "action").as_deref() == Some("absent"));
-    absent.filter_map(|step| text(step, "head")).collect()
+    let deleted = steps.filter(|step| text(step, "action").as_deref() == Some("deleted"));
+    deleted.filter_map(|step| text(step, "head")).collect()
 }
 
 /// What [`redo`] hands back.
@@ -305,19 +305,19 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             .and_then(JsonValue::as_object)
             .cloned()
             .unwrap_or_default();
-        // What was gone when it was undone was not deleted by that.
-        let mut heads_left = left.get("heads").and_then(JsonValue::as_object).cloned();
-        for name in absent_when_undone(&journal.scan_past_damage()?.rows, seq) {
-            let was = forward
-                .get("heads")
-                .and_then(|heads| heads.as_object()?.get(&name));
-            if let (Some(left), Some(was)) = (&mut heads_left, was) {
-                left.set(name, was.clone());
+        // Redo makes a workspace's head again only if the undo deleted it. Where it
+        // did not, the head was left as the entry had it.
+        let of = |state: &JsonObject| state.get("heads")?.as_object().cloned();
+        let mut heads_left = of(&left).unwrap_or_default();
+        let deleted = deleted_by_undo(&journal.scan_past_damage()?.rows, seq);
+        for (name, was) in of(&forward).unwrap_or_default().iter() {
+            if heads_left.get(name).is_none_or(JsonValue::is_null)
+                && !deleted.iter().any(|head| head == name)
+            {
+                heads_left.set(name, was.clone());
             }
         }
-        if let Some(heads) = heads_left {
-            left.set("heads", JsonValue::Object(heads));
-        }
+        left.set("heads", JsonValue::Object(heads_left));
         let receipt = travel(&heads, &reader, &forward, &left)?;
 
         let mut entry = JsonObject::new();
