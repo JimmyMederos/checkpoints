@@ -5,6 +5,7 @@
 //! ckpt protect                       set the project up, then do one run
 //! ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 //! ckpt protect status                what is protected, and what is not
+//! ckpt protect --keep-removed <n>    how many days gc keeps the saves of a removed one
 //! ```
 //!
 //! Exit 0 when every worktree is protected or left to another command, 1 when
@@ -18,6 +19,7 @@
 //!       "reason", "name", "workspace_id", "checkpoint", "saved_at",
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
 //!   "removed": [ { "workspace": { <registry record> }, "recover": "ckpt ..." | null } ],
+//!   "keep_removed_days": n | null,            // `status` alone; null: for ever
 //!   "registered": n, "saved": n,              // by this run
 //!   "protected": n, "not_protected": n, "left_alone": n }
 //! ```
@@ -25,6 +27,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use checkpoint_format::config::{MAX_WORKSPACE_RESCUE_DAYS_CEILING, NEVER};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::{real_path, same_path};
@@ -54,14 +57,17 @@ fn refused(code: &'static str, message: String) -> CliError {
 pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let run = parsed.flag_bool("run");
     let status = parsed.positional == ["status"];
+    let keep = parsed.flag("keep-removed");
     if (!status && !parsed.positional.is_empty())
         || !parsed.rest.is_empty()
         || (status && run)
         || (parsed.flag("path").is_some() && !run)
+        || (keep.is_some() && (run || status))
     {
         return Err(refused(
             "cli/usage",
-            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]` and `ckpt protect status`"
+            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]`, `ckpt protect status` \
+             and `ckpt protect --keep-removed <days|never>`"
                 .to_string(),
         ));
     }
@@ -70,7 +76,7 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let only = only.map(|path| real_path(&path).unwrap_or(path));
     let at = only.as_deref().unwrap_or(&cwd);
     let found = find(parsed, at)?;
-    if status || run {
+    if status || run || keep.is_some() {
         let Some((opened, project)) = found else {
             return Err(refused(
                 "protect/not-set-up",
@@ -84,11 +90,56 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         if status {
             return show_status(parsed, &opened, &project, stdout);
         }
+        if let Some(keep) = keep {
+            return keep_removed(parsed, &opened, keep, stdout);
+        }
         require_project_head(&opened.root)?;
         return show_run(parsed, &opened, &project, only.as_deref(), None, stdout);
     }
     let (opened, project, changes) = set_up(parsed, &cwd, found, stdout)?;
     show_run(parsed, &opened, &project, None, Some(&changes), stdout)
+}
+
+/// How long `gc` keeps the saves of a removed worktree, as JSON and in words.
+fn kept_for(opened: &OpenedStore) -> Result<(JsonValue, String), CliError> {
+    let root = opened.root.to_string_lossy();
+    let (days, said) = match opened.config.removed_worktree_days(&root)? {
+        Some(days) => (
+            int(usize::try_from(days).unwrap_or(usize::MAX)),
+            format!("for {days} day(s), and then until the next `ckpt gc --yes`"),
+        ),
+        None => (JsonValue::Null, "for ever".to_string()),
+    };
+    let set = "`ckpt protect --keep-removed <days|never>`";
+    let said = format!("the saves of a removed worktree are kept {said} ({set})");
+    Ok((days, said))
+}
+
+/// `--keep-removed`: write the setting, and say what is in force.
+fn keep_removed(
+    parsed: &ParsedArgs,
+    opened: &OpenedStore,
+    keep: &str,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let days = keep.parse::<i64>().ok().map(JsonValue::Int);
+    let days = days.unwrap_or(JsonValue::from(keep));
+    let max = MAX_WORKSPACE_RESCUE_DAYS_CEILING;
+    let is_good = |n: i64| u64::try_from(n).is_ok_and(|n| (1..=max).contains(&n));
+    if !days.as_int().map_or(keep == NEVER, is_good) {
+        let what = format!("a number of days from 1 to {max}, or `{NEVER}`, not `{keep}`");
+        let message = format!("--keep-removed takes {what}");
+        return Err(refused("cli/usage", message));
+    }
+    checkpoint_store::keep_removed_worktrees(&opened.root, days)?;
+    let dir = opened.root.parent().unwrap_or(&opened.root);
+    let (days, said) = kept_for(&resolve_store(&as_command(parsed, &opened.root, dir))?)?;
+    let doc = JsonObject::from([
+        ("schema", JsonValue::Int(SCHEMA)),
+        ("keep_removed_days", days),
+    ]);
+    emit(parsed, &JsonValue::Object(doc), &[said], stdout)?;
+    Ok(0)
 }
 
 /// One run, or only a look.
@@ -587,6 +638,8 @@ fn show_status(
     let mut doc = document(store, project, &seen.rows, &removed);
     let last = seen.last_run_at.as_deref();
     doc.set("last_run_at", last.map_or(JsonValue::Null, JsonValue::from));
+    let (days, kept) = kept_for(opened)?;
+    doc.set("keep_removed_days", days);
 
     let last = last.map_or("never".to_string(), |at| age(Some(at), now_ms()));
     let mut lines = vec![format!("{}; last full run: {last}", summary(&seen.rows))];
@@ -599,6 +652,7 @@ fn show_status(
             removed.len() - REMOVED_SHOWN
         ));
     }
+    lines.push(kept);
     if others > 0 {
         lines.push(format!(
             "{others} other workspace(s) of this store are no worktrees of the project, and are \

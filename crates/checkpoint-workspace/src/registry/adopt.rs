@@ -312,7 +312,13 @@ impl Registry {
             let id = linked.as_ref().and_then(|git| git.id.as_deref());
             id == Some(&r.workspace_id)
         };
-        let is_known = |r: &Record| r.state == STATE_READY && has_id_of(r);
+        // One that was removed can come back, from a backup or with its disk. It goes
+        // on as the same workspace, unless another one has its name by now.
+        let is_back = |r: &Record| {
+            let mut live = listing.records.iter().filter(|r| !is_history(&r.state));
+            r.state == STATE_REMOVED && !live.any(|other| other.name == r.name)
+        };
+        let is_known = |r: &Record| has_id_of(r) && (r.state == STATE_READY || is_back(r));
         // Nobody is there to say that this project has one that cannot be told.
         let is_ours = |r: &Record| match mark {
             true => self.refuse_anothers(r),
@@ -456,7 +462,8 @@ impl Registry {
             // who adopts the tree says that the workspace is this one's.
             // So where it names none, and the record one that cannot be looked at.
             let named_here = named.as_deref().is_some_and(|named| self.is_at(named));
-            let unchanged = agrees && !moved && named_here;
+            let is_ready = existing.state == STATE_READY;
+            let unchanged = is_ready && agrees && !moved && named_here;
             let id_agrees = linked.as_ref().is_none_or(|git| git.is_known_as(existing));
             if unchanged && id_agrees {
                 return Ok(outcome(existing.clone(), AdoptKind::AlreadyRegistered));
@@ -467,6 +474,7 @@ impl Registry {
                 crash_point("ws-adopt:marker-repaired-record-untouched");
             }
             let mut touched = existing.clone();
+            touched.state = STATE_READY.to_string();
             self.name_store(&mut touched);
             touched.last_seen_at = now_iso();
             let mut kind = if unchanged {

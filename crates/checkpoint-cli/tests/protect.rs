@@ -8,6 +8,8 @@ mod ws_sandbox;
 
 #[path = "protect/automatic.rs"]
 mod automatic;
+#[path = "protect/expiry.rs"]
+mod expiry;
 #[path = "protect/trust.rs"]
 mod trust;
 #[path = "protect/whose.rs"]
@@ -732,6 +734,88 @@ fn build_output_is_not_saved_where_no_file_names_it() {
     assert_eq!(state(&world.status(0), "one"), "protected");
     fs::write(one.join("rs/lib.rs"), "fn a() {}").unwrap();
     assert_eq!(state(&world.status(1), "one"), "not_protected");
+}
+
+#[test]
+fn a_plain_save_names_the_build_output_that_it_leaves_out() {
+    let world = World::new("plain");
+    let app = world.app();
+    let ignored = "target/\nbin/\nobj/\n";
+    fs::write(app.join(".git/info/exclude"), ignored).unwrap();
+    // First, so that no starter `.ckptignore` is written.
+    assert_eq!(world.ckpt(&["init"]).code, 0);
+    built(&app.join("rs/target"), 10);
+    // Settings that somebody wrote can be in the `bin/` of .NET.
+    for dir in ["bin", "obj"] {
+        fs::create_dir(app.join(dir)).unwrap();
+    }
+    fs::write(app.join("a.csproj"), "<Project/>").unwrap();
+    fs::write(app.join("obj/project.assets.json"), "{}").unwrap();
+    fs::write(app.join("bin/appsettings.Local.json"), "{}").unwrap();
+    let saved = |name: &str| {
+        let back = world.at(name);
+        let out = world.ckpt(&["materialize", "main", back.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert!(back.join("bin/appsettings.Local.json").exists());
+        (back.join("rs/target").exists(), back.join("obj").exists())
+    };
+    let out = world.ckpt(&["save"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for said in ["/rs/target", "/obj", "not saved", "empty .ckptignore"] {
+        assert!(out.stdout.contains(said), "{said}: {}", out.stdout);
+    }
+    assert!(!out.stdout.contains("/bin"), "{}", out.stdout);
+    assert_eq!(saved("back"), (false, false));
+    let diff = world.ckpt(&["diff"]);
+    assert!(!diff.stdout.contains("target"), "{}", diff.stdout);
+    fs::write(app.join(".ckptignore"), "").unwrap();
+    let doc = world.doc(&["save"], 0);
+    assert!(doc.as_object().unwrap().get("policy").is_none());
+    assert_eq!(saved("back-all"), (true, true));
+}
+
+/// No save of the worktree has its output, so a restore into it leaves that
+/// alone, the `bin/` of .NET too: only a plain `ckpt save` keeps it.
+#[test]
+fn a_restore_into_a_worktree_leaves_its_build_output_alone() {
+    let world = World::new("restored");
+    let (app, one) = (world.app(), world.at("one"));
+    fs::write(app.join(".git/info/exclude"), "target/\nbin/\nobj/\n").unwrap();
+    built(&one.join("target"), 10);
+    for dir in ["bin", "obj"] {
+        fs::create_dir(one.join(dir)).unwrap();
+    }
+    fs::write(one.join("obj/project.assets.json"), "{}").unwrap();
+    fs::write(one.join("bin/app.dll"), "x").unwrap();
+    fs::write(app.join("a.csproj"), "<Project/>").unwrap();
+    fs::write(one.join("a.csproj"), "<Project/>").unwrap();
+    assert_eq!(world.ckpt(&["protect"]).code, 0);
+    let root = one.to_str().unwrap();
+    let restore = ["restore-files", "main", "--root", root, "--yes"];
+    let out = world.ckpt(&[&restore[..], &["--accept-different-root"]].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    for kept in ["target/debug/out", "bin/app.dll", "obj/project.assets.json"] {
+        assert!(one.join(kept).exists(), "{kept}: {}", out.stdout);
+    }
+}
+
+/// Whichever head is current: a load of a worktree's makes that the current one.
+#[test]
+fn a_restore_into_a_worktree_goes_by_the_projects_ckptignore() {
+    let world = World::new("restored-rules");
+    let one = world.at("one");
+    world.set_up();
+    fs::write(world.app().join(".ckptignore"), "notes/\n").unwrap();
+    let id = id(&world.run(0), "one");
+    let root = one.to_str().unwrap();
+    let out = world.ckpt(&["load", &id, "--root", root, "--yes"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    fs::create_dir(one.join("notes")).unwrap();
+    fs::write(one.join("notes/mine"), "mine").unwrap();
+    let restore = ["restore-files", "main", "--root", root, "--yes"];
+    let out = world.ckpt(&[&restore[..], &["--accept-different-root"]].concat());
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(one.join("notes/mine").exists(), "{}", out.stdout);
 }
 
 #[test]

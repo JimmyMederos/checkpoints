@@ -14,9 +14,10 @@
 //! out.
 //!
 //! Both sets of rules count for a restore. What the checkpoint's own ones
-//! cover it never had an opinion on. What the current `.ckptignore` covers no
-//! save has kept since, so nothing would bring it back once it is deleted. A
-//! comparison (`diff`) goes by the checkpoint's rules alone.
+//! cover it never had an opinion on. What the current `.ckptignore` covers, or
+//! what is detected build output where there is none, no save has kept since,
+//! so nothing would bring it back once it is deleted. A comparison (`diff`)
+//! goes by the checkpoint's rules alone.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashSet;

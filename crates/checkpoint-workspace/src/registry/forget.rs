@@ -6,9 +6,9 @@
 //! first project's, and so is an operation that is not finished: it goes on from
 //! that one's own record.
 //!
-//! What this store has saved of the workspace stays. `ckpt gc` goes by the heads
-//! and does not read these records, so it collects the same without one
-//! ([`Registry::kept_here`]).
+//! What this store has saved of the workspace stays. `ckpt gc` goes by the heads,
+//! and by the record only of a removed worktree ([`super::expiry`]), so it collects
+//! no more without one ([`Registry::kept_here`]).
 //!
 //! The lock files of the workspace (`.new-<id>.lock` and the others) stay too, as
 //! after `ws new --abandon`: to remove one that another process has open would let
@@ -166,24 +166,30 @@ impl Registry {
                 )
             })?;
             let store = self.forgettable(&record)?;
-            let authority = PlatformRootedDir::open(&self.store)?;
-            #[cfg(target_os = "macos")]
-            checkpoint_store::init::require_apfs_store(&authority)?;
             let _runs = self.no_run_on(id)?;
             crash_point("ws-forget:judged-record-standing");
-            authority.remove_entry(&Self::rel(id))?;
-            // Without it a power loss can bring the record back, and nothing else.
-            let _ = authority.sync_directory(REGISTRY_DIR);
+            self.remove_record(id)?;
             crash_point("ws-forget:record-removed");
             Ok((record, store))
         })
+    }
+
+    /// Remove the record file of the workspace `id`. The caller holds the store lock.
+    pub(super) fn remove_record(&self, id: &str) -> Result<(), CheckpointError> {
+        let authority = PlatformRootedDir::open(&self.store)?;
+        #[cfg(target_os = "macos")]
+        checkpoint_store::init::require_apfs_store(&authority)?;
+        authority.remove_entry(&Self::rel(id))?;
+        // Without it a power loss can bring the record back, and nothing else.
+        let _ = authority.sync_directory(REGISTRY_DIR);
+        Ok(())
     }
 
     /// Refuse `ws/busy` while a command of this store works on the workspace `id`:
     /// one that began when the workspace was this project's still writes its record.
     /// The locks that are there are held until what is returned is dropped, and none
     /// is made.
-    fn no_run_on(&self, id: &str) -> Result<Vec<std::fs::File>, CheckpointError> {
+    pub(super) fn no_run_on(&self, id: &str) -> Result<Vec<std::fs::File>, CheckpointError> {
         let dir = self.store.join(REGISTRY_DIR);
         let mut held = Vec::new();
         for verb in RUN_LOCKS {

@@ -534,6 +534,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:intent-recorded-before-rename",
     "ws-reclaim:locked-before-plan",
     "ws-owner:before-gate",
+    "ws-expiry:heads-gone-before-records",
     "ws-reclaim:moved-before-second-look",
     "ws-reclaim:move-back-before-rename",
     // `ws new --recycle` (see WS_RECYCLE_PAUSE_POINTS).
@@ -706,6 +707,9 @@ pub const WS_PAUSE_POINTS: &[&str] = &[
     // lock. `ws_copied_project.rs` lets another project turn out to own it here
     // (docs/HAZARDS.md H199).
     "ws-owner:before-gate",
+    // `gc` closed the heads of a removed worktree and let go of the store lock;
+    // the record goes under the lock again. `protect/expiry.rs` holds it here.
+    "ws-expiry:heads-gone-before-records",
 ];
 
 /// The stale reclaim's pause-seam slice of [`PAUSE_POINTS`], proven through

@@ -710,7 +710,9 @@ make the next `load` delete what is not in it.
   store's workspace when `--root` and `--store` state the pairing.
 
 **It saves the whole tree or nothing.** What [`.ckptignore`](#ckptignore-what-a-save-leaves-out)
-leaves out is skipped; anything else it cannot record refuses the save, naming
+leaves out is skipped, and without that file the [build output](#detected-build-output) that
+is detected, which the output names (`policy` in `--json`); anything else it cannot record
+refuses the save, naming
 the path, rather than writing a checkpoint that is silently short:
 
 - a file over **256 MiB**: `files/file-too-large` (`details.size`,
@@ -1045,7 +1047,8 @@ that no checkpoint held.
 - deletes more than 10 files, and more than half of what is there;
 - deletes files that no checkpoint holds, in another directory than the one the
   checkpoint was made in (`--accept-different-root`);
-- replaces files that the `.ckptignore` in the directory names now
+- replaces files that a save of the directory leaves out now: its `.ckptignore` names
+  them, or they are [detected build output](#detected-build-output)
   (`replaces_ignored` in `--json`, each with the pattern that names it);
 - cannot tell what a path is, or whether a checkpoint holds it.
 
@@ -1056,17 +1059,20 @@ confirmation: the restore refuses before it changes anything
 Two things in the tree are not looked at, and never written or deleted:
 
 - **What an ignore rule covers**: one saved with the checkpoint, or one in the
-  `.ckptignore` that is in the directory now. So a directory nobody may read, an odd
-  file name or gigabytes of output there do not matter, and an `.env` that was ignored
-  only after the checkpoint was made stays. It is not in the rescue either. The plan
+  `.ckptignore` that is in the directory now. Where there is none, it is the
+  [build output](#detected-build-output) that is detected there, whichever head is current,
+  and in a linked Git worktree of the project (Linux and macOS) also what the project's
+  `.ckptignore` names. So a directory nobody may read, an odd file name or gigabytes of
+  output there do not matter, and an `.env` that was ignored only after the checkpoint was
+  made stays. It is not in the rescue either. The plan
   says how many paths are left alone for today's file only (`left_by_current_ignore`
   in `--json`; an ignored directory is one path).
   - The exception is a path where the checkpoint itself has a file, or needs a
     directory. That is written: what is there now is rescued first, and if today's
     file names it, `--confirm-unusual` is asked for. With `*` in `.ckptignore` a
     restore therefore deletes nothing and asks before it replaces anything.
-  - `--continue` and `--abort` go by the file that was there when the restore began as
-    well, also when the restore has replaced it. So a file that the stopped restore
+  - `--continue` and `--abort` go by the file that was there when the restore began (or the
+    output detected then) as well, also when the restore has replaced it. So a file that the stopped restore
     created at a path it names is left there by `--abort`, except below a path where a
     file was before: there `--abort` removes what still is exactly what the restore
     wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything
@@ -1511,8 +1517,10 @@ root and none exists yet; it never touches an existing file:
 output. There is one file per project (a workspace tree may have its own, see
 below): `.ckptignore` files in subdirectories, `.gitignore` and global ignore
 files are not read. `.git`, `.jj`, `.sl` and the store itself are never saved,
-whatever the file says. Project-level `ckpt save` reads only this file; the
-build output detection below is for workspaces.
+whatever the file says. Where the project has no `.ckptignore`, `ckpt save` leaves out the
+[build output that it detects](#detected-build-output), as `ws save` does, but for the `bin/`
+of .NET, where settings that you wrote can be. It names what it leaves out; an empty
+`.ckptignore` turns that off, and all of it is saved.
 
 One pattern per line. Leading and trailing whitespace is trimmed, and blank
 lines and lines starting with `#` are skipped. **It is not gitignore:**
@@ -1666,12 +1674,13 @@ every linked worktree of a repository, whoever made it, and saves it. Linux only
 ckpt protect                       set the project up, then do one run
 ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 ckpt protect status                what is protected, and what is not
+ckpt protect --keep-removed <n>    days that the saves of a removed worktree are kept, or never
 ```
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
 change, and then does it: a store if there is none; the line that hides the store from
-Git; and one `ckpt save` of the project if it was never saved, without the build output that is detected. (A later
-`ckpt save` detects none: name it in `.ckptignore`.) Again is harmless. A new store has mode 0700 from the
+Git; and one `ckpt save` of the project if it was never saved. Again is harmless. A new
+store has mode 0700 from the
 first moment. The mode of one that is there is never changed: if it lets other accounts in,
 that is said, with the command that closes it. The store is the `.checkpoints` of the
 project's own folder (else `protect/store-elsewhere`: one in a worktree would go with it). Setting up refuses in a subfolder or a
@@ -1749,6 +1758,25 @@ the head was deleted. After such an `undo`, do not go on with the old ckpt on th
 files, what was read can be older: it is read again, and the second time `head/moved` is
 refused and nothing is saved. A `ws save` that a reclaim or a recycle of the workspace overtook
 saves nothing (`ws/not-ready`).
+
+**How long the saves of a removed worktree are kept.** 90 days from when a run noted that Git no
+longer has it, or as `ckpt protect --keep-removed <days|never>` says (1 to 36500 days;
+`retention.removed_worktree_days` in `store.json`). `status` says what is in force
+(`keep_removed_days` in `--json`, `null`: for ever). After that `ckpt gc --yes` closes every
+head with saves of it and drops its record; nothing runs that by itself. `ckpt gc` names each
+such worktree first, with its path, branch, day of removal and day of the last save, and the
+`ckpt fork` that keeps its saves (`removed_worktrees` in `--json`). Saves of a project that was
+moved or copied after the removal do not expire, nor do those of a bare repository's or a
+submodule's worktrees. The others are kept too when anything cannot be told or speaks against
+it: the worktree is back; its disk is not attached; a worktree that Git has got no id yet (the
+next run gives it one); the clock was wrong when the removal was noted; or one of its heads was
+changed or saved on since, or is promoted, current or needed by an open restore. The files of a
+save go once nothing else reaches it: undo history reaches each that was made by hand for 90
+days, and those of the last ten commands always. What the runs saved is not in it. ckpt 0.1.1
+and older never close these heads.
+
+A removed worktree that comes back with Git's folder of it, from a backup say, goes on as the
+same workspace, unless another one has its name by now: then it is a new one.
 
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.

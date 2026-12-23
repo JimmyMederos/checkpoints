@@ -10,6 +10,7 @@ pub(super) const PROTECT: Verb = Verb {
         "ckpt protect [--store <dir>] [--json]",
         "ckpt protect --run [--path <folder>] [--store <dir>] [--json]",
         "ckpt protect status [--store <dir>] [--json]",
+        "ckpt protect --keep-removed <days|never> [--store <dir>] [--json]",
     ],
     about: "\
 Run once in the project's folder. It says what it will change, makes a store
@@ -24,6 +25,9 @@ has is not. What cannot be saved is NOT PROTECTED, with the reason, and stops
 nothing.
 `status` looks at each worktree, saves nothing, and says whether something
 changed since its last save.
+The saves of a removed worktree are kept for 90 days, or as long as
+--keep-removed says. After that `ckpt gc --yes` lets go of them, and nothing
+runs that by itself.
 Nothing repeats a run yet: a timer or a script of yours has to. Nothing is
 deleted, and Git's own commands neither wait for ckpt nor fail because of it.
 The project's own folder is saved by `ckpt save`.",
@@ -35,6 +39,10 @@ The project's own folder is saved by `ckpt save`.",
         (
             "--path <folder>",
             "with --run: only the worktree that this folder is in",
+        ),
+        (
+            "--keep-removed <days|never>",
+            "only set how long the saves of a removed worktree are kept",
         ),
     ],
     exit: "1 when a worktree is NOT PROTECTED, or on a refusal.",

@@ -419,7 +419,7 @@ fn two_repositories_with_one_store_do_not_forget_each_other() {
     for name in ["a", "b"] {
         let said = ckpt(name, &["protect", "status"]);
         assert!(said.contains("1 protected"), "{name}: {said}");
-        assert!(!said.contains("never"), "{name}: {said}");
+        assert!(!said.contains("run: never"), "{name}: {said}");
     }
 }
 

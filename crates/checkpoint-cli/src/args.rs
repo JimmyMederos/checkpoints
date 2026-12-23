@@ -141,7 +141,7 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 21] = [
+pub(crate) const TAKES_VALUE: [&str; 22] = [
     "store",
     "project",
     "against",
@@ -162,6 +162,7 @@ pub(crate) const TAKES_VALUE: [&str; 21] = [
     "rev",
     "branch",
     "path",
+    "keep-removed",
     "recycle-from",
 ];
 

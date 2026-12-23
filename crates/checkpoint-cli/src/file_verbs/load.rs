@@ -3,12 +3,11 @@ use std::io::Write;
 use checkpoint_format::layout::layout;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::load::{load_from_store, LoadOutcome, Notice};
 
 use crate::args::ParsedArgs;
 use crate::emit::emit;
-use crate::mutations::now_epoch_ms;
+use crate::mutations::{now_epoch_ms, restore_into};
 use crate::store::CliError;
 
 fn nullable(value: Option<&str>) -> JsonValue {
@@ -112,6 +111,7 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         .map(std::path::PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
     let head = parsed.positional.first().map(String::as_str).unwrap_or("");
+    let run = restore_into(&root, &opened.root)?;
     let outcome = checkpoint_reconcile::restore_command::with_recovery_store(&opened.root, || {
         load_from_store(
             &layout(&opened.root),
@@ -124,7 +124,7 @@ pub(crate) fn cmd_load(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
             parsed.flag_bool("accept-different-root"),
             parsed.flag_bool("dry-run"),
             DEFAULT_DELETE_THRESHOLDS,
-            &RestoreRun::default(),
+            &run,
         )
     })?;
     render_load(parsed, &outcome, None, stdout)

@@ -58,10 +58,10 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_store::{random_bytes_from, GetrandomSource};
 
 pub use advice::{
-    describe_forget, forget_command, if_removed, keep_branch_command, move_back_command,
-    named_command, new_command, recover_command, release_command, restore_command,
-    restore_elsewhere, save_command, selector, status_command, sweep_command, unfinished_new,
-    unfinished_restore, verify_command,
+    describe_forget, forget_command, if_removed, keep_branch_command, keep_command,
+    move_back_command, named_command, new_command, recover_command, release_command,
+    restore_command, restore_elsewhere, save_command, selector, status_command, sweep_command,
+    unfinished_new, unfinished_restore, verify_command,
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,

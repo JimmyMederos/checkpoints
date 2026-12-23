@@ -247,7 +247,7 @@ mod observe;
 pub(crate) mod scope;
 
 pub(crate) enum RestoreSelection<'a> {
-    /// The scope, and the recorded rules of [`RestoreRun::recorded_ignore`].
+    /// The scope, and the recorded rules of [`RestoreRun::left_out`].
     Explicit(Option<Vec<String>>, &'a [String]),
     Recorded(&'a RestoreRun),
     TakeAbort {
@@ -297,10 +297,8 @@ pub(crate) fn plan_restore(
     // What the `.ckptignore` in the directory names is left alone. It may be
     // the checkpoint's already where a stopped restore wrote it: then the
     // rules that restore began with count as well.
-    let recorded = match &selection {
-        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => {
-            run.recorded_ignore()
-        }
+    let recorded: &[String] = match &selection {
+        RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => &run.left_out,
         RestoreSelection::Explicit(_, recorded) => recorded,
     };
     policy.current_ignore = IgnoreSet::explicit(None, authority.current_ignore()?)

@@ -100,6 +100,7 @@ pub struct Listed {
     pub shown: String,
     pub head: Option<String>,
     pub detached: bool,
+    pub branch: Option<String>,
     pub locked: Option<String>,
     pub prunable: Option<String>,
 }
@@ -163,6 +164,9 @@ fn parse(out: &[u8]) -> Vec<Listed> {
         match &line[..at] {
             b"HEAD" => entry.head = Some(shown),
             b"detached" => entry.detached = true,
+            b"branch" => {
+                entry.branch = Some(shown.strip_prefix("refs/heads/").unwrap_or(&shown).into())
+            }
             b"locked" => entry.locked = Some(shown),
             b"prunable" => entry.prunable = Some(shown),
             _ => {}
@@ -331,6 +335,7 @@ impl Run<'_> {
         let new = std::slice::from_mut(&mut registered);
         self.hold(new, |_| true, &mut held, &row)?;
         row.is_of(self.registry, &registered);
+        self.note_branch(&registered, at);
         // What a save leaves out can be something else each time, also where
         // nothing changed in the worktree: by the project's `.ckptignore`, or by
         // what Git tracks and ignores.
@@ -428,6 +433,22 @@ impl Run<'_> {
         done.registered += usize::from(is_new);
         crash_point("protect:registered-unsaved");
         Ok(adopted.record)
+    }
+
+    /// Git no longer says it once the worktree is gone.
+    fn note_branch(&self, record: &Record, at: &Listed) {
+        let noted = record.worktree.as_ref().map(|w| &w.branch);
+        if self.save.is_some() && noted.is_some_and(|noted| *noted != at.branch) {
+            // Only for people to read.
+            let _ = self
+                .registry
+                .update("protect", &record.workspace_id, |now| {
+                    if let Some(worktree) = &mut now.worktree {
+                        worktree.branch.clone_from(&at.branch);
+                    }
+                    Ok(())
+                });
+        }
     }
 
     fn still_is(&self, tree: &Path, record: &Record) -> bool {
@@ -689,10 +710,7 @@ fn last_save(registry: &Registry, record: &Record) -> Option<(String, String)> {
         .resolve(Some(head_name(&record.workspace_id)))
         .ok()?
         .id;
-    let read = reader
-        .records
-        .read(&checkpoint_format::RecordId::new(&id).ok()?);
-    let at = read.ok()?.ts()?.to_owned();
+    let at = crate::registry::expiry::made_at(&reader, &id)?;
     Some((id, at))
 }
 
