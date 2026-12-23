@@ -581,6 +581,7 @@ fn off_finds_the_timer_of_a_project_that_is_gone() {
         fs::remove_dir_all(above.join("in")).unwrap();
         let out = world.ckpt_in(&home, &["protect", "off", "--store", store]);
         assert_eq!(out.code, 0, "{}", out.stderr);
+        assert!(out.stdout.contains("in/app by itself"), "{}", out.stdout);
         assert_eq!(world.units(), Vec::<PathBuf>::new(), "{store}");
         assert_eq!(world.state_of(&timer), "inactive\n");
     }

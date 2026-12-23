@@ -186,7 +186,8 @@ fn project_of_off(parsed: &ParsedArgs, cwd: &Path) -> Result<PathBuf, CliError> 
     // Without the links on the way to it, also when it is gone.
     let real = |at: &Path| Some(real_path(at).ok()?.join(dir.strip_prefix(at).ok()?));
     let project = dir.ancestors().find_map(real);
-    Ok(project.unwrap_or_else(|| dir.clone()))
+    // Without the `/` that joining nothing leaves.
+    Ok(project.as_ref().unwrap_or(&dir).components().collect())
 }
 
 /// One run, or only a look.

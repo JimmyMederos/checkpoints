@@ -261,7 +261,7 @@ impl Timer {
         let failed = match self.is_on() {
             Ok(false) => failed.filter(|_| has_timer),
             Ok(true) => failed.or(Some("the timer still runs".to_string())),
-            Err(why) => Some(why).filter(|_| has_timer || has_service),
+            Err(why) => (has_timer || has_service).then_some(why),
         };
         if let Some(why) = failed {
             return Err(why);
