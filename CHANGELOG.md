@@ -8,6 +8,9 @@
   saves all of it. `load`, `restore-files` and `take` leave that output alone when the
   checkpoint is from before, and ask for `--confirm-unusual` before they replace any.
   See [docs/CLI.md](docs/CLI.md#ckptignore-what-a-save-leaves-out).
+- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
+  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
+  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **`ckpt protect` saves every Git worktree of a project** (HAZARDS H213, H214; Linux), so
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and
@@ -17,9 +20,6 @@
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
-- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
-  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
-  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **A checkpoint stores only the part of its file list that changed.** Each save wrote the
   whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
   Saves, `gc` and `verify` take less time on large projects and long histories. A part of
