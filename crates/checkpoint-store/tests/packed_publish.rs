@@ -706,8 +706,11 @@ fn save_with_pack_sync_failure(before_unlink: bool) {
                 return Ok(());
             }
             let inputs_intact = originals.iter().all(|path| path.exists());
+            // Before there is a record, the save syncs the pack of its own file
+            // list, and a failure there has to stop it.
+            let is_saved = std::fs::read_dir(root.join("records")).unwrap().count() > 0;
             let at_requested_barrier = if before_unlink {
-                inputs_intact && pack_files(&root).len() > originals.len()
+                is_saved && inputs_intact
             } else {
                 !inputs_intact
             };
