@@ -315,7 +315,9 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
                 left.set(name, was.clone());
             }
         }
-        heads_left.map(|heads| left.set("heads", JsonValue::Object(heads)));
+        if let Some(heads) = heads_left {
+            left.set("heads", JsonValue::Object(heads));
+        }
         let receipt = travel(&heads, &reader, &forward, &left)?;
 
         let mut entry = JsonObject::new();
