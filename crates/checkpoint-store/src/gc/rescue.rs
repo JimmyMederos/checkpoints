@@ -40,6 +40,11 @@
 //! workspace head without the `rescue` stamp is a live workspace's save line
 //! and is never touched. Promotion, the current head and an in-flight
 //! restore exempt a workspace rescue exactly as they do any other.
+//!
+//! THE CALLER CAN NAME OTHER HEADS to close (`super::Expired`): those of the
+//! worktrees that Git has no more, which this crate knows nothing of. They have no
+//! `rescue` stamp, so an older ckpt, which would take them for rescues of 30 days,
+//! never closes them. What exempts a rescue exempts them too.
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::{assert_head_name, head_filename};
@@ -77,6 +82,8 @@ pub(crate) enum CloseKind {
     Count,
     /// A workspace rescue older than the retention age.
     Age,
+    /// One that the caller lets go of.
+    Expired,
 }
 
 impl CloseKind {
@@ -84,6 +91,7 @@ impl CloseKind {
         match self {
             CloseKind::Count => "count",
             CloseKind::Age => "age",
+            CloseKind::Expired => "expired",
         }
     }
 }
@@ -122,6 +130,15 @@ impl RescuePlan {
     /// The names of the heads to close, for a mark as if they were closed.
     pub(crate) fn closing(&self) -> Vec<String> {
         self.close.iter().map(|row| row.name.clone()).collect()
+    }
+
+    /// Of the heads that the caller lets go of, close only those of a list that was
+    /// in `planned` and is in `now` with the same heads.
+    pub(crate) fn still_let_go(&mut self, planned: &[Vec<String>], now: &[Vec<String>]) {
+        let same = now.iter().filter(|heads| planned.contains(heads));
+        let same: Vec<&String> = same.flatten().collect();
+        self.close
+            .retain(|row| row.kind != CloseKind::Expired || same.contains(&&row.name));
     }
 }
 
@@ -319,6 +336,7 @@ pub(crate) fn plan(
         workspace_days,
         now_ms,
         &std::collections::BTreeSet::new(),
+        &[],
     )
 }
 
@@ -329,6 +347,7 @@ pub(crate) fn plan_with_pins(
     workspace_days: u64,
     now_ms: f64,
     pinned_ids: &std::collections::BTreeSet<String>,
+    expired: &[Vec<String>],
 ) -> Result<RescuePlan, CheckpointError> {
     let listed = store
         .heads
@@ -360,7 +379,9 @@ pub(crate) fn plan_with_pins(
                 ]),
             ));
         }
-        if object.get("rescue") != Some(&JsonValue::Bool(true)) {
+        let is_rescue = object.get("rescue") == Some(&JsonValue::Bool(true));
+        let is_expired = !is_rescue && expired.iter().flatten().any(|head| head == name);
+        if !is_rescue && !is_expired {
             if name.starts_with("pre-") {
                 outside_bound.push(OutsideBound {
                     name: name.to_string(),
@@ -369,7 +390,7 @@ pub(crate) fn plan_with_pins(
             }
             continue;
         }
-        stamped += 1;
+        stamped += usize::from(is_rescue);
         if object.get("promoted").is_some_and(js_truthy)
             || current.as_deref() == Some(name)
             || in_flight.iter().any(|head| head == name)
@@ -378,6 +399,20 @@ pub(crate) fn plan_with_pins(
                 .and_then(JsonValue::as_str)
                 .is_some_and(|id| pinned_ids.contains(id))
         {
+            continue;
+        }
+        if is_expired {
+            let text = |key: &str| object.get(key).and_then(JsonValue::as_str);
+            let id = text("checkpoint_id").filter(|id| !id.is_empty());
+            let id = id.filter(|_| assert_head_name(name).is_ok());
+            if let (Some(id), Some(at)) = (id, text("created_at")) {
+                aged.push(CloseCandidate {
+                    name: name.to_string(),
+                    checkpoint_id: id.to_string(),
+                    created_at: at.to_string(),
+                    kind: CloseKind::Expired,
+                });
+            }
             continue;
         }
         let is_workspace = object
@@ -464,6 +499,13 @@ pub(crate) fn plan_with_pins(
     });
     let overflow = bounded.saturating_sub(limit as usize);
     eligible.truncate(overflow);
+    let is_let_go = |name: &String| {
+        let mut expired = aged.iter().filter(|row| row.kind == CloseKind::Expired);
+        expired.any(|row| row.name == *name)
+    };
+    let stays = |heads: &&Vec<String>| !heads.iter().all(is_let_go);
+    let stay: Vec<&String> = expired.iter().filter(stays).flatten().collect();
+    aged.retain(|row| row.kind != CloseKind::Expired || !stay.contains(&&row.name));
     aged.sort_by(|a, b| {
         utf16_cmp(&a.created_at, &b.created_at).then_with(|| utf16_cmp(&a.name, &b.name))
     });

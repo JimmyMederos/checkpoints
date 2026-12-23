@@ -45,6 +45,13 @@ pub const DEFAULT_WORKSPACE_RESCUE_DAYS: u64 = 30;
 /// Upper sanity bound for `retention.workspace_rescue_days` (a typo guard).
 pub const MAX_WORKSPACE_RESCUE_DAYS_CEILING: u64 = 36_500;
 
+/// How many days GC keeps the saves of a worktree that Git has no more.
+/// Overridable by `store.json` `retention.removed_worktree_days`, a number of days
+/// or [`NEVER`].
+pub const DEFAULT_REMOVED_WORKTREE_DAYS: u64 = 90;
+pub const REMOVED_WORKTREE_DAYS: &str = "removed_worktree_days";
+pub const NEVER: &str = "never";
+
 /// The writeConfig stamp: `integrity = hashCanonical(config − ["integrity"])`.
 /// Pure — no I/O. The returned object carries `integrity` last, matching
 /// an object spread (canonicalization sorts keys, so this is observable only
@@ -116,36 +123,8 @@ impl StoreConfig {
     /// deletes names, and a guessed bound (a string read as 0) is exactly
     /// how a destructive pass closes the wrong heads.
     pub fn max_rescue_heads(&self, root: &str) -> Result<u64, CheckpointError> {
-        let bad = |why: &str, found: &JsonValue| {
-            refusal(
-                "store/config-bad-retention",
-                format!(
-                    "store config at {} has an invalid retention.max_rescue_heads: {why}",
-                    Path::new(root).join(STORE_FILE).to_string_lossy()
-                ),
-                JsonObject::from([
-                    ("root", JsonValue::from(root)),
-                    ("found", found.clone()),
-                    (
-                        "expected",
-                        JsonValue::from(format!("an integer from 1 to {MAX_RESCUE_HEADS_CEILING}")),
-                    ),
-                ]),
-            )
-        };
-        let Some(retention) = self.value.get("retention") else {
-            return Ok(DEFAULT_MAX_RESCUE_HEADS);
-        };
-        let Some(retention) = retention.as_object() else {
-            return Err(bad("retention must be an object", retention));
-        };
-        let Some(limit) = retention.get("max_rescue_heads") else {
-            return Ok(DEFAULT_MAX_RESCUE_HEADS);
-        };
-        match limit {
-            JsonValue::Int(n) if (1..=MAX_RESCUE_HEADS_CEILING as i64).contains(n) => Ok(*n as u64),
-            other => Err(bad("not an integer in range", other)),
-        }
+        self.retention(root, "max_rescue_heads", MAX_RESCUE_HEADS_CEILING, "")
+            .map(|n| n.flatten().unwrap_or(DEFAULT_MAX_RESCUE_HEADS))
     }
 
     /// The age, in days, after which GC closes the rescue head of a
@@ -154,11 +133,39 @@ impl StoreConfig {
     /// `store/config-bad-retention`, for the same reason `max_rescue_heads`
     /// does: a guessed age is how a destructive pass closes the wrong heads.
     pub fn workspace_rescue_days(&self, root: &str) -> Result<u64, CheckpointError> {
+        let ceiling = MAX_WORKSPACE_RESCUE_DAYS_CEILING;
+        self.retention(root, "workspace_rescue_days", ceiling, "")
+            .map(|n| n.flatten().unwrap_or(DEFAULT_WORKSPACE_RESCUE_DAYS))
+    }
+
+    /// How many days after Git was seen to have a worktree no more GC lets go of its
+    /// saves: `retention.removed_worktree_days`, else [`DEFAULT_REMOVED_WORKTREE_DAYS`].
+    /// `None`: it is "never". Malformed refuses, as the others do.
+    pub fn removed_worktree_days(&self, root: &str) -> Result<Option<u64>, CheckpointError> {
+        let ceiling = MAX_WORKSPACE_RESCUE_DAYS_CEILING;
+        self.retention(root, REMOVED_WORKTREE_DAYS, ceiling, NEVER)
+            .map(|n| n.unwrap_or(Some(DEFAULT_REMOVED_WORKTREE_DAYS)))
+    }
+
+    /// `retention.<key>`: `None` where it is not set, `Some(None)` where it is the
+    /// word `never` (empty: there is no such word for this key).
+    fn retention(
+        &self,
+        root: &str,
+        key: &str,
+        ceiling: u64,
+        never: &str,
+    ) -> Result<Option<Option<u64>>, CheckpointError> {
         let bad = |why: &str, found: &JsonValue| {
+            let or = if never.is_empty() {
+                String::new()
+            } else {
+                format!(", or \"{never}\"")
+            };
             refusal(
                 "store/config-bad-retention",
                 format!(
-                    "store config at {} has an invalid retention.workspace_rescue_days: {why}",
+                    "store config at {} has an invalid retention.{key}: {why}",
                     Path::new(root).join(STORE_FILE).to_string_lossy()
                 ),
                 JsonObject::from([
@@ -166,27 +173,24 @@ impl StoreConfig {
                     ("found", found.clone()),
                     (
                         "expected",
-                        JsonValue::from(format!(
-                            "an integer from 1 to {MAX_WORKSPACE_RESCUE_DAYS_CEILING}"
-                        )),
+                        JsonValue::from(format!("an integer from 1 to {ceiling}{or}")),
                     ),
                 ]),
             )
         };
         let Some(retention) = self.value.get("retention") else {
-            return Ok(DEFAULT_WORKSPACE_RESCUE_DAYS);
+            return Ok(None);
         };
         let Some(retention) = retention.as_object() else {
             return Err(bad("retention must be an object", retention));
         };
-        let Some(days) = retention.get("workspace_rescue_days") else {
-            return Ok(DEFAULT_WORKSPACE_RESCUE_DAYS);
-        };
-        match days {
-            JsonValue::Int(n) if (1..=MAX_WORKSPACE_RESCUE_DAYS_CEILING as i64).contains(n) => {
-                Ok(*n as u64)
+        match retention.get(key) {
+            None => Ok(None),
+            Some(JsonValue::Int(n)) if (1..=ceiling as i64).contains(n) => {
+                Ok(Some(Some(*n as u64)))
             }
-            other => Err(bad("not an integer in range", other)),
+            Some(word) if !never.is_empty() && word.as_str() == Some(never) => Ok(Some(None)),
+            Some(other) => Err(bad("not an integer in range", other)),
         }
     }
 }
@@ -489,6 +493,35 @@ mod tests {
             let err = days(bad).workspace_rescue_days("/store").unwrap_err();
             assert_eq!(err.code, "store/config-bad-retention");
         }
+    }
+
+    #[test]
+    fn removed_worktree_days_default_to_ninety_and_can_be_never() {
+        let days = |retention: JsonObject| {
+            let mut config = config_object();
+            config.set("retention", JsonValue::Object(retention));
+            decode_config(&stamped_text(&config), "/store")
+                .unwrap()
+                .removed_worktree_days("/store")
+        };
+        let set = |n: JsonValue| days(JsonObject::from([("removed_worktree_days", n)]));
+        assert_eq!(days(JsonObject::new()).unwrap(), Some(90));
+        assert_eq!(set(JsonValue::Int(1)).unwrap(), Some(1));
+        assert_eq!(set(JsonValue::from("never")).unwrap(), None);
+        for bad in [
+            JsonValue::Int(0),
+            JsonValue::Int(36_501),
+            JsonValue::from("90"),
+            JsonValue::Null,
+        ] {
+            assert_eq!(set(bad).unwrap_err().code, "store/config-bad-retention");
+        }
+        // The word is of this key alone.
+        let mut config = config_object();
+        let never = JsonObject::from([("workspace_rescue_days", JsonValue::from("never"))]);
+        config.set("retention", JsonValue::Object(never));
+        let config = decode_config(&stamped_text(&config), "/store").unwrap();
+        assert!(config.workspace_rescue_days("/store").is_err());
     }
 
     #[test]

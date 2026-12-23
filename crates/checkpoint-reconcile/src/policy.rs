@@ -87,7 +87,8 @@ pub struct ReconcilePolicy {
     pub store_prefix: Option<String>,
     /// Root-relative prefixes of state floors inside the planned tree.
     pub floor_prefixes: Vec<String>,
-    /// The patterns of the destination's own `.ckptignore`. What they name is
+    /// The patterns of what a save of the destination leaves out now: its own
+    /// `.ckptignore`, or detected build output. What they name is
     /// left alone like what the source's rules name; a file in the way of a
     /// directory the source needs is the exception. Empty where there is no
     /// tree the user works in (a fresh one, a comparison).

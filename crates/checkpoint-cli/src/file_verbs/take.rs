@@ -3,7 +3,6 @@ use std::io::Write;
 use checkpoint_format::layout::layout;
 use checkpoint_format::{JsonObject, JsonValue};
 use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
-use checkpoint_verbs::interrupted::RestoreRun;
 use checkpoint_verbs::take::{take_from_store, TakeOutcome};
 
 use crate::args::ParsedArgs;
@@ -99,7 +98,7 @@ pub(crate) fn cmd_take(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         parsed.flag_bool("accept-different-root"),
         parsed.flag_bool("dry-run"),
         DEFAULT_DELETE_THRESHOLDS,
-        &RestoreRun::default(),
+        &crate::mutations::restore_into(&root, &opened.root)?,
     )?;
     render_take(parsed, &outcome, None, None, stdout)
 }

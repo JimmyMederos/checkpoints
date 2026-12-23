@@ -34,6 +34,8 @@ pub struct WorktreeInfo {
     pub git_dir: Option<String>,
     /// When it was seen that Git no longer has it ([`STATE_REMOVED`]).
     pub removed_at: Option<String>,
+    /// The branch that it was on when a run last saw it.
+    pub branch: Option<String>,
 }
 
 impl WorktreeInfo {
@@ -41,15 +43,17 @@ impl WorktreeInfo {
         JsonValue::Object(JsonObject::from([
             ("git_dir", records::opt(&self.git_dir)),
             ("removed_at", records::opt(&self.removed_at)),
+            ("branch", records::opt(&self.branch)),
         ]))
     }
 
-    pub(super) fn from_json(value: &JsonValue) -> Option<WorktreeInfo> {
-        let o = value.as_object()?;
-        let text = |key: &str| o.get(key).and_then(JsonValue::as_str).map(str::to_owned);
-        Some(WorktreeInfo {
-            git_dir: text("git_dir"),
-            removed_at: text("removed_at"),
+    pub(super) fn from_json(value: &JsonValue) -> Result<WorktreeInfo, String> {
+        let o = value.as_object().ok_or("worktree is not a JSON object")?;
+        let text = |key: &str| records::text_or_null(o, key);
+        Ok(WorktreeInfo {
+            git_dir: text("git_dir")?,
+            removed_at: text("removed_at")?,
+            branch: text("branch")?,
         })
     }
 }
@@ -139,7 +143,7 @@ pub fn is_linked(dir: &Path) -> bool {
 
 /// The id that Git's folder `git_dir` of a worktree has. `Err`: there is something
 /// else, which is not the same as nothing.
-fn read_id(git_dir: &Path) -> Result<Option<String>, String> {
+pub(super) fn read_id(git_dir: &Path) -> Result<Option<String>, String> {
     let file = git_dir.join(ID_FILE);
     let named = |text: String| {
         let id = text.lines().next()?;
@@ -193,7 +197,7 @@ impl Linked {
     /// The store of the repository's project: the one in the folder of its main
     /// worktree. `None`: a bare repository or a submodule, whose Git folder says
     /// nothing of one.
-    pub(super) fn store(&self) -> Option<PathBuf> {
+    pub(crate) fn store(&self) -> Option<PathBuf> {
         let main = self.common.parent()?;
         (self.common.file_name()? == ".git").then(|| main.join(".checkpoints"))
     }
@@ -239,6 +243,7 @@ impl Linked {
         record.worktree = Some(WorktreeInfo {
             git_dir: Some(self.git_dir.to_string_lossy().into_owned()),
             removed_at: None,
+            branch: record.worktree.take().and_then(|w| w.branch),
         });
         Ok(())
     }

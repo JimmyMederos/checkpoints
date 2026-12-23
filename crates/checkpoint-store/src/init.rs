@@ -244,6 +244,25 @@ pub(crate) fn write_schema_version(
     Ok(())
 }
 
+/// Rewrite `store.json` with a new `retention.removed_worktree_days`, as
+/// [`write_schema_version`] does it. A bad value there is replaced.
+pub(crate) fn write_removed_worktree_days(
+    publisher: &Publisher,
+    current: &StoreConfig,
+    days: JsonValue,
+) -> Result<(), CheckpointError> {
+    let mut object = current.value().clone();
+    let retention = object.get("retention").and_then(JsonValue::as_object);
+    if retention.is_none() {
+        // Refuses one that is no object.
+        current.removed_worktree_days(&publisher.paths().root.to_string_lossy())?;
+    }
+    let mut retention = retention.cloned().unwrap_or_default();
+    retention.set(checkpoint_format::config::REMOVED_WORKTREE_DAYS, days);
+    object.set("retention", JsonValue::Object(retention));
+    write_config(publisher, &object).map(drop)
+}
+
 /// [`init_store`] with an authority-race probe injected (test seam; see
 /// [`InitAuthorityProbe`]). The public contract is identical.
 pub fn init_store_with_probe(

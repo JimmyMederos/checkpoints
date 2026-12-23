@@ -201,6 +201,12 @@ impl ResolvedPolicy {
         lines
     }
 
+    /// This detected policy without the roots of `kind`; `None`: there is no other.
+    pub fn without(mut self, kind: detect::Kind) -> Option<ResolvedPolicy> {
+        self.roots.retain(|root| root.kind != kind);
+        (!self.roots.is_empty()).then(|| detected(self.roots, self.note))
+    }
+
     /// The `policy` object of the `--json` documents (additive to schema 1):
     ///
     /// ```text
@@ -345,16 +351,7 @@ pub fn resolve_in(
         Vec::new()
     };
     if !roots.is_empty() {
-        let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
-        return Ok(ResolvedPolicy {
-            hash: Some(auto_hash(&patterns)),
-            ignore: IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), patterns),
-            source: PolicySource::Auto,
-            file: None,
-            roots,
-            note,
-            warning: None,
-        });
+        return Ok(detected(roots, note));
     }
 
     // 4. none.
@@ -368,6 +365,20 @@ pub fn resolve_in(
         warning: toolchain_warning(&tree, &fix_dir),
         note,
     })
+}
+
+/// The policy that leaves out `roots`.
+fn detected(roots: Vec<DetectedRoot>, note: Option<String>) -> ResolvedPolicy {
+    let patterns: Vec<String> = roots.iter().map(DetectedRoot::pattern).collect();
+    ResolvedPolicy {
+        hash: Some(auto_hash(&patterns)),
+        ignore: IgnoreSet::explicit(Some(AUTO_SOURCE.to_string()), patterns),
+        source: PolicySource::Auto,
+        file: None,
+        roots,
+        note,
+        warning: None,
+    }
 }
 
 /// The `source` a capture under a detected policy records (where a
@@ -396,6 +407,31 @@ pub fn resolve(tree: &Path, store: &Path) -> Result<ResolvedPolicy, CheckpointEr
     Ok(resolve_in(&rooted, tree, store)?)
 }
 
+/// The patterns of what a restore into `root`, which has no `.ckptignore`, leaves
+/// alone: the build output that is detected there (but for the `bin/` of .NET in the
+/// project itself, which `ckpt save` keeps), and in a linked Git worktree of the
+/// project of `store` what the project's `.ckptignore` names.
+pub fn left_out_of(root: &Path, store: &Path) -> Result<Vec<String>, CheckpointError> {
+    let root = lexical_resolve(root);
+    let project = store_project_dir(store);
+    let is_project = project.as_ref().is_some_and(|dir| same_dir(dir, &root));
+    let detected = detect::detect(&root).into_iter();
+    let detected = detected.filter(|root| !is_project || root.kind != detect::Kind::DotnetBin);
+    let mut patterns: Vec<String> = detected.map(|root| root.pattern()).collect();
+    let theirs = crate::registry::worktree::linked(&root)?.and_then(|git| git.store());
+    let is_theirs = theirs.is_some_and(|theirs| same_dir(&theirs, store));
+    if let Some(project) = project.filter(|_| is_theirs) {
+        let file = project.join(IGNORE_FILE);
+        let read = PlatformRootedDir::open(&project).and_then(|dir| read_ignore_bytes(&dir));
+        let bytes = read
+            .map_err(|err| unreadable(&file, &err))?
+            .unwrap_or_default();
+        let named = IgnoreSet::from_text(&String::from_utf8_lossy(&bytes));
+        patterns.extend_from_slice(named.patterns());
+    }
+    Ok(patterns)
+}
+
 /// The sha256 the registry records for `tree`'s effective policy; `None`
 /// when there is no policy or it cannot be read (recording is best effort).
 pub fn effective_hash(tree: &Path, store: &Path) -> Option<String> {
@@ -413,7 +449,7 @@ fn fix_dir(tree: &Path, store: &Path) -> PathBuf {
 
 /// `<project>` for a store at `<project>/.checkpoints` (on Windows in any
 /// letter case: it is the same folder).
-fn store_project_dir(store: &Path) -> Option<PathBuf> {
+pub(crate) fn store_project_dir(store: &Path) -> Option<PathBuf> {
     let store = lexical_resolve(store);
     if !checkpoint_fs::ntfs::same_path(Path::new(store.file_name()?), Path::new(STORE_DIR)) {
         return None;

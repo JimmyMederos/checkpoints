@@ -384,6 +384,12 @@ pub fn if_removed(store: &Path, record: &Record) -> Option<String> {
     ))
 }
 
+/// The command that gives `checkpoint` a head of its own, so that `gc` keeps it and
+/// all before it.
+pub fn keep_command(store: &Path, checkpoint: &str) -> String {
+    from_anywhere(store, "fork", checkpoint, "--yes")
+}
+
 /// [`if_removed`] as the end of a refusal.
 pub(crate) fn and_if_removed(store: &Path, record: &Record) -> String {
     if_removed(store, record).map_or(String::new(), |said| {

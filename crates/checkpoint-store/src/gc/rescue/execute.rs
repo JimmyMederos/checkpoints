@@ -38,6 +38,9 @@ pub(super) fn decision_row(
                 CloseKind::Age => {
                     "workspace rescue older than the retention age; only its name is removed, its checkpoints stay until no root reaches them"
                 }
+                CloseKind::Expired => {
+                    "the saves of a removed worktree past their time; only the name is removed, its checkpoints stay until no root reaches them"
+                }
             }),
         ),
         ("kind", JsonValue::from(row.kind.as_str())),
@@ -220,7 +223,8 @@ fn close_one(
     if head.get("promoted").is_some_and(js_truthy) {
         return Ok(Err("promoted"));
     }
-    if head.get("rescue") != Some(&JsonValue::Bool(true)) {
+    let is_rescue = head.get("rescue") == Some(&JsonValue::Bool(true));
+    if is_rescue == (row.kind == CloseKind::Expired) {
         return Ok(Err("not-a-rescue-head"));
     }
     let (current, in_flight) = protected_heads(authority, store, may_alias)?;

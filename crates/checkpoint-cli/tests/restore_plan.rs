@@ -12,6 +12,8 @@ use checkpoint_format::{parse_json, JsonValue};
 
 #[path = "restore_plan/current_ignore.rs"]
 mod current_ignore;
+#[path = "restore_plan/detected_output.rs"]
+mod detected_output;
 #[path = "restore_plan/nested_worktrees.rs"]
 mod nested_worktrees;
 

@@ -40,7 +40,7 @@ pub mod upgrade;
 
 mod rand;
 
-pub use gc::{garbage_collect, GcOutcome, GcRequest, GC_CRASH_POINTS};
+pub use gc::{garbage_collect, garbage_collect_with, GcOutcome, GcRequest, GC_CRASH_POINTS};
 pub use heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
 pub use init::{
     init_store, init_store_legacy_loose, init_store_with_probe, iso_ms_utc, new_kdf_settings,
@@ -67,7 +67,9 @@ pub use travel::{
     apply_head_state, assert_targets_survive, plan_head_state, redo, undo, ApplyReceipt,
     RedoReceipt, Step, StepAction, UndoReceipt,
 };
-pub use upgrade::{upgrade_store, UpgradeOutcome, UpgradeRequest, UPGRADE_CRASH_POINTS};
+pub use upgrade::{
+    keep_removed_worktrees, upgrade_store, UpgradeOutcome, UpgradeRequest, UPGRADE_CRASH_POINTS,
+};
 pub use verbs::{
     delete_head, fork, load_head, overwrite_head, rescue_head_name, DeleteReceipt, ForkArgs,
     ForkReceipt, LoadArgs, LoadReceipt, OverwriteArgs, OverwriteReceipt, REWIND_CONFIRM_LIMIT,
