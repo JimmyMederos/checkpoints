@@ -296,6 +296,31 @@ fn redo_does_not_make_a_head_again_that_undo_kept_and_that_is_gone_since() {
     stays_gone(&store, &redone(&store), Some(&first));
 }
 
+/// `redo` of a first save finds the head that the undo did not delete, or that a run
+/// made again: it stays as it is, with its promotion, and `redo` says so.
+#[test]
+fn redo_of_a_first_save_leaves_a_head_with_newer_saves() {
+    for is_gone_between in [false, true] {
+        let store = store("auto-first-kept");
+        let mut saves = Saves(&store, 0);
+        let first = saves.hand("one");
+        saves.run("two");
+        if is_gone_between {
+            closed(&store);
+        }
+        undone(&store);
+        let newest = saves.run("three");
+        let publisher = store.publisher();
+        HeadStore::new(&publisher).set_promoted(HEAD, true).unwrap();
+        assert_eq!(kept(&redone(&store)), Some(Some(first)));
+        assert_eq!(store.tip(), Some(newest));
+        let reader = checkpoint_history::StoreReader::new(&store.root);
+        let head = reader.heads.read(HEAD).unwrap();
+        let promoted = head.as_object().unwrap().get("promoted").cloned();
+        assert_eq!(promoted, Some(JsonValue::Bool(true)));
+    }
+}
+
 /// It was the current head then: the pointer stays where it is.
 #[test]
 fn undo_goes_on_past_a_save_on_a_current_head_that_is_gone() {

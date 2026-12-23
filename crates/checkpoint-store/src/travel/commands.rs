@@ -305,14 +305,16 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             .and_then(JsonValue::as_object)
             .cloned()
             .unwrap_or_default();
-        // Redo makes a workspace's head again only if the undo deleted it. Where it
-        // did not, the head was left as the entry had it.
+        // Redo makes a workspace's head again only if the undo deleted it. One that is
+        // gone, but not by that, was left as the entry had it. One that is there is
+        // held against what the undo left of it.
         let of = |state: &JsonObject| state.get("heads")?.as_object().cloned();
         let mut heads_left = of(&left).unwrap_or_default();
         let deleted = deleted_by_undo(&journal.scan_past_damage()?.rows, seq);
         for (name, was) in of(&forward).unwrap_or_default().iter() {
             if heads_left.get(name).is_none_or(JsonValue::is_null)
                 && !deleted.iter().any(|head| head == name)
+                && !heads.exists(name)?
             {
                 heads_left.set(name, was.clone());
             }
