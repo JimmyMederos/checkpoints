@@ -1190,8 +1190,10 @@ person decides. These are the two answers. ckpt never runs either by itself.
   and the head verbs (`fork`, `overwrite`, `delete`, `undo`, `redo`, `ws save`,
   a `load` that only moves the pointer) and `gc --yes` hold the same guard,
   shared, for the whole of their run, so a restore cannot begin in the middle of
-  a save or a collection, nor one of them in the middle of a restore. Dry runs only look: any number of
-  them can run beside each other and beside a save.
+  a save or a collection, nor one of them in the middle of a restore. A restore
+  waits up to 10 seconds for such a command to end (less, if `--lock-timeout` is
+  shorter), and says so after one; another restore it does not wait for. Dry runs
+  only look: any number of them can run beside each other and beside a save.
 - A resolution that stops after its rescue names that rescue (head and
   checkpoint, and `rescue_head` / `rescue_ref` in `--json` `details`), and
   `--abort` lists every rescue the record keeps. `take --abort` says what it

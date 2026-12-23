@@ -19,6 +19,10 @@
   not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
   head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
+- **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
+  refused `restore/another-restore-running` when a save of the same store was at work just
+  then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is
+  shorter. While another restore runs they are refused at once, as before.
 - **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
   H218). A reclaim that stopped just before its first delete had already marked the head as
   the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when

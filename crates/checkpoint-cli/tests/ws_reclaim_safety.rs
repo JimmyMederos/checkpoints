@@ -727,10 +727,9 @@ fn ws_reclaim_is_refused_while_a_restore_is_running_and_excludes_one_while_it_wo
     let output = child.wait_with_output().unwrap();
     assert_eq!(output.status.code(), Some(0));
 
-    // And the reclaim, holding the guard, is not overtaken by a restore: the
-    // restore paused-free attempt below runs while a reclaim is paused.
+    // And a restore does not overtake a paused reclaim, which holds the guard.
     let during = || {
-        let out = sb.ckpt(&["restore-files", "main", "--yes", "--confirm-unusual"]);
+        let out = sb.ckpt(&["restore-files", "main", "--yes", "--lock-timeout=0"]);
         assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
         assert!(
             out.stderr.contains("restore/another-restore-running"),
@@ -2258,6 +2257,7 @@ fn a_restore_cannot_begin_while_a_workspace_is_being_saved() {
                 "--accept-different-root",
                 "--yes",
                 "--confirm-unusual",
+                "--lock-timeout=0",
             ]);
             refused = Some((
                 attempt.code,
