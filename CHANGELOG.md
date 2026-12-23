@@ -22,7 +22,7 @@
 - **`ckpt protect --auto` does that every 2 minutes** (HAZARDS H220), with a systemd timer of
   your account for the project. It is off until you ask for it, shows the two files that it
   writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
-  whether anything runs by itself, and whether the last run came to its end.
+  whether anything runs by itself, going by when a run last came to its end.
 - **A restore whose checkpoint is collected just before it begins changes nothing.** With a
   `ckpt gc --yes` between the plan and the start, `restore-files` and `take` of a checkpoint
   that nothing kept any more stopped part way: files were deleted, and what was to be written

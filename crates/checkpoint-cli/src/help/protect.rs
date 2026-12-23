@@ -32,8 +32,8 @@ The saves of a removed worktree are kept for 90 days, or as long as
 runs that by itself.
 --auto lets systemd do a run every 2 minutes, with a timer of your account for
 this project; it shows the two files that it writes for that. `off` stops the
-timer and deletes them; all saves stay. `status` says whether it runs, and
-whether the last run came to its end.
+timer and deletes them; all saves stay. `status` says whether it runs, going
+by when a run last came to its end.
 Nothing else is deleted, and Git's own commands neither wait for ckpt nor fail
 because of it. The project's own folder is saved by `ckpt save`.",
     flags: &[

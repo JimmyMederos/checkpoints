@@ -6,69 +6,68 @@
 //! of its rest: one that says otherwise was changed by hand, and is never written
 //! over or deleted (docs/HAZARDS.md H220).
 //!
-//! The service names the ckpt that wrote it. An update in its place is what runs
-//! from then on; one that was moved or deleted runs no more, and [`state`] says so.
+//! Whether that saves anything is not worked out from what systemd says of a unit:
+//! [`by_itself`] goes by when a run last came to its end.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use checkpoint_format::error::refusal;
-use checkpoint_format::{iso_ms_utc, parse_iso_ms_utc, sha256_hex, shell_quote, JsonObject};
+use checkpoint_format::{parse_iso_ms_utc, sha256_hex, shell_quote, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::{real_path, same_path};
 use checkpoint_reconcile::restore_command::fenced;
 use checkpoint_workspace::session::{systemctl, user_systemd};
 
+use crate::args::ParsedArgs;
+use crate::emit::emit;
 use crate::log_view::age;
+use crate::protect_verb::refused;
 use crate::store::{now_ms, CliError, DEFAULT_STORE_DIR};
 
 const PREFIX: &str = "ckpt-protect-";
-const SERVICE: &str = "service";
-const TIMER: &str = "timer";
 /// systemd takes no file with this name for a unit.
-const TMP: &str = ".tmp";
+const TMP: &str = "tmp";
 const SEAL: &str = "# `ckpt protect --auto` wrote this and `ckpt protect off` deletes it, unless \
                     it was changed. sha256 of the rest: ";
 const STORE_LINE: &str = "# store: ";
-const CKPT_LINE: &str = "# ckpt: ";
-const AUTO: &str = "`ckpt protect --auto`";
-
-fn refused(code: &'static str, message: String) -> CliError {
-    refusal(code, message, JsonObject::new()).into()
-}
+/// A run that ended longer ago than this (ms) is not one of a timer that works.
+const RECENT: i64 = 10 * 60 * 1000;
 
 /// What is at the path of a unit file.
 enum Unit {
     Absent,
-    /// As ckpt wrote it: what follows the checksum.
+    /// As ckpt wrote it.
     Ours(String),
-    /// Changed, a link, or not to be read.
+    /// Changed, or no file.
     Foreign,
 }
 
-fn read(path: &Path) -> Unit {
+fn read(path: &Path) -> Result<Unit, String> {
     match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Unit::Absent,
-        Ok(meta) if meta.is_file() => {}
-        _ => return Unit::Foreign,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Unit::Absent),
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+        Ok(meta) if !meta.is_file() => return Ok(Unit::Foreign),
+        Ok(_) => {}
     }
     // waits: no, `ckpt protect` is refused on Windows.
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    match text.strip_prefix(SEAL).and_then(|t| t.split_once('\n')) {
-        Some((sum, rest)) if sum == sha256_hex(rest.as_bytes()) => Unit::Ours(rest.to_string()),
+    let sealed = text.strip_prefix(SEAL).and_then(|t| t.split_once('\n'));
+    Ok(match sealed {
+        Some((sum, rest)) if sum == sha256_hex(rest.as_bytes()) => Unit::Ours(text),
         _ => Unit::Foreign,
-    }
-}
-
-fn sealed(rest: &str) -> String {
-    format!("{SEAL}{}\n{rest}", sha256_hex(rest.as_bytes()))
+    })
 }
 
 /// Put `text` at `path`, whole or not at all.
 fn put(path: &Path, text: &str) -> Result<(), String> {
-    let new = PathBuf::from(format!("{}.{}{TMP}", path.display(), std::process::id()));
+    let new = path.with_extension(format!("{}.{TMP}", std::process::id()));
     // waits: no, `ckpt protect` is refused on Windows.
     let put = std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path));
-    put.map_err(|err| format!("{}: {err}", path.display()))
+    put.map_err(|err| {
+        // waits: no, `ckpt protect` is refused on Windows.
+        let _ = std::fs::remove_file(&new);
+        format!("{}: {err}", path.display())
+    })
 }
 
 /// Where the user's own units are.
@@ -131,22 +130,12 @@ fn systemd(args: &[&str]) -> Result<String, String> {
     })
 }
 
-/// Whether a project is saved by itself, for a person.
-pub(crate) struct State {
-    /// `None`: it cannot be told.
-    pub on: Option<bool>,
-    pub said: String,
-    /// The ckpt that the timer runs, if it is not there.
-    ckpt_gone: Option<PathBuf>,
-    /// When (ms) systemd last began a run that is not at work any more.
-    began: Option<i64>,
-    service: String,
-}
-
 /// The timer of one project.
-pub(crate) struct Timer {
-    pub store: PathBuf,
+struct Timer {
+    store: PathBuf,
     name: String,
+    unit: String,
+    dir: PathBuf,
     /// The timer's file and the service's.
     files: [PathBuf; 2],
 }
@@ -154,131 +143,143 @@ pub(crate) struct Timer {
 impl Timer {
     /// Of the project whose folder is `project`, with its links resolved. `None`:
     /// where the user's units are is not known.
-    fn find(project: &Path) -> Option<Timer> {
+    fn of(project: &Path) -> Option<Timer> {
         let store = project.join(DEFAULT_STORE_DIR);
         let hash = sha256_hex(store.as_os_str().as_encoded_bytes());
         let name = format!("{PREFIX}{}", &hash[..16]);
-        let dir = units()?;
-        let files = [TIMER, SERVICE].map(|kind| dir.join(format!("{name}.{kind}")));
-        Some(Timer { store, name, files })
-    }
-
-    pub(crate) fn of(project: &Path) -> Result<Timer, CliError> {
-        Self::find(project).ok_or_else(|| cannot_name("the home folder", "is not known"))
+        let (unit, dir) = (format!("{name}.timer"), units()?);
+        let files = [dir.join(&unit), dir.join(format!("{name}.service"))];
+        Some(Timer {
+            store,
+            name,
+            unit,
+            dir,
+            files,
+        })
     }
 
     /// What the two files are to say.
     fn texts(&self) -> Result<[String; 2], CliError> {
-        let (ckpt, store) = (this_ckpt()?, setting(&self.store)?);
-        let run = setting(&ckpt)?;
-        if run.contains(['$', '"', '\'', '\\']) {
+        let (ckpt, store) = (setting(&this_ckpt()?)?, setting(&self.store)?);
+        if ckpt.contains(['$', '"', '\'', '\\']) {
             let why = "has a `$`, a quote or a backslash in its path";
-            return Err(cannot_name(&format!("this ckpt, {},", ckpt.display()), why));
+            return Err(cannot_name(&format!("this ckpt, {ckpt},"), why));
         }
         let git = on_path("git").next();
         let git = git.as_deref().and_then(Path::parent);
         let git = git.ok_or_else(|| cannot_name("git", "is in no absolute folder of PATH"))?;
         let path = format!("PATH={}:/usr/local/bin:/usr/bin:/bin", setting(git)?);
         let unit = format!(
-            "{STORE_LINE}{}\n{CKPT_LINE}{}\n[Unit]\nDescription=ckpt protect --run for {store}\n",
-            self.store.display(),
-            ckpt.display()
+            "{STORE_LINE}{}\n[Unit]\nDescription=ckpt protect --run for {store}\n",
+            self.store.display()
         );
         let timer =
             "[Timer]\nOnCalendar=*:0/2\nAccuracySec=15s\n\n[Install]\nWantedBy=timers.target";
         // Exit 1: a worktree is not protected, often because Git is just making it.
-        let limits = "SuccessExitStatus=1\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=1h";
+        let limits = "SuccessExitStatus=1\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=1h\n\
+                      StandardOutput=null";
         let service = format!(
-            "ConditionPathIsDirectory={store}\n\n[Service]\nType=oneshot\nWorkingDirectory={store}\n\
-             Environment={}\nExecStart={} protect --run --store {}\n{limits}",
+            "ConditionPathIsDirectory={store}\n\n[Service]\nType=oneshot\n\
+             WorkingDirectory={store}\nEnvironment={}\n\
+             ExecStart={} protect --run --store {}\n{limits}",
             quoted(&path),
-            quoted(&run),
+            quoted(&ckpt),
             quoted(&store).replace('$', "$$"),
         );
-        Ok([format!("{unit}\n{timer}\n"), format!("{unit}{service}\n")])
+        let texts = [format!("{unit}\n{timer}\n"), format!("{unit}{service}\n")];
+        Ok(texts.map(|text| format!("{SEAL}{}\n{text}", sha256_hex(text.as_bytes()))))
     }
 
-    /// Write both files and start the timer, or leave all as it was. What was written.
-    pub(crate) fn switch_on(&self) -> Result<Vec<(&Path, String)>, CliError> {
-        let new = self.texts()?.map(|text| sealed(&text));
-        let before = self.files.each_ref().map(|file| read(file));
-        let is_foreign = |unit: &Unit| matches!(unit, Unit::Foreign);
-        if let Some(at) = before.iter().position(is_foreign) {
-            let file = self.files[at].display();
-            return Err(refused(
-                "protect/auto-edited",
-                format!(
-                    "{file} is not as ckpt wrote it, and is left alone. Nothing was changed. Move \
-                     it away and run this again; a change of yours is safe in {file}.d/, where \
-                     `systemctl --user edit` puts it"
-                ),
-            ));
-        }
-        user_systemd().map_err(|why| self.no_systemd(&why))?;
-        let [timer, service] = &self.files;
-        let unit = format!("{}.{TIMER}", self.name);
-        let start = || {
-            let dir = timer.parent().unwrap_or(timer);
-            std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
-            put(service, &new[1])?;
-            put(timer, &new[0])?;
-            systemd(&["daemon-reload"])?;
-            systemd(&["enable", "--now", &unit])?;
-            let is_on = self.ask()?.0;
-            is_on
-                .then_some(())
-                .ok_or("the timer does not run".to_string())
+    /// Keep every other `--auto` and `off` out. `None`: there is no folder of units.
+    fn lock(&self) -> Result<Option<std::fs::File>, String> {
+        // waits: no, `ckpt protect` is refused on Windows.
+        let dir = match std::fs::File::open(&self.dir) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            dir => dir.and_then(|dir| dir.try_lock().map(|()| dir).map_err(Into::into)),
         };
-        if let Err(why) = start() {
-            if matches!(before[0], Unit::Absent) {
-                let _ = systemd(&["disable", "--now", &unit]);
+        let failed = |err| format!("{} cannot be locked: {err}", self.dir.display());
+        dir.map(Some).map_err(failed)
+    }
+
+    /// Write both files and start the timer. When that fails, one that was not on
+    /// before is taken away.
+    fn switch_on(&self) -> Result<[String; 2], CliError> {
+        let texts = self.texts()?;
+        let refuse = |why: String| self.failed(&why, "Nothing was changed");
+        user_systemd().map_err(refuse)?;
+        let made = std::fs::create_dir_all(&self.dir);
+        made.map_err(|err| refuse(format!("{}: {err}", self.dir.display())))?;
+        let _lock = self.lock().map_err(refuse)?;
+        let was_on = self.is_on().map_err(refuse)?;
+        for file in &self.files {
+            if matches!(read(file).map_err(refuse)?, Unit::Foreign) {
+                let file = file.display();
+                return Err(refused(
+                    "protect/auto-edited",
+                    format!(
+                        "{file} is not as ckpt wrote it. Nothing was changed. Move it away and run \
+                         this again; a change of yours is safe in {file}.d/, where `systemctl \
+                         --user edit` puts it"
+                    ),
+                ));
             }
-            for (file, before) in self.files.iter().zip(&before) {
-                let _ = match before {
-                    Unit::Ours(text) => put(file, &sealed(text)),
-                    // waits: no, `ckpt protect` is refused on Windows.
-                    _ => std::fs::remove_file(file).map_err(|err| err.to_string()),
-                };
-            }
-            let _ = systemd(&["daemon-reload"]);
-            return Err(self.no_systemd(&why));
         }
-        let files = self.files.iter().map(PathBuf::as_path);
-        Ok(files.zip(new).collect())
+        let start = || {
+            for (file, text) in self.files.iter().zip(&texts).rev() {
+                put(file, text)?;
+            }
+            systemd(&["daemon-reload"])?;
+            systemd(&["enable", "--now", &self.unit])?;
+            let is_on = self.is_on()?;
+            is_on.then_some(()).ok_or("it does not run".to_string())
+        };
+        start().map_err(|why| {
+            if was_on {
+                return self.failed(&why, "The timer that was on before is left as it is");
+            }
+            let left = match self.take_away() {
+                Ok(_) => "Nothing of it is left".to_string(),
+                Err(why) => format!("`ckpt protect off` is to take it away ({why})"),
+            };
+            self.failed(&why, &left)
+        })?;
+        Ok(texts)
     }
 
     /// Stop the timer, and delete what is as ckpt wrote it. What of it is left.
-    pub(crate) fn switch_off(&self) -> Result<Vec<PathBuf>, CliError> {
-        let unit = format!("{}.{TIMER}", self.name);
-        let is_absent = |file: &PathBuf| matches!(read(file), Unit::Absent);
+    fn take_away(&self) -> Result<Vec<PathBuf>, String> {
+        let is_there = |file| Ok::<_, String>(!matches!(read(file)?, Unit::Absent));
+        let [timer, service] = &self.files;
+        let (has_timer, has_service) = (is_there(timer)?, is_there(service)?);
         // `disable` wants the file; without it the timer can run all the same.
-        let said = if is_absent(&self.files[0]) {
-            systemd(&["stop", &unit])
+        let stop: &[&str] = if has_timer {
+            &["disable", "--now", &self.unit]
         } else {
-            systemd(&["disable", "--now", &unit])
+            &["stop", &self.unit]
         };
-        match self.ask() {
-            Ok((false, _)) => {}
-            Err(_) if self.files.iter().all(is_absent) => {}
-            asked => {
-                let why = said.err().or(asked.err()).unwrap_or_default();
-                return Err(self.no_systemd(&why));
-            }
+        let failed = systemd(stop).err();
+        let failed = match self.is_on() {
+            Ok(false) => failed.filter(|_| has_timer),
+            Ok(true) => failed.or(Some("the timer still runs".to_string())),
+            Err(why) => Some(why).filter(|_| has_timer || has_service),
+        };
+        if let Some(why) = failed {
+            return Err(why);
         }
         let mut left = Vec::new();
-        let dir = self.files[0]
-            .parent()
-            .and_then(|dir| std::fs::read_dir(dir).ok());
-        for entry in dir.into_iter().flatten().flatten() {
+        // waits: no, `ckpt protect` is refused on Windows.
+        for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name());
             let name = name.to_string_lossy();
             if !name.starts_with(&format!("{}.", self.name)) {
                 continue;
             }
             // One of an `--auto` that was killed, too.
-            if name.ends_with(TMP) || matches!(read(&path), Unit::Ours(_)) {
-                // waits: no, `ckpt protect` is refused on Windows.
-                std::fs::remove_file(&path)?;
+            let is_new = name.ends_with(TMP) && entry.file_type().is_ok_and(|t| t.is_file());
+            if is_new || matches!(read(&path), Ok(Unit::Ours(_))) {
+                // waits: no, as above.
+                let gone = std::fs::remove_file(&path);
+                gone.map_err(|err| format!("{}: {err}", path.display()))?;
             } else {
                 left.push(path);
             }
@@ -287,104 +288,110 @@ impl Timer {
         Ok(left)
     }
 
-    fn no_systemd(&self, why: &str) -> CliError {
+    fn failed(&self, why: &str, left: &str) -> CliError {
         let store = shell_quote(&self.store.to_string_lossy());
+        let run = fenced(&format!("ckpt protect --run --store {store}"));
         refused(
-            "protect/no-systemd",
+            "protect/no-timer",
             format!(
-                "that did not work: {why}. The timer's files are as they were. This needs a \
-                 login session of your own account, with systemd in it. Where there is none, let \
-                 something else repeat {}",
-                fenced(&format!("ckpt protect --run --store {store}"))
+                "that did not work: {why}. {left}. It needs a login session of your own account, \
+                 with systemd in it. Where there is none, let something else repeat {run}"
             ),
         )
     }
 
-    /// Whether the timer is on, and when (ms) systemd last began a run, if that is not
-    /// still at work.
-    fn ask(&self) -> Result<(bool, Option<i64>), String> {
-        let show = |kind| {
-            let unit = format!("{}.{kind}", self.name);
-            let what = "--property=ActiveState,ExecMainStartTimestamp";
-            let said = systemd(&["show", what, &unit])?;
-            let field = |key| {
-                said.lines()
-                    .find_map(|l| Some(l.strip_prefix(key)?.to_string()))
-            };
-            let state = field("ActiveState=").ok_or(format!("nothing is said of {unit}"))?;
-            Ok::<_, String>((state, field("ExecMainStartTimestamp=")))
-        };
-        let ((timer, _), (service, began)) = (show(TIMER)?, show(SERVICE)?);
-        // `Tue 2026-12-22 16:42:01 UTC`
-        let words: Vec<_> = began.iter().flat_map(|at| at.split(' ')).collect();
-        let began = match words[..] {
-            [_, day, time, "UTC"] => parse_iso_ms_utc(&format!("{day}T{time}.000Z")),
-            _ => None,
-        };
-        let has_ended = ["inactive", "failed"].contains(&service.as_str());
-        let is_off = ["inactive", "failed"].contains(&timer.as_str());
-        Ok((!is_off, began.filter(|_| has_ended)))
+    /// `Err`: it cannot be told.
+    fn is_on(&self) -> Result<bool, String> {
+        let said = systemd(&["show", "--property=LoadState,ActiveState", &self.unit])?;
+        let is = |what: &str| said.lines().any(|line| line == what);
+        if is("ActiveState=inactive") || is("ActiveState=failed") {
+            return Ok(false);
+        }
+        let is_on = is("LoadState=loaded") && is("ActiveState=active");
+        let said = said.trim().replace('\n', ", ");
+        is_on
+            .then_some(true)
+            .ok_or(format!("systemd says of {}: {said}", self.unit))
     }
 }
 
-/// Whether the project in `project` is saved by itself. systemd is asked only when a
-/// file of the timer is there.
-pub(crate) fn state(project: &Path) -> State {
-    let state = |on, said| State {
-        on,
-        said,
-        ckpt_gone: None,
-        began: None,
-        service: String::new(),
-    };
-    let off = format!("NOTHING RUNS THIS BY ITSELF: {AUTO} lets systemd do it every 2 minutes");
-    let is_there = |file: &PathBuf| !matches!(read(file), Unit::Absent);
-    let timer = Timer::find(project).filter(|timer| timer.files.iter().any(is_there));
-    let Some(timer) = timer else {
-        return state(Some(false), off);
-    };
-    let began = match timer.ask() {
-        Ok((true, began)) => began,
-        Ok((false, _)) => return state(Some(false), off),
-        Err(why) => {
-            let said = format!("WHETHER THIS RUNS BY ITSELF CANNOT BE TOLD: {why}");
-            return state(None, said);
+/// `--auto`, or else `off`, for the project in the folder `project`, which need not be
+/// there for `off`.
+pub(crate) fn switch(
+    parsed: &ParsedArgs,
+    project: &Path,
+    stdout: &mut impl Write,
+) -> Result<i32, CliError> {
+    let timer = Timer::of(project);
+    let timer = timer.ok_or_else(|| cannot_name("the home folder", "is not known"))?;
+    let (is_on, of) = (parsed.flag_bool("auto"), project.display());
+    let mut lines = Vec::new();
+    let files = if is_on {
+        for (file, text) in timer.files.iter().zip(timer.switch_on()?) {
+            lines.push(format!("wrote {}", file.display()));
+            lines.extend(text.lines().map(|line| format!("  {line}")));
         }
+        lines.push(format!(
+            "\nBy these systemd saves the worktrees of {of} every 2 minutes, while you are logged \
+             in; after `loginctl enable-linger` always. `ckpt protect off` ends that and deletes \
+             both files"
+        ));
+        timer.files.to_vec()
+    } else {
+        let left = timer.lock().and_then(|_lock| timer.take_away());
+        let left = left.map_err(|why| timer.failed(&why, "Run this again to finish it"))?;
+        lines.push(format!(
+            "nothing saves the worktrees of {of} by itself. What was saved stays"
+        ));
+        let yours = |file: &PathBuf| format!("left, not as ckpt wrote it: {}", file.display());
+        lines.extend(left.iter().map(yours));
+        left
     };
-    let ckpt = match read(&timer.files[1]) {
-        Unit::Ours(text) => {
-            let mut lines = text.lines();
-            lines.find_map(|line| line.strip_prefix(CKPT_LINE).map(PathBuf::from))
-        }
-        _ => None,
-    };
-    State {
-        on: Some(true),
-        said: "runs by itself every 2 minutes (`ckpt protect off` ends that)".to_string(),
-        ckpt_gone: ckpt.filter(|ckpt| !ckpt.is_file()),
-        began,
-        service: format!("{}.{SERVICE}", timer.name),
-    }
+    let path = |path: &PathBuf| JsonValue::from(path.to_string_lossy().as_ref());
+    let doc = JsonObject::from([
+        ("schema", JsonValue::Int(1)),
+        ("store", path(&timer.store)),
+        ("timer", JsonValue::Bool(is_on)),
+        ("files", JsonValue::Array(files.iter().map(path).collect())),
+    ]);
+    emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+    Ok(0)
 }
 
-impl State {
-    /// Why no run comes to its end. `last`: when the last whole run began, of those that
-    /// ended, read after [`state`] was: else one that ended meanwhile is called missed.
-    pub(crate) fn problem(&self, last: Option<&str>) -> Option<String> {
-        if let Some(ckpt) = &self.ckpt_gone {
-            let ckpt = ckpt.display();
-            return Some(format!(
-                "NO RUN CAN START: {ckpt} is not there. {AUTO} makes it this ckpt"
-            ));
-        }
-        let last = last.and_then(parse_iso_ms_utc);
-        let began = self.began.filter(|&began| Some(began) > last)?;
-        Some(format!(
-            "THE LAST RUN DID NOT FINISH ({}): {} says why",
-            age(Some(&iso_ms_utc(began)), now_ms()),
-            fenced(&format!("journalctl --user -n 20 -u {}", self.service))
-        ))
+/// Whether the project in `project` is saved by itself (`None`: it cannot be told), and
+/// that in words. `last`: when a run over all its worktrees last came to its end. systemd
+/// is asked only when a file of the timer is there.
+pub(crate) fn by_itself(project: &Path, last: Option<&str>) -> (Option<bool>, String) {
+    let is_there = |file: &PathBuf| !matches!(read(file), Ok(Unit::Absent));
+    let timer = Timer::of(project).filter(|timer| timer.files.iter().any(is_there));
+    let is_on = timer.as_ref().map_or(Ok(false), Timer::is_on);
+    let Some(timer) = timer.filter(|_| is_on != Ok(false)) else {
+        let auto = "`ckpt protect --auto` lets systemd do it every 2 minutes";
+        return (Some(false), format!("NOTHING RUNS THIS BY ITSELF: {auto}"));
+    };
+    if let Err(why) = is_on {
+        let said = format!("WHETHER THIS RUNS BY ITSELF CANNOT BE TOLD: {why}");
+        return (None, said);
     }
+    let now = now_ms();
+    let ago = last.and_then(parse_iso_ms_utc).map(|at| now as i64 - at);
+    if ago.is_some_and(|ago| (0..=RECENT).contains(&ago)) {
+        let ago = age(last, now);
+        return (
+            Some(true),
+            format!("runs by itself every 2 minutes, last {ago}"),
+        );
+    }
+    let since = last.map_or("YET".to_string(), |last| format!("SINCE {last}"));
+    let why = fenced(&format!(
+        "journalctl --user -n 20 -u {}.service",
+        timer.name
+    ));
+    let said = format!(
+        "THE TIMER IS ON, BUT NO RUN CAME TO ITS END {since}: {why} says why. For 2 minutes after \
+         the computer slept, or the timer was switched on, that is normal"
+    );
+    (Some(false), said)
 }
 
 /// The timers whose store is not there: of a project that was moved or deleted, or on
@@ -394,7 +401,7 @@ pub(crate) fn strays() -> Vec<String> {
     let files = entries.into_iter().flatten().flatten();
     let files = files.filter(|file| file.file_name().to_string_lossy().starts_with(PREFIX));
     let store = |file: std::fs::DirEntry| match read(&file.path()) {
-        Unit::Ours(text) => Some(text.lines().next()?.strip_prefix(STORE_LINE)?.to_string()),
+        Ok(Unit::Ours(text)) => Some(text.lines().nth(1)?.strip_prefix(STORE_LINE)?.to_string()),
         _ => None,
     };
     let stores: BTreeSet<String> = files.filter_map(store).collect();

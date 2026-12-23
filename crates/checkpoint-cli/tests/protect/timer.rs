@@ -3,7 +3,8 @@
 
 use super::*;
 
-/// What systemd would do with the two units, in files beside it. `mode` makes it fail.
+/// What systemd would do with the two units, in files beside it. `mode` makes it fail,
+/// and `on-<verb>` is done before.
 const SYSTEMCTL: &str = r#"#!/bin/sh
 here=${0%/*}
 echo "$*" >> "$here/calls"
@@ -13,22 +14,30 @@ mode=$(cat "$here/mode" 2>/dev/null)
 [ "$1" = --user ] || exit 99
 shift
 units=$XDG_CONFIG_HOME/systemd/user
+[ -f "$here/on-$1" ] && . "$here/on-$1"
+no() { echo 'Access denied' >&2; exit 1; }
 case "$*" in
   "show --property=Version --value") echo 259 ;;
-  "show --property=ActiveState,ExecMainStartTimestamp "*)
-    [ "$TZ" = UTC ] || exit 99
-    case $3 in *.service) [ -f "$here/on-show" ] && . "$here/on-show" ;; esac
-    echo "ActiveState=$(cat "$here/$3" 2>/dev/null || echo inactive)"
-    echo "ExecMainStartTimestamp=$(cat "$here/$3.began" 2>/dev/null)" ;;
+  "show --property=LoadState,ActiveState "*)
+    load=not-found
+    [ -s "$here/$3" ] && load=loaded
+    [ -f "$here/load" ] && load=$(cat "$here/load")
+    echo "LoadState=$load"
+    echo "ActiveState=$(cat "$here/$3" 2>/dev/null || echo inactive)" ;;
   daemon-reload) ;;
   "enable --now "*)
-    [ "$mode" = no-enable ] && { echo 'Access denied' >&2; exit 1; }
+    [ "$mode" = no-enable ] && no
     [ -f "$units/$3" ] && [ -f "$units/${3%timer}service" ] || exit 1
-    echo active > "$here/$3" ;;
-  "disable --now "*) [ -e "$units/$3" ] || exit 1; echo inactive > "$here/$3" ;;
+    echo active > "$here/$3"
+    [ "$mode" = half-enable ] && no ;;
+  "disable --now "*)
+    [ -e "$units/$3" ] || exit 1
+    [ "$mode" = no-disable ] && no
+    [ "$mode" = deaf ] || echo inactive > "$here/$3" ;;
   "stop "*) [ -f "$here/$2" ] || exit 5; echo inactive > "$here/$2" ;;
   *) exit 99 ;;
 esac
+exit 0
 "#;
 
 /// Give `command` a home of its own, the stand-in, and no way to a real systemd.
@@ -76,7 +85,7 @@ impl World {
 
     fn auto(&self) {
         let doc = self.doc(&["protect", "--auto"], 0);
-        assert_eq!(get(&doc, &["by_itself"]).as_bool(), Some(true));
+        assert_eq!(get(&doc, &["timer"]).as_bool(), Some(true));
     }
 
     fn refused(&self, args: &[&str], code: &str) -> String {
@@ -86,22 +95,38 @@ impl World {
         out.stderr
     }
 
-    /// `by_itself` of `status`, and the problem it names.
+    /// `by_itself` of `status`, and that in words.
     fn by_itself(&self) -> (Option<bool>, String) {
         let doc = self.status(0);
-        let problem = get(&doc, &["by_itself_problem"]).as_str();
-        let on = get(&doc, &["by_itself"]).as_bool();
-        (on, problem.unwrap_or_default().to_string())
+        let said = text(&doc, &["by_itself_said"]).to_string();
+        (get(&doc, &["by_itself"]).as_bool(), said)
     }
 
-    /// systemd says that it began a run at `at` (ms), and how that is now.
-    fn began(&self, service: &Path, state: &str, at: i64) {
-        let name = service.file_name().unwrap().to_str().unwrap();
-        let text = checkpoint_format::iso_ms_utc(at);
-        let (day, time) = text[..19].split_once('T').unwrap();
-        fs::write(self.at("systemd-bin").join(name), state).unwrap();
-        let began = self.at("systemd-bin").join(format!("{name}.began"));
-        fs::write(began, format!("Tue {day} {time} UTC")).unwrap();
+    /// What systemd says of `unit`.
+    fn is(&self, unit: &Path, state: &str) {
+        let file = self.at("systemd-bin").join(unit.file_name().unwrap());
+        fs::write(file, state).unwrap();
+    }
+
+    fn state_of(&self, unit: &Path) -> String {
+        read(&self.at("systemd-bin").join(unit.file_name().unwrap()))
+    }
+
+    /// Before systemd does `verb`, `script` is run.
+    fn on(&self, verb: &str, script: &str) {
+        fs::write(self.at(&format!("systemd-bin/on-{verb}")), script).unwrap();
+    }
+
+    /// Let the last whole run have ended `minutes` ago.
+    fn last_run(&self, minutes: i64) -> String {
+        let file = self.store().join("workspaces/protect.json");
+        let status = self.status(0);
+        let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+        let at = i64::try_from(now.as_millis()).unwrap() - minutes * 60_000;
+        let at = checkpoint_format::iso_ms_utc(at);
+        let seen = read(&file).replace(text(&status, &["last_run_at"]), &at);
+        fs::write(&file, seen).unwrap();
+        at
     }
 
     /// `program`, another ckpt, as [`World::command`] has this one.
@@ -131,7 +156,7 @@ fn a_timer_is_made_only_when_asked_for_and_goes_without_a_trace() {
     let out = world.ckpt(&["protect", "status"]);
     let first = out.stdout.lines().next().unwrap();
     assert!(first.starts_with("NOTHING RUNS THIS BY ITSELF"), "{first}");
-    assert_eq!(world.by_itself(), (Some(false), String::new()));
+    assert_eq!(world.by_itself().0, Some(false));
     assert_eq!(world.calls(), "");
     assert!(!world.at("home/config").exists());
 
@@ -147,6 +172,7 @@ fn a_timer_is_made_only_when_asked_for_and_goes_without_a_trace() {
         "SuccessExitStatus=1\n",
         "Nice=19\n",
         "IOSchedulingClass=idle\n",
+        "StandardOutput=null\n",
     ] {
         assert!(text.contains(said), "{said}: {text}");
     }
@@ -159,7 +185,7 @@ fn a_timer_is_made_only_when_asked_for_and_goes_without_a_trace() {
     let name = timer.file_name().unwrap().to_str().unwrap();
     let start = format!("--user enable --now {name}\n");
     assert!(world.calls().contains(&start), "{}", world.calls());
-    assert_eq!(world.by_itself(), (Some(true), String::new()));
+    assert_eq!(world.by_itself().0, Some(true));
     let last = world.ckpt(&["protect"]).stdout;
     let last = last.lines().last().unwrap();
     assert!(last.starts_with("runs by itself every 2 minutes"), "{last}");
@@ -169,9 +195,9 @@ fn a_timer_is_made_only_when_asked_for_and_goes_without_a_trace() {
     assert_eq!(read(&service), text);
     for _ in 0..2 {
         let doc = world.doc(&["protect", "off"], 0);
-        assert_eq!(get(&doc, &["by_itself"]).as_bool(), Some(false));
+        assert_eq!(get(&doc, &["timer"]).as_bool(), Some(false));
         assert_eq!(world.units(), Vec::<PathBuf>::new());
-        assert_eq!(world.by_itself(), (Some(false), String::new()));
+        assert_eq!(world.by_itself().0, Some(false));
     }
     assert_eq!(read(&world.at("systemd-bin").join(name)), "inactive\n");
     assert_eq!(world.head_file("main", ".env"), "SECRET=app\n");
@@ -257,7 +283,7 @@ fn without_a_systemd_that_answers_nothing_is_left_behind() {
         let out = auto.current_dir(world.app()).output().unwrap();
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{mode}: {said}");
-        for part in ["protect/no-systemd", "ckpt protect --run --store"] {
+        for part in ["protect/no-timer", "ckpt protect --run --store"] {
             assert!(said.contains(part), "{mode}: {said}");
         }
         assert_eq!(world.units(), Vec::<PathBuf>::new(), "{mode}");
@@ -282,9 +308,9 @@ fn without_a_systemd_that_answers_nothing_is_left_behind() {
     let before = world.both().map(|file| read(&file));
     world.mode("no-bus");
     assert_eq!(world.by_itself().0, None);
-    world.refused(&["protect", "off"], "protect/no-systemd");
+    world.refused(&["protect", "off"], "protect/no-timer");
     world.mode("no-enable");
-    world.refused(&["protect", "--auto"], "protect/no-systemd");
+    world.refused(&["protect", "--auto"], "protect/no-timer");
     assert_eq!(world.both().map(|file| read(&file)), before);
     assert_eq!(world.by_itself().0, Some(true));
 }
@@ -388,11 +414,183 @@ fn a_path_is_written_as_systemd_reads_it_or_refused() {
     assert_eq!(world.units(), Vec::<PathBuf>::new());
 }
 
+/// The one thing that counts is when a run last came to its end, whatever systemd says
+/// of the service: masked, failed, at work for an hour, or with a ckpt that is gone.
 #[test]
-fn status_says_when_the_runs_of_the_timer_do_not_end() {
+fn status_goes_by_the_last_run_that_ended() {
     let world = World::new("timer-last");
     world.set_up();
-    // Found in PATH under a name that an update leads to another file.
+    world.auto();
+    let [_, timer] = world.both();
+    let (on, said) = world.by_itself();
+    assert_eq!(on, Some(true));
+    let works = "runs by itself every 2 minutes, last ";
+    assert!(said.starts_with(works), "{said}");
+    world.last_run(9);
+    assert_eq!(world.by_itself().1, format!("{works}9m ago"));
+    // Too old, and of a clock that was set back since.
+    for minutes in [11, -60] {
+        let at = world.last_run(minutes);
+        let (on, said) = world.by_itself();
+        assert_eq!(on, Some(false), "{said}");
+        for part in [
+            &at,
+            "NO RUN CAME TO ITS END",
+            "journalctl --user",
+            ".service",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+    fs::remove_file(world.store().join("workspaces/protect.json")).unwrap();
+    let said = world.ckpt(&["protect", "status"]).stdout;
+    assert!(said.contains("NO RUN CAME TO ITS END YET"), "{said}");
+
+    world.run(0);
+    assert_eq!(world.by_itself().0, Some(true));
+    for state in ["deactivating", "maintenance", ""] {
+        world.is(&timer, state);
+        let (on, said) = world.by_itself();
+        assert_eq!(on, None, "{state}");
+        assert!(said.contains("CANNOT BE TOLD"), "{said}");
+    }
+    world.is(&timer, "active");
+    fs::write(world.at("systemd-bin/load"), "bad-setting").unwrap();
+    assert_eq!(world.by_itself().0, None);
+    world.is(&timer, "failed");
+    assert_eq!(world.by_itself().0, Some(false));
+}
+
+/// Not when it began: a tick of the timer beside a long run would look like one that
+/// was missed, and a run of an hour like an old one.
+#[test]
+fn the_last_run_is_when_it_ended() {
+    let world = World::new("timer-ended");
+    world.set_up();
+    fs::write(world.at("one").join(".env"), "2").unwrap();
+    world.run(0);
+    let status = world.status(0);
+    let saved = text(row(&status, "one"), &["saved_at"]);
+    assert!(text(&status, &["last_run_at"]) > saved, "{status:?}");
+}
+
+/// An `--auto` and an `off` at the same time would leave a timer without its files.
+#[test]
+fn one_at_a_time_changes_the_units() {
+    let world = World::new("timer-lock");
+    world.set_up();
+    world.auto();
+    let before = world.both().map(|file| read(&file));
+    let calls = world.calls();
+    let dir = fs::File::open(world.at("home/config/systemd/user")).unwrap();
+    dir.try_lock().unwrap();
+    for args in [["protect", "--auto"], ["protect", "off"]] {
+        world.refused(&args, "cannot be locked");
+    }
+    assert_eq!(world.both().map(|file| read(&file)), before);
+    let new = world.calls().split_off(calls.len());
+    assert!(!new.contains("able --now"), "{new}");
+    drop(dir);
+    assert_eq!(world.ckpt(&["protect", "off"]).code, 0);
+}
+
+/// systemd can take its time to answer, and the user edits a unit meanwhile.
+#[test]
+fn a_unit_that_is_changed_while_systemd_is_asked_is_kept() {
+    let world = World::new("timer-meanwhile");
+    world.set_up();
+    world.auto();
+    let [service, timer] = world.both();
+    let edit = format!("echo '# mine' >> '{}'\n", service.display());
+    let is_mine = || read(&service).ends_with("\n# mine\n");
+    world.on("show", &edit);
+    world.refused(&["protect", "--auto"], "protect/auto-edited");
+    assert!(is_mine());
+
+    // Or while it is started, and that fails.
+    world.on("show", "");
+    assert_eq!(world.ckpt(&["protect", "off"]).code, 0);
+    fs::remove_file(&service).unwrap();
+    world.on("enable", &edit);
+    world.mode("no-enable");
+    world.refused(&["protect", "--auto"], "protect/no-timer");
+    assert!(is_mine());
+    assert_eq!(world.units(), [service]);
+    assert!(!timer.exists());
+}
+
+#[test]
+fn what_failed_half_way_is_taken_back_or_said() {
+    let world = World::new("timer-halfway");
+    world.set_up();
+    world.auto();
+    let [service, timer] = world.both();
+    // Both files of an `--auto` that was killed, and a start that is no success.
+    world.is(&timer, "inactive");
+    world.mode("half-enable");
+    let said = world.refused(&["protect", "--auto"], "protect/no-timer");
+    assert!(said.contains("Nothing of it is left"), "{said}");
+    assert_eq!(world.units(), Vec::<PathBuf>::new());
+    assert_eq!(world.state_of(&timer), "inactive\n");
+
+    // `off` is not done while the timer would come back at the next login, or runs.
+    world.mode("");
+    world.auto();
+    for (mode, state, why) in [
+        ("no-disable", "inactive", "Access denied"),
+        ("deaf", "active", "the timer still runs"),
+    ] {
+        world.is(&timer, state);
+        world.mode(mode);
+        let said = world.refused(&["protect", "off"], "protect/no-timer");
+        assert!(said.contains(why), "{said}");
+        assert_eq!(world.both(), [service.clone(), timer.clone()]);
+    }
+
+    // No folder of units is not a unit that was changed.
+    world.mode("");
+    assert_eq!(world.ckpt(&["protect", "off"]).code, 0);
+    let dir = world.at("home/config/systemd/user");
+    fs::remove_dir(&dir).unwrap();
+    fs::write(&dir, "").unwrap();
+    world.refused(&["protect", "--auto"], "protect/no-timer");
+}
+
+/// The project is gone, and is named in another way than the timer has it.
+#[test]
+fn off_finds_the_timer_of_a_project_that_is_gone() {
+    let world = World::new("timer-gone");
+    let above = world.at("above");
+    fs::create_dir(&above).unwrap();
+    let link = world.at("link");
+    std::os::unix::fs::symlink(&above, &link).unwrap();
+    let home = world.at("home");
+    for store in [
+        "../above/in/app/.checkpoints",
+        "../link/in/app/.checkpoints",
+    ] {
+        let app = above.join("in/app");
+        fs::create_dir_all(&app).unwrap();
+        git(&app, &["init", "-q"]);
+        fs::write(app.join("a.txt"), "a\n").unwrap();
+        for args in [&["protect"][..], &["protect", "--auto"]] {
+            let out = world.ckpt_in(&app, args);
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        }
+        let [_, timer] = world.both();
+        fs::remove_dir_all(above.join("in")).unwrap();
+        let out = world.ckpt_in(&home, &["protect", "off", "--store", store]);
+        assert_eq!(out.code, 0, "{}", out.stderr);
+        assert_eq!(world.units(), Vec::<PathBuf>::new(), "{store}");
+        assert_eq!(world.state_of(&timer), "inactive\n");
+    }
+}
+
+/// A unit has the name that an update leads to another file, not that file.
+#[test]
+fn the_service_runs_ckpt_by_its_name_in_path() {
+    let world = World::new("timer-name");
+    world.set_up();
     let (bin, real) = (world.at("ckpt-bin"), world.at("ckpt-1.0"));
     fs::create_dir(&bin).unwrap();
     fs::copy(BIN, &real).unwrap();
@@ -408,38 +606,7 @@ fn status_says_when_the_runs_of_the_timer_do_not_end() {
     let [service, _] = world.both();
     let named = format!("ExecStart=\"{}\"", bin.join("ckpt").display());
     assert!(read(&service).contains(&named), "{}", read(&service));
-
-    let status = world.status(0);
-    let last = text(&status, &["last_run_at"]);
-    let last = checkpoint_format::parse_iso_ms_utc(last).unwrap();
-    world.began(&service, "inactive", last - 1000);
-    assert_eq!(world.by_itself(), (Some(true), String::new()));
-    // One that is at work is not one that failed.
-    world.began(&service, "activating", last + 120_000);
-    assert_eq!(world.by_itself(), (Some(true), String::new()));
-    world.began(&service, "failed", last + 120_000);
-    let (on, problem) = world.by_itself();
-    assert_eq!(on, Some(true));
-    let name = service.file_name().unwrap().to_str().unwrap();
-    for said in ["THE LAST RUN DID NOT FINISH", "journalctl --user", name] {
-        assert!(problem.contains(said), "{problem}");
-    }
-    // Nor is one that ends while systemd is asked.
-    let hook = world.at("systemd-bin/on-show");
-    let run = format!(
-        "date -u '+Tue %F %T UTC' > \"$here/$3.began\"\n(cd '{}' && '{BIN}' protect --run) >&2\n",
-        world.app().display()
-    );
-    world.began(&service, "inactive", last);
-    fs::write(&hook, run).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    assert_eq!(world.by_itself(), (Some(true), String::new()));
-    fs::remove_file(&hook).unwrap();
-
-    fs::remove_file(&real).unwrap();
-    let (_, problem) = world.by_itself();
-    assert!(problem.starts_with("NO RUN CAN START"), "{problem}");
+    // `--auto` of another one makes it that.
     world.auto();
     assert!(read(&service).contains(&format!("ExecStart=\"{BIN}\"")));
-    assert_eq!(world.by_itself(), (Some(true), String::new()));
 }

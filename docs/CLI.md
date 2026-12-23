@@ -1760,21 +1760,23 @@ is stopped. `ckpt protect off` stops the timer and deletes both files. Every sav
   timer of a project that was deleted or moved stays, and `status` in any project names it:
   `ckpt protect off --store <its store>`, which needs no folder.
 - It runs the ckpt that wrote it, by its name in `PATH` where it has one. An update in the same
-  place is used from then on. If that file is moved or deleted no run can start; `status` says
-  so, and `--auto` from the new place mends it.
+  place is used from then on. If that file is moved or deleted no run can start, and `--auto`
+  from the new place mends it.
 - A file that is not as ckpt wrote it (each has a checksum of its rest) is never written over
   (`protect/auto-edited`) or deleted: `off` stops the timer, and names it. For changes of your
   own use `systemctl --user edit`, which writes beside it.
 - Without a systemd of your account that answers (a container, `sudo`, some `ssh` sessions)
-  `--auto` refuses (`protect/no-systemd`) and leaves nothing behind. So does `off` when it
-  cannot be told that the timer stopped. A path that a unit file cannot hold is refused
-  (`protect/auto-path`), and so is a bare repository (`protect/bare`), whose store can be
+  `--auto` refuses (`protect/no-timer`), as when anything else fails, and says what is left of
+  it. So does `off` when it cannot be told that the timer stopped. Only one of them is at work
+  at a time. A path that a unit file cannot hold is refused (`protect/auto-path`), and so is a
+  store in a folder that is in no repository, beside bare ones (`protect/bare`), for it can be
   that of several.
 
-The first line of `status` says whether runs come by themselves (`by_itself` in `--json`,
-`null`: it cannot be told). `THE LAST RUN DID NOT FINISH` (`by_itself_problem`): systemd began
-one after the last that ckpt finished, on a full disk for example, and the command that shows
-why is there too.
+The first line of `status` says whether runs come by themselves (`by_itself` and, in words,
+`by_itself_said` in `--json`; `null`: it cannot be told). It goes by when a run last came to its
+end (`last_run_at`), one by hand too. With the timer on and no such run in the last 10 minutes
+it says `NO RUN CAME TO ITS END SINCE` when, and names the `journalctl` command that shows why:
+a full disk, a ckpt that is gone, a run that hangs. For two minutes after a sleep that is normal.
 
 **`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
 not in the journal, so `ckpt undo` is about the last thing that a person did, however many
