@@ -927,8 +927,8 @@ impl<'a> Run<'a> {
             snapshot
         };
         crash_point("ws-reclaim:delete-started-rescue-unstamped");
-        // INVARIANT: not before: the tree could still come back, and `gc` would
-        // close the head of that live workspace (H218).
+        // INVARIANT: not before: the tree could still come back, and the `gc` of
+        // ckpt 0.1.1 would close the head of that live workspace (H218).
         self.stamp()?;
 
         self.streams_deleting()?;

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::lock::StoreLock;
 
 const FIXED_MS: u64 = 1_787_000_000_000;
-const HEAD: &str = "workspace-test";
+const HEAD: &str = "ws-0123456789abcdef";
 const WORKSPACE: &str = "workspace-test";
 
 struct Store {

@@ -152,6 +152,20 @@ fn travel(
     apply_head_state(heads, &reader.heads, &reader.records, root, to, Some(left))
 }
 
+/// The heads that the last undo of the entry `seq` found gone.
+fn absent_when_undone(rows: &[JsonValue], seq: i64) -> Vec<String> {
+    let text = |row: &JsonObject, key| row.get(key).and_then(JsonValue::as_str).map(str::to_owned);
+    let mut undos = rows.iter().rev().filter_map(JsonValue::as_object);
+    let undo = undos.find(|row| {
+        text(row, "kind").as_deref() == Some("undo")
+            && row.get("target_seq").and_then(JsonValue::as_int) == Some(seq)
+    });
+    let steps = undo.and_then(|row| row.get("receipt")?.as_object()?.get("applied")?.as_array());
+    let steps = steps.into_iter().flatten().filter_map(JsonValue::as_object);
+    let absent = steps.filter(|step| text(step, "action").as_deref() == Some("absent"));
+    absent.filter_map(|step| text(step, "head")).collect()
+}
+
 /// What [`redo`] hands back.
 #[derive(Debug, Clone)]
 pub struct RedoReceipt {
@@ -287,10 +301,21 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
             })?;
 
         let inverse = target.as_object().and_then(|row| row.get("inverse"));
-        let left = inverse
+        let mut left = inverse
             .and_then(JsonValue::as_object)
             .cloned()
             .unwrap_or_default();
+        // What was gone when it was undone was not deleted by that.
+        let mut heads_left = left.get("heads").and_then(JsonValue::as_object).cloned();
+        for name in absent_when_undone(&journal.scan_past_damage()?.rows, seq) {
+            let was = forward
+                .get("heads")
+                .and_then(|heads| heads.as_object()?.get(&name));
+            if let (Some(left), Some(was)) = (&mut heads_left, was) {
+                left.set(name, was.clone());
+            }
+        }
+        heads_left.map(|heads| left.set("heads", JsonValue::Object(heads)));
         let receipt = travel(&heads, &reader, &forward, &left)?;
 
         let mut entry = JsonObject::new();

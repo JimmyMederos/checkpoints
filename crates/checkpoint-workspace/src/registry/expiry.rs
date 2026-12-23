@@ -79,6 +79,21 @@ impl Registry {
         Ok(found.flatten().collect())
     }
 
+    /// The workspaces whose tree is not known to be reclaimed, whatever the stamp on
+    /// their head says: `gc` does not close it for its age (HAZARDS H218). A removed
+    /// worktree is one: [`Self::expiring`] says when its saves go.
+    pub fn not_reclaimed(&self) -> Result<Vec<String>, CheckpointError> {
+        let gone = [STATE_RECLAIMED, STATE_RECYCLED, STATE_DAMAGED];
+        let all = self.list()?;
+        let records = all.records.into_iter();
+        let records = records.filter(|record| !gone.contains(&record.state.as_str()));
+        let damaged = all.damaged.iter().filter_map(|damaged| {
+            let name = Path::new(&damaged.file).file_stem()?.to_str()?;
+            Some(name.to_owned())
+        });
+        Ok(records.map(|r| r.workspace_id).chain(damaged).collect())
+    }
+
     /// After a `gc`: drop the records of which no save is left. One that a command is
     /// at work on waits for the next `gc`, and so do all while another has the lock.
     pub fn drop_expired(&self, now_ms: f64) -> Result<(), CheckpointError> {
@@ -146,7 +161,9 @@ fn expiry(reader: &StoreReader, all: &[JsonValue], record: Record) -> Option<Exp
         // A save that was stopped has not said yet whose the head is.
         let is_its = of.unwrap_or(name) == id
             && text("forked_from")?.is_none()
-            && ["rescue", "promoted"].into_iter().all(is_unset)
+            && is_unset("promoted")
+            // On its own head a stamp is what ckpt 0.1.1 left of a reclaim (H218).
+            && (name == id || is_unset("rescue"))
             && is_before(&text("created_at")??)
             && is_before(&text("updated_at")??);
         let saved = text("checkpoint_id")??;

@@ -113,7 +113,7 @@ pub fn apply_head_state(
     let mut applied = Vec::new();
     for step in &steps {
         match step.action {
-            StepAction::Kept => {}
+            StepAction::Kept | StepAction::Absent => {}
             StepAction::Deleted => {
                 heads.delete(&step.head)?;
             }

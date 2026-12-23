@@ -496,9 +496,9 @@ impl<'a> HeadStore<'a> {
     /// Turn a workspace's save line into its rescue: `rescue: true`, the
     /// `workspace` id and `reclaimed_at` (the instant retention starts).
     /// GC then keeps it for the workspace-rescue age and never counts it
-    /// against the store-wide rescue bound. Idempotent: an already stamped
-    /// head keeps its ORIGINAL `reclaimed_at`, so a resumed reclaim never
-    /// extends retention. Refuses `head/workspace-mismatch` for a head that
+    /// against the store-wide rescue bound. The time is set anew on a head
+    /// that has a stamp: that can be left of an earlier reclaim, which did not
+    /// delete the tree. Refuses `head/workspace-mismatch` for a head that
     /// names another workspace.
     pub fn stamp_workspace_rescue(
         &self,
@@ -514,22 +514,10 @@ impl<'a> HeadStore<'a> {
         {
             return Err(workspace_mismatch(name, other));
         }
-        let had_time = head
-            .get("reclaimed_at")
-            .and_then(JsonValue::as_str)
-            .is_some();
-        if head.get("rescue") == Some(&JsonValue::Bool(true))
-            && head.get("workspace").and_then(JsonValue::as_str) == Some(workspace_id)
-            && had_time
-        {
-            return Ok(head);
-        }
         let at = self.now_iso();
         head.set("rescue", JsonValue::Bool(true));
         head.set("workspace", JsonValue::from(workspace_id));
-        if !had_time {
-            head.set("reclaimed_at", JsonValue::from(at.as_str()));
-        }
+        head.set("reclaimed_at", JsonValue::from(at.as_str()));
         head.set("updated_at", JsonValue::from(at.as_str()));
         self.write_head(&rel, &head)?;
         Ok(head)

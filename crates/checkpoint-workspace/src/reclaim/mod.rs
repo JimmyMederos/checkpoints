@@ -73,7 +73,8 @@ pub(crate) use progress::step as progress_step;
 #[cfg(windows)]
 pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
-    check_tree, check_tree_keeping, marker_agrees, require_live, save_and_tag, verify_objects,
+    check_tree, check_tree_keeping, marker_agrees, require_live, save_and_tag, tip_of,
+    verify_objects,
 };
 pub use rescue::{
     head_name, require_project_head, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome,

@@ -215,10 +215,9 @@ fn finish_reclaim(w: &World, expect_resumed: bool) -> JsonValue {
     assert_eq!(get(&head, &["rescue"]), &JsonValue::Bool(true));
     assert_eq!(text(&head, &["workspace"]), w.id);
     if let Some(before) = stamped_at {
-        assert_eq!(
-            text(&head, &["reclaimed_at"]),
-            before,
-            "a resumed reclaim never extends retention"
+        assert!(
+            text(&head, &["reclaimed_at"]) > before.as_str(),
+            "the time to bring it back starts when the tree is gone"
         );
     }
     // The rescue is whole.
@@ -343,23 +342,24 @@ fn trash_verified_rescue_unstamped() {
     );
     assert_in_trash_unstamped_intent(&w);
     finish_reclaim(&w, true);
-    moved_back_unstamped();
+    moved_back_with_an_old_stamp();
 }
 
 /// The next run finds a commit that is nowhere else and moves the tree back:
 /// the saves of a live workspace are not a rescue that `gc` closes.
-fn moved_back_unstamped() {
+fn moved_back_with_an_old_stamp() {
     let w = git_world("k-moved-back");
     let seam = "ws-reclaim:trash-verified-rescue-unstamped";
     crash(&w, seam, &reclaim_args(&w));
     w.sb.stamp_as_0_1_1(&w.id);
+    assert!(!w.sb.gc_closes(&w.id, 60));
     let trash = facts(&w).trash_tree.expect("the tree is in the trash area");
     git(&trash, &["commit", "-q", "-a", "-m", "not pushed"]);
     let out = w.sb.ckpt(&reclaim_args(&w));
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     let f = facts(&w);
     assert!(f.tree && f.state == "ready", "{}{}", out.stdout, out.stderr);
-    assert!(f.head_tagged && !w.sb.stamped(&w.id));
+    assert!(f.head_tagged && !w.sb.gc_closes(&w.id, 60));
 }
 
 fn deleting_recorded_nothing_deleted() {

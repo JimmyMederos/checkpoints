@@ -215,6 +215,45 @@ fn an_ordinary_head_that_merely_has_a_workspace_looking_name_stays_under_the_cou
     assert_eq!(names(&rescue_report(&done), "closed").len(), 2);
 }
 
+/// By the age, and by the count for one that does not say whose it is.
+#[test]
+fn a_stamped_head_of_a_workspace_that_is_not_reclaimed_stays() {
+    let root = fixture();
+    let old = days_before_clock(400);
+    write_workspace_head(&root, "00000000000000d1", Some(&old), &old, false);
+    // Older than the others, so the first that the count would close.
+    let first = "2026-01-01T00:00:00.000Z";
+    write_head(&root, "ws-00000000000000d2", TIP, first, true, false);
+    add_rescue_heads(&root, 10);
+    let not_reclaimed = ["ws-00000000000000d1", "ws-00000000000000d2"];
+    let run = |consented| {
+        let request = checkpoint_store::GcRequest {
+            root: root.to_path_buf(),
+            consented,
+            project_id: None,
+        };
+        let ask = |_| {
+            Ok(checkpoint_store::Workspaces {
+                expired: Vec::new(),
+                not_reclaimed: not_reclaimed.map(str::to_owned).to_vec(),
+            })
+        };
+        super::support::with_clock(CLOCK, || {
+            checkpoint_store::garbage_collect_with(request, &ask).unwrap()
+        })
+    };
+    let named = names(&rescue_report(&run(false)), "will_close");
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(named.iter().all(|name| name.starts_with("pre-")));
+    assert_eq!(names(&rescue_report(&run(true)), "closed"), named);
+    assert!(not_reclaimed.iter().all(|name| head_exists(&root, name)));
+    // Of nobody who says so, both go.
+    let closed = names(&rescue_report(&gc(&root, true, CLOCK)), "closed");
+    assert!(not_reclaimed
+        .iter()
+        .all(|name| closed.iter().any(|c| c == name)));
+}
+
 #[test]
 fn a_workspace_rescue_with_an_unreadable_age_is_reported_not_closed() {
     let root = fixture();

@@ -85,3 +85,24 @@ fn a_recycle_leaves_the_head_of_an_unfinished_load_alone() {
         ok(&w, &recycle);
     }
 }
+
+/// A `ws save` that comes after the recycle has proven the head leaves that at
+/// another checkpoint than the one that the recycle would record as the rescue.
+#[test]
+fn a_save_between_the_proof_and_the_record_stops_the_recycle() {
+    if !sudo_ok("a_save_between_the_proof_and_the_record_stops_the_recycle") {
+        return;
+    }
+    let (w, c1, c2) = world("recycle-late-save");
+    let ws = agent_day(&w, "agent-1", &c1);
+    let mut before = Vec::new();
+    let out = paused_at("ws-recycle:proven-before-intent", &w, &c2, || {
+        write(&ws, "notes/HANDOFF.md", "and what came after the proof\n");
+        ok(&w, &["ws", "save", "agent-1"]);
+        before = snapshot(&ws);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.code_word(), "ws/busy", "{}", out.stderr);
+    assert_untouched(&w, &ws, &before, 1);
+    ok(&w, &[&RECYCLE[..], &["--rev", &c2]].concat());
+}

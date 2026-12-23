@@ -150,6 +150,7 @@ fn execute_inner(
     info.saved_bytes = totals.1;
     // The layout is judged on the proof before anything is recorded.
     run.judged = Some(run.diff()?);
+    checkpoint_store::seam::pause_point("ws-recycle:proven-before-intent");
     // 3. Intent: both records, under one store lock.
     let t = Instant::now();
     let (old, new) = begin(registry, &plan.old, &new, &info, recorded)?;
@@ -333,6 +334,19 @@ pub(super) fn begin(
                     } else {
                         ""
                     }
+                ),
+            ));
+        }
+        // A `ws save` can have come since the proof, and what it read can be older.
+        // From this record on there is none any more.
+        let head = crate::reclaim::head_name(&old.workspace_id);
+        if crate::reclaim::tip_of(registry.store(), head)?.as_deref() != info.rescue_tip() {
+            return Err(fail(
+                "ws/busy",
+                format!(
+                    "{} was saved after the recycle looked at it; nothing was changed. Run it \
+                     again",
+                    old.name
                 ),
             ));
         }

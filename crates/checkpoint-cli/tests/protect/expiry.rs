@@ -225,6 +225,23 @@ fn how_long_they_are_kept_can_be_set() {
     assert!(!world.has_head(&one));
 }
 
+/// Adopted, and an unfinished reclaim by ckpt 0.1.1 left its stamp: those are no
+/// saves of 30 days.
+#[test]
+fn a_stamp_does_not_make_the_time_of_a_removed_worktree_shorter() {
+    let (world, one) = removed("stamped");
+    let head = world.store().join("heads").join(format!("{one}.json"));
+    let text = fs::read_to_string(&head).unwrap();
+    let stamp = r#"{"rescue":true,"reclaimed_at":"2026-01-01T00:00:00.000Z","#;
+    fs::write(&head, text.replacen('{', stamp, 1)).unwrap();
+    assert!(world.gc(&one, 0, &["--yes"]).is_empty());
+    assert!(world.gc(&one, 89, &["--yes"]).is_empty());
+    assert!(world.has_head(&one));
+    assert_eq!(world.gc(&one, 91, &["--dry-run"]).len(), 1);
+    assert_eq!(world.gc(&one, 91, &["--yes"]).len(), 1);
+    assert!(!world.has_head(&one) && !world.record_file(&one).exists());
+}
+
 /// From a backup, or with the disk that it is on.
 #[test]
 fn a_worktree_that_came_back_goes_on_and_never_expires() {

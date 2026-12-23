@@ -63,17 +63,22 @@
   H218). A reclaim that stopped just before its first delete had already marked the head as
   the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
   the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
-  is now set when the delete begins, and one that an older ckpt left comes off when the
-  workspace is held or moved back.
+  is now set when the delete begins, and `gc` asks the workspace's record whether the tree is
+  gone, so a mark that an older ckpt left closes nothing. The 30 days begin when the reclaim
+  is through, also for one that was stopped and went on later.
 - **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
   refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
-  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
+  its head after the recycle had proven it, and when a `ws save` did move it; and `ws/interrupted-restore-present` where a
   killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
   tree then.
 - **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
   save` at the same time, the one that had read its files first could be the last to store
   them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
   a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
+- **`ckpt undo` and `redo` do not make the head of a workspace again that `gc` closed.** They
+  say that it is gone, and the `ckpt fork` that brings the saves back while they are there.
+- **`ckpt ws restore` names the command that works** for a stale reclaim that was stopped in
+  its delete: it named `--move-back`, which refuses then.
 - **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
   left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
   too), and names the `ckpt restore-files` command that brings back the files from
