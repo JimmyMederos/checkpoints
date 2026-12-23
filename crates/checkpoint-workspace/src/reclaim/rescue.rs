@@ -73,7 +73,7 @@ pub enum SavedBy {
 }
 
 /// The checkpoint that `head` is at. `None`: there is no such head.
-fn tip_of(store: &Path, head: &str) -> Result<Option<String>, CheckpointError> {
+pub(crate) fn tip_of(store: &Path, head: &str) -> Result<Option<String>, CheckpointError> {
     let read = StoreReader::new(store).heads.read(head);
     let at = match read.map_err(|err| err.into_checkpoint("read the workspace head")) {
         Err(err) if err.code == "head/missing" => return Ok(None),

@@ -8,43 +8,20 @@
   saves all of it. `load`, `restore-files` and `take` leave that output alone when the
   checkpoint is from before, and ask for `--confirm-unusual` before they replace any.
   See [docs/CLI.md](docs/CLI.md#ckptignore-what-a-save-leaves-out).
+- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
+  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
+  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **`ckpt protect` saves every Git worktree of a project** (HAZARDS H213, H214; Linux), so
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and
   saves each worktree that Git lists, whichever app made it. `ckpt protect --run` does that
-  again for what changed. A worktree that Git removed gets
+  again for what changed, and `--auto` (below) by itself. A worktree that Git removed gets
   the new state `removed` and the command that brings its files back, and `ckpt protect
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. What the runs save is
   not in the journal: `ckpt undo` is still about what you did, and it leaves a worktree's
   head alone that has newer saves of a run. See
   [docs/CLI.md](docs/CLI.md#every-worktree-of-a-project-ckpt-protect).
-- **`ckpt protect --auto` does that every 2 minutes** (HAZARDS H220), with a systemd timer of
-  your account for the project. It is off until you ask for it, shows the two files that it
-  writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
-  whether anything runs by itself, going by when a run last came to its end.
-- **A restore whose checkpoint is collected just before it begins changes nothing.** With a
-  `ckpt gc --yes` between the plan and the start, `restore-files` and `take` of a checkpoint
-  that nothing kept any more stopped part way: files were deleted, and what was to be written
-  was gone. It is refused `restore/source-unreadable` first now.
-- **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
-  refused `restore/another-restore-running` when a save of the same store was at work just
-  then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is
-  shorter. While another restore runs they are refused at once, as before.
-- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
-  H218). A reclaim that stopped just before its first delete had already marked the head as
-  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
-  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
-  is now set when the delete begins, and one that an older ckpt left comes off when the
-  workspace is held or moved back.
-- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
-  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
-  its head after the recycle had proven it, and `ws/interrupted-restore-present` where a
-  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
-  tree then.
-- **The saves of a removed worktree are kept for 90 days** (HAZARDS H215). After that `ckpt gc
-  --yes` deletes them, and nothing runs that by itself; `ckpt gc` names each worktree first,
-  and how to keep it. `ckpt protect --keep-removed <days|never>` sets the time.
 - **A checkpoint stores only the part of its file list that changed.** Each save wrote the
   whole list again: 3.7 MB for one changed line in a project of 21,000 files, now 12 KB.
   Saves, `gc` and `verify` take less time on large projects and long histories. A part of
@@ -62,10 +39,6 @@
 - **`gc --yes` works again after a save has repaired a damaged object.** The damaged copy
   can be in a pack with something to collect; the collection refused then, each time, while
   `verify` said intact. It takes the good copy now, as does the merge of small packs.
-- **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
-  save` at the same time, the one that had read its files first could be the last to store
-  them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
-  a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
 - **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
   changed line takes a third less time and half the memory.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git
@@ -86,6 +59,27 @@
   refuse `cli/workspace-tree` (`save`: `save/workspace-tree`) with the workspace's name and
   the command to use. `ckpt init` in a workspace refuses too, unless `--store` says
   where the store goes.
+- **`gc` no longer deletes the saves of a workspace whose tree was not deleted** (HAZARDS
+  H218). A reclaim that stopped just before its first delete had already marked the head as
+  the rescue of a reclaimed workspace, and `ckpt gc --yes` closed it 30 days later: also when
+  the workspace was `held` in the trash area, or `ready` again after `--move-back`. The mark
+  is now set when the delete begins, and `gc` asks the workspace's record whether the tree is
+  gone, so a mark that an older ckpt left closes nothing. Nor does it close the head of a
+  `damaged` reclaim any more: what is left of that rescue is for a person to look at. The 30 days begin when the reclaim
+  is through, also for one that was stopped and went on later.
+- **`ckpt ws new --recycle` leaves alone a workspace whose head something else needs.** It
+  refuses `ws/busy` while a `ckpt protect` or a reclaim has the workspace, which could move
+  its head after the recycle had proven it, and when a `ws save` did move it; and `ws/interrupted-restore-present` where a
+  killed `ckpt load` of that head can still go on. Without `--recycle`, `ws new` makes a new
+  tree then.
+- **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
+  save` at the same time, the one that had read its files first could be the last to store
+  them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
+  a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
+- **`ckpt undo` and `redo` do not make the head of a workspace again that `gc` closed.** They
+  say that it is gone, and the `ckpt fork` that brings the saves back while they are there.
+- **`ckpt ws restore` names the command that works** for a stale reclaim that was stopped in
+  its delete: it named `--move-back`, which refuses then.
 - **`ckpt undo` says that it changes no files.** After a `load` it printed "undone" and
   left the loaded files in place. It now says so (`files_changed` in `--json`, for `redo`
   too), and names the `ckpt restore-files` command that brings back the files from
@@ -104,6 +98,18 @@
   save no longer reads all older records, and `heads` reads each file list once, not
   once per head (20,000 files, 13 saves, 10 heads: 6.8 s to 1.0 s, same numbers).
   `ckpt log` uses less time and memory on large trees.
+- **`ckpt protect --auto` does a run every 2 minutes** (HAZARDS H220), with a systemd timer of
+  your account for the project. It is off until you ask for it, shows the two files that it
+  writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
+  whether anything runs by itself, going by when a run last came to its end.
+- **A restore whose checkpoint is collected just before it begins changes nothing.** With a
+  `ckpt gc --yes` between the plan and the start, `restore-files` and `take` of a checkpoint
+  that nothing kept any more stopped part way: files were deleted, and what was to be written
+  was gone. It is refused `restore/source-unreadable` first now.
+- **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
+  refused `restore/another-restore-running` when a save of the same store was at work just
+  then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is
+  shorter. While another restore runs they are refused at once, as before.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

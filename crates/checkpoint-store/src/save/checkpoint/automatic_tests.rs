@@ -120,7 +120,7 @@ fn a_run_writes_no_row_and_a_later_save_misses_none() {
     assert!(!store
         .root
         .join("journal-pending")
-        .join("workspace-test.json")
+        .join(format!("{HEAD}.json"))
         .exists());
     store.assert_next_claimant();
 }
@@ -246,6 +246,73 @@ fn a_head_that_a_run_made_again_stays_when_its_deletion_is_undone() {
     let receipt = undone(&store);
     assert_eq!(kept(&receipt), Some(Some(deleted)));
     assert_eq!(store.tip(), Some(newest));
+}
+
+/// `gc` closes the head of a workspace that is gone, without a journal row.
+fn closed(store: &Store) {
+    let publisher = store.publisher();
+    HeadStore::new(&publisher).delete(HEAD).unwrap();
+}
+
+fn stays_gone(store: &Store, receipt: &ApplyReceipt, at: Option<&str>) {
+    let [step] = &receipt.applied[..] else {
+        panic!("{receipt:?}");
+    };
+    assert_eq!((step.action, step.at.as_deref()), ("absent", at));
+    assert_eq!(store.tip(), None);
+}
+
+#[test]
+fn a_head_that_is_gone_since_is_not_made_again() {
+    let store = store("auto-gone");
+    let mut saves = Saves(&store, 0);
+    let first = saves.hand("one");
+    let second = saves.hand("two");
+    closed(&store);
+    stays_gone(&store, &undone(&store), Some(&first));
+    stays_gone(&store, &redone(&store), Some(&second));
+}
+
+#[test]
+fn redo_of_a_first_save_makes_a_head_again_only_if_undo_deleted_it() {
+    let store = store("auto-gone-first");
+    let first = Saves(&store, 0).hand("one");
+    assert_eq!(kept(&undone(&store)), None);
+    assert_eq!(kept(&redone(&store)), None);
+    assert_eq!(store.tip().as_ref(), Some(&first));
+    closed(&store);
+    stays_gone(&store, &undone(&store), None);
+    stays_gone(&store, &redone(&store), Some(&first));
+}
+
+#[test]
+fn redo_does_not_make_a_head_again_that_undo_kept_and_that_is_gone_since() {
+    let store = store("auto-kept-gone");
+    let mut saves = Saves(&store, 0);
+    let first = saves.hand("one");
+    saves.run("two");
+    assert_eq!(kept(&undone(&store)), Some(None));
+    closed(&store);
+    stays_gone(&store, &redone(&store), Some(&first));
+}
+
+/// It was the current head then: the pointer stays where it is.
+#[test]
+fn undo_goes_on_past_a_save_on_a_current_head_that_is_gone() {
+    let store = store("auto-gone-current");
+    let publisher = store.publisher();
+    let heads = HeadStore::new(&publisher);
+    let mut saves = Saves(&store, 0);
+    let first = saves.hand("one");
+    heads.set_current(HEAD).unwrap();
+    let second = saves.hand("two");
+    heads.set_current("main").unwrap();
+    closed(&store);
+    stays_gone(&store, &undone(&store), Some(&first));
+    stays_gone(&store, &undone(&store), None);
+    stays_gone(&store, &redone(&store), Some(&first));
+    stays_gone(&store, &redone(&store), Some(&second));
+    assert_eq!(heads.current().unwrap().as_deref(), Some("main"));
 }
 
 /// An older ckpt moves the head back all the same, and no row has the save of the

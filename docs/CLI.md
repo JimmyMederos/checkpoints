@@ -1427,9 +1427,8 @@ the workspace in `.checkpoints/workspaces` stay as well, as after
 `ws new --abandon`.
 
 - What this store has saved of the workspace is listed with the head it is on and
-  the command that gets the files (`kept` in `--json`). `ckpt gc` goes by the heads
-  and not by these records, so it keeps and takes the same with the record and
-  without: a workspace rescue until it is 30 days old (`gc_closes_at`, or as
+  the command that gets the files (`kept` in `--json`). With the record gone,
+  `ckpt gc` goes by the heads alone: it keeps a workspace rescue until it is 30 days old (`gc_closes_at`, or as
   `retention.workspace_rescue_days` in `store.json` has it), what `ws save` saved
   until its head is deleted (`null`). What is gone with the record is the way to it
   by the workspace's name, and `ws restore` of it here if the first project is
@@ -1783,7 +1782,9 @@ not in the journal, so `ckpt undo` is about the last thing that a person did, ho
 runs came since. Where that moved, made or deleted a workspace's head and a run has saved
 onto it since, `undo` and `redo` leave that head where it is, with every rescue head that the
 same command made for it. They say so, with the checkpoint that it would have gone to (action
-`kept` in the `receipt`), and the next `undo --escalate` goes on from there.
+`kept` in the `receipt`), and the next `undo --escalate` goes on from there. A workspace's
+head that is gone since, closed by `gc` or deleted, is not made again (action `absent`). `redo` makes one only if the
+`undo` before it deleted it.
 
 ckpt 0.1.1 and older do not know this rule, so update every machine that uses the store. Their
 `undo` moves the head back all the same, or deletes it, off what the runs saved. `gc` keeps the

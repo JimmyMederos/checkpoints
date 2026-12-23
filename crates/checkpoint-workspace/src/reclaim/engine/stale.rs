@@ -259,7 +259,6 @@ impl Run<'_> {
                     .as_mut()
                     .filter(|i| i.op == op && holdable && !i.delete_started)
                 {
-                    phase::unstamp(&self.store, &r.workspace_id)?;
                     info.phase = PHASE_HELD.to_string();
                     info.add_note(&note);
                     r.state = STATE_HELD.to_string();
@@ -760,7 +759,6 @@ fn called_back_record(
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
         let ours = |i: &ReclaimInfo| i.op == info.op && !i.delete_started;
         if r.reclaim.as_ref().is_some_and(ours) {
-            phase::unstamp(registry.store(), &r.workspace_id)?;
             r.state = STATE_READY.to_string();
             r.reclaim = None;
             // Taken back: no longer released, or a later run would take it

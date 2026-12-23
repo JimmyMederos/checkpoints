@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 
 use checkpoint_format::{JsonObject, JsonValue};
-use checkpoint_store::{garbage_collect_with, GcRequest};
+use checkpoint_store::{garbage_collect_with, GcRequest, Workspaces};
 use checkpoint_verbs::restore_guard::RestoreGuard;
 use checkpoint_workspace::reclaim::keep_command;
 use checkpoint_workspace::registry::{Expiring, Registry};
@@ -17,7 +17,8 @@ use crate::ws_registry_verbs::public_record;
 
 /// `gc`: report unless `--yes` is truthy; the engine owns every
 /// reachability, receipt, locking, deletion, recovery, and rendering fact, and the
-/// registry says which worktrees are past their time.
+/// registry says which worktrees are past their time, and which workspaces are not
+/// reclaimed.
 pub(crate) fn cmd_gc(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let opened = crate::store::resolve_store(parsed)?;
     let consented = parsed.flag_bool("yes");
@@ -30,18 +31,21 @@ pub(crate) fn cmd_gc(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32
     };
     let registry = Registry::open(&opened.root);
     let found = RefCell::new(Vec::new());
-    let expired = |now| {
+    let ask = |now| {
         let all = registry.expiring(now)?;
-        let heads = all.iter().map(|gone| gone.heads.clone()).collect();
+        let expired = all.iter().map(|gone| gone.heads.clone()).collect();
         found.replace(all);
-        Ok(heads)
+        Ok(Workspaces {
+            expired,
+            not_reclaimed: registry.not_reclaimed()?,
+        })
     };
     let request = GcRequest {
         root: opened.root.clone(),
         consented,
         project_id: parsed.flag("project").map(str::to_string),
     };
-    let mut outcome = garbage_collect_with(request, &expired)?;
+    let mut outcome = garbage_collect_with(request, &ask)?;
     if consented {
         registry.drop_expired(now_ms())?;
     }

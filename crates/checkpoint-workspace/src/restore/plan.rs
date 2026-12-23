@@ -38,7 +38,13 @@ pub fn plan(
                 }
             },
             STATE_QUARANTINED | STATE_HELD => return Err(quarantined(registry.store(), &record)),
-            STATE_RECLAIMING if record.reclaim.as_ref().is_some_and(|i| i.due_at.is_some()) => {
+            // Once it deletes, only the end of the reclaim is left.
+            STATE_RECLAIMING
+                if record
+                    .reclaim
+                    .as_ref()
+                    .is_some_and(|i| i.due_at.is_some() && !i.delete_started) =>
+            {
                 return Err(quarantined(registry.store(), &record))
             }
             STATE_RECLAIMING => {

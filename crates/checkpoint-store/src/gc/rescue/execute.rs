@@ -224,7 +224,7 @@ fn close_one(
         return Ok(Err("promoted"));
     }
     let is_rescue = head.get("rescue") == Some(&JsonValue::Bool(true));
-    if is_rescue == (row.kind == CloseKind::Expired) {
+    if !is_rescue && row.kind != CloseKind::Expired {
         return Ok(Err("not-a-rescue-head"));
     }
     let (current, in_flight) = protected_heads(authority, store, may_alias)?;

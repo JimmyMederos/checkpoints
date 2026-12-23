@@ -41,10 +41,13 @@
 //! and is never touched. Promotion, the current head and an in-flight
 //! restore exempt a workspace rescue exactly as they do any other.
 //!
-//! THE CALLER CAN NAME OTHER HEADS to close (`super::Expired`): those of the
-//! worktrees that Git has no more, which this crate knows nothing of. They have no
-//! `rescue` stamp, so an older ckpt, which would take them for rescues of 30 days,
-//! never closes them. What exempts a rescue exempts them too.
+//! THE STAMP DOES NOT SAY THAT THE TREE IS GONE: ckpt 0.1.1 set it before its last
+//! look at the tree, and left it when that stopped it. So the caller, who can read
+//! the registry, names the workspaces that are not reclaimed (`super::Workspaces`),
+//! and no head of theirs is closed for its stamp or counted. It also names the heads
+//! of worktrees that Git has had no more for long enough: they are closed. ckpt never
+//! stamps those, so that an older one does not take them for rescues of 30 days.
+//! What exempts a rescue exempts them too.
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::heads::{assert_head_name, head_filename};
@@ -115,7 +118,7 @@ pub(crate) struct RescuePlan {
     /// Workspace rescues subject to the age bound (exempt ones are not
     /// counted here: they sit in `stamped`).
     pub workspace_stamped: usize,
-    /// Of those, the ones younger than the bound, so kept.
+    /// Of those, the ones younger than the bound, or not reclaimed, so kept.
     pub workspace_retained: usize,
     /// Every head carrying the stamp, exempt ones included.
     pub stamped: usize,
@@ -336,7 +339,7 @@ pub(crate) fn plan(
         workspace_days,
         now_ms,
         &std::collections::BTreeSet::new(),
-        &[],
+        &super::Workspaces::default(),
     )
 }
 
@@ -347,8 +350,9 @@ pub(crate) fn plan_with_pins(
     workspace_days: u64,
     now_ms: f64,
     pinned_ids: &std::collections::BTreeSet<String>,
-    expired: &[Vec<String>],
+    workspaces: &super::Workspaces,
 ) -> Result<RescuePlan, CheckpointError> {
+    let expired = &workspaces.expired;
     let listed = store
         .heads
         .list_with_filenames()
@@ -380,7 +384,7 @@ pub(crate) fn plan_with_pins(
             ));
         }
         let is_rescue = object.get("rescue") == Some(&JsonValue::Bool(true));
-        let is_expired = !is_rescue && expired.iter().flatten().any(|head| head == name);
+        let is_expired = expired.iter().flatten().any(|head| head == name);
         if !is_rescue && !is_expired {
             if name.starts_with("pre-") {
                 outside_bound.push(OutsideBound {
@@ -390,7 +394,7 @@ pub(crate) fn plan_with_pins(
             }
             continue;
         }
-        stamped += usize::from(is_rescue);
+        stamped += usize::from(!is_expired);
         if object.get("promoted").is_some_and(js_truthy)
             || current.as_deref() == Some(name)
             || in_flight.iter().any(|head| head == name)
@@ -415,11 +419,22 @@ pub(crate) fn plan_with_pins(
             }
             continue;
         }
-        let is_workspace = object
-            .get("workspace")
-            .and_then(JsonValue::as_str)
-            .is_some_and(|id| !id.is_empty());
-        if is_workspace {
+        let workspace = object.get("workspace").and_then(JsonValue::as_str);
+        let mut not_reclaimed = workspaces.not_reclaimed.iter();
+        if not_reclaimed.any(|id| id == name || Some(id.as_str()) == workspace) {
+            workspace_stamped += 1;
+            workspace_retained += 1;
+            stamped -= 1;
+            let since = workspace_rescue_since(object);
+            if since.is_none_or(|since| now_ms - since > workspace_days as f64 * DAY_MS) {
+                outside_bound.push(OutsideBound {
+                    name: name.to_string(),
+                    reason: "not-reclaimed",
+                });
+            }
+            continue;
+        }
+        if workspace.is_some_and(|id| !id.is_empty()) {
             workspace_stamped += 1;
             stamped -= 1;
             // (A pinned, current or in-flight head was exempted above, the

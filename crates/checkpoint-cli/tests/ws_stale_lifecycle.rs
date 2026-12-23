@@ -802,7 +802,7 @@ fn a_purge_stopped_before_its_delete_began_is_purged_again_and_a_change_holds_it
         assert_eq!(text(act, &["code"]), "ws/stale-held", "{seam}: {act:?}");
         assert_eq!(text(&sb.record(&id), &["state"]), "held", "{seam}");
         // Nothing deletes a held tree, so `gc` does not close its saves.
-        assert!(!sb.stamped(&id), "{seam}");
+        assert!(!sb.gc_closes(&id, 60), "{seam}");
         assert_eq!(
             fs::read_to_string(held.join("docs/notes.md")).unwrap(),
             "written after the purge stopped\n",

@@ -40,7 +40,9 @@ pub mod upgrade;
 
 mod rand;
 
-pub use gc::{garbage_collect, garbage_collect_with, GcOutcome, GcRequest, GC_CRASH_POINTS};
+pub use gc::{
+    garbage_collect, garbage_collect_with, GcOutcome, GcRequest, Workspaces, GC_CRASH_POINTS,
+};
 pub use heads::{CreateOptions, HeadStore, MoveOptions, DEFAULT_HEAD_NAME};
 pub use init::{
     init_store, init_store_legacy_loose, init_store_with_probe, iso_ms_utc, new_kdf_settings,
