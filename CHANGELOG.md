@@ -15,7 +15,7 @@
   that `git worktree remove` no longer loses an ignored `.env`. Run once in the project, it
   makes a store that only your account can open, saves the project, and then registers and
   saves each worktree that Git lists, whichever app made it. `ckpt protect --run` does that
-  again for what changed; nothing repeats it by itself yet. A worktree that Git removed gets
+  again for what changed, and `--auto` (below) by itself. A worktree that Git removed gets
   the new state `removed` and the command that brings its files back, and `ckpt protect
   status` looks at each worktree, and says what is not protected and why. A new worktree at
   the path of an old one no longer goes on with that one's saves. What the runs save is
@@ -98,6 +98,19 @@
   save no longer reads all older records, and `heads` reads each file list once, not
   once per head (20,000 files, 13 saves, 10 heads: 6.8 s to 1.0 s, same numbers).
   `ckpt log` uses less time and memory on large trees.
+- **`ckpt protect --auto` does a run every 2 minutes** (HAZARDS H220), with a systemd timer of
+  your account for the project. It is off until you ask for it, shows the two files that it
+  writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
+  whether anything runs by itself, going by when a full run last ended that saved something.
+- **A restore whose checkpoint is collected just before it begins changes nothing.** With a
+  `ckpt gc --yes` between the plan and the start, `restore-files` and `take` of a checkpoint
+  that nothing kept any more stopped part way: files were deleted, and what was to be written
+  was gone. It is refused `restore/source-unreadable` first now. So is every restore of a
+  checkpoint of which the store has lost a file, also one that would not change.
+- **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
+  refused `restore/another-restore-running` when a save of the same store was at work just
+  then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is
+  shorter. While another restore runs they are refused at once, as before.
 - **`core.autocrlf=true` is judged path by path** (HAZARDS H145, W61), as Git does: it
   converts only a path whose own attributes leave its line endings undecided. A
   project that pins every path (`* text=auto eol=lf`, `binary`, `-text`,

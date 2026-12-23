@@ -33,7 +33,7 @@ use checkpoint_store::Publisher;
 use crate::interrupted::{bind_root, RestoreRun};
 use crate::plan::{captured_store_paths, open_authority, plan_restore, RestoreSelection};
 use crate::restore_guard::RestoreGuard;
-use crate::source_check::preflight_blobs;
+use crate::source_check::source_is_whole;
 
 /// The rescue head's basis, so a pre-take rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "take";
@@ -415,7 +415,7 @@ pub fn take_from_store(
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
         // rescue or any change, not in the middle of the write pass.
-        preflight_blobs(&blobs, &planned)?;
+        source_is_whole(store, &from_id, &blobs, &planned)?;
     }
     let ctx = RestoreContext {
         target: Some(checkpoint_reconcile::RestoreTarget {
@@ -540,6 +540,7 @@ pub fn take_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
+    source_is_whole(store, &from_id, &blobs, &planned)?;
     let token = confirm_plan(
         &authority,
         plan,

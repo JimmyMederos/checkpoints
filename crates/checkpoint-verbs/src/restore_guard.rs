@@ -13,7 +13,10 @@
 //! through `File::try_lock`) on `<store>/restore/restore.guard`, a file that is
 //! never renamed or removed. The kernel releases it when its holder exits,
 //! however it exits, so no stale guard exists and nothing needs reclaiming.
-//! It is taken without waiting: a second restore is refused, not queued.
+//! A second restore is refused, not queued. A restore waits a while for commands
+//! that only save ([`SAVES_WAIT`]): `ckpt protect` saves by itself, and what a
+//! person asks for must not fail because of that. Every other take of the guard
+//! is without waiting.
 //!
 //! A restore holds it EXCLUSIVELY. A command that saves a tree or moves a head,
 //! and `gc --yes`, holds it SHARED for the whole of its operation (PR #4
@@ -59,7 +62,9 @@
 //! the rescue and the pointer move) after it, never the other way round.
 
 use std::fs::{File, TryLockError};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
@@ -69,6 +74,7 @@ use checkpoint_reconcile::{inspect_intent_at, RestoreInspection};
 /// The store's restore control directory, which holds the guard and the record.
 const CONTROL_DIR: &str = "restore";
 const GUARD_FILE: &str = "restore.guard";
+const RUNNING: &str = "restore/another-restore-running";
 
 /// The held `<store>/restore/` directory: the guard was locked in it, and the
 /// record is read (and, by a restore, written) through it.
@@ -84,6 +90,10 @@ impl std::fmt::Debug for Control {
             .finish()
     }
 }
+
+/// How long a restore waits for commands that share the guard to end, unless
+/// `--lock-timeout` is shorter.
+const SAVES_WAIT: Duration = Duration::from_secs(10);
 
 /// Held for as long as a restore (or `--continue` / `--abort`) is working.
 #[derive(Debug)]
@@ -129,7 +139,7 @@ fn guard_path(store_root: &Path) -> PathBuf {
 
 fn running(path: &Path) -> CheckpointError {
     refusal(
-        "restore/another-restore-running",
+        RUNNING,
         format!(
             "another ckpt command is using this store in a way that excludes this one right now \
              (a restore, or a save, a gc or a head change that must not run beside one; it holds \
@@ -404,9 +414,31 @@ fn unusable(path: &Path, entry: &Path, error: &dyn std::fmt::Display) -> Checkpo
 }
 
 impl RestoreGuard {
-    /// Take the guard, or refuse `restore/another-restore-running`.
+    /// Take the guard, or refuse `restore/another-restore-running`: at once
+    /// when a restore has it, and after a wait when saves do.
     pub fn acquire(store_root: &Path) -> Result<Self, CheckpointError> {
-        let (file, control) = take(store_root, Hold::Exclusive)?;
+        let limit = checkpoint_store::lock_wait().unwrap_or_default();
+        let limit = limit.min(SAVES_WAIT);
+        let (began, mut said) = (Instant::now(), false);
+        let (file, control) = loop {
+            let busy = match take(store_root, Hold::Exclusive) {
+                Err(err) if err.code == RUNNING => err,
+                taken => break taken?,
+            };
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Err(busy);
+            }
+            // It can be shared with a save, and not with a restore.
+            Self::probe(store_root)?;
+            if !said && began.elapsed() > Duration::from_secs(1) {
+                said = true;
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "ckpt: waiting for a save in this store to end");
+            }
+            // Short: a run lets go of it only for an instant between two worktrees.
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        };
         Ok(Self {
             _file: file,
             control,

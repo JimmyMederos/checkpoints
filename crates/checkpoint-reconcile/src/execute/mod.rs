@@ -92,7 +92,8 @@ pub struct RootOverrideEvidence {
 }
 
 impl RestorePlan {
-    fn skipped_writes(&self) -> HashSet<&str> {
+    /// The entries that no restore of this plan writes.
+    pub fn skipped_writes(&self) -> HashSet<&str> {
         crate::describe::skipped_write_paths(&self.protected_by_boundary, &self.inert_by_boundary)
     }
 

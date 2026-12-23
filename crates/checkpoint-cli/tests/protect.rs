@@ -10,6 +10,8 @@ mod ws_sandbox;
 mod automatic;
 #[path = "protect/expiry.rs"]
 mod expiry;
+#[path = "protect/timer.rs"]
+mod timer;
 #[path = "protect/trust.rs"]
 mod trust;
 #[path = "protect/whose.rs"]
@@ -74,12 +76,19 @@ impl World {
     fn ckpt_in(&self, dir: &Path, args: &[&str]) -> Out {
         // What a test wrote just before is not of the time of the look.
         std::thread::sleep(std::time::Duration::from_millis(30));
-        let output = self.0.command(args).current_dir(dir).output().unwrap();
+        let output = self.command(args).current_dir(dir).output().unwrap();
         Out {
             code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }
+    }
+
+    /// `args`, for which this machine's own systemd is out of reach (`timer.rs`).
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.0.command(args);
+        timer::away_from_systemd(self, &mut command);
+        command
     }
 
     fn ckpt(&self, args: &[&str]) -> Out {
@@ -183,9 +192,9 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
         assert!(plan.contains(said), "{said}: {plan}");
     }
     assert!(done.contains("1 worktree(s): 1 protected"), "{done}");
-    assert!(done.contains("nothing repeats this"), "{done}");
+    assert!(done.contains("ckpt protect --auto"), "{done}");
     let run = world.ckpt(&["protect", "--run"]).stdout;
-    assert!(!run.contains("nothing repeats this"), "{run}");
+    assert!(!run.contains("--auto"), "{run}");
     assert_eq!(mode(&world.store()), 0o700);
     assert_eq!(world.head_file("main", ".env"), "SECRET=app\n");
     let status = world.status(0);
@@ -213,7 +222,7 @@ fn a_new_store_is_private_and_an_open_one_is_only_named() {
     let world = World::new("open");
     // Whatever the shell says that new folders are.
     let script = format!("umask 0; exec '{BIN}' protect");
-    let command = world.0.command(&[]);
+    let command = world.command(&[]);
     let mut shell = Command::new("sh");
     for (key, value) in command.get_envs() {
         match value {

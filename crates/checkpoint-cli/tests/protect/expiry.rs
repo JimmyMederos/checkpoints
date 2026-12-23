@@ -14,7 +14,7 @@ impl World {
 
     fn gc_command(&self, id: &str, days: i64, args: &[&str]) -> Command {
         let now = (self.removed_at(id) + days * DAY + DAY / 2).to_string();
-        let mut command = self.0.command(&[&["gc"], args].concat());
+        let mut command = self.command(&[&["gc"], args].concat());
         command.current_dir(self.app());
         command.env("CHECKPOINT_RS_NOW_MS", now);
         command
@@ -82,7 +82,7 @@ impl World {
         let long_after = [("CHECKPOINT_RS_NOW_MS", "4102444800000")];
         fs::write(file, &now).unwrap();
         for args in [&["gc", "--json"][..], &["gc", "--yes", "--json"]] {
-            let mut gc = self.0.command(args);
+            let mut gc = self.command(args);
             let out = gc.current_dir(self.app()).envs(long_after).output();
             let out = String::from_utf8(out.unwrap().stdout).unwrap();
             assert!(out.contains("\"removed_worktrees\": []"), "{now}\n{out}");
@@ -274,7 +274,7 @@ fn a_worktree_that_came_back_goes_on_and_never_expires() {
         .unwrap()
         .is_empty());
     let now = (removed_at + 91 * DAY).to_string();
-    let mut gc = world.0.command(&["gc", "--yes"]);
+    let mut gc = world.command(&["gc", "--yes"]);
     gc.current_dir(world.app()).env("CHECKPOINT_RS_NOW_MS", now);
     assert!(gc.status().unwrap().success());
     assert!(world.has_head(&one) && world.can_bring_back(&one));
@@ -490,7 +490,7 @@ fn a_head_that_somebody_touched_since_keeps_them() {
 fn an_open_load_of_one_of_its_heads_keeps_them() {
     let (world, one) = removed("open-load");
     let auto = second_head(&world, &one);
-    let mut load = world.0.command(&["load", &one, "--yes"]);
+    let mut load = world.command(&["load", &one, "--yes"]);
     load.args(["--confirm-unusual", "--accept-different-root"]);
     load.current_dir(world.app());
     load.env("CHECKPOINT_ALLOW_CRASH_POINTS", "1");

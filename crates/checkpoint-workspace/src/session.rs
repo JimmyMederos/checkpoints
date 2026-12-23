@@ -446,7 +446,7 @@ fn ask_scope(unit: &str, gone: &mut bool) -> ScopeState {
 /// Run `systemctl <args>` with the subprocess deadline
 /// ([`crate::git::SUBPROCESS_TIMEOUT_ENV`]). `Err` says why there is no
 /// answer.
-fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
+pub fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
     let mut command = Command::new("systemctl");
     command.args(args).stdin(Stdio::null());
     crate::git::output_within(&mut command, crate::git::subprocess_timeout_secs())

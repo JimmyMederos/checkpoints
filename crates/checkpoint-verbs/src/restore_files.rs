@@ -229,7 +229,7 @@ pub fn restore_files_from_store(
     if request.run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
         // rescue or any change, not in the middle of the write pass.
-        crate::source_check::preflight_blobs(&blobs, &planned)?;
+        crate::source_check::source_is_whole(store, &record_id, &blobs, &planned)?;
     }
 
     // ---- 4. MEASURED CONSEQUENCE — one derivation for every branch.
@@ -300,6 +300,7 @@ pub fn restore_files_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
+    crate::source_check::source_is_whole(store, &record_id, &blobs, &planned)?;
     let token = if request.run.is_abort() {
         confirm_plan_abort(
             &authority,

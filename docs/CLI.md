@@ -1148,8 +1148,9 @@ person decides. These are the two answers. ckpt never runs either by itself.
   `restore/rescue-damaged`, `restore/rescue-unidentified`, and
   `restore/abort-needs-target` when there was nothing to rescue); a directory that
   is not the one the restore was into (`restore/root-changed`, and
-  `restore/root-missing` when it was moved or deleted); a source the store has
-  lost (`restore/source-unreadable`); a record that another process changed since
+  `restore/root-missing` when it was moved or deleted); a source of which the store
+  has lost something, also a file that would not change (`restore/source-unreadable`,
+  with every restore); a record that another process changed since
   it was read (`restore/record-changed`).
 - The record is not believed on its word. `--abort` puts back the rescue copy only
   if the record's rescue head still exists and leads to it (`restore/rescue-unverified`
@@ -1190,8 +1191,10 @@ person decides. These are the two answers. ckpt never runs either by itself.
   and the head verbs (`fork`, `overwrite`, `delete`, `undo`, `redo`, `ws save`,
   a `load` that only moves the pointer) and `gc --yes` hold the same guard,
   shared, for the whole of their run, so a restore cannot begin in the middle of
-  a save or a collection, nor one of them in the middle of a restore. Dry runs only look: any number of
-  them can run beside each other and beside a save.
+  a save or a collection, nor one of them in the middle of a restore. A restore
+  waits up to 10 seconds for such a command to end (less, if `--lock-timeout` is
+  shorter), and says so after one; another restore it does not wait for. Dry runs
+  only look: any number of them can run beside each other and beside a save.
 - A resolution that stops after its rescue names that rescue (head and
   checkpoint, and `rescue_head` / `rescue_ref` in `--json` `details`), and
   `--abort` lists every rescue the record keeps. `take --abort` says what it
@@ -1674,6 +1677,8 @@ ckpt protect                       set the project up, then do one run
 ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 ckpt protect status                what is protected, and what is not
 ckpt protect --keep-removed <n>    days that the saves of a removed worktree are kept, or never
+ckpt protect --auto                let systemd do a run every 2 minutes
+ckpt protect off                   end that
 ```
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
@@ -1723,8 +1728,8 @@ build output too.
   clock. So each worktree is also saved once a day when something in it changed this week,
   else once a week.
 
-What could not be saved is `NOT PROTECTED` with the reason (exit 1), and the others are
-saved all the same. A released worktree is saved too: it may be reclaimed, but what changes
+What could not be saved is `NOT PROTECTED` with the reason, on stderr (exit 1), and the
+others are saved all the same. A released worktree is saved too: it may be reclaimed, but what changes
 in it is not to be lost, and the release stands. One that a reclaim or another `ckpt ws`
 command is at work on is left to that one, and a reclaim that meets a run at a worktree
 refuses `ws/busy`. `ws reclaim --stale` skips one that a run saved after it was judged
@@ -1740,6 +1745,40 @@ looks at a released worktree refuses `ws/busy`. It also says what a save has not
 other disks, worktrees in it that are not protected themselves), and when a detached HEAD has commits
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
+
+**`--auto`: every 2 minutes, by itself.** Nothing repeats a run until this is asked for. It
+writes a `.timer` and a `.service`, `ckpt-protect-<16 hex digits>`, to
+`~/.config/systemd/user/` (`$XDG_CONFIG_HOME`), shows both, and starts the timer as `systemctl
+--user enable --now` does. The digits are of the store's path, so a project has one timer
+however it is reached, and a copy of the project has none until it asks. A run has the lowest
+priority for processor and disk; while one is at work no other begins; one that takes an hour
+is stopped. `ckpt protect off` stops the timer and deletes both files. Every save stays.
+
+- The timer stops when you log out, unless `loginctl enable-linger` is set, and goes on at the
+  next login. After a sleep it catches up with one run.
+- When the project's folder is not there, no run begins, and they go on once it is back. The
+  timer of a project that was deleted or moved stays, and `status` in any project names it:
+  `ckpt protect off --store <its store>`, which needs no folder.
+- It runs the ckpt that wrote it, by its name in `PATH` where it has one. An update in the same
+  place is used from then on. If that file is moved or deleted no run can start, and `--auto`
+  from the new place mends it.
+- A file that is not as ckpt wrote it (each has a checksum of its rest) is never written over
+  (`protect/auto-edited`) or deleted: `off` stops the timer, and names it. For changes of your
+  own use `systemctl --user edit`, which writes beside it. When the folder of units is not
+  there, `off` stops the timer and touches no file.
+- Without a systemd of your account that answers (a container, `sudo`, some `ssh` sessions)
+  `--auto` refuses (`protect/no-timer`), as when anything else fails, and says what is left of
+  it. So does `off` when it cannot be told that the timer stopped. Only one of them is at work
+  at a time. A path that a unit file cannot hold is refused (`protect/auto-path`), and so is a
+  store in a folder that is in no repository, beside bare ones (`protect/bare`), for it can be
+  that of several.
+
+The first line of `status` says whether runs come by themselves (`by_itself` and, in words,
+`by_itself_said` in `--json`; `null`: it cannot be told). It goes by when a run over all
+worktrees last ended that saved one, or had none to save (`last_run_at`), one by hand too. With
+the timer on and no such run in the last 10 minutes it says `NO FULL RUN SAVED A WORKTREE SINCE`
+when, and names the `journalctl` command that shows why: a full disk, a ckpt that is gone, a run
+that hangs, a worktree that cannot be read. For two minutes after a sleep that is normal.
 
 **`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
 not in the journal, so `ckpt undo` is about the last thing that a person did, however many
@@ -1782,9 +1821,8 @@ same workspace, unless another one has its name by now: then it is a new one.
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.
 
-**Not covered.** Nothing repeats a run by itself yet: a timer or a script has to. What
-changed since the last run is lost with a worktree. The project's own folder is saved by
-`ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
+**Not covered.** What changed since the last run is lost with a worktree: with `--auto` that
+is a little over two minutes. The project's own folder is saved by `ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
 first run, stays `missing`: nothing says which one it was.
 
 ## Stale workspaces: `ws release` and `ws reclaim --stale`
