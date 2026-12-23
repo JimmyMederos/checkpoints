@@ -1178,9 +1178,9 @@ person decides. These are the two answers. ckpt never runs either by itself.
   another restore, a resolution or `save` meanwhile is refused
   `restore/another-restore-running`, which is not an interrupted restore. `save`
   and the head verbs (`fork`, `overwrite`, `delete`, `undo`, `redo`, `ws save`,
-  a `load` that only moves the pointer) hold the same guard, shared, for the
-  whole of their run, so a restore cannot begin in the middle of a save and a
-  save cannot begin in the middle of a restore. Dry runs only look: any number of
+  a `load` that only moves the pointer) and `gc --yes` hold the same guard,
+  shared, for the whole of their run, so a restore cannot begin in the middle of
+  a save or a collection, nor one of them in the middle of a restore. Dry runs only look: any number of
   them can run beside each other and beside a save.
 - A resolution that stops after its rescue names that rescue (head and
   checkpoint, and `rescue_head` / `rescue_ref` in `--json` `details`), and
@@ -1557,7 +1557,9 @@ policy: /work/app/.ckptignore (inherited from project)
 2. else the project's `.ckptignore`, at the project root. The store does not
    record a path, so the root is the parent of a store named `.checkpoints`
    (what `ckpt init` creates), confirmed against the store: the project's
-   current head must have been saved from that very directory. A store with
+   head must have been saved from that very directory. That is the current head,
+   or, while that is a workspace's or a safety head (`pre-load-*`), `main`, or
+   else the other head that was updated last. A store with
    no saved project, or one copied beside some other file, does not lend it;
    `policy: none (...)` says why. Such a root might hold a `.ckptignore`
    (an empty one opts out of detection), so build output is not detected
@@ -3130,6 +3132,6 @@ which is the safe direction (not run on either platform).
 Stores written by earlier versions carry a legacy 32-hex identity that
 lowercased the path, and so also named every case-variant sibling. It never
 equals a current identity: a restore into any directory needs
-`--accept-different-root`, and a project whose current head carries one lends
+`--accept-different-root`, and a project whose head carries one lends
 no `.ckptignore` ("saved by an older version, save the project again") until
 the next save records the current identity.

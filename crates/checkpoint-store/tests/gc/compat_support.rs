@@ -238,7 +238,14 @@ fn check_inventory(before: &Inventory, after: &Inventory) -> Result<(), String> 
             ));
         }
     }
-    if let Some(path) = after.keys().find(|path| !before.contains_key(*path)) {
+    // The restore guard is a lock, not state: a command that takes it leaves it empty.
+    let is_guard = |path: &Path, bytes: &Option<Vec<u8>>| match bytes {
+        None => path == Path::new("restore"),
+        Some(bytes) => path == Path::new("restore/restore.guard") && bytes.is_empty(),
+    };
+    let mut after = after.iter();
+    let added = after.find(|(path, bytes)| !before.contains_key(*path) && !is_guard(path, bytes));
+    if let Some((path, _)) = added {
         return Err(format!("unexpected added path: {}", path.display()));
     }
     Ok(())

@@ -23,10 +23,11 @@
 //! root path it was captured from. The project root is therefore taken from
 //! the layout `ckpt init` creates (the store directory is
 //! `<project>/.checkpoints`) and then CONFIRMED against the store: the
-//! project's current head must have been captured from that very path. A
-//! store that was copied or moved beside some other `.ckptignore`, or one
-//! with no saved project yet, does not lend that file out. The direction
-//! matters: inheriting the wrong file would free content without rescue,
+//! project's head must have been captured from that very path. That is the
+//! current head; while that is a workspace's or a rescue (after a load of
+//! one) it is `main`, or else the other head that was updated last. A store
+//! that was copied or moved beside some other `.ckptignore`, or one with no
+//! saved project yet, does not lend that file out. The direction matters: inheriting the wrong file would free content without rescue,
 //! while not inheriting only saves more than needed, and says so.
 //!
 //! # One resolution per operation
@@ -435,49 +436,47 @@ fn project_root(tree: &Path, store: &Path) -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     let store = lexical_resolve(store);
-    let captured = match saved::head_root_id(&store) {
-        Ok(root_id) => root_id,
-        Err(saved::Saved::NoHead) | Err(saved::Saved::NoStore) => {
+    // real-path: raw on purpose. `root_identity` hashes the canonical text a
+    // save recorded (verbatim on Windows); a plain form would hash otherwise.
+    let canonical = std::fs::canonicalize(&candidate).ok();
+    let is_it = |id: &str| {
+        id == root_identity(&candidate)
+            || canonical.as_deref().is_some_and(|c| id == root_identity(c))
+    };
+    let head = match saved::project_head(&store) {
+        Ok(head) => head,
+        Err(saved::Saved::CannotTell { reason }) => {
+            return Err(format!(
+                "{reason}, so {} is not confirmed as the project root",
+                candidate.display()
+            ));
+        }
+        Err(_) => {
             return Err(format!(
                 "the store has no saved project yet, so {} is not confirmed as the project root \
                  (save the project first)",
                 candidate.display()
             ));
         }
-        Err(_) => {
-            return Err(format!(
-                "the store's current head could not be read, so {} is not confirmed as the \
-                 project root",
-                candidate.display()
-            ));
-        }
     };
-    let captured = captured.as_deref();
+    let (name, captured) = (head.name, head.root_id.as_deref());
+    if captured.is_some_and(is_it) {
+        return Ok(Some(candidate));
+    }
     // A legacy (case-folded) identity cannot confirm a directory: it also
     // names every case-variant sibling. Fail safe: no inheritance until the
     // next save of the project records a current identity.
     if captured.is_some_and(is_legacy_root_identity) {
         return Err(format!(
-            "the project was last saved by an older version whose root identity ignores letter case, so {} cannot be confirmed as the project root (save the project again to record a current identity)",
+            "the project's head {name:?} was last saved by an older version whose root identity ignores letter case, so {} cannot be confirmed as the project root (save the project again to record a current identity)",
             candidate.display()
         ));
     }
-    // real-path: raw on purpose. `root_identity` hashes the canonical text a
-    // save recorded (verbatim on Windows); a plain form would hash otherwise.
-    let canonical = std::fs::canonicalize(&candidate).ok();
-    let matches = captured.is_some_and(|id| {
-        id == root_identity(&candidate)
-            || canonical.as_deref().is_some_and(|c| id == root_identity(c))
-    });
-    if matches {
-        Ok(Some(candidate))
-    } else {
-        Err(format!(
-            "the store's project was saved from a different root than {}, so that is not the \
-             project root",
-            candidate.display()
-        ))
-    }
+    Err(format!(
+        "the project's head {name:?} was saved from a different root than {}, so that is not the \
+         project root",
+        candidate.display()
+    ))
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
