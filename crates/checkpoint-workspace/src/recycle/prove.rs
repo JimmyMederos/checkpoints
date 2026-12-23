@@ -9,7 +9,7 @@ impl Run<'_> {
     pub(super) fn prove_whole(&mut self) -> Result<(), CheckpointError> {
         let tree_path = self.tree_path.clone();
         for _ in 0..MAX_ROUNDS {
-            let receipt = crate::reclaim::save_and_tag_once(
+            let receipt = crate::reclaim::save_and_tag(
                 self.registry,
                 &self.ident,
                 &self.old.workspace_id,
@@ -118,7 +118,7 @@ impl Run<'_> {
                 return Ok(());
             }
             // Written to since the proof: one more rescue checkpoint.
-            let receipt = crate::reclaim::save_and_tag_once(
+            let receipt = crate::reclaim::save_and_tag(
                 self.registry,
                 &self.ident,
                 &self.old.workspace_id,

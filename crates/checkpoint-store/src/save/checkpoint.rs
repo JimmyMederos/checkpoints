@@ -227,7 +227,7 @@ pub fn checkpoint_onto_existing_head<F: VerbClock>(
 
 /// A save of a workspace, for [`checkpoint_if_changed_and_tag_workspace`].
 #[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct WorkspaceSave<'a> {
     pub workspace_id: &'a str,
     /// Not asked for by a person: no journal row says it, so that `undo` stays
@@ -236,6 +236,8 @@ pub struct WorkspaceSave<'a> {
     /// The checkpoint that the head was at before the files were read. If it is at
     /// another one now, that can have newer files: `head/moved`, nothing is saved.
     pub from: Option<&'a str>,
+    /// Asked under the store lock, before anything is saved: may it still be?
+    pub still: &'a dyn Fn() -> Result<(), CheckpointError>,
 }
 
 /// Save and freshly tag an explicit workspace head under one store lock.
@@ -424,6 +426,7 @@ fn checkpoint_locked<F: VerbClock>(
         .as_ref()
         .and_then(|head| head.get("checkpoint_id"))
         .and_then(JsonValue::as_str);
+    workspace.map_or(Ok(()), |workspace| (workspace.still)())?;
     if workspace.is_some_and(|workspace| workspace.from != tip) {
         return Err(refusal(
             "head/moved",

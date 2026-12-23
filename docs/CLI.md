@@ -1738,13 +1738,17 @@ not in the journal, so `ckpt undo` is about the last thing that a person did, ho
 runs came since. Where that moved, made or deleted a workspace's head and a run has saved
 onto it since, `undo` and `redo` leave that head where it is, with every rescue head that the
 same command made for it. They say so, with the checkpoint that it would have gone to (action
-`kept` in the `receipt`), and the next `undo --escalate` goes on from there. ckpt 0.1.1 and
-older do not know this rule: their `undo` moves the head back all the same. `gc` keeps the
-save that it was moved off, and the next run gives it a head of its own.
+`kept` in the `receipt`), and the next `undo --escalate` goes on from there.
+
+ckpt 0.1.1 and older do not know this rule, so update every machine that uses the store. Their
+`undo` moves the head back all the same, or deletes it, off what the runs saved. `gc` keeps the
+save that the head was moved off only until that head moves again, and nothing keeps it when
+the head was deleted. After such an `undo`, do not go on with the old ckpt on this store.
 
 **A save meanwhile.** If the head gets another save while a run or `ws save` reads the
 files, what was read can be older: it is read again, and the second time `head/moved` is
-refused and nothing is saved.
+refused and nothing is saved. A `ws save` that a reclaim or a recycle of the workspace overtook
+saves nothing (`ws/not-ready`).
 
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.

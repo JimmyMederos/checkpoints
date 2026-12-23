@@ -32,7 +32,8 @@
   `verify` said intact. It takes the good copy now, as does the merge of small packs.
 - **Older files are not stored over newer ones.** Of a run of `ckpt protect` and a `ckpt ws
   save` at the same time, the one that had read its files first could be the last to store
-  them. It reads them again now.
+  them, also as the rescue of a `ckpt ws reclaim`. It reads them again now. A `ws save` that
+  a reclaim or recycle overtook saves nothing: it could move the head off the rescue.
 - **A save reads the journal once, not twice.** With 10,000 saves in a store, a save of one
   changed line takes a third less time and half the memory.
 - **The store is kept out of Git's reach** (HAZARDS H204). `ckpt init` in a Git

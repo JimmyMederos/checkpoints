@@ -85,6 +85,7 @@ fn by_hand(from: Option<&str>) -> WorkspaceSave<'_> {
         workspace_id: WORKSPACE,
         automatic: false,
         from,
+        still: &|| Ok(()),
     }
 }
 
