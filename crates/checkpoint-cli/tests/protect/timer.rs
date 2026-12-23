@@ -483,6 +483,10 @@ fn a_run_that_saved_nothing_is_no_run_that_works() {
     for part in ["NOT PROTECTED", "cannot read locked"] {
         assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
     }
+    // With `--json` the reason is in the document, and nowhere else.
+    let run = world.ckpt(&["protect", "--run", "--json"]);
+    assert_eq!((run.code, run.stderr.as_str()), (1, ""), "{}", run.stdout);
+    assert!(run.stdout.contains("cannot read locked"), "{}", run.stdout);
     let status = world.status(1);
     assert_eq!(text(&status, &["last_run_at"]), at);
     assert_eq!(get(&status, &["by_itself"]).as_bool(), Some(false));

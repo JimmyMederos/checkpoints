@@ -565,10 +565,7 @@ fn show_run(
         done.registered, done.saved
     ));
     for row in &done.rows {
-        if row.state == RowState::NotProtected {
-            // The journal has only this of what the timer runs.
-            eprintln!("{}", row_lines(row).join("\n"));
-        } else {
+        if row.state == RowState::Protected {
             lines.extend(left_out_line(row).map(|line| format!("  {}\n{line}", row.path)));
             lines.extend(commit_line(row));
         }
@@ -582,6 +579,15 @@ fn show_run(
         lines.push(protect_timer::by_itself(&project.dir, done.last_run_at.as_deref()).1);
     }
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+    if !parsed.flag_bool("json") {
+        // The journal has only stderr of what the timer runs.
+        stdout.flush()?;
+        for row in &done.rows {
+            if row.state != RowState::Protected {
+                eprintln!("{}", row_lines(row).join("\n"));
+            }
+        }
+    }
     Ok(exit_code(&done.rows))
 }
 
