@@ -136,7 +136,6 @@ pub(super) fn run_writer_lanes_reconstruction(
         &project_root,
         &CaptureRequest {
             root_id: Some(files_root_id),
-            captured_at: Some(checkpoint_store::iso_ms_utc(epoch_ms + 1000)),
             ..Default::default()
         },
     )

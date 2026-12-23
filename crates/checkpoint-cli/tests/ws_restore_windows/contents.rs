@@ -4,7 +4,9 @@
 
 use super::*;
 use checkpoint_format::{compute_id, compute_integrity, sha256_hex, RecordId};
-use checkpoint_history::lanes::{read_manifest, LaneRegistryReader, FILES_LANE};
+use checkpoint_history::lanes::{
+    read_manifest, LaneRegistryReader, FILES_CODEC_VERSION, FILES_LANE,
+};
 use checkpoint_history::records::RecordStoreReader;
 use checkpoint_store::{write_manifest, LaneSpec, Publisher};
 
@@ -36,7 +38,7 @@ fn also_holds(gone: &Gone, more: Vec<JsonValue>) {
         .filter_map(|e| e.as_object()?.get("size")?.as_int());
     let (files, size) = (entries.len() as i64, sizes.sum::<i64>());
     payload.set("entries", JsonValue::Array(entries));
-    let spec = LaneSpec::new(FILES_LANE, 1);
+    let spec = LaneSpec::new(FILES_LANE, FILES_CODEC_VERSION);
     let lane = write_manifest(&publisher, &spec, &JsonValue::Object(payload)).unwrap();
 
     let file = |id: &str| {

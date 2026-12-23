@@ -17,10 +17,9 @@ use crate::text::utf16_cmp;
 use checkpoint_cas::BlobReader;
 
 pub const FILES_LANE: &str = "files";
-/// The codec a save writes.
-pub const FILES_CODEC_VERSION: i64 = 1;
-/// The newest codec this version reads (docs/STORE-FORMAT.md §13).
-const FILES_CODEC_READ: i64 = 2;
+/// The codec a save writes. Codec 1, the whole list in the manifest, is read
+/// for ever and written no more (docs/STORE-FORMAT.md §13).
+pub const FILES_CODEC_VERSION: i64 = 2;
 pub const ENV_LANE: &str = "env";
 pub const ENV_CODEC_VERSION: i64 = 1;
 pub const STATE_LANE: &str = "state";
@@ -40,16 +39,6 @@ pub struct Lane {
     pub name: &'static str,
     pub codec_version: i64,
     pub capabilities: LaneCapabilities,
-}
-
-impl Lane {
-    /// The newest codec of this lane that can be read.
-    fn reads(&self) -> i64 {
-        match self.name {
-            FILES_LANE => FILES_CODEC_READ,
-            _ => self.codec_version,
-        }
-    }
 }
 
 /// The engine's lane registry, read side. It registers exactly the
@@ -217,17 +206,17 @@ pub fn open_lane(
     };
     let lane = registry.get(lane_name)?;
     let codec_version = record_codec_version(entry, lane_name)?;
-    if codec_version > lane.reads() {
+    if codec_version > lane.codec_version {
         return Err(refusal(
             "lane/codec-too-new",
             format!(
                 "{lane_name} lane was written by codec v{codec_version}; this version of ckpt speaks v{}",
-                lane.reads()
+                lane.codec_version
             ),
             JsonObject::from([
                 ("lane", JsonValue::from(lane_name)),
                 ("wrote", JsonValue::Int(codec_version)),
-                ("speaks", JsonValue::Int(lane.reads())),
+                ("speaks", JsonValue::Int(lane.codec_version)),
             ]),
         ));
     }
@@ -606,7 +595,7 @@ pub fn plan_restore(
         }
         let lane = registry.get(name)?;
         let codec_version = record_codec_version(entry, name)?;
-        if codec_version > lane.reads() {
+        if codec_version > lane.codec_version {
             excluded.push(PlanExcluded {
                 lane: name.to_string(),
                 reason: ExclusionReason::CodecTooNew,
@@ -619,7 +608,7 @@ pub fn plan_restore(
                 message: format!(
                     "lane \"{name}\" was written by codec v{}; this version of ckpt speaks v{}. Preserved untouched and excluded from restore.",
                     codec_version,
-                    lane.reads(),
+                    lane.codec_version,
                 ),
             });
             continue;

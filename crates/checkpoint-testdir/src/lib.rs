@@ -186,6 +186,47 @@ fn make_removable(path: &Path, mut perms: fs::Permissions, _is_dir: bool) {
 #[cfg(not(any(unix, windows)))]
 fn make_removable(_path: &Path, _perms: fs::Permissions, _is_dir: bool) {}
 
+/// Change one byte of every copy of `bytes` that the store has, loose or in a
+/// pack. Returns how many there were.
+pub fn damage_stored(store: &Path, bytes: &[u8]) -> usize {
+    holders(store, bytes, |path, mut held, at| {
+        held[at] ^= 0xff;
+        // waits: only on a test's own scratch, which no other program leases.
+        fs::write(path, held)
+    })
+}
+
+/// Delete every file that has `bytes` in it: a loose object, or a whole pack.
+pub fn remove_stored(store: &Path, bytes: &[u8]) -> usize {
+    // waits: only on a test's own scratch, which no other program leases.
+    holders(store, bytes, |path, _, _| fs::remove_file(path))
+}
+
+fn holders(
+    store: &Path,
+    bytes: &[u8],
+    act: impl Fn(&Path, Vec<u8>, usize) -> std::io::Result<()>,
+) -> usize {
+    let mut found = 0;
+    let mut dirs = vec![store.join("objects")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // waits: only on a test's own scratch, which no other program leases.
+            let held = fs::read(&path).unwrap();
+            if let Some(at) = held.windows(bytes.len()).position(|part| part == bytes) {
+                act(&path, held, at).unwrap();
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

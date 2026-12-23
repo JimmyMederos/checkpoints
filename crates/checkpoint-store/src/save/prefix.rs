@@ -5,7 +5,7 @@ use checkpoint_history::records::RecordStoreReader;
 
 // `crash_point` delegates to the exhaustive shared seam authority.
 
-use crate::manifest::{write_manifest, LaneSpec};
+use crate::manifest::{write_manifest_in, LaneSpec};
 use crate::publish::Publisher;
 use crate::record::{flatten, MintArgs, RecordWriter};
 use crate::verbs::crash_point;
@@ -166,78 +166,108 @@ pub(super) fn save_prefix_locked(
     args: &SaveArgs<'_>,
     source_reader: Option<&super::CaptureSourceReader<'_>>,
 ) -> Result<SaveReceipt, CheckpointError> {
-    let registry = LaneRegistryReader::engine_lanes();
-    let reader = RecordStoreReader::new(&publisher.paths().records_dir);
-
     // The parent record is read BEFORE anything is published:
     // a bad parent refuses before the first manifest lands.
-    let parent_record = match args.parent {
+    let parent = match args.parent {
         Some(parent) => {
-            let parent_id = RecordId::new(parent)?;
-            Some(reader.read(&parent_id).map_err(flatten)?)
+            let reader = RecordStoreReader::new(&publisher.paths().records_dir);
+            Some(reader.read(&RecordId::new(parent)?).map_err(flatten)?)
         }
         None => None,
     };
+    let published = publish_lanes(publisher, &args.lanes, args.source_tree, source_reader)?;
+    mint_save(
+        publisher,
+        parent.as_ref(),
+        published,
+        MintArgs {
+            project_id,
+            root_id,
+            producer_app: args.producer_app,
+            producer_version: args.producer_version,
+            ts: args.ts,
+            parents: args.parent.iter().map(|p| p.to_string()).collect(),
+            timeline_id: None,
+            message: args.message,
+            lanes: JsonObject::new(),
+        },
+    )
+}
 
+/// The lanes of a save, durable in the store, and no record that names them.
+pub(super) struct PublishedLanes {
+    /// Lane name → `{codec_version, manifest_hash}`, insertion order.
+    pub entries: JsonObject,
+    /// See [`SaveReceipt::republished`].
+    pub republished: usize,
+}
+
+pub(super) fn publish_lanes(
+    publisher: &Publisher,
+    lanes: &[(String, JsonValue)],
+    source_tree: Option<&std::path::Path>,
+    source_reader: Option<&super::CaptureSourceReader<'_>>,
+) -> Result<PublishedLanes, CheckpointError> {
     // Capture and its dedup decisions ran before the lock; a collection can
     // have swept an object they relied on. Check, and repair from the tree,
     // BEFORE anything below names it.
     let mut republished = 0;
-    for (name, payload) in &args.lanes {
+    for (name, payload) in lanes {
         if name != "files" {
             continue;
         }
         if let Some(read_source) = source_reader {
             republished += publisher.ensure_referenced_objects_from(payload, read_source)?;
-        } else if let Some(tree) = args.source_tree {
+        } else if let Some(tree) = source_tree {
             republished += publisher.ensure_referenced_objects(payload, tree)?;
         }
     }
 
-    let mut captured = JsonObject::new();
-    for (name, payload) in &args.lanes {
-        // writeManifest resolves the lane through the registry: an unknown
-        // name refuses `lane/unknown`, and the codec version is the
-        // REGISTERED one — callers never supply it.
-        let lane = registry.get(name).map_err(flatten)?;
-        let spec = LaneSpec {
-            name: lane.name.to_string(),
-            codec_version: lane.codec_version,
-        };
-        let publication = write_manifest(publisher, &spec, payload)?;
-        captured.set(name, JsonValue::Object(publication.entry));
-    }
+    let registry = LaneRegistryReader::engine_lanes();
+    let entries = publisher.with_batch(|batch| {
+        let mut entries = JsonObject::new();
+        for (name, payload) in lanes {
+            // The lane is resolved through the registry: an unknown name
+            // refuses `lane/unknown`, and the codec version is the REGISTERED
+            // one — callers never supply it.
+            let lane = registry.get(name).map_err(flatten)?;
+            let spec = LaneSpec::new(lane.name, lane.codec_version);
+            let publication = write_manifest_in(batch, &spec, payload)?;
+            entries.set(name, JsonValue::Object(publication.entry));
+        }
+        Ok(entries)
+    })?;
+    Ok(PublishedLanes {
+        entries,
+        republished,
+    })
+}
 
+/// Mint the record of a save onto `parent`. `mint.lanes` is filled in here.
+pub(super) fn mint_save(
+    publisher: &Publisher,
+    parent: Option<&CheckpointRecord>,
+    published: PublishedLanes,
+    mut mint: MintArgs<'_>,
+) -> Result<SaveReceipt, CheckpointError> {
     crash_point("save:manifests-written-record-unwritten");
 
     // carryLanesForward: unknown or newer-codec parent
     // lanes ride along verbatim; captured entries overlay them.
-    let lanes = carry_lanes_forward(
-        parent_record.as_ref().and_then(|record| record.lanes()),
-        &captured,
-        &registry,
+    mint.lanes = carry_lanes_forward(
+        parent.and_then(CheckpointRecord::lanes),
+        &published.entries,
+        &LaneRegistryReader::engine_lanes(),
     );
-
-    let writer = RecordWriter::new(publisher);
-    let minted = writer.mint(&MintArgs {
-        project_id,
-        root_id,
-        producer_app: args.producer_app,
-        producer_version: args.producer_version,
-        ts: args.ts,
-        parents: args.parent.iter().map(|p| p.to_string()).collect(),
-        timeline_id: None,
-        message: args.message,
-        lanes,
-    })?;
+    let minted = RecordWriter::new(publisher).mint(&mint)?;
 
     crash_point("save:record-written-head-unmoved");
 
     Ok(SaveReceipt {
         record: minted.record,
         created: minted.created,
-        republished,
-        entries: captured,
+        republished: published.republished,
+        entries: published.entries,
     })
 }
 

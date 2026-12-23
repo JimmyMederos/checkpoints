@@ -405,6 +405,10 @@ retired ones.
   `store/tests/travel/rescue_names.rs :: existing_overlong_head_name_remains_readable_and_store_opens`,
   `gc_skips_overlong_stamped_rescue_heads_without_wedging_store`;
   `history/tests/store_behavior.rs :: existing_overlong_head_name_remains_readable_when_opening_store`.
+- V16. **FILES codec 1**: the whole file list in the manifest (§13), alone or beside
+  codec 2 in one store. **Format-locked.** Every golden store has it. Tests:
+  `cli/tests/files_codecs.rs :: every_command_reads_what_codec_1_stored`,
+  `a_store_with_both_codecs_is_one_history_to_every_command`.
 
 ## 6. Writer-side invariants (what this engine never mints)
 
@@ -1176,7 +1180,7 @@ configurable in `store.json`); a live workspace's head is never closed. Tests:
 Codec 1 keeps the whole list of a checkpoint's files in its manifest, as
 `payload.entries`. Codec 2 cuts the same list into parts, each an object of its
 own, so that a checkpoint stores the parts that changed and names the others.
-A reader accepts both, for ever. The rows are the same in both; so is the
+A reader accepts both, for ever; a save writes codec 2 and never codec 1. The rows are the same in both; so is the
 rest of the payload. The code is `format/src/files_list.rs`.
 
 ### 13.1 Objects
@@ -1227,11 +1231,17 @@ level L; the key of a row is its `first`.
    value and not its escaped form). The word is the four bytes at offset
    `4 * (L mod 8)`, as an unsigned little-endian integer.
 4. Each part is stored as an object. All parts, and the manifest, are durable before
-   the record that names them.
+   the record that names them. A writer that finds a part in the store already
+   compares it with the stored bytes, and stores it again when they differ: so a
+   damaged part is repaired by the next save that has the same one, which is one of a
+   directory where every file below the part is as it was.
 
 The cuts depend on the paths and on nothing else. An edited file changes one part on
 each level; an added or removed one changes the part it is in and, at most now and
-then, a neighbour. Equal lists have equal parts and equal manifests.
+then, a neighbour. Equal lists have equal parts, and equal payloads equal manifests: the payload does not
+say when it was captured (codec 1 did, in `captured_at`; the record's `ts` says it). So
+"nothing changed" is one comparison of ids. The first save after codec 1 is a new
+checkpoint also when no file changed.
 
 The 256 rows are there for names that no cut comes before, by chance or by choice:
 without the limit such a list is one part, and that part can be too large to read.
@@ -1292,4 +1302,6 @@ implementation of this section, not by the code it checks.
 
 Tests: `format/src/files_list/tests.rs` (all); `history/tests/list_in_parts.rs` (all);
 `integrity/tests/verify/list.rs` (all); `recover/tests/list_in_parts.rs` (all);
-`verbs/src/plan/captured/tests.rs`.
+`verbs/src/plan/captured/tests.rs`; `store/tests/list_repair.rs` (all);
+`cli/tests/files_codecs.rs` (all): the stores of codec 1, stores with both, and what each
+command says.

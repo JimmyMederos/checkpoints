@@ -50,7 +50,7 @@ fn clock() -> (Box<dyn Fn() -> u64 + Send>, impl Fn() -> u64) {
     (Box::new(now), peek)
 }
 
-fn journal_at(root: &Path, now: impl Fn() -> u64 + Send + 'static) -> CommandJournal {
+fn journal_at(root: &Path, now: impl Fn() -> u64 + Send + 'static) -> CommandJournal<'static> {
     CommandJournal::new(root).with_now_epoch_ms(now)
 }
 

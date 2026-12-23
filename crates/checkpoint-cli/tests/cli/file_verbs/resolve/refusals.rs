@@ -318,13 +318,12 @@ fn a_target_whose_manifest_is_gone_is_target_damaged_and_abort_still_works() {
     let text = std::fs::read_to_string(record_file_of(&temp, &target)).unwrap();
     let at = text.find("\"manifest_hash\":\"").unwrap() + "\"manifest_hash\":\"".len();
     let hash = &text[at..at + 64];
-    let object = temp
-        .0
-        .join(".checkpoints/objects")
-        .join(&hash[..2])
-        .join(hash);
-    assert!(object.exists(), "{object:?}");
-    std::fs::remove_file(&object).unwrap();
+    let store = temp.0.join(".checkpoints");
+    let manifest = checkpoint_history::StoreReader::new(&store)
+        .blobs
+        .read_bytes(&checkpoint_format::ContentHash::new(hash).unwrap())
+        .unwrap();
+    assert_eq!(checkpoint_testdir::remove_stored(&store, &manifest), 1);
     let tree = files(&temp);
     let bytes = std::fs::read(temp.0.join(RECORD)).unwrap();
     for args in [
