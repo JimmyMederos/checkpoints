@@ -11,14 +11,16 @@ use crate::plan::PlannedRestore;
 /// Every file the plan will WRITE has its bytes in the store, at the size the
 /// manifest says. A restore that finds a blob missing in the middle of its
 /// write pass has already deleted what it was going to delete; this finds it
-/// first, before consent, rescue or any change. `--continue` and `--abort`
-/// run it (a source that the store has since lost is exactly the case they
-/// exist to meet); content is still verified against its hash as it is
-/// written.
+/// first, before rescue or any change. `--continue` and `--abort` run it before
+/// consent too (a source that the store has since lost is exactly the case they
+/// exist to meet). Every restore runs it once it holds the guard: a `gc --yes`
+/// can have collected the source between the plan and that. So the packs are
+/// listed anew. Content is still verified against its hash as it is written.
 pub fn preflight_blobs(
     blobs: &BlobReader,
     planned: &PlannedRestore,
 ) -> Result<(), CheckpointError> {
+    blobs.refresh_pack_set()?;
     let names = |key: &str| -> BTreeSet<String> {
         planned
             .wire

@@ -540,6 +540,7 @@ pub fn take_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
+    preflight_blobs(&blobs, &planned)?;
     let token = confirm_plan(
         &authority,
         plan,

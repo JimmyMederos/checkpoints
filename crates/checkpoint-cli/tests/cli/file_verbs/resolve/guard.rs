@@ -1,4 +1,4 @@
-use super::super::support::{run, run_bounded, run_paused};
+use super::super::support::{run, run_bounded, run_paused, tree_bytes};
 use super::{
     code_of, edit_all, files, interrupted_load, phase, project, saved, store_bytes, write,
     LOAD_YES, RECORD,
@@ -408,6 +408,105 @@ fn a_restore_is_refused_at_once_while_another_one_runs() {
     let second = second.unwrap();
     assert_eq!(code_of(&second), "restore/another-restore-running");
     assert!(!second.stderr.contains("waiting"), "{}", second.stderr);
+}
+
+/// What a restore planned is not sure before it holds the guard: a `gc --yes` can
+/// come between, also without a wait. It is refused then, and has changed nothing:
+/// not stopped in the middle, with files deleted and none to put back.
+#[test]
+fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
+    let day = 86_400_000;
+    let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    let later = (now.as_millis() + 200 * day).to_string();
+    for verb in ["load", "take", "restore-files"] {
+        let temp = project(&format!("guard-collected-{verb}"));
+        let ok = |args: &[&str]| {
+            let out = run(&temp.0, args);
+            assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
+        };
+        let mut load = LOAD_YES;
+        load[1] = "side";
+        ok(&["fork", "main", "first", "--yes"]);
+        write(&temp, "a.txt", &"only here\n".repeat(200_000));
+        ok(&["save", "--root", "./work", "--store", ".checkpoints"]);
+        ok(&["fork", "main", "side", "--yes"]);
+        ok(&["overwrite", "main", "first", "--yes"]);
+        write(&temp, "a.txt", "edited\n");
+        write(&temp, "extra.txt", "not saved\n");
+        let head = temp.0.join(".checkpoints/heads/side.json");
+        let head = checkpoint_format::parse_json(&std::fs::read_to_string(head).unwrap());
+        let head = head.unwrap();
+        let id = head.as_object().unwrap().get("checkpoint_id").unwrap();
+        let id = id.as_str().unwrap();
+        let common = ["--root", "./work", "--yes", "--confirm-unusual"];
+        let forget = || {
+            ok(&["delete", "side"]);
+            // The head that `overwrite` kept.
+            for head in std::fs::read_dir(temp.0.join(".checkpoints/heads")).unwrap() {
+                let head = head.unwrap().path();
+                let name = head.file_stem().unwrap().to_str().unwrap();
+                if name.starts_with("pre-") {
+                    ok(&["delete", name]);
+                }
+            }
+            // Undo keeps what the last ten commands had.
+            for n in 0..6 {
+                ok(&["fork", "main", &format!("n{n}"), "--yes"]);
+                ok(&["delete", &format!("n{n}")]);
+            }
+        };
+        let gc = |env: &[(&str, &str)]| {
+            let mut gc = std::process::Command::new(super::super::support::BIN);
+            gc.args(["gc", "--yes"]).current_dir(&temp.0);
+            gc.env("CHECKPOINT_RS_NOW_MS", &later);
+            gc.envs(env.iter().copied());
+            gc.stdout(std::process::Stdio::piped()).spawn().unwrap()
+        };
+        let collected = |gc: std::process::Child| {
+            let out = gc.wait_with_output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}");
+            assert!(!said.contains("COLLECTED 0 object"), "{said}");
+        };
+        let before = tree_bytes(&temp.0.join("work"));
+        let out = if verb == "restore-files" {
+            // Planned while a gc has the guard, and waits for that.
+            forget();
+            let (signal, release) = (temp.0.join("gc-signal"), temp.0.join("gc-release"));
+            let gc = gc(&[
+                ("CHECKPOINT_ALLOW_PAUSE_POINTS", "1"),
+                ("CHECKPOINT_PAUSE_AT", "gc:planned-before-receipts"),
+                ("CHECKPOINT_PAUSE_SIGNAL", signal.to_str().unwrap()),
+                ("CHECKPOINT_PAUSE_RELEASE", release.to_str().unwrap()),
+            ]);
+            while !signal.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let args = [&["restore-files", id], &common[..]].concat();
+            std::thread::scope(|scope| {
+                let restore = scope.spawn(|| run(&temp.0, &args));
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                std::fs::write(&release, "").unwrap();
+                collected(gc);
+                restore.join().unwrap()
+            })
+        } else {
+            let args = match verb {
+                "load" => load.to_vec(),
+                _ => [&["take", id], &common[..], &["--", "a.txt"]].concat(),
+            };
+            let seam = format!("{verb}:planned-before-confirm");
+            run_paused(&temp.0, &seam, &args, || {
+                forget();
+                collected(gc(&[]));
+            })
+        };
+        let said = code_of(&out);
+        println!("{verb}: {}", out.stderr);
+        assert_eq!(said, "restore/source-unreadable", "{verb}");
+        assert_eq!(tree_bytes(&temp.0.join("work")), before, "{verb}");
+        assert!(!temp.0.join(RECORD).exists(), "{verb}: {}", out.stderr);
+    }
 }
 
 /// The same for a head change (`fork`, which holds the store lock and is

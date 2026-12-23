@@ -300,6 +300,7 @@ pub fn restore_files_from_store(
     // looks or refuses writes nothing to the store). The executor reads the
     // restore record again under it.
     let guard = RestoreGuard::acquire(&store_root)?;
+    crate::source_check::preflight_blobs(&blobs, &planned)?;
     let token = if request.run.is_abort() {
         confirm_plan_abort(
             &authority,

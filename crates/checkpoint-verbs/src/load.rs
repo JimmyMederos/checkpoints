@@ -696,6 +696,7 @@ where
         }
     };
     let guard = RestoreGuard::acquire(&store_root)?;
+    preflight_blobs(&blobs, &restored_files.planned)?;
     let token = if run.is_abort() {
         confirm_plan_abort(
             authority,

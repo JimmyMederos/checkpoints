@@ -418,13 +418,15 @@ impl RestoreGuard {
     /// when a restore has it, and after a wait when saves do.
     pub fn acquire(store_root: &Path) -> Result<Self, CheckpointError> {
         let limit = checkpoint_store::lock_wait().unwrap_or_default();
+        let limit = limit.min(SAVES_WAIT);
         let (began, mut said) = (Instant::now(), false);
         let (file, control) = loop {
             let busy = match take(store_root, Hold::Exclusive) {
                 Err(err) if err.code == RUNNING => err,
                 taken => break taken?,
             };
-            if began.elapsed() >= limit.min(SAVES_WAIT) {
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
                 return Err(busy);
             }
             // It can be shared with a save, and not with a restore.
@@ -434,7 +436,8 @@ impl RestoreGuard {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "ckpt: waiting for a save in this store to end");
             }
-            std::thread::sleep(Duration::from_millis(50));
+            // Short: a run lets go of it only for an instant between two worktrees.
+            std::thread::sleep(left.min(Duration::from_millis(10)));
         };
         Ok(Self {
             _file: file,
