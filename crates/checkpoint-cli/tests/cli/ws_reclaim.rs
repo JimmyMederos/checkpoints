@@ -17,6 +17,8 @@ use super::ws_sandbox::{
     unreadable, with_origin, write, Sandbox,
 };
 
+#[path = "ws_reclaim/closed_heads.rs"]
+mod closed_heads;
 #[path = "ws_reclaim/interrupted_restore.rs"]
 mod interrupted_restore;
 #[path = "ws_reclaim/quiet_output.rs"]

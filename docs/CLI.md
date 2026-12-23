@@ -1425,9 +1425,8 @@ the workspace in `.checkpoints/workspaces` stay as well, as after
 `ws new --abandon`.
 
 - What this store has saved of the workspace is listed with the head it is on and
-  the command that gets the files (`kept` in `--json`). `ckpt gc` goes by the heads
-  and not by these records, so it keeps and takes the same with the record and
-  without: a workspace rescue until it is 30 days old (`gc_closes_at`, or as
+  the command that gets the files (`kept` in `--json`). With the record gone,
+  `ckpt gc` goes by the heads alone: it keeps a workspace rescue until it is 30 days old (`gc_closes_at`, or as
   `retention.workspace_rescue_days` in `store.json` has it), what `ws save` saved
   until its head is deleted (`null`). What is gone with the record is the way to it
   by the workspace's name, and `ws restore` of it here if the first project is
@@ -1716,7 +1715,7 @@ build output too.
   protected (`ws/cannot-tell`), and nothing of it is changed: `ws adopt` says that it is
   this project's.
 - Then each worktree in which something changed since its last save is saved, as `ws save`
-  does it. A look at change times (`ctime`), sizes and inodes decides that, without what the
+  does it, but without a row in the journal (below). A look at change times (`ctime`), sizes and inodes decides that, without what the
   last save left out by a rule. A modified time that a program set back hides nothing from
   it. What a save leaves out is found out again for each look, and if that is something else
   than for the last save, or ckpt is another one, the worktree is saved. A look can miss a
@@ -1742,6 +1741,25 @@ other disks, worktrees in it that are not protected themselves), and when a deta
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
 
+**`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
+not in the journal, so `ckpt undo` is about the last thing that a person did, however many
+runs came since. Where that moved, made or deleted a workspace's head and a run has saved
+onto it since, `undo` and `redo` leave that head where it is, with every rescue head that the
+same command made for it. They say so, with the checkpoint that it would have gone to (action
+`kept` in the `receipt`), and the next `undo --escalate` goes on from there. A workspace's
+head that is gone since, closed by `gc` or deleted, is not made again (action `absent`).
+`redo` makes one only if the `undo` before it deleted it.
+
+ckpt 0.1.1 and older do not know this rule, so update every machine that uses the store. Their
+`undo` moves the head back all the same, or deletes it, off what the runs saved. `gc` keeps the
+save that the head was moved off only until that head moves again, and nothing keeps it when
+the head was deleted. After such an `undo`, do not go on with the old ckpt on this store.
+
+**A save meanwhile.** If the head gets another save while a run or `ws save` reads the
+files, what was read can be older: it is read again, and the second time `head/moved` is
+refused and nothing is saved. A `ws save` that a reclaim or a recycle of the workspace overtook
+saves nothing (`ws/not-ready`).
+
 **How long the saves of a removed worktree are kept.** 90 days from when a run noted that Git no
 longer has it, or as `ckpt protect --keep-removed <days|never>` says (1 to 36500 days;
 `retention.removed_worktree_days` in `store.json`). `status` says what is in force
@@ -1754,9 +1772,9 @@ submodule's worktrees. The others are kept too when anything cannot be told or s
 it: the worktree is back; its disk is not attached; a worktree that Git has got no id yet (the
 next run gives it one); the clock was wrong when the removal was noted; or one of its heads was
 changed or saved on since, or is promoted, current or needed by an open restore. The files of a
-save go once nothing else reaches it: undo history reaches each for 90 days, and those of the
-last ten commands always, so a shorter time frees no space sooner. ckpt 0.1.1 and older never
-close these heads.
+save go once nothing else reaches it: undo history reaches each that was made by hand for 90
+days, and those of the last ten commands always. What the runs saved is not in it. ckpt 0.1.1
+and older never close these heads.
 
 A removed worktree that comes back with Git's folder of it, from a backup say, goes on as the
 same workspace, unless another one has its name by now: then it is a new one.

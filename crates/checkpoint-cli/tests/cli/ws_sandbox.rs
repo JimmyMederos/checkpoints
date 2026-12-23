@@ -186,6 +186,45 @@ impl Sandbox {
             .map(|t| checkpoint_format::parse_json(&t).unwrap())
     }
 
+    /// The head of a workspace has the stamp of a rescue, or a part of it:
+    /// `gc` closes it when it is old enough.
+    pub fn stamped(&self, id: &str) -> bool {
+        let head = self.head(id).unwrap();
+        let head = head.as_object().unwrap();
+        head.get("rescue").is_some() || head.get("reclaimed_at").is_some()
+    }
+
+    /// Whether a `gc` that many days from now closes the head `id` as a rescue. The
+    /// preview says the same as what is done.
+    pub fn gc_closes(&self, id: &str, days: u64) -> bool {
+        let day = std::time::Duration::from_secs(86_400);
+        let now = std::time::SystemTime::now() + day * days as u32;
+        let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = now.as_millis().to_string();
+        let names_it = |args: &[&str], list: &str| {
+            let out = self.ckpt_env(&[("CHECKPOINT_RS_NOW_MS", now.as_str())], args);
+            assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+            let doc = json(&out);
+            let rows = get(&doc, &["rescue_heads", list]).as_array().unwrap();
+            rows.iter().any(|row| text(row, &["name"]) == id)
+        };
+        let named = names_it(&["gc", "--json"], "will_close");
+        assert!(self.head(id).is_some());
+        assert_eq!(names_it(&["gc", "--yes", "--json"], "closed"), named);
+        assert_eq!(self.head(id).is_none(), named);
+        named
+    }
+
+    /// Put the stamp on, as ckpt 0.1.1 did before its last look at the tree.
+    pub fn stamp_as_0_1_1(&self, id: &str) {
+        let file = checkpoint_format::heads::head_filename(id).unwrap();
+        let path = self.store().join("heads").join(file);
+        let head = fs::read_to_string(&path).unwrap();
+        let stamp = r#"{"rescue":true,"reclaimed_at":"2026-01-01T00:00:00.000Z","#;
+        fs::write(&path, head.replacen('{', stamp, 1)).unwrap();
+        assert!(self.stamped(id));
+    }
+
     /// Restore `head` into `dir` (created) with the different-root consent
     /// and return every regular file there as `(relative path, content)`.
     pub fn restored(&self, head: &str, dir: &Path) -> Vec<(String, String)> {

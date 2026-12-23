@@ -34,6 +34,20 @@ fn killed(sb: &Sandbox, seam: &str) {
     let out = sb.ckpt_crash(seam, &["protect", "--run", "--json"]);
     let reached = out.stdout.contains(&format!("CRASH-POINT {seam}"));
     assert!(reached, "{seam}: {}{}", out.stdout, out.stderr);
+    // The head of a workspace is never there without its mark.
+    for file in std::fs::read_dir(sb.store().join("heads")).unwrap() {
+        let file = file.unwrap();
+        let name = file.file_name().into_string().unwrap();
+        if name.starts_with("ws-") {
+            let head = std::fs::read(file.path()).unwrap();
+            let head = checkpoint_format::parse_json_bytes(&head).unwrap();
+            assert_eq!(
+                format!("{}.json", text(&head, &["workspace"])),
+                name,
+                "{seam}"
+            );
+        }
+    }
 }
 
 /// The next run ends well, and each worktree is one workspace with its `.env`.

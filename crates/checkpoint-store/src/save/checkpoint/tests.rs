@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "automatic_tests.rs"]
+mod automatic;
 #[path = "journal_end_tests.rs"]
 mod journal_end;
 
@@ -11,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::lock::StoreLock;
 
 const FIXED_MS: u64 = 1_787_000_000_000;
-const HEAD: &str = "workspace-test";
+const HEAD: &str = "ws-0123456789abcdef";
 const WORKSPACE: &str = "workspace-test";
 
 struct Store {
@@ -46,6 +48,11 @@ impl Store {
             .clone()
     }
 
+    fn tip(&self) -> Option<String> {
+        let head = self.head_path().exists().then(|| self.head())?;
+        Some(head.get("checkpoint_id")?.as_str()?.to_owned())
+    }
+
     fn publisher(&self) -> Publisher {
         Publisher::open(&self.root).unwrap()
     }
@@ -73,14 +80,24 @@ fn args() -> CheckpointArgs<'static> {
     args
 }
 
+fn by_hand(from: Option<&str>) -> WorkspaceSave<'_> {
+    WorkspaceSave {
+        workspace_id: WORKSPACE,
+        automatic: false,
+        from,
+        still: &|| Ok(()),
+    }
+}
+
 fn save_tagged(store: &Store, publisher: &Publisher) -> CheckpointReceipt {
+    let from = store.tip();
     let receipt = checkpoint_if_changed_and_tag_workspace(
         publisher,
         "project",
         "root",
         || FIXED_MS,
         &args(),
-        WORKSPACE,
+        &by_hand(from.as_deref()),
     )
     .unwrap();
     assert_eq!(
@@ -426,7 +443,7 @@ fn workspace_composition_requires_an_explicit_head_before_acquiring() {
         "root",
         || FIXED_MS,
         &args,
-        WORKSPACE,
+        &by_hand(None),
     )
     .unwrap_err();
     assert_eq!(error.code, "ws/head-required");
@@ -450,6 +467,7 @@ fn workspace_tag_reads_missing_malformed_and_conflicting_heads_after_publication
             "root",
             || FIXED_MS,
             &args(),
+            None,
             || {
                 reached = true;
                 assert!(store.head_path().is_file(), "checkpoint already published");
@@ -484,6 +502,7 @@ fn a_contender_is_excluded_at_the_composed_boundary_and_can_enter_after_release(
         "root",
         || FIXED_MS,
         &args(),
+        None,
         || {
             let root = store.root.clone();
             let denied = std::thread::spawn(move || {
@@ -536,6 +555,7 @@ fn a_replaced_root_is_refused_before_fresh_or_idempotent_tagging_without_replace
             "root",
             || FIXED_MS,
             &args(),
+            None,
             || {
                 std::fs::rename(&store.root, &detached).unwrap();
                 std::fs::create_dir(&store.root).unwrap();
@@ -576,6 +596,7 @@ fn a_successful_tag_remains_visible_when_real_checked_release_preparation_fails(
         "root",
         || FIXED_MS,
         &args(),
+        None,
         || {
             tag_workspace_after_checkpoint(&publisher, HEAD, WORKSPACE)?;
             obstruct_release_preparation(&store.root);
@@ -607,6 +628,7 @@ fn a_real_tag_error_wins_over_the_same_checked_release_preparation_failure() {
         "root",
         || FIXED_MS,
         &args(),
+        None,
         || {
             HeadStore::new(&publisher)
                 .set_workspace(HEAD, "different-workspace")

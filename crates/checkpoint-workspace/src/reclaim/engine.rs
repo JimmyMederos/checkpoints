@@ -25,14 +25,12 @@
 //!    rescue also becomes the delete's accounting (see [`super::delete`]):
 //!    the delete removes only the files this walk saw, unchanged, and what
 //!    is ignored on purpose.
-//! 6. **Stamp** the head as the workspace's rescue (`rescue: true`, with
-//!    `reclaimed_at`), the moment GC retention starts
-//!    (`...:rescue-stamped-deleting-unrecorded`).
-//! 7. Record `phase: deleting` (`...:deleting-recorded-nothing-deleted`).
-//!    From here the rescue is final and a resume only deletes. A stale
-//!    purge stays `purging` here and records `deleting` with
-//!    `delete_started`, after the last look, so a purge stopped before its
+//! 6. Record `phase: deleting` (`...:deleting-recorded-nothing-deleted`).
+//!    A stale purge stays `purging` until step 7, so one stopped before its
 //!    first unlink is purged again with every check (H116).
+//! 7. The last look, then `delete_started`: a resume only deletes
+//!    (`...:delete-started-rescue-unstamped`). **Stamp** the head as a rescue
+//!    (`rescue: true`, `reclaimed_at`): GC retention starts.
 //! 8. **Delete** through the open handle (`...:mid-delete`,
 //!    `...:contents-deleted-root-standing`), remove the root, and witness
 //!    its absence (`...:tree-gone-record-unfinished`). A file the delete finds
@@ -835,8 +833,6 @@ impl<'a> Run<'a> {
         if !resumed_deleting {
             crash_point("ws-reclaim:trash-verified-rescue-unstamped");
         }
-        self.stamp()?;
-        crash_point("ws-reclaim:rescue-stamped-deleting-unrecorded");
         let planned_bytes = self
             .record
             .reclaim
@@ -930,6 +926,10 @@ impl<'a> Run<'a> {
             self.mark_delete_started(snapshot.as_deref(), purged_tip)?;
             snapshot
         };
+        crash_point("ws-reclaim:delete-started-rescue-unstamped");
+        // INVARIANT: not before: the tree could still come back, and the `gc` of
+        // ckpt 0.1.1 would close the head of that live workspace (H218).
+        self.stamp()?;
 
         self.streams_deleting()?;
         let mut removed = Removed::default();

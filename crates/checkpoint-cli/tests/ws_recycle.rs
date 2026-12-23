@@ -42,6 +42,8 @@ mod auto_route_more;
 mod clean_start;
 #[path = "ws_recycle/exact.rs"]
 mod exact;
+#[path = "ws_recycle/others_on_the_head.rs"]
+mod others_on_the_head;
 #[cfg(target_os = "linux")]
 #[path = "ws_recycle/passing.rs"]
 mod passing;

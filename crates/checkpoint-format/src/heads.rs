@@ -39,6 +39,17 @@ pub fn assert_head_name(name: &str) -> Result<&str, CheckpointError> {
     Ok(name)
 }
 
+/// Is `head`, named `name`, the save line of a workspace: by its mark, or by its
+/// name, `ws-<16 hex>`? A crash, or `redo`, can leave one without the mark.
+pub fn is_workspace_head(name: &str, head: &JsonObject) -> bool {
+    let is_hex = |c: u8| c.is_ascii_digit() || (b'a'..=b'f').contains(&c);
+    let id = name.strip_prefix("ws-").map(str::as_bytes);
+    id.is_some_and(|id| id.len() == 16 && id.iter().all(|c| is_hex(*c)))
+        || head
+            .get("workspace")
+            .is_some_and(|id| id.as_str() != Some(""))
+}
+
 /// The message renders the name with `JSON.stringify`; a name that
 /// failed the pattern can contain anything, so escape it the same way.
 fn js_json_quote(s: &str) -> String {
@@ -230,6 +241,24 @@ mod tests {
 
     fn head_json() -> String {
         r#"{"name":"main","checkpoint_id":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","promoted":false,"forked_from":null,"created_at":"2026-08-20T00:00:00.000Z","updated_at":"2026-08-20T00:00:00.000Z"}"#.to_string()
+    }
+
+    #[test]
+    fn a_workspaces_head_is_known_by_its_mark_or_its_name() {
+        let none = JsonObject::new();
+        let marked = JsonObject::from([("workspace", JsonValue::from("ws-1"))]);
+        assert!(is_workspace_head("ws-0123456789abcdef", &none));
+        assert!(is_workspace_head("rescue", &marked));
+        for name in [
+            "main",
+            "ws-0123456789abcde",
+            "ws-0123456789abcdef0",
+            "ws-0123456789ABCDEF",
+            "ws-0123456789abcdef-auto",
+            "pre-ws-0123456789abcdef-1222",
+        ] {
+            assert!(!is_workspace_head(name, &none), "{name}");
+        }
     }
 
     #[test]

@@ -73,11 +73,12 @@ pub(crate) use progress::step as progress_step;
 #[cfg(windows)]
 pub(crate) use quarantine_status::quarantine_pending;
 pub(crate) use rescue::{
-    check_tree, check_tree_keeping, marker_agrees, require_live, save_and_tag_once, verify_objects,
+    check_tree, check_tree_keeping, marker_agrees, require_live, save_and_tag, tip_of,
+    verify_objects,
 };
 pub use rescue::{
     head_name, require_project_head, save_workspace, ObjectsVerified, SaveNotice, SaveOutcome,
-    SaveReceipt, StoreIdentity,
+    SaveReceipt, SavedBy, StoreIdentity,
 };
 /// The programs that use `tree`, or that it cannot be told (Windows; `None`
 /// there says that nobody does, and elsewhere nothing: the processes are in

@@ -1,5 +1,5 @@
 //! The rescue's save publishes its checkpoint and tags the head under one
-//! store lock (`save_and_tag_once`). A kill between the two
+//! store lock (`save_and_tag`). A kill between the two
 //! (`ws-save:saved-head-untagged`, the store's step) leaves the checkpoint
 //! published and the head untagged, at each place a recycle saves: before
 //! the intent (nothing recorded, nothing changed: a rerun recycles), when a

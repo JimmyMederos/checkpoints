@@ -757,7 +757,8 @@ fn called_back_record(
 ) -> Result<Record, CheckpointError> {
     let now = now_iso();
     let (record, ()) = registry.update("ws-reclaim", &record.workspace_id, |r| {
-        if r.reclaim.as_ref().is_some_and(|i| i.op == info.op) {
+        let ours = |i: &ReclaimInfo| i.op == info.op && !i.delete_started;
+        if r.reclaim.as_ref().is_some_and(ours) {
             r.state = STATE_READY.to_string();
             r.reclaim = None;
             // Taken back: no longer released, or a later run would take it

@@ -28,10 +28,8 @@ pub(crate) fn cmd_undo(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i
         ("receipt", receipt.clone()),
         ("notices", notices_json(outcome.notices)),
     ]);
-    let mut lines = vec![
-        format!("undone: {}", outcome.reversed),
-        format!("receipt: {}", stringify_json(&receipt)?),
-    ];
+    let mut lines = super::headlines("undone", &outcome.reversed, &outcome.receipt);
+    lines.push(format!("receipt: {}", stringify_json(&receipt)?));
     super::files::after_undo(
         parsed,
         &opened.store,

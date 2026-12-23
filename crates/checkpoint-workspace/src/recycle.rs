@@ -141,7 +141,7 @@ mod windows;
 
 pub use eligible::{plan, plan_from, preview, tool_state_notes};
 pub use execute::{execute, execute_or_stop, Stopped};
-pub use resume::{is_interrupted, resume};
+pub use resume::{interrupted, resume};
 pub(crate) use util::checked_out_elsewhere;
 use {
     clean::{judge_worktree_state, look_at_worktree_state, refuse_a_lock},

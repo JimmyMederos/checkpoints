@@ -36,11 +36,11 @@ use checkpoint_history::heads::CurrentHead;
 use checkpoint_history::StoreReader;
 use checkpoint_reconcile::manifest::{ManifestEntry, TreeManifest};
 use checkpoint_store::save::{
-    captured_files_lane_with_notices, checkpoint_if_changed,
-    checkpoint_if_changed_and_tag_workspace, CheckpointArgs,
+    captured_files_lane_with_notices, checkpoint_if_changed_and_tag_workspace, CheckpointArgs,
+    WorkspaceSave,
 };
 use checkpoint_store::seam::crash_point;
-use checkpoint_store::{HeadStore, Publisher};
+use checkpoint_store::Publisher;
 
 use crate::classify::Policy;
 use crate::observe::{observe_files, Walked};
@@ -61,6 +61,26 @@ pub struct StoreIdentity {
 /// (`ws-<16 hex>`, which is a valid head name).
 pub fn head_name(workspace_id: &str) -> &str {
     workspace_id
+}
+
+/// Who asks for a save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SavedBy {
+    /// A person, or a command for one: `undo` can take it back.
+    Hand,
+    /// A run of `ckpt protect`: no row of the journal has it, so `undo` does not.
+    Run,
+}
+
+/// The checkpoint that `head` is at. `None`: there is no such head.
+pub(crate) fn tip_of(store: &Path, head: &str) -> Result<Option<String>, CheckpointError> {
+    let read = StoreReader::new(store).heads.read(head);
+    let at = match read.map_err(|err| err.into_checkpoint("read the workspace head")) {
+        Err(err) if err.code == "head/missing" => return Ok(None),
+        at => at?,
+    };
+    let id = at.as_object().and_then(|at| at.get("checkpoint_id"));
+    Ok(id.and_then(JsonValue::as_str).map(str::to_owned))
 }
 
 fn now_epoch_ms() -> u64 {
@@ -120,7 +140,10 @@ pub fn require_project_head(store: &Path) -> Result<(), CheckpointError> {
     }
 }
 
-/// Capture `tree` onto `head` and make sure the head names the workspace.
+/// Capture `tree` onto the workspace's head, and tag it, under one store lock:
+/// the rescue of a reclaim or a recycle, whatever the state of the record. A crash
+/// between the two (`ws-save:saved-head-untagged`) leaves the checkpoint
+/// published, its head not tagged.
 pub(crate) fn save_and_tag(
     registry: &Registry,
     ident: &StoreIdentity,
@@ -128,49 +151,41 @@ pub(crate) fn save_and_tag(
     tree: &Path,
     policy: &ResolvedPolicy,
 ) -> Result<SaveReceipt, CheckpointError> {
-    save_and_tag_with_transaction(
-        registry,
-        ident,
-        workspace_id,
-        tree,
-        policy,
-        TagTransaction::Separate,
-    )
+    let any_state = &|| Ok(());
+    let hand = SavedBy::Hand;
+    save_and_tag_if(registry, ident, workspace_id, tree, policy, hand, any_state)
 }
 
-/// [`save_and_tag`], with the checkpoint and its head's tag published under
-/// one store lock (as `ws save` does), not one lock each: a recycle's rescue,
-/// one lock round fewer. A crash between the two (`ws-save:saved-head-untagged`)
-/// leaves what it left before: the checkpoint published, its head not tagged.
-pub(crate) fn save_and_tag_once(
+/// Where another save came between reading the files and storing them, this one
+/// can have the older files: they are read again, once. `still` is asked under the
+/// store lock, before anything is saved.
+fn save_and_tag_if(
     registry: &Registry,
     ident: &StoreIdentity,
     workspace_id: &str,
     tree: &Path,
     policy: &ResolvedPolicy,
+    by: SavedBy,
+    still: &dyn Fn() -> Result<(), CheckpointError>,
 ) -> Result<SaveReceipt, CheckpointError> {
-    save_and_tag_with_transaction(
-        registry,
-        ident,
-        workspace_id,
-        tree,
-        policy,
-        TagTransaction::Combined,
-    )
+    let save = || save_and_tag_now(registry, ident, workspace_id, tree, policy, by, still);
+    save().or_else(|err| {
+        if err.code == "head/moved" {
+            save()
+        } else {
+            Err(err)
+        }
+    })
 }
 
-enum TagTransaction {
-    Separate,
-    Combined,
-}
-
-fn save_and_tag_with_transaction(
+fn save_and_tag_now(
     registry: &Registry,
     ident: &StoreIdentity,
     workspace_id: &str,
     tree: &Path,
     policy: &ResolvedPolicy,
-    transaction: TagTransaction,
+    by: SavedBy,
+    still: &dyn Fn() -> Result<(), CheckpointError>,
 ) -> Result<SaveReceipt, CheckpointError> {
     let store = registry.store();
     let head = head_name(workspace_id);
@@ -183,6 +198,7 @@ fn save_and_tag_with_transaction(
         ignore: Some(policy.ignore.clone()),
         ..CaptureRequest::default()
     };
+    let from = tip_of(store, head)?;
     let captured = lexical_resolve(tree);
     let (payload, notices) = captured_files_lane_with_notices(&publisher, &captured, &request)?;
     let ts = now_iso();
@@ -197,32 +213,19 @@ fn save_and_tag_with_transaction(
         source_tree: Some(&captured),
         message: None,
     };
-    let receipt = match transaction {
-        TagTransaction::Combined => checkpoint_if_changed_and_tag_workspace(
-            &publisher,
-            &ident.project_id,
-            &ident.root_id,
-            now_epoch_ms,
-            &args,
+    let receipt = checkpoint_if_changed_and_tag_workspace(
+        &publisher,
+        &ident.project_id,
+        &ident.root_id,
+        now_epoch_ms,
+        &args,
+        &WorkspaceSave {
             workspace_id,
-        )?,
-        TagTransaction::Separate => {
-            let receipt = checkpoint_if_changed(
-                &publisher,
-                &ident.project_id,
-                &ident.root_id,
-                now_epoch_ms,
-                &args,
-            )?;
-            crash_point("ws-save:saved-head-untagged");
-            registry.locked("ws-save", || {
-                let publisher = Publisher::open(store)?;
-                HeadStore::new(&publisher).set_workspace(head, workspace_id)?;
-                Ok(())
-            })?;
-            receipt
-        }
-    };
+            automatic: by == SavedBy::Run,
+            from: from.as_deref(),
+            still,
+        },
+    )?;
     Ok(SaveReceipt {
         head: head.to_string(),
         checkpoint_id: receipt.record.id().as_str().to_string(),
@@ -340,6 +343,7 @@ pub fn save_workspace(
     registry: &Registry,
     ident: &StoreIdentity,
     record: &Record,
+    by: SavedBy,
 ) -> Result<SaveOutcome, CheckpointError> {
     if record.state != STATE_READY {
         return Err(refusal(
@@ -359,27 +363,24 @@ pub fn save_workspace(
     registry.refuse_anothers(record)?;
     let tree = Path::new(&record.path);
     let policy = policy::resolve(tree, registry.store())?;
-    let receipt = save_and_tag_with_transaction(
-        registry,
-        ident,
-        &record.workspace_id,
-        tree,
-        &policy,
-        TagTransaction::Combined,
-    )?;
+    let id = &record.workspace_id;
+    // A reclaim or a recycle that began meanwhile has the head from there on.
+    let still = || match registry.read(id) {
+        Some(now) => still_ready(&now),
+        None => Err(refusal(
+            "ws/cannot-tell",
+            format!("the record of {} cannot be read now", record.name),
+            JsonObject::new(),
+        )),
+    };
+    let receipt = save_and_tag_if(registry, ident, id, tree, &policy, by, &still)?;
     crash_point("ws-save:tagged-record-unwritten");
     let policy_hash = policy.hash.clone();
     let vcs_rev = git_head(tree);
     let checkpoint = receipt.checkpoint_id.clone();
     let head = receipt.head.clone();
     let (updated, ()) = registry.update("ws-save", &record.workspace_id, |r| {
-        if r.state != STATE_READY {
-            return Err(refusal(
-                "ws/not-ready",
-                format!("{} became {} while it was being saved", r.name, r.state),
-                JsonObject::new(),
-            ));
-        }
+        still_ready(r)?;
         r.last_seen_at = now_iso();
         r.rescue_head = Some(head.clone());
         r.policy_hash = policy_hash.clone();
@@ -397,6 +398,17 @@ pub fn save_workspace(
         bytes,
         policy,
     })
+}
+
+fn still_ready(now: &Record) -> Result<(), CheckpointError> {
+    if now.state == STATE_READY {
+        return Ok(());
+    }
+    Err(refusal(
+        "ws/not-ready",
+        format!("{} became {} while it was being saved", now.name, now.state),
+        JsonObject::new(),
+    ))
 }
 
 /// What the head's manifest covers, from the head itself (so the numbers are
@@ -690,7 +702,7 @@ mod tests {
                 captured_files_lane_with_notices(&publisher, &base.join("project"), &request)
                     .unwrap();
             let ts = now_iso();
-            checkpoint_if_changed(
+            checkpoint_store::save::checkpoint_if_changed(
                 &publisher,
                 "demo",
                 "demo",
@@ -771,7 +783,7 @@ mod tests {
     fn a_workspace_save_is_tagged_recorded_and_idempotent() {
         let world = World::new("save");
         let (record, tree) = world.workspace("alpha");
-        let first = save_workspace(&world.registry, &world.ident, &record).unwrap();
+        let first = save_workspace(&world.registry, &world.ident, &record, SavedBy::Hand).unwrap();
         assert!(!first.receipt.unchanged);
         assert_eq!(
             first.files, 3,
@@ -795,7 +807,8 @@ mod tests {
         let tagged_bytes = std::fs::read(&head_path).unwrap();
         let tagged_modified = std::fs::metadata(&head_path).unwrap().modified().unwrap();
 
-        let again = save_workspace(&world.registry, &world.ident, &first.record).unwrap();
+        let again =
+            save_workspace(&world.registry, &world.ident, &first.record, SavedBy::Hand).unwrap();
         assert!(again.receipt.unchanged);
         assert_eq!(again.receipt.checkpoint_id, first.receipt.checkpoint_id);
         assert_eq!(std::fs::read(&head_path).unwrap(), tagged_bytes);
@@ -805,7 +818,8 @@ mod tests {
         );
 
         std::fs::write(tree.join("b.txt"), "changed\n").unwrap();
-        let third = save_workspace(&world.registry, &world.ident, &again.record).unwrap();
+        let third =
+            save_workspace(&world.registry, &world.ident, &again.record, SavedBy::Hand).unwrap();
         assert!(!third.receipt.unchanged);
         assert_eq!(
             third.record.base_checkpoint, first.record.base_checkpoint,
@@ -830,7 +844,7 @@ mod tests {
         let (record, _) = world.workspace("alpha");
         let mut busy = record.clone();
         busy.state = crate::registry::STATE_RECLAIMING.to_string();
-        let err = save_workspace(&world.registry, &world.ident, &busy).unwrap_err();
+        let err = save_workspace(&world.registry, &world.ident, &busy, SavedBy::Hand).unwrap_err();
         assert_eq!(err.code, "ws/not-ready");
 
         let empty =
@@ -847,7 +861,8 @@ mod tests {
     fn the_tree_check_sees_every_kind_of_drift_and_the_object_check_reads_everything_back() {
         let world = World::new("verify");
         let (record, tree) = world.workspace("alpha");
-        let saved_now = save_workspace(&world.registry, &world.ident, &record).unwrap();
+        let saved_now =
+            save_workspace(&world.registry, &world.ident, &record, SavedBy::Hand).unwrap();
         let head = saved_now.receipt.head.clone();
         let tip = saved_now.receipt.checkpoint_id.clone();
         let policy = policy::resolve(&tree, &world.store()).unwrap();

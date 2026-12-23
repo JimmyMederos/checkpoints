@@ -1019,6 +1019,9 @@ nothing else. State `removed` is history, like `reclaimed`: Git no longer has th
 (`removed_at`). Its heads have no `rescue` stamp, so that a ckpt that knows no
 `removed_worktree_days` keeps them; `gc` closes them by this record and then removes it. A `name` that reads as a path (`.`, `..`, or with `/` or `\`) makes the
 record damaged.
+A head that a run of `ckpt protect` moved last has `last_move_reason: "automatic save"`, and
+no journal row has that move. The head of a workspace (by its field `workspace`, or its name
+`ws-<16 hex>`) also roots its `previous_checkpoint_id` for `gc`, while that record is there.
 `workspaces/protect.json` is what the runs of `ckpt protect` saw, by workspace. It can be
 deleted: the next run then saves every worktree again.
 
@@ -1175,8 +1178,12 @@ tree as it reads it now matches and the checkpoint's record exists; anything
 else is a miss (the tree is imported again).
 
 Workspace rescue heads are collected by age (30 days from reclaim by default,
-configurable in `store.json`); a live workspace's head is never closed. Tests:
-`store/tests/gc/workspace_rescue.rs` (all).
+configurable in `store.json`). `rescue: true` alone does not say that the tree is gone: ckpt
+0.1.1 could leave it on the head of a live workspace. So a head whose workspace has a record
+goes by its age only if the state there is `reclaimed` or `recycled`; past its age, `gc` names
+it under `outside_bound` (`not-reclaimed`). `damaged` keeps the head: its rescue is not whole.
+One without a record goes by the head. Tests: `store/tests/gc/workspace_rescue.rs` (all),
+`cli/tests/cli/ws_reclaim/closed_heads.rs`.
 
 ## 13. The file list in parts (FILES codec 2)
 

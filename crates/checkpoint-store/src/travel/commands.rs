@@ -104,7 +104,10 @@ pub fn undo<F: VerbClock>(
             )
         })?;
 
-        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &inverse)?;
+        // Without it nothing says where the entry left a head.
+        let forward = target.get("forward").and_then(JsonValue::as_object);
+        let left = forward.cloned().unwrap_or_default();
+        let receipt = travel(&heads, &reader, &inverse, &left)?;
 
         let seq = target.get("seq").and_then(JsonValue::as_int).unwrap_or(0);
         let command = target
@@ -137,6 +140,30 @@ pub fn undo<F: VerbClock>(
             notices,
         })
     })
+}
+
+fn travel(
+    heads: &HeadStore<'_>,
+    reader: &StoreReader,
+    to: &JsonObject,
+    left: &JsonObject,
+) -> Result<ApplyReceipt, CheckpointError> {
+    let root = &reader.paths.root;
+    apply_head_state(heads, &reader.heads, &reader.records, root, to, Some(left))
+}
+
+/// The heads that the last undo of the entry `seq` deleted.
+fn deleted_by_undo(rows: &[JsonValue], seq: i64) -> Vec<String> {
+    let text = |row: &JsonObject, key| row.get(key).and_then(JsonValue::as_str).map(str::to_owned);
+    let mut undos = rows.iter().rev().filter_map(JsonValue::as_object);
+    let undo = undos.find(|row| {
+        text(row, "kind").as_deref() == Some("undo")
+            && row.get("target_seq").and_then(JsonValue::as_int) == Some(seq)
+    });
+    let steps = undo.and_then(|row| row.get("receipt")?.as_object()?.get("applied")?.as_array());
+    let steps = steps.into_iter().flatten().filter_map(JsonValue::as_object);
+    let deleted = steps.filter(|step| text(step, "action").as_deref() == Some("deleted"));
+    deleted.filter_map(|step| text(step, "head")).collect()
 }
 
 /// What [`redo`] hands back.
@@ -273,7 +300,27 @@ pub fn redo<F: VerbClock>(publisher: &Publisher, now: F) -> Result<RedoReceipt, 
                 )
             })?;
 
-        let receipt = apply_head_state(&heads, &reader.heads, &reader.records, &root, &forward)?;
+        let inverse = target.as_object().and_then(|row| row.get("inverse"));
+        let mut left = inverse
+            .and_then(JsonValue::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // Redo makes a workspace's head again only if the undo deleted it. One that is
+        // gone, but not by that, was left as the entry had it. One that is there is
+        // held against what the undo left of it.
+        let of = |state: &JsonObject| state.get("heads")?.as_object().cloned();
+        let mut heads_left = of(&left).unwrap_or_default();
+        let deleted = deleted_by_undo(&journal.scan_past_damage()?.rows, seq);
+        for (name, was) in of(&forward).unwrap_or_default().iter() {
+            if heads_left.get(name).is_none_or(JsonValue::is_null)
+                && !deleted.iter().any(|head| head == name)
+                && !heads.exists(name)?
+            {
+                heads_left.set(name, was.clone());
+            }
+        }
+        left.set("heads", JsonValue::Object(heads_left));
+        let receipt = travel(&heads, &reader, &forward, &left)?;
 
         let mut entry = JsonObject::new();
         entry.set("kind", JsonValue::from("redo"));

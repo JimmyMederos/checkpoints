@@ -378,11 +378,12 @@ fn fork_load_style_current_only_moves_restore_the_pointer() {
         ("heads", JsonValue::Object(JsonObject::new())),
         ("current", JsonValue::from("main")),
     ]);
-    let steps = plan_head_state(&heads, &reader, &state).unwrap();
+    let steps = plan_head_state(&heads, &reader, &state, None).unwrap();
     assert!(steps.is_empty(), "{steps:?}");
     let records =
         checkpoint_history::records::RecordStoreReader::new(&store.publisher().paths().records_dir);
-    let applied_receipt = apply_head_state(&heads, &reader, &records, &store.root, &state).unwrap();
+    let applied_receipt =
+        apply_head_state(&heads, &reader, &records, &store.root, &state, None).unwrap();
     assert_eq!(applied_receipt.applied.len(), 1);
     assert_eq!(applied_receipt.applied[0].action, "loaded");
     assert_eq!(applied_receipt.current.as_deref(), Some("main"));

@@ -50,6 +50,7 @@ fn execute_inner(
     let mut timings: Vec<(&'static str, u64)> = vec![("plan", plan.source.plan_ms)];
     timings.extend(plan.steps.iter().copied());
     let _old_lock = registry.recycle_lock(&plan.old.workspace_id)?;
+    let _no_reclaim = registry.reclaim_lock(&plan.old.workspace_id)?;
     registry.gate(&[&plan.old.workspace_id])?;
     // A lock the old workspace's own run left (stopped between its ready
     // record and its unlock) goes before the recycle acts (review round 9).
@@ -149,6 +150,7 @@ fn execute_inner(
     info.saved_bytes = totals.1;
     // The layout is judged on the proof before anything is recorded.
     run.judged = Some(run.diff()?);
+    checkpoint_store::seam::pause_point("ws-recycle:proven-before-intent");
     // 3. Intent: both records, under one store lock.
     let t = Instant::now();
     let (old, new) = begin(registry, &plan.old, &new, &info, recorded)?;
@@ -332,6 +334,19 @@ pub(super) fn begin(
                     } else {
                         ""
                     }
+                ),
+            ));
+        }
+        // A `ws save` can have come since the proof, and what it read can be older.
+        // From this record on there is none any more.
+        let head = crate::reclaim::head_name(&old.workspace_id);
+        if crate::reclaim::tip_of(registry.store(), head)?.as_deref() != info.rescue_tip() {
+            return Err(fail(
+                "ws/busy",
+                format!(
+                    "{} was saved after the recycle looked at it; nothing was changed. Run it \
+                     again",
+                    old.name
                 ),
             ));
         }

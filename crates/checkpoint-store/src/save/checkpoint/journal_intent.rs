@@ -9,7 +9,7 @@ use checkpoint_format::{
 use checkpoint_fs::{rooted::AppendParentSync, ByteBudget, PlatformRootedDir, PublishOptions};
 use checkpoint_history::heads::HeadStoreReader;
 
-use crate::heads::HeadStore;
+use crate::heads::{HeadStore, AUTOMATIC};
 use crate::journal::{damage_notice, tail_digest, CommandJournal};
 use crate::verbs::head_state;
 use crate::Publisher;
@@ -93,7 +93,9 @@ pub(super) fn recover(
             return Ok(None);
         }
         let end = journal.end()?;
-        let mut found = if end.records(name, live) {
+        // An automatic save has no row, and says so.
+        let reason = live.get("last_move_reason").and_then(JsonValue::as_str);
+        let mut found = if reason == Some(AUTOMATIC) || end.records(name, live) {
             Recovery::default()
         } else {
             uncertain().unwrap_or_default()

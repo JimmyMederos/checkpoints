@@ -30,7 +30,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{CheckpointError, JsonObject, JsonValue};
 use checkpoint_workspace::reclaim::{
     self, public_record, Location, Plan, ReclaimOptions, ReclaimPlan, ReclaimReport, RescueState,
-    ResumePlan, SaveOutcome, VcsReclaim,
+    ResumePlan, SaveOutcome, SavedBy, VcsReclaim,
 };
 use checkpoint_workspace::registry::{
     Record, Registry, STATE_CREATING, STATE_DAMAGED, STATE_HELD, STATE_PRESERVED,
@@ -84,7 +84,7 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let opened = resolve_store(parsed)?;
     let registry = Registry::open(&opened.root);
     let record = registry.resolve(selector)?;
-    let outcome = save_one(&registry, &opened.config, &record)?;
+    let outcome = save_one(&registry, &opened.config, &record, SavedBy::Hand)?;
     emit(
         parsed,
         &saved_json(&outcome),
@@ -94,23 +94,32 @@ pub(crate) fn cmd_ws_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     Ok(0)
 }
 
-/// `ws save` of one workspace; `ckpt protect` saves each with it.
+/// Before `tree` is saved onto the head of `workspace_id`: refused only when
+/// the workspace is, holds or sits inside an interrupted restore's directory,
+/// or its head is one the restore's record relies on (HAZARDS H135, R7).
+pub(crate) fn beside_a_restore(
+    registry: &Registry,
+    tree: &str,
+    workspace_id: &str,
+) -> Result<checkpoint_verbs::restore_guard::SharedRestoreGuard, CheckpointError> {
+    checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
+        registry.store(),
+        "ws/interrupted-restore-present",
+        std::path::Path::new(tree),
+        reclaim::head_name(workspace_id),
+    )
+}
+
+/// The save of one workspace, by `ws save` or by a run of `ckpt protect`.
 pub(crate) fn save_one(
     registry: &Registry,
     config: &StoreConfig,
     record: &Record,
+    by: SavedBy,
 ) -> Result<SaveOutcome, CheckpointError> {
-    // Refused only when the workspace is, holds or sits inside the
-    // interrupted restore's directory, or its head is one the record relies
-    // on (HAZARDS H135, R7).
-    let _restore_hold = checkpoint_verbs::interrupted::refuse_while_restore_open_unless_beside(
-        registry.store(),
-        "ws/interrupted-restore-present",
-        std::path::Path::new(&record.path),
-        reclaim::head_name(&record.workspace_id),
-    )?;
+    let _restore_hold = beside_a_restore(registry, &record.path, &record.workspace_id)?;
     let ident = reclaim::identity_from(config.project_id(), config.root_id());
-    reclaim::save_workspace(registry, &ident, record)
+    reclaim::save_workspace(registry, &ident, record, by)
 }
 
 /// The `ws save --json` document (schema 1):

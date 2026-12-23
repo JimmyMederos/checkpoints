@@ -3,9 +3,9 @@
 use super::*;
 
 /// Is `name` an interrupted recycle (`ws new <name> --continue` resumes it
-/// here, not as a plain `ws new`)?
-pub fn is_interrupted(registry: &Registry, name: &str) -> Result<bool, CheckpointError> {
-    Ok(registry.list()?.records.iter().any(|r| {
+/// here, not as a plain `ws new`)? The record of the workspace it makes.
+pub fn interrupted(registry: &Registry, name: &str) -> Result<Option<Record>, CheckpointError> {
+    Ok(registry.list()?.records.into_iter().find(|r| {
         r.name == name
             && r.state == STATE_CREATING
             && r.create
@@ -74,6 +74,7 @@ fn resume_run(
     })?;
     let _new_lock = registry.create_lock(&new.workspace_id)?;
     let _old_lock = registry.recycle_lock(&from.workspace_id)?;
+    let _no_reclaim = registry.reclaim_lock(&from.workspace_id)?;
     // Read again under the locks.
     let new = find(&request.name)?;
     let listing = registry.list()?;

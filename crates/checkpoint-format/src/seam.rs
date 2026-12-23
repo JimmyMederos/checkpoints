@@ -134,8 +134,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "ws-reclaim:intent-recorded-tree-in-place",
     "ws-reclaim:renamed-to-trash-unverified",
     "ws-reclaim:trash-verified-rescue-unstamped",
-    "ws-reclaim:rescue-stamped-deleting-unrecorded",
     "ws-reclaim:deleting-recorded-nothing-deleted",
+    "ws-reclaim:delete-started-rescue-unstamped",
     "ws-reclaim:mid-delete",
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
@@ -318,8 +318,8 @@ pub const WS_CRASH_POINTS: &[&str] = &[
     "ws-reclaim:intent-recorded-tree-in-place",
     "ws-reclaim:renamed-to-trash-unverified",
     "ws-reclaim:trash-verified-rescue-unstamped",
-    "ws-reclaim:rescue-stamped-deleting-unrecorded",
     "ws-reclaim:deleting-recorded-nothing-deleted",
+    "ws-reclaim:delete-started-rescue-unstamped",
     "ws-reclaim:mid-delete",
     "ws-reclaim:contents-deleted-root-standing",
     "ws-reclaim:tree-gone-record-unfinished",
@@ -538,6 +538,7 @@ pub const PAUSE_POINTS: &[&str] = &[
     "ws-reclaim:moved-before-second-look",
     "ws-reclaim:move-back-before-rename",
     // `ws new --recycle` (see WS_RECYCLE_PAUSE_POINTS).
+    "ws-recycle:proven-before-intent",
     "ws-recycle:staged-before-last-checks",
     "ws-recycle:worktree-state-judged",
     // ws restore: the intent is recorded (and the restore lock held) and
@@ -734,9 +735,10 @@ pub const WS_ADOPT_PAUSE_POINTS: &[&str] = &[
     "ws-adopt:marked-before-record",
 ];
 
-/// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a file written
-/// after the proof, and a ref made after the last look, are kept.
+/// The `ws new --recycle` pause-seam slice of [`PAUSE_POINTS`]: a save and a file
+/// written after the proof, and a ref made after the last look, are kept.
 pub const WS_RECYCLE_PAUSE_POINTS: &[&str] = &[
+    "ws-recycle:proven-before-intent",
     "ws-recycle:staged-before-last-checks",
     "ws-recycle:worktree-state-judged",
 ];

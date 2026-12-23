@@ -57,6 +57,17 @@ fn ckpt_paused_at(
     pause: &str,
     during: impl FnOnce(),
 ) -> ws_sandbox::Out {
+    ckpt_paused_with(sb, args, &[], pause, during)
+}
+
+/// [`ckpt_paused_at`], with more in its environment.
+fn ckpt_paused_with(
+    sb: &Sandbox,
+    args: &[&str],
+    env: &[(&str, &str)],
+    pause: &str,
+    during: impl FnOnce(),
+) -> ws_sandbox::Out {
     let signal =
         sb.0.join(format!("pause-{}.signal", pause.replace([':', '/'], "_")));
     let release =
@@ -64,6 +75,7 @@ fn ckpt_paused_at(
     let child = Command::new(ws_sandbox::BIN)
         .current_dir(sb.project())
         .args(args)
+        .envs(env.iter().copied())
         .env("CHECKPOINT_ALLOW_PAUSE_POINTS", "1")
         .env("CHECKPOINT_PAUSE_AT", pause)
         .env("CHECKPOINT_PAUSE_SIGNAL", &signal)
@@ -410,6 +422,83 @@ fn a_reclaim_while_a_protect_run_saves_is_busy_and_the_release_stands() {
     let record = sb.record(&id);
     assert_eq!(text(&record, &["state"]), "ready");
     assert_eq!(text(&record, &["released_at"]), released);
+}
+
+/// A run and a `ws save` that read the files at different times: the head ends with
+/// the newer ones, whichever of the two comes to store its own last.
+#[cfg(target_os = "linux")]
+#[test]
+fn of_a_run_and_a_save_by_hand_the_newer_files_are_the_last() {
+    let run = &["protect", "--run", "--json"][..];
+    let hand = &["ws", "save", "alpha", "--json"][..];
+    for (slow, quick) in [(run, hand), (hand, run)] {
+        let sb = Sandbox::new("protect-beside");
+        let (id, tree) = protected_and_released(&sb);
+        fs::write(tree.join("work"), "old").unwrap();
+        let out = ckpt_paused_at(&sb, slow, "save:captured-before-lock", || {
+            fs::write(tree.join("work"), "new").unwrap();
+            let out = sb.ckpt(quick);
+            assert_eq!(out.code, 0, "{quick:?}: {}{}", out.stdout, out.stderr);
+        });
+        assert_eq!(out.code, 0, "{slow:?}: {}{}", out.stdout, out.stderr);
+        let back = sb.0.join("back");
+        let out = sb.ckpt(&["materialize", &id, back.to_str().unwrap()]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        assert_eq!(
+            fs::read_to_string(back.join("work")).unwrap(),
+            "new",
+            "{slow:?}"
+        );
+    }
+}
+
+/// A `ws save` that read the files before a reclaim had the workspace does not
+/// move the head after it: that is the rescue of what was deleted.
+#[test]
+fn a_save_that_a_reclaim_overtook_leaves_the_rescue_alone() {
+    let sb = Sandbox::new("save-overtaken");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let work = tree.join("src/lib.rs");
+    let saved = fs::read_to_string(&work).unwrap();
+    assert_eq!(sb.ckpt(&["ws", "save", "alpha"]).code, 0);
+    fs::write(&work, "for a moment").unwrap();
+    let mut rescue = None;
+    let save = ["ws", "save", "alpha", "--json"];
+    let out = ckpt_paused_at(&sb, &save, "save:captured-before-lock", || {
+        fs::write(&work, saved).unwrap();
+        let out = sb.ckpt(&["ws", "reclaim", "alpha", "--yes"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+        rescue = sb.head(&id);
+    });
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert_eq!(text(&json(&out), &["code"]), "ws/not-ready");
+    assert_eq!(sb.head(&id), rescue);
+}
+
+/// A reclaim that read the files before a `ws save` stored newer ones does not
+/// put the older ones on top: killed there, the head has the newer ones.
+#[test]
+fn a_reclaim_does_not_store_older_files_over_a_save() {
+    let sb = Sandbox::new("reclaim-older");
+    let tree = sb.tree("alpha");
+    let id = sb.adopt(&tree);
+    let work = tree.join("src/lib.rs");
+    fs::write(&work, "old").unwrap();
+    let reclaim = ["ws", "reclaim", "alpha", "--yes", "--json"];
+    let crash = [
+        ("CHECKPOINT_ALLOW_CRASH_POINTS", "1"),
+        ("CHECKPOINT_CRASH_AT", "ws-reclaim:rescue-saved-unverified"),
+    ];
+    let at = "save:captured-before-lock";
+    let out = ckpt_paused_with(&sb, &reclaim, &crash, at, || {
+        fs::write(&work, "new").unwrap();
+        let out = sb.ckpt(&["ws", "save", "alpha"]);
+        assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    });
+    assert!(out.stdout.contains("CRASH-POINT"), "{}", out.stderr);
+    let held = sb.restored(&id, &sb.0.join("back"));
+    assert!(held.contains(&("src/lib.rs".into(), "new".into())));
 }
 
 /// The record of a worktree that Git moved is not changed under a reclaim.
