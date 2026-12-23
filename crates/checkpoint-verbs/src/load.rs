@@ -46,7 +46,7 @@ use crate::plan::{
     PlannedRestore, RestoreSelection,
 };
 use crate::restore_guard::RestoreGuard;
-use crate::source_check::preflight_blobs;
+use crate::source_check::source_is_whole;
 
 /// The rescue head's basis, so a pre-load rescue is named for what displaced it.
 const RESCUE_BASIS: &str = "load";
@@ -570,7 +570,7 @@ where
     if run.is_resolution() {
         // A source that cannot be read in full is found now, before consent,
         // rescue or any change, not in the middle of the write pass.
-        preflight_blobs(&blobs, &restored_files.planned)?;
+        source_is_whole(store, &record_id, &blobs, &restored_files.planned)?;
     }
     let captured = &restored_files.captured;
     let ctx = RestoreContext {
@@ -696,7 +696,7 @@ where
         }
     };
     let guard = RestoreGuard::acquire(&store_root)?;
-    preflight_blobs(&blobs, &restored_files.planned)?;
+    source_is_whole(store, &record_id, &blobs, &restored_files.planned)?;
     let token = if run.is_abort() {
         confirm_plan_abort(
             authority,

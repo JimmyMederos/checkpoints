@@ -7,7 +7,8 @@
 //! over or deleted (docs/HAZARDS.md H220).
 //!
 //! Whether that saves anything is not worked out from what systemd says of a unit:
-//! [`by_itself`] goes by when a run last came to its end.
+//! [`by_itself`] goes by when a full run last ended that saved a worktree, or had none
+//! to save.
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -205,7 +206,7 @@ impl Timer {
     /// before is taken away.
     fn switch_on(&self) -> Result<[String; 2], CliError> {
         let texts = self.texts()?;
-        let refuse = |why: String| self.failed(&why, "Nothing was changed");
+        let refuse = |why: String| self.failed(&why, "No unit was changed");
         user_systemd().map_err(refuse)?;
         let made = std::fs::create_dir_all(&self.dir);
         made.map_err(|err| refuse(format!("{}: {err}", self.dir.display())))?;
@@ -235,10 +236,17 @@ impl Timer {
         };
         start().map_err(|why| {
             if was_on {
-                return self.failed(&why, "The timer that was on before is left as it is");
+                let left = "The timer was on before; its files may be the new ones now, and it \
+                            may be off. `ckpt protect --auto` again, or `ckpt protect off`, \
+                            settles it";
+                return self.failed(&why, left);
             }
-            let left = match self.take_away() {
-                Ok(_) => "Nothing of it is left".to_string(),
+            let left = match self.take_away(true) {
+                Ok(left) if left.is_empty() => "Nothing of it is left".to_string(),
+                Ok(left) => {
+                    let left: Vec<_> = left.iter().map(|file| file.to_string_lossy()).collect();
+                    format!("Of it is left, not as ckpt wrote it: {}", left.join(", "))
+                }
                 Err(why) => format!("`ckpt protect off` is to take it away ({why})"),
             };
             self.failed(&why, &left)
@@ -246,11 +254,10 @@ impl Timer {
         Ok(texts)
     }
 
-    /// Stop the timer, and delete what is as ckpt wrote it. What of it is left.
-    fn take_away(&self) -> Result<Vec<PathBuf>, String> {
-        let is_there = |file| Ok::<_, String>(!matches!(read(file)?, Unit::Absent));
-        let [timer, service] = &self.files;
-        let (has_timer, has_service) = (is_there(timer)?, is_there(service)?);
+    /// Stop the timer, and delete what is as ckpt wrote it. What of it is left. Without
+    /// the lock no file is touched: one that is there now is of an `--auto` at work.
+    fn take_away(&self, is_locked: bool) -> Result<Vec<PathBuf>, String> {
+        let has_timer = is_locked && !matches!(read(&self.files[0])?, Unit::Absent);
         // `disable` wants the file; without it the timer can run all the same.
         let stop: &[&str] = if has_timer {
             &["disable", "--now", &self.unit]
@@ -261,12 +268,15 @@ impl Timer {
         let failed = match self.is_on() {
             Ok(false) => failed.filter(|_| has_timer),
             Ok(true) => failed.or(Some("the timer still runs".to_string())),
-            Err(why) => (has_timer || has_service).then_some(why),
+            Err(why) => Some(why),
         };
         if let Some(why) = failed {
             return Err(why);
         }
         let mut left = Vec::new();
+        if !is_locked {
+            return Ok(left);
+        }
         // waits: no, `ckpt protect` is refused on Windows.
         for entry in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name());
@@ -338,7 +348,9 @@ pub(crate) fn switch(
         ));
         timer.files.to_vec()
     } else {
-        let left = timer.lock().and_then(|_lock| timer.take_away());
+        let left = timer
+            .lock()
+            .and_then(|lock| timer.take_away(lock.is_some()));
         let left = left.map_err(|why| timer.failed(&why, "Run this again to finish it"))?;
         lines.push(format!(
             "nothing saves the worktrees of {of} by itself. What was saved stays"
@@ -359,8 +371,8 @@ pub(crate) fn switch(
 }
 
 /// Whether the project in `project` is saved by itself (`None`: it cannot be told), and
-/// that in words. `last`: when a run over all its worktrees last came to its end. systemd
-/// is asked only when a file of the timer is there.
+/// that in words. `last`: `Done::last_run_at`. systemd is asked only when a
+/// file of the timer is there.
 pub(crate) fn by_itself(project: &Path, last: Option<&str>) -> (Option<bool>, String) {
     let is_there = |file: &PathBuf| !matches!(read(file), Ok(Unit::Absent));
     let timer = Timer::of(project).filter(|timer| timer.files.iter().any(is_there));
@@ -388,8 +400,8 @@ pub(crate) fn by_itself(project: &Path, last: Option<&str>) -> (Option<bool>, St
         timer.name
     ));
     let said = format!(
-        "THE TIMER IS ON, BUT NO RUN CAME TO ITS END {since}: {why} says why. For 2 minutes after \
-         the computer slept, or the timer was switched on, that is normal"
+        "THE TIMER IS ON, BUT NO FULL RUN SAVED A WORKTREE {since}: {why} says why. For 2 \
+         minutes after the computer slept, or the timer was switched on, that is normal"
     );
     (Some(false), said)
 }

@@ -101,11 +101,12 @@
 - **`ckpt protect --auto` does a run every 2 minutes** (HAZARDS H220), with a systemd timer of
   your account for the project. It is off until you ask for it, shows the two files that it
   writes, and `ckpt protect off` stops it and deletes them. `ckpt protect status` says first
-  whether anything runs by itself, going by when a run last came to its end.
+  whether anything runs by itself, going by when a full run last ended that saved something.
 - **A restore whose checkpoint is collected just before it begins changes nothing.** With a
   `ckpt gc --yes` between the plan and the start, `restore-files` and `take` of a checkpoint
   that nothing kept any more stopped part way: files were deleted, and what was to be written
-  was gone. It is refused `restore/source-unreadable` first now.
+  was gone. It is refused `restore/source-unreadable` first now. So is every restore of a
+  checkpoint of which the store has lost a file, also one that would not change.
 - **A restore waits for a save instead of failing.** `load`, `restore-files` and `take` were
   refused `restore/another-restore-running` when a save of the same store was at work just
   then. They wait up to 10 seconds for it, or as long as `--lock-timeout` says if that is

@@ -195,7 +195,7 @@ pub struct Done {
     pub removed: Vec<Record>,
     pub registered: usize,
     pub saved: usize,
-    /// When the last run over all worktrees came to its end.
+    /// When the last run over all worktrees ended that saved one, or had none to save.
     pub last_run_at: Option<String>,
 }
 
@@ -252,7 +252,9 @@ impl Run<'_> {
         let removed = now.iter().filter(|r| r.state == STATE_REMOVED);
         done.removed = removed.filter(|r| !was_removed(r)).cloned().collect();
         crash_point("protect:done-status-unwritten");
-        if only.is_none() {
+        // One that could save none of them is no evidence that they are saved.
+        let is_saved = |row: &Row| row.state == RowState::Protected;
+        if only.is_none() && (done.rows.is_empty() || done.rows.iter().any(is_saved)) {
             let ended = iso(SystemTime::now());
             done.last_run_at = Some(ended.clone());
             seen.runs.insert(common, ended);

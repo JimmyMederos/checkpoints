@@ -288,6 +288,9 @@ fn without_a_systemd_that_answers_nothing_is_left_behind() {
         }
         assert_eq!(world.units(), Vec::<PathBuf>::new(), "{mode}");
     }
+    // Without a file a timer can run all the same.
+    world.mode("no-bus");
+    world.refused(&["protect", "off"], "protect/no-timer");
     // No such program at all.
     let bin = world.at("only-git");
     fs::create_dir(&bin).unwrap();
@@ -435,7 +438,7 @@ fn status_goes_by_the_last_run_that_ended() {
         assert_eq!(on, Some(false), "{said}");
         for part in [
             &at,
-            "NO RUN CAME TO ITS END",
+            "NO FULL RUN SAVED A WORKTREE",
             "journalctl --user",
             ".service",
         ] {
@@ -444,7 +447,7 @@ fn status_goes_by_the_last_run_that_ended() {
     }
     fs::remove_file(world.store().join("workspaces/protect.json")).unwrap();
     let said = world.ckpt(&["protect", "status"]).stdout;
-    assert!(said.contains("NO RUN CAME TO ITS END YET"), "{said}");
+    assert!(said.contains("NO FULL RUN SAVED A WORKTREE YET"), "{said}");
 
     world.run(0);
     assert_eq!(world.by_itself().0, Some(true));
@@ -459,6 +462,49 @@ fn status_goes_by_the_last_run_that_ended() {
     assert_eq!(world.by_itself().0, None);
     world.is(&timer, "failed");
     assert_eq!(world.by_itself().0, Some(false));
+}
+
+/// A run that saved none of the worktrees is no evidence that they are saved, and what
+/// is in the way is said where the journal has it.
+#[test]
+fn a_run_that_saved_nothing_is_no_run_that_works() {
+    let world = World::new("timer-nothing");
+    world.set_up();
+    world.auto();
+    let at = world.last_run(11);
+    let locked = world.at("one/locked");
+    fs::write(&locked, "x").unwrap();
+    let Some(guard) = unreadable(&locked) else {
+        return;
+    };
+    let run = world.ckpt(&["protect", "--run"]);
+    assert_eq!(run.code, 1, "{}", run.stdout);
+    for part in ["NOT PROTECTED", "cannot read locked"] {
+        assert!(run.stderr.contains(part), "{part}: {}", run.stderr);
+    }
+    let status = world.status(1);
+    assert_eq!(text(&status, &["last_run_at"]), at);
+    assert_eq!(get(&status, &["by_itself"]).as_bool(), Some(false));
+    let said = text(&status, &["by_itself_said"]);
+    assert!(said.contains(&format!("SINCE {at}")), "{said}");
+    // One that is saved is enough: the other has a line of its own.
+    world.add("two");
+    world.run(1);
+    let status = world.status(1);
+    assert_eq!(get(&status, &["by_itself"]).as_bool(), Some(true));
+    drop(guard);
+    // None is there to save.
+    let run = world.ckpt(&["protect", "--run"]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{}", run.stdout);
+    for name in ["one", "two"] {
+        let tree = world.at(name);
+        let tree = tree.to_str().unwrap();
+        git(&world.app(), &["worktree", "remove", "--force", tree]);
+    }
+    world.run(0);
+    world.last_run(11);
+    world.run(0);
+    assert_eq!(world.by_itself().0, Some(true));
 }
 
 /// Not when it began: a tick of the timer beside a long run would look like one that
@@ -513,8 +559,10 @@ fn a_unit_that_is_changed_while_systemd_is_asked_is_kept() {
     fs::remove_file(&service).unwrap();
     world.on("enable", &edit);
     world.mode("no-enable");
-    world.refused(&["protect", "--auto"], "protect/no-timer");
+    let said = world.refused(&["protect", "--auto"], "protect/no-timer");
     assert!(is_mine());
+    let left = format!("Of it is left, not as ckpt wrote it: {}", service.display());
+    assert!(said.contains(&left), "{said}");
     assert_eq!(world.units(), [service]);
     assert!(!timer.exists());
 }
@@ -532,6 +580,24 @@ fn what_failed_half_way_is_taken_back_or_said() {
     assert!(said.contains("Nothing of it is left"), "{said}");
     assert_eq!(world.units(), Vec::<PathBuf>::new());
     assert_eq!(world.state_of(&timer), "inactive\n");
+
+    // One that was on: its files are the new ones, and it can be off.
+    world.mode("");
+    world.auto();
+    for script in ["", "echo inactive > \"$here/$3\""] {
+        world.mode("no-enable");
+        world.on("enable", script);
+        let said = world.refused(&["protect", "--auto"], "protect/no-timer");
+        for part in [
+            "was on before",
+            "files may be the new ones",
+            "ckpt protect off",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+        assert!(!said.contains("left as it is"), "{said}");
+    }
+    world.on("enable", "");
 
     // `off` is not done while the timer would come back at the next login, or runs.
     world.mode("");
@@ -554,6 +620,24 @@ fn what_failed_half_way_is_taken_back_or_said() {
     fs::remove_dir(&dir).unwrap();
     fs::write(&dir, "").unwrap();
     world.refused(&["protect", "--auto"], "protect/no-timer");
+}
+
+/// An `--auto` can make the folder, and its files, while an `off` that found none stops
+/// the timer: without the lock no file is its own to delete.
+#[test]
+fn off_without_a_folder_only_stops_the_timer() {
+    let world = World::new("timer-no-folder");
+    world.set_up();
+    world.auto();
+    let [_, timer] = world.both();
+    let (dir, away) = (world.at("home/config/systemd/user"), world.at("away"));
+    fs::rename(&dir, &away).unwrap();
+    let back = format!("mv '{}' '{}'\n", away.display(), dir.display());
+    world.on("stop", &back);
+    let off = world.ckpt(&["protect", "off"]);
+    assert_eq!(off.code, 0, "{}", off.stderr);
+    assert_eq!(world.state_of(&timer), "inactive\n");
+    assert_eq!(world.both()[1], timer);
 }
 
 /// The project is gone, and is named in another way than the timer has it.

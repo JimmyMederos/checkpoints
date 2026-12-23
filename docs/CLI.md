@@ -1148,8 +1148,9 @@ person decides. These are the two answers. ckpt never runs either by itself.
   `restore/rescue-damaged`, `restore/rescue-unidentified`, and
   `restore/abort-needs-target` when there was nothing to rescue); a directory that
   is not the one the restore was into (`restore/root-changed`, and
-  `restore/root-missing` when it was moved or deleted); a source the store has
-  lost (`restore/source-unreadable`); a record that another process changed since
+  `restore/root-missing` when it was moved or deleted); a source of which the store
+  has lost something, also a file that would not change (`restore/source-unreadable`,
+  with every restore); a record that another process changed since
   it was read (`restore/record-changed`).
 - The record is not believed on its word. `--abort` puts back the rescue copy only
   if the record's rescue head still exists and leads to it (`restore/rescue-unverified`
@@ -1727,8 +1728,8 @@ build output too.
   clock. So each worktree is also saved once a day when something in it changed this week,
   else once a week.
 
-What could not be saved is `NOT PROTECTED` with the reason (exit 1), and the others are
-saved all the same. A released worktree is saved too: it may be reclaimed, but what changes
+What could not be saved is `NOT PROTECTED` with the reason, on stderr (exit 1), and the
+others are saved all the same. A released worktree is saved too: it may be reclaimed, but what changes
 in it is not to be lost, and the release stands. One that a reclaim or another `ckpt ws`
 command is at work on is left to that one, and a reclaim that meets a run at a worktree
 refuses `ws/busy`. `ws reclaim --stale` skips one that a run saved after it was judged
@@ -1763,7 +1764,8 @@ is stopped. `ckpt protect off` stops the timer and deletes both files. Every sav
   from the new place mends it.
 - A file that is not as ckpt wrote it (each has a checksum of its rest) is never written over
   (`protect/auto-edited`) or deleted: `off` stops the timer, and names it. For changes of your
-  own use `systemctl --user edit`, which writes beside it.
+  own use `systemctl --user edit`, which writes beside it. When the folder of units is not
+  there, `off` stops the timer and touches no file.
 - Without a systemd of your account that answers (a container, `sudo`, some `ssh` sessions)
   `--auto` refuses (`protect/no-timer`), as when anything else fails, and says what is left of
   it. So does `off` when it cannot be told that the timer stopped. Only one of them is at work
@@ -1772,10 +1774,11 @@ is stopped. `ckpt protect off` stops the timer and deletes both files. Every sav
   that of several.
 
 The first line of `status` says whether runs come by themselves (`by_itself` and, in words,
-`by_itself_said` in `--json`; `null`: it cannot be told). It goes by when a run last came to its
-end (`last_run_at`), one by hand too. With the timer on and no such run in the last 10 minutes
-it says `NO RUN CAME TO ITS END SINCE` when, and names the `journalctl` command that shows why:
-a full disk, a ckpt that is gone, a run that hangs. For two minutes after a sleep that is normal.
+`by_itself_said` in `--json`; `null`: it cannot be told). It goes by when a run over all
+worktrees last ended that saved one, or had none to save (`last_run_at`), one by hand too. With
+the timer on and no such run in the last 10 minutes it says `NO FULL RUN SAVED A WORKTREE SINCE`
+when, and names the `journalctl` command that shows why: a full disk, a ckpt that is gone, a run
+that hangs, a worktree that cannot be read. For two minutes after a sleep that is normal.
 
 **`undo` and the runs.** What a run saves is on the workspace's head and in `ckpt log`, but
 not in the journal, so `ckpt undo` is about the last thing that a person did, however many

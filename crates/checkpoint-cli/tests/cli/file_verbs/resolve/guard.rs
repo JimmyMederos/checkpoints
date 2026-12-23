@@ -1,4 +1,4 @@
-use super::super::support::{run, run_bounded, run_paused, tree_bytes};
+use super::super::support::{run, run_bounded, run_paused};
 use super::{
     code_of, edit_all, files, interrupted_load, phase, project, saved, store_bytes, write,
     LOAD_YES, RECORD,
@@ -412,14 +412,18 @@ fn a_restore_is_refused_at_once_while_another_one_runs() {
 
 /// What a restore planned is not sure before it holds the guard: a `gc --yes` can
 /// come between, also without a wait. It is refused then, and has changed nothing:
-/// not stopped in the middle, with files deleted and none to put back.
+/// not stopped in the middle, with files deleted and none to put back. So it is when
+/// the plan has no write for what is gone (`matches`: a file is edited after the
+/// plan), and when only the file list is (`list`: another checkpoint has all files).
 #[test]
 fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
     let day = 86_400_000;
     let now = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
     let later = (now.as_millis() + 200 * day).to_string();
-    for verb in ["load", "take", "restore-files"] {
-        let temp = project(&format!("guard-collected-{verb}"));
+    let verbs = ["load", "take", "restore-files"];
+    let cases = ["edited", "matches", "list"];
+    for (verb, case) in verbs.iter().flat_map(|v| cases.map(|case| (*v, case))) {
+        let temp = project(&format!("guard-collected-{verb}-{case}"));
         let ok = |args: &[&str]| {
             let out = run(&temp.0, args);
             assert_eq!(out.code, 0, "{args:?}: {}{}", out.stdout, out.stderr);
@@ -427,11 +431,20 @@ fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
         let mut load = LOAD_YES;
         load[1] = "side";
         ok(&["fork", "main", "first", "--yes"]);
-        write(&temp, "a.txt", &"only here\n".repeat(200_000));
+        let only_here = "only here\n".repeat(200_000);
+        if case == "list" {
+            std::fs::remove_file(temp.0.join("work/b.txt")).unwrap();
+        } else {
+            write(&temp, "a.txt", &only_here);
+        }
         ok(&["save", "--root", "./work", "--store", ".checkpoints"]);
         ok(&["fork", "main", "side", "--yes"]);
         ok(&["overwrite", "main", "first", "--yes"]);
-        write(&temp, "a.txt", "edited\n");
+        let edit = || write(&temp, "a.txt", "edited\n");
+        let edit_late = || (case == "matches").then(edit);
+        if case != "matches" {
+            edit();
+        }
         write(&temp, "extra.txt", "not saved\n");
         let head = temp.0.join(".checkpoints/heads/side.json");
         let head = checkpoint_format::parse_json(&std::fs::read_to_string(head).unwrap());
@@ -468,7 +481,6 @@ fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
             assert!(out.status.success(), "{said}");
             assert!(!said.contains("COLLECTED 0 object"), "{said}");
         };
-        let before = tree_bytes(&temp.0.join("work"));
         let out = if verb == "restore-files" {
             // Planned while a gc has the guard, and waits for that.
             forget();
@@ -486,6 +498,7 @@ fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
             std::thread::scope(|scope| {
                 let restore = scope.spawn(|| run(&temp.0, &args));
                 std::thread::sleep(std::time::Duration::from_millis(1000));
+                edit_late();
                 std::fs::write(&release, "").unwrap();
                 collected(gc);
                 restore.join().unwrap()
@@ -499,13 +512,18 @@ fn a_restore_whose_source_was_collected_before_the_guard_changes_nothing() {
             run_paused(&temp.0, &seam, &args, || {
                 forget();
                 collected(gc(&[]));
+                edit_late();
             })
         };
-        let said = code_of(&out);
-        println!("{verb}: {}", out.stderr);
-        assert_eq!(said, "restore/source-unreadable", "{verb}");
-        assert_eq!(tree_bytes(&temp.0.join("work")), before, "{verb}");
-        assert!(!temp.0.join(RECORD).exists(), "{verb}: {}", out.stderr);
+        let of = format!("{verb}, {case}: {}{}", out.stdout, out.stderr);
+        println!("{of}");
+        assert_eq!(code_of(&out), "restore/source-unreadable", "{of}");
+        let tree = files(&temp);
+        assert_eq!(tree["a.txt"], "edited\n", "{of}");
+        let b = (case != "list").then_some("saved b.txt\n");
+        assert_eq!(tree.get("b.txt").map(String::as_str), b, "{of}");
+        assert_eq!(tree.len(), 4 + b.iter().len(), "{of}");
+        assert!(!temp.0.join(RECORD).exists(), "{of}");
     }
 }
 

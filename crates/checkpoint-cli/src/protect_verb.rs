@@ -16,7 +16,7 @@
 //! ```text
 //! { "schema": 1, "store": "<dir>", "project": "<dir>",
 //!   "changes": [ "<what setting up did>" ],
-//!   "last_run_at": "<time>" | null,           // the end of a run over all of them
+//!   "last_run_at": "<time>" | null,           // the end of a full run that saved one, or had none to save
 //!   "worktrees": [ { "path", "state": "protected" | "not_protected" | "left_alone",
 //!       "reason", "name", "workspace_id", "checkpoint", "saved_at",
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
@@ -566,7 +566,8 @@ fn show_run(
     ));
     for row in &done.rows {
         if row.state == RowState::NotProtected {
-            lines.extend(row_lines(row));
+            // The journal has only this of what the timer runs.
+            eprintln!("{}", row_lines(row).join("\n"));
         } else {
             lines.extend(left_out_line(row).map(|line| format!("  {}\n{line}", row.path)));
             lines.extend(commit_line(row));
