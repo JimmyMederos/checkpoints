@@ -1,31 +1,40 @@
 # Checkpoints
 
+**Disposable workspaces. Indispensable work.**
+
 > **Early release.** Until 1.0, the on-disk format, the command line and the
 > documented guarantees may change between versions. Linux is the main
-> platform; Windows and macOS are experimental.
+> platform. Windows and macOS are experimental.
+>
+> **This branch is 0.1.2-dev.** The 0.1.1 release lacks `ckpt protect`.
+> [Build from source](#from-source) to try it. New stores require the new
+> binaries. Existing stores keep their format until you explicitly
+> [upgrade](docs/UPGRADING.md).
 
-Checkpoints (`ckpt`) keeps save points of a whole project directory and manages
-the working trees that coding agents use, so trees can be created, reused and
-cleaned up without losing anyone's work.
+Coding agents leave behind worktrees full of build output. Mixed in with
+those gigabytes may be the one handoff note, ignored settings file or
+unfinished edit you still need.
 
-It works alongside Git rather than replacing it. Git keeps commits, branches
-and collaboration. Checkpoints saves the working files around them: uncommitted
-changes, plus the notes, plans, reports and scratch work that never go in the
-repository. It does not back up `.git`.
+Checkpoints (`ckpt`) saves working files from Git worktrees created by any
+tool. You can preview a cleanup, reclaim a finished workspace and bring
+it back later. Git keeps the commits, branches and staging area. Checkpoints
+does not back up `.git`.
 
 ## What it does
 
 - **Save points for the whole project.** You can save the tree, look back
   through history and see what changed. You can also return to any save point,
   start a new line of work from one, or pull a few files out of another line.
-  Content is stored by SHA-256, so unchanged content is never stored twice.
+  Files with identical content share storage by SHA-256.
 - **Agent workspaces** (Linux, experimental):
+  - `protect` saves linked Git worktrees, including ones another app made.
+    `protect status --verify` reads back their latest up-to-date saves.
   - `ws new` creates a Git worktree for an agent. When a released tree's
     build output would make the next build sooner, it reuses that tree in
     place instead, after saving the previous agent's files.
   - `ws release` marks it finished.
-  - `ws reclaim` frees the disk, but only after the tree's valuable files are
-    saved and verified.
+  - `ws reclaim` frees space after saving and verifying the files selected
+    by the workspace's policy.
   - `ws restore` brings a reclaimed tree back.
 - **Honest integrity checks.** `verify` and `prove` answer *intact*, *damaged*
   or *cannot tell*. A file that could not be read is never reported as fine.
@@ -36,8 +45,8 @@ repository. It does not back up `.git`.
 
 | Platform | State |
 |---|---|
-| Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Workspace creation, recycling, reclaim and restore are experimental. |
-| Windows | Experimental, NTFS: the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`). Workspace creation (`ws new`, with recycling, `--continue`, `--abandon` and `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws forget`, `ws verify`, `ws reclaim` and `ws restore` also run; the other `ckpt ws` commands refuse. |
+| Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Worktree protection, creation, recycling, reclaim and restore are experimental. |
+| Windows | Experimental, NTFS. The core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`), workspace creation (`ws new`, with recycling, `--continue`, `--abandon` and `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws run`, `ws release`, `ws forget`, `ws verify`, `ws reclaim` and `ws restore`. |
 | macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name\|id>`, `ws release` with optional `--undo`, `ws forget`, fresh unsynced `ws new`, and `ws verify`. Store writes, restore destinations, and the destination and Git administration for fresh workspaces require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each
@@ -85,6 +94,37 @@ Linux tests that use `--sudo-scan` require the installed helper. See
 
 ## Quick start
 
+### Get an ignored note back after a worktree disappears
+
+On Linux with the development build on your `PATH`, try this in a fresh
+temporary directory. Git creates the worktree and knows nothing about the note.
+
+```sh
+demo=$(mktemp -d) && git init -q -b main "$demo/project" && cd "$demo/project"
+echo handoff.txt > .gitignore
+git add .gitignore
+git -c user.name=Demo -c user.email=demo@example.invalid commit -qm start
+git worktree add --detach ../agent HEAD
+echo 'Recheck the migration' > ../agent/handoff.txt
+
+ckpt protect && ckpt protect status --verify
+```
+
+After the read-back succeeds, remove **only the demo worktree**.
+
+```sh
+git worktree remove "$demo/agent"
+ckpt protect --run
+# Run the printed ckpt materialize command, then
+cat ../agent-recovered/handoff.txt    # Recheck the migration
+```
+
+The last save is what comes back. Stop writers and save final changes before
+removal. A [timer](docs/CLI.md#every-worktree-of-a-project-ckpt-protect) can
+miss edits between runs. Keep a separate backup of the store.
+
+### Save a project and check its history
+
 ```sh
 mkdir demo && cd demo && echo hello > a.txt
 ckpt init --project demo     # creates ./.checkpoints
@@ -125,7 +165,7 @@ ckpt ws release agent-1              # or release it by hand
 
 ckpt ws new agent-2 --sudo-scan      # reuses agent-1's tree and build output when that pays off
 ckpt ws new agent-4 --fresh          # always a fresh tree; --recycle always reuses one
-ckpt ws reclaim --stale --dry-run --sudo-scan   # what a cleanup would free, and why
+ckpt ws reclaim --stale --released-only --dry-run --sudo-scan   # preview released trees
 ckpt ws restore agent-1 --dry-run    # bring a reclaimed tree back (--yes to do it)
 
 ckpt ws adopt ../existing-tree --name agent-3   # register a tree made elsewhere
@@ -134,13 +174,14 @@ ckpt protect --auto                  # and again every 2 minutes, by a systemd t
 ckpt ws list                         # every registered tree
 ```
 
-- **Before recycling or reclaiming a tree**, ckpt saves and verifies
-  everything in it that can't be rebuilt, such as uncommitted work, `.env`
-  files and agent notes. It refuses a tree that a running process is using;
+- **Before recycling or reclaiming a tree**, ckpt saves and verifies the
+  working files selected by its policy, including uncommitted work, `.env`
+  files and agent notes. Staged Git changes block removal because the index
+  may contain a different draft. Stop writers first. For process checks,
   `--sudo-scan` lets it inspect your processes that hide their open files, through a
   [narrow helper](docs/CLI.md#installing-the-holder-scan-helper).
-- **Build output** is never saved. Recycling keeps it in place; reclaiming
-  deletes it. It is whatever `.ckptignore` names, such as `target/` or
+- **Excluded output** is left out of the rescue. Recycling keeps it in place.
+  Reclaiming deletes it. Review whatever `.ckptignore` names, such as `target/` or
   `node_modules/`. With no `.ckptignore`, ckpt detects it: a directory git
   ignores that holds its toolchain's own fingerprint (Cargo's
   `CACHEDIR.TAG`, `node_modules/` beside `package.json`, .NET `obj/` and
@@ -185,6 +226,8 @@ limitations, such as the instant before an unlink (H76, H101).
 |---|---|
 | [CLI.md](docs/CLI.md) | Commands, exit codes, `--json` output and refusals |
 | [CAPABILITIES.md](docs/CAPABILITIES.md) | What is supported, experimental or refused, per platform |
+| [UPGRADING.md](docs/UPGRADING.md) | Compatibility, backups and the explicit store upgrade |
+| [CLEANUP-PLAN.md](docs/CLEANUP-PLAN.md) | Proposed read-only cleanup preview across projects |
 | [RELEASING.md](docs/RELEASING.md) | How releases are built and published, and what each archive holds |
 | [SUPPORTED-WORKFLOW.md](docs/SUPPORTED-WORKFLOW.md) | The supported Linux save-and-recover workflow |
 | [LINUX-RECYCLE-WORKFLOW.md](docs/LINUX-RECYCLE-WORKFLOW.md) | Creating, releasing and recycling agent workspaces |

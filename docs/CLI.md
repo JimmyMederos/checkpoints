@@ -1676,10 +1676,17 @@ every linked worktree of a repository, whoever made it, and saves it. Linux only
 ckpt protect                       set the project up, then do one run
 ckpt protect --run [--path <dir>]  one run, or a look at one worktree
 ckpt protect status                what is protected, and what is not
+ckpt protect status --verify       also read back each up-to-date save
 ckpt protect --keep-removed <n>    days that the saves of a removed worktree are kept, or never
 ckpt protect --auto                let systemd do a run every 2 minutes
 ckpt protect off                   end that
 ```
+
+**Older stores.** Protection writes require schema 3.0. On an older store
+`protect/upgrade-required` stops setup, runs, timer installation and retention
+changes. You can still check status and turn the timer off. Stop all writers,
+back up the store and update all copies of both binaries before running
+[`ckpt upgrade`](UPGRADING.md). Preview it with `ckpt upgrade --dry-run`.
 
 **Setting up** is `ckpt protect` in the project's own folder. It prints what it will
 change, and then does it: a store if there is none; the line that hides the store from
@@ -1737,14 +1744,32 @@ refuses `ws/busy`. `ws reclaim --stale` skips one that a run saved after it was 
 the same time refuses `protect/busy`. No Git hook and no lock on a worktree is used, and
 nothing is deleted.
 
-**`status`** makes the same look, now, and saves nothing. It says of each worktree
-`protected`, with nothing changed since its last save, or `NOT PROTECTED`: what changed last,
-or why that cannot be told. What a look can miss (above) it can miss too, until the daily
-save. It waits for no other `status` and stops none; a reclaim that begins while `status`
+**`status`** reports a worktree as **up to date** when the same checks detect
+no changes since its last save (`state: "protected"` in JSON). It can miss the
+changes described above. It saves nothing and does no integrity check of the
+stored files. After `ws restore`, a matching restored directory and marker
+identify the last save, but status reports **restored, awaiting first scan**
+until `ckpt protect --run` checks the new Git registration. If a replacement
+has the old marker or Git ID, an automatic run refuses to attach it to the
+restored workspace (`protect/restored-tree-changed`). Inspect it before
+manual adoption. A path alone cannot identify a workspace.
+Status waits for no other `status` and stops none. A reclaim that begins while `status`
 looks at a released worktree refuses `ws/busy`. It also says what a save has not (sockets,
 other disks, worktrees in it that are not protected themselves), and when a detached HEAD has commits
 that no branch or tag has: ckpt saves files, not commits. Of the removed worktrees it shows
 the newest five; `--json` has all.
+
+**`status --verify`** also reads back the exact checkpoint reported for each
+up-to-date linked worktree. A failed read makes that row `not_protected` with
+a reason. Changed, busy and unscanned worktrees get no verification. Exit 1
+means at least one linked worktree could not be verified or the command
+refused. Removed trees and the main checkout are outside this check.
+For a store-wide check use `ckpt verify`.
+
+Each current worktree in a status or run JSON report has `verification`
+(`not_checked`, `verified` or `failed`). Only success during this invocation
+sets `verified_at` to a UTC timestamp. Otherwise it is `null`. No result is
+cached or used to authorize deletion. Reclaim checks the rescue again.
 
 **`--auto`: every 2 minutes, by itself.** Nothing repeats a run until this is asked for. It
 writes a `.timer` and a `.service`, `ckpt-protect-<16 hex digits>`, to
@@ -1789,10 +1814,10 @@ same command made for it. They say so, with the checkpoint that it would have go
 head that is gone since, closed by `gc` or deleted, is not made again (action `absent`).
 `redo` makes one only if the `undo` before it deleted it.
 
-ckpt 0.1.1 and older do not know this rule, so update every machine that uses the store. Their
-`undo` moves the head back all the same, or deletes it, off what the runs saved. `gc` keeps the
-save that the head was moved off only until that head moves again, and nothing keeps it when
-the head was deleted. After such an `undo`, do not go on with the old ckpt on this store.
+ckpt 0.1.1 refuses schema 3.0. Earlier development builds could save worktrees
+automatically in a store that 0.1.1 still opens. Its `undo` can move or delete
+those heads and leave their saves open to garbage collection. Stop all older
+writers and [upgrade](UPGRADING.md) before resuming protection on such a store.
 
 **A save meanwhile.** If the head gets another save while a run or `ws save` reads the
 files, what was read can be older: it is read again, and the second time `head/moved` is
@@ -1812,8 +1837,7 @@ it: the worktree is back; its disk is not attached; a worktree that Git has got 
 next run gives it one); the clock was wrong when the removal was noted; or one of its heads was
 changed or saved on since, or is promoted, current or needed by an open restore. The files of a
 save go once nothing else reaches it: undo history reaches each that was made by hand for 90
-days, and those of the last ten commands always. What the runs saved is not in it. ckpt 0.1.1
-and older never close these heads.
+days, and those of the last ten commands always. What the runs saved is not in it.
 
 A removed worktree that comes back with Git's folder of it, from a backup say, goes on as the
 same workspace, unless another one has its name by now: then it is a new one.
@@ -1821,13 +1845,21 @@ same workspace, unless another one has its name by now: then it is a new one.
 **Inside a worktree** `ckpt ws status` and `ckpt ws save .` are of that workspace, and `ckpt
 save`, `log`, `diff` and the others name the command for it.
 
-**Not covered.** What changed since the last run is lost with a worktree: with `--auto` that
-is a little over two minutes. The project's own folder is saved by `ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
+**Not covered.** Removing a worktree loses edits since its last successful save.
+The timer interval gives no bound on that gap. Stop writers and run
+`ckpt protect --run` before removal. The project's own folder is saved by `ckpt save`. A worktree that ckpt 0.1.1 or older registered, and that was gone before the
 first run, stays `missing`: nothing says which one it was.
 
 ## Stale workspaces: `ws release` and `ws reclaim --stale`
 
 The agent-box reclaim ([HAZARDS.md](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model)).
+
+**Staged changes block whole-tree reclaim.** A Git index can contain a
+different draft from both HEAD and the working file. The rescue only stores
+working files. Review `git diff --cached` and preserve the staged version in
+Git before retrying (`ws/reclaim-staged`). A busy or unreadable index blocks
+reclaim too (`ws/vcs-unknown`). This applies to manual and stale reclaim,
+including a retry after interruption. Reclaim never unstages files for you.
 
 `ckpt ws release <workspace>` records `released_at` in a ready workspace's
 registry record: the agent or person that owns it is done with it. `--undo`
