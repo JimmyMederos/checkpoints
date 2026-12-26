@@ -24,7 +24,11 @@ fn query(
     input: Option<Vec<u8>>,
     args: &[&str],
 ) -> Result<git::RawOut, String> {
-    let mut config = vec!["core.hooksPath=/dev/null", "core.untrackedCache=false"];
+    let mut config = vec![
+        "core.hooksPath=/dev/null",
+        "core.untrackedCache=false",
+        git::SPARSE_ADVICE,
+    ];
     config.extend_from_slice(extra);
     let out = git::run_raw_most(
         tree,
@@ -198,23 +202,7 @@ pub(super) fn read(
     digest.update(parsed.branch.as_deref().unwrap_or_default());
     digest.update([0]);
     facts.modified = parsed.modified.len() as u64;
-    facts.staged = query(
-        tree,
-        &overrides,
-        None,
-        &[
-            "diff",
-            "--cached",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ita-visible-in-index",
-            "--ignore-submodules=none",
-            "--",
-        ],
-    )?
-    .code
-        == 1;
+    facts.staged = query(tree, &overrides, None, git::STAGED_DIFF)?.code == 1;
     unlocked()?;
     let after = fs::symlink_metadata(admin.join("index")).map_err(|e| e.to_string())?;
     if (index.ino(), index.ctime(), index.ctime_nsec())

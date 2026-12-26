@@ -198,3 +198,46 @@ fn a_nested_repository_or_a_missing_index_cannot_be_selected() {
     assert!(inspect(&w.project, &w.tree).is_err());
     assert!(inspect(&w.project, &w.project.dir).is_err());
 }
+
+#[test]
+fn sparse_index_expansion_preserves_the_staged_answer_and_index() {
+    let w = World::new();
+    fs::create_dir(w.tree.join("omit")).unwrap();
+    fs::write(w.tree.join("omit/hidden"), "hidden\n").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "a directory outside the cone"]);
+    git(&w.tree, &["config", "advice.sparseIndexExpanded", "true"]);
+    git(
+        &w.tree,
+        &["sparse-checkout", "set", "--sparse-index", "keep"],
+    );
+    assert!(!w.tree.join("omit").exists());
+    let admin = worktree::linked(&w.tree).unwrap().unwrap().git_dir;
+    let check = |draft| {
+        // A recycle resets config.worktree before its last look at the old index.
+        // Git expands the index in memory and can print performance advice.
+        git(
+            &w.tree,
+            &["config", "--worktree", "core.sparseCheckout", "false"],
+        );
+        let before = fs::read(admin.join("index")).unwrap();
+        assert_eq!(crate::git::staged(&w.tree, ".git"), Ok(draft));
+        assert_eq!(crate::git::staged(&admin, "."), Ok(draft));
+        let facts = w.facts();
+        assert_eq!(facts.staged, draft);
+        assert!(facts
+            .unknown
+            .iter()
+            .any(|msg| msg.contains("hides changes")));
+        assert_eq!(fs::read(admin.join("index")).unwrap(), before);
+    };
+    check(false);
+    git(
+        &w.tree,
+        &["config", "--worktree", "core.sparseCheckout", "true"],
+    );
+    fs::write(w.tree.join("tracked"), "staged draft\n").unwrap();
+    git(&w.tree, &["add", "tracked"]);
+    fs::write(w.tree.join("tracked"), "base\n").unwrap();
+    check(true);
+}
