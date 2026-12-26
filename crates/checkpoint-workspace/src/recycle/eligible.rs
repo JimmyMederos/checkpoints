@@ -619,9 +619,9 @@ pub(super) fn blocker_error(blocker: &Blocker) -> CheckpointError {
 /// Staged changes live only in the worktree's index, which a recycle
 /// replaces: refused (commit or unstage them).
 pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
-    match git_run(tree, &["diff-index", "--cached", "--quiet", "HEAD", "--"]) {
-        Ok(_) => Ok(()),
-        Err(crate::git::GitError::Failed { .. }) => Err(fail(
+    match crate::git::staged(tree, ".git") {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(fail(
             "ws/recycle-staged",
             format!(
                 "{} has staged changes; the index is replaced by a recycle, so they would be \
@@ -635,11 +635,7 @@ pub(super) fn staged_check(tree: &Path) -> Result<(), CheckpointError> {
         )),
         Err(err) => Err(fail(
             "ws/cannot-tell",
-            format!(
-                "the index of {} could not be read: {}",
-                tree.display(),
-                err.reason()
-            ),
+            format!("the index of {} could not be read: {}", tree.display(), err),
         )),
     }
 }

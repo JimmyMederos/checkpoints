@@ -14,7 +14,8 @@
 //! - its directory sits directly under `<common>/worktrees/`;
 //! - its `gitdir` file names the `.git` path the tree had;
 //! - it is not locked (a lock a stale reclaim's quarantine took itself, see
-//!   [`quarantine_lock`], does not count: it is this reclaim's).
+//!   [`quarantine_lock`], does not count: it is this reclaim's);
+//! - there is no staged or busy index in the registration.
 //!
 //! Anything else is reported (`skipped`, with why and the command to run)
 //! and never forced. The entry is removed through the same handle-relative
@@ -197,22 +198,32 @@ fn normalized(dotgit: &str) -> PathBuf {
 /// Remove the recorded worktree registration. Idempotent: an entry that is
 /// already gone is `done`. Never an error: the outcome is data.
 pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
+    run_checked(cleanup).unwrap_or_else(|err| finished(cleanup, "skipped", err.message))
+}
+
+/// Reclaim must stay resumable when the registration itself holds a draft.
+/// A skipped cleanup alone would let a stale sweep report a successful purge.
+pub(super) fn run_checked(cleanup: &VcsCleanup) -> Result<VcsCleanup, super::Blocker> {
     if cleanup.state != "pending" {
-        return cleanup.clone();
+        return Ok(cleanup.clone());
     }
     if cleanup.kind != "git-worktree" {
-        return finished(cleanup, "skipped", "an unknown kind of cleanup");
+        return Ok(finished(cleanup, "skipped", "an unknown kind of cleanup"));
     }
     let admin = Path::new(&cleanup.admin_dir);
     let worktrees = Path::new(&cleanup.common_dir).join("worktrees");
     let Some(name) = admin.file_name().and_then(|n| n.to_str()) else {
-        return finished(cleanup, "skipped", "the recorded entry has no name");
+        return Ok(finished(
+            cleanup,
+            "skipped",
+            "the recorded entry has no name",
+        ));
     };
     if !admin
         .parent()
         .is_some_and(|parent| checkpoint_fs::ntfs::same_path(parent, &worktrees))
     {
-        return finished(
+        return Ok(finished(
             cleanup,
             "skipped",
             format!(
@@ -220,20 +231,24 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
                 admin.display(),
                 worktrees.display()
             ),
-        );
+        ));
     }
     match std::fs::symlink_metadata(admin) {
         Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return finished(cleanup, "skipped", "the entry is not a directory"),
+        Ok(_) => return Ok(finished(cleanup, "skipped", "the entry is not a directory")),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return finished(cleanup, "done", "the registration was already gone");
+            return Ok(finished(
+                cleanup,
+                "done",
+                "the registration was already gone",
+            ));
         }
         Err(err) => {
-            return finished(
+            return Ok(finished(
                 cleanup,
                 "skipped",
                 format!("cannot inspect the entry: {err}"),
-            );
+            ));
         }
     }
     // Only this registration is ever named for removal: never `git worktree
@@ -255,38 +270,38 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
     let said = match checkpoint_fs::wait_limit::bounded(|| std::fs::read_to_string(&gitdir)) {
         Ok(text) => text.trim().to_string(),
         Err(err) => {
-            return finished(
+            return Ok(finished(
                 cleanup,
                 "skipped",
                 format!(
                     "cannot read its gitdir file ({err}), so neither ckpt nor git can tell which \
                      tree it is; it is left alone, for you to look at"
                 ),
-            );
+            ));
         }
     };
     if !checkpoint_fs::ntfs::same_path(&normalized(&said), &normalized(&cleanup.gitdir_expect)) {
-        return finished(
+        return Ok(finished(
             cleanup,
             "skipped",
             format!(
                 "its gitdir names {said}, not {}: it is another worktree's now, and is left alone",
                 cleanup.gitdir_expect
             ),
-        );
+        ));
     }
     if !crate::staging::gone(&admin.join("locked")) && !is_quarantine_lock(admin) {
         // Another lock is never removed here, and none is offered for
         // removal: a lock usually means the tree is on removable media or a
         // disk not mounted (review round 7, finding 4).
         let Some(reason) = crate::restore::git::lock_reason_of(admin) else {
-            return finished(
+            return Ok(finished(
                 cleanup,
                 "skipped",
                 "the registration is locked, and its `locked` file could not be read; it is \
                  left alone"
                     .to_string(),
-            );
+            ));
         };
         let whose = if crate::restore::git::is_ckpt_lock(&reason) {
             if cfg!(windows) {
@@ -302,11 +317,37 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
              not mounted, and git keeps it for that; whether to drop it is yours to decide"
                 .to_string()
         };
-        return finished(
+        return Ok(finished(
             cleanup,
             "skipped",
             format!("the registration is locked (`{reason}`) {whose}; it is left alone"),
-        );
+        ));
+    }
+    // A crash may have left only this registration. Its index could
+    // have changed since the last look through the worktree's .git file.
+    if !crate::staging::gone(&admin.join("index"))
+        || !crate::staging::gone(&admin.join("index.lock"))
+    {
+        let stopped = |code, why: &str| {
+            super::Blocker::from_code(
+                code,
+                format!(
+                    "The tree is already gone. Its registration at {} was kept because {why}. \
+                     Preserve the index before Git prunes it",
+                    admin.display()
+                ),
+            )
+        };
+        match super::vcs::staged(admin) {
+            Ok(false) => {}
+            Ok(true) => return Err(stopped("ws/reclaim-staged", "it holds staged changes")),
+            Err(why) => {
+                return Err(stopped(
+                    "ws/vcs-unknown",
+                    &format!("the index could not be checked ({why})"),
+                ))
+            }
+        }
     }
     let removal = (|| -> Result<(), checkpoint_format::CheckpointError> {
         let parent = PlatformRootedDir::open(&worktrees)?;
@@ -315,7 +356,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
         drop(entry);
         crate::staging::remove_emptied(&parent, name)
     })();
-    match removal {
+    Ok(match removal {
         Ok(()) => finished(cleanup, "done", "removed the worktree registration"),
         Err(err) => finished(
             cleanup,
@@ -326,7 +367,7 @@ pub fn run(cleanup: &VcsCleanup) -> VcsCleanup {
                 drop_hint()
             ),
         ),
-    }
+    })
 }
 
 #[cfg(test)]
