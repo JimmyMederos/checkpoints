@@ -261,6 +261,9 @@ fn two_looks_at_a_released_worktree_do_not_shut_each_other_out() {
     lock.unlock().unwrap();
     lock.lock().unwrap();
     assert_eq!(state(&world.status(0), "one"), "left_alone");
+    let busy = world.doc(&["protect", "status", "--verify"], 1);
+    assert_eq!(state(&busy, "one"), "left_alone");
+    assert_eq!(text(row(&busy, "one"), &["verification"]), "not_checked");
 }
 
 #[test]
@@ -418,7 +421,7 @@ fn two_repositories_with_one_store_do_not_forget_each_other() {
     ckpt("b", &["protect", "--run"]);
     for name in ["a", "b"] {
         let said = ckpt(name, &["protect", "status"]);
-        assert!(said.contains("1 protected"), "{name}: {said}");
+        assert!(said.contains("1 up to date"), "{name}: {said}");
         assert!(!said.contains("run: never"), "{name}: {said}");
     }
     // One timer would save the worktrees of one of them.

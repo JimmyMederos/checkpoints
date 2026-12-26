@@ -191,6 +191,9 @@ fn save_and_tag_now(
     let head = head_name(workspace_id);
     require_project_head(store)?;
     let publisher = Publisher::open(store)?;
+    if by == SavedBy::Run {
+        publisher.require_protection()?;
+    }
     // The capture applies the policy the caller resolved (the tree's own
     // file or the inherited one), not whatever it would read from the tree.
     let request = CaptureRequest {

@@ -4,14 +4,15 @@
 //! ```text
 //! ckpt protect                       set the project up, then do one run
 //! ckpt protect --run [--path <dir>]  one run, or a look at one worktree
-//! ckpt protect status                what is protected, and what is not
+//! ckpt protect status [--verify]     up-to-date saves, optionally read back
 //! ckpt protect --keep-removed <n>    how many days gc keeps the saves of a removed one
 //! ckpt protect --auto                let systemd do a run every 2 minutes
 //! ckpt protect off                   end that
 //! ```
 //!
 //! Exit 0 when every worktree is protected or left to another command, 1 when
-//! one is not, or on a refusal. The `--json` document:
+//! one is not, or on a refusal. With `--verify`, a worktree left alone also
+//! gives 1. In `--json`, "protected" is freshness, "verification" is read-back:
 //!
 //! ```text
 //! { "schema": 1, "store": "<dir>", "project": "<dir>",
@@ -19,6 +20,7 @@
 //!   "last_run_at": "<time>" | null,           // the end of a full run that saved one, or had none to save
 //!   "worktrees": [ { "path", "state": "protected" | "not_protected" | "left_alone",
 //!       "reason", "name", "workspace_id", "checkpoint", "saved_at",
+//!       "verification": "not_checked" | "verified" | "failed", "verified_at": "<time>" | null,
 //!       "left_out": [ "<what the save has not>" ], "detached_at", "commit_held": true | false | null } ],
 //!   "removed": [ { "workspace": { <registry record> }, "recover": "ckpt ..." | null } ],
 //!   "keep_removed_days": n | null,            // `status` alone; null: for ever
@@ -40,7 +42,7 @@ use checkpoint_format::error::refusal;
 use checkpoint_format::{shell_quote, JsonObject, JsonValue};
 use checkpoint_fs::ntfs::{real_path, same_path};
 use checkpoint_reconcile::restore_command::fenced;
-use checkpoint_workspace::protect::{self, Done, Project, Row, RowState, Run};
+use checkpoint_workspace::protect::{self, Done, Project, Row, RowState, Run, Verification};
 use checkpoint_workspace::reclaim::{if_removed, require_project_head};
 use checkpoint_workspace::registry::{git_ignores, is_history, Record, Registry, STATE_REMOVED};
 use checkpoint_workspace::starter;
@@ -74,10 +76,11 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         || !parsed.rest.is_empty()
         || forms.iter().filter(|form| **form).count() > 1
         || (parsed.flag("path").is_some() && !run)
+        || (parsed.flag_bool("verify") && !status)
     {
         return Err(refused(
             "cli/usage",
-            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]`, `ckpt protect status`, \
+            "one of `ckpt protect`, `ckpt protect --run [--path <folder>]`, `ckpt protect status [--verify]`, \
              `ckpt protect --auto`, `ckpt protect off` and `ckpt protect --keep-removed \
              <days|never>`"
                 .to_string(),
@@ -92,6 +95,21 @@ pub(crate) fn cmd_protect(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let only = only.map(|path| real_path(&path).unwrap_or(path));
     let at = only.as_deref().unwrap_or(&cwd);
     let found = find(parsed, at)?;
+    // Refuse before setup changes Git's excludes, makes a first save or
+    // registers any worktree. Reading status and turning the timer off stay safe.
+    if let Some((opened, _)) = &found {
+        if !status && !opened.config.allows_protection() {
+            return Err(refused(
+                "protect/upgrade-required",
+                format!(
+                    "protection needs store schema 3.0 because older ckpt can undo automatic saves. \
+                     Stop all writers, back up the store and update every copy of ckpt, then run \
+                     `ckpt upgrade --store {}`",
+                    shell_quote(&opened.root.to_string_lossy())
+                ),
+            ));
+        }
+    }
     if status || run || auto || keep.is_some() {
         let Some((opened, project)) = found else {
             return Err(refused(
@@ -560,6 +578,7 @@ fn show_run(
 
     let mut lines = changes.to_vec();
     lines.push(summary(&done.rows));
+    lines.extend(verification_hint(&done.rows));
     lines.push(format!(
         "  {} newly registered, {} saved now",
         done.registered, done.saved
@@ -594,7 +613,7 @@ fn show_run(
 fn summary(rows: &[Row]) -> String {
     let left = count(rows, RowState::LeftAlone);
     format!(
-        "{} worktree(s): {} protected, {} NOT PROTECTED{}",
+        "{} worktree(s): {} up to date, {} NOT PROTECTED{}",
         rows.len(),
         count(rows, RowState::Protected),
         count(rows, RowState::NotProtected),
@@ -606,20 +625,35 @@ fn summary(rows: &[Row]) -> String {
     )
 }
 
+fn verification_hint(rows: &[Row]) -> Option<String> {
+    rows.iter()
+        .any(|row| row.state == RowState::Protected && row.verification == Verification::NotChecked)
+        .then(|| {
+            "Stored files not checked. Run `ckpt protect status --verify` to read them back."
+                .to_string()
+        })
+}
+
 fn row_lines(row: &Row) -> Vec<String> {
     let saved = match &row.saved_at {
         Some(at) if row.state == RowState::Protected => {
-            format!("saved {}, nothing changed since", age(Some(at), now_ms()))
+            format!(
+                "saved {}, no changes detected since",
+                age(Some(at), now_ms())
+            )
         }
         Some(at) => format!("last saved {}", age(Some(at), now_ms())),
-        None => "never saved".to_string(),
+        None => "no known save".to_string(),
     };
     let word = match row.state {
-        RowState::Protected => "protected",
+        RowState::Protected => "up to date",
         RowState::NotProtected => "NOT PROTECTED",
         RowState::LeftAlone => "left alone",
     };
     let mut lines = vec![format!("  {word:<13}  {}  ({saved})", row.path)];
+    if let Verification::Verified(at) = &row.verification {
+        lines.push(format!("      stored files verified at {at}"));
+    }
     lines.extend(row.reason.iter().map(|why| format!("      {why}")));
     lines.extend(left_out_line(row));
     lines.extend(commit_line(row));
@@ -671,7 +705,11 @@ fn show_status(
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
     let store = &opened.root;
-    let seen = go(opened, project, None, false)?;
+    let mut seen = go(opened, project, None, false)?;
+    let verify = parsed.flag_bool("verify");
+    if verify {
+        seen.verify(store);
+    }
     let records = Registry::open(store).list()?.records;
     let (mut removed, others): (Vec<_>, Vec<_>) = records
         .into_iter()
@@ -702,6 +740,20 @@ fn show_status(
     let last = last.map_or("never".to_string(), |at| age(Some(at), now_ms()));
     let mut lines = vec![said];
     lines.push(format!("{}; last full run: {last}", summary(&seen.rows)));
+    if verify {
+        let unchecked = seen
+            .rows
+            .iter()
+            .filter(|r| r.verification == Verification::NotChecked)
+            .count();
+        if unchecked > 0 {
+            lines.push(format!(
+                "Stored files not checked for {unchecked} worktree(s) without a current scan."
+            ));
+        }
+    } else {
+        lines.extend(verification_hint(&seen.rows));
+    }
     lines.extend(seen.rows.iter().flat_map(row_lines));
     let newest = removed.iter().take(REMOVED_SHOWN);
     lines.extend(newest.flat_map(|record| removed_lines(store, record)));
@@ -724,5 +776,8 @@ fn show_status(
     ));
     lines.extend(protect_timer::strays());
     emit(parsed, &JsonValue::Object(doc), &lines, stdout)?;
+    if verify && count(&seen.rows, RowState::LeftAlone) > 0 {
+        return Ok(1);
+    }
     Ok(exit_code(&seen.rows))
 }

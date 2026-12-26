@@ -34,15 +34,14 @@ fn not_comparable_on_this_platform(fixture: &str, key: &str) -> Option<&'static 
     None
 }
 
-/// The corpus has the bytes that codec 1 of the files lane writes. ckpt writes
-/// codec 2 now, so the rows that hash a new lane entry have an answer of our
-/// own here, as canonical JSON. What codec 1 stored is still read, by every
-/// other row.
+/// The corpus has schema 1.0 and file lists in codec 1. The writer journeys
+/// initialize new stores, so pin schema 3.0 and the hashes of codec 2 entries
+/// separately. Every other row still uses the original corpus.
 const WRITTEN_AS_CODEC_2: &[(&str, &str, &str)] = &[
     (
         "writer-basics",
         "writer_config_integrity",
-        r#"{"config":{"created_at":"2026-01-05T00:00:00.000Z","integrity":"1c8966325ce139922eabe8fa173ef7afc266471c53339c9d381ab9a6cdd3473e","lanes":[{"capabilities":{"report_only":false,"restorable":true,"scopes":["process","shell","user","machine","toolchain"]},"codec_version":1,"name":"env"},{"capabilities":{"report_only":false,"restorable":true,"scopes":[]},"codec_version":2,"name":"files"},{"capabilities":{"report_only":true,"restorable":false,"scopes":[]},"codec_version":1,"name":"state"}],"project_id":"conformance/project","record_schema_version":"1.0","root_id":"conformance/root","schema_version":"1.0","settings":{"env_key_kdf":{"N":32768,"algorithm":"scrypt","p":1,"r":8,"salt":"d3JpdGVyLWJhc2ljcy0xNg=="}}},"integrity":"1c8966325ce139922eabe8fa173ef7afc266471c53339c9d381ab9a6cdd3473e","matches_recomputed":true}"#,
+        r#"{"config":{"created_at":"2026-01-05T00:00:00.000Z","integrity":"011bc36bf74b5c009aabc249b7dff98dc1c2a360fe21570da8f34cc9fe51c8a0","lanes":[{"capabilities":{"report_only":false,"restorable":true,"scopes":["process","shell","user","machine","toolchain"]},"codec_version":1,"name":"env"},{"capabilities":{"report_only":false,"restorable":true,"scopes":[]},"codec_version":2,"name":"files"},{"capabilities":{"report_only":true,"restorable":false,"scopes":[]},"codec_version":1,"name":"state"}],"project_id":"conformance/project","record_schema_version":"1.0","root_id":"conformance/root","schema_version":"3.0","settings":{"env_key_kdf":{"N":32768,"algorithm":"scrypt","p":1,"r":8,"salt":"d3JpdGVyLWJhc2ljcy0xNg=="}}},"integrity":"011bc36bf74b5c009aabc249b7dff98dc1c2a360fe21570da8f34cc9fe51c8a0","matches_recomputed":true}"#,
     ),
     (
         "writer-basics",

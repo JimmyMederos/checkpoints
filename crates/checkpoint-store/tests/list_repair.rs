@@ -11,8 +11,7 @@ use checkpoint_history::store::StoreReader;
 use checkpoint_integrity::verify::verify_store;
 use checkpoint_store::save::captured_files_lane;
 use checkpoint_store::{
-    checkpoint_if_changed, init_store, init_store_legacy_loose, CheckpointArgs, CheckpointReceipt,
-    Publisher,
+    checkpoint_if_changed, init_store, CheckpointArgs, CheckpointReceipt, Publisher,
 };
 use checkpoint_testdir::{damage_stored, remove_stored, TestDir};
 
@@ -36,14 +35,27 @@ impl World {
             let path = world.dir.join(format!("project/src/{at:03}.rs"));
             std::fs::write(path, format!("file {at}\n")).unwrap();
         }
-        let init = if packed {
-            init_store
-        } else {
-            init_store_legacy_loose
-        };
-        init(&world.store(), "proj", "root", || NOW).unwrap();
+        init_store(&world.store(), "proj", "root", || NOW).unwrap();
         let first = world.save("2026-08-17T20:53:20.000Z");
         assert!(!first.unchanged);
+        if !packed {
+            // Keep loose-object repair coverage without writing codec 2 to a
+            // legacy store. Schema 3 accepts either layout on read.
+            let store = world.store();
+            let packs = StoreReader::new(&store).blobs.pack_set().unwrap();
+            assert!(!packs.packs().is_empty());
+            for pack in packs.packs() {
+                for entry in &pack.index.entries {
+                    let hash = checkpoint_cas::pack::hex_from_raw(&entry.hash);
+                    let dir = store.join("objects").join(&hash[..2]);
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join(hash), pack.verify_entry_bytes(entry).unwrap())
+                        .unwrap();
+                }
+            }
+            drop(packs);
+            std::fs::remove_dir_all(store.join("objects/pack")).unwrap();
+        }
         (world, first)
     }
 

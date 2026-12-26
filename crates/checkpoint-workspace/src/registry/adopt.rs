@@ -433,6 +433,16 @@ impl Registry {
             matches!(&marker, MarkerRead::Valid(m)
             if m.workspace_id == r.workspace_id && m.marker_nonce == r.marker_nonce)
         };
+        if !mark {
+            // A replacement can carry either a copied marker or a Git id
+            // from before restore. Neither identifies the directory placed.
+            let pending = |r: &&Record| {
+                r.state == STATE_READY && !worktree::had_id(r) && (marked_as(r) || has_id_of(r))
+            };
+            for record in listing.records.iter().filter(pending) {
+                worktree::restored_here(record, Path::new(tree_text))?;
+            }
+        }
         let mut copy_of = None;
         let ready_here = match &linked {
             None => at_path,

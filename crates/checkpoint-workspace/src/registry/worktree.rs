@@ -249,6 +249,27 @@ impl Linked {
     }
 }
 
+/// After a restore and before the first scan, the old Git id or the new
+/// marker can be copied. Check the directory the restore placed
+/// both when reporting and under the registry lock before assigning an id.
+pub(crate) fn restored_here(record: &Record, tree: &Path) -> Result<bool, CheckpointError> {
+    let Some(op) = record
+        .restore
+        .as_ref()
+        .filter(|op| op.phase == RESTORE_DONE)
+    else {
+        return Ok(false);
+    };
+    if op.tree_identity.is_some() && crate::restore::dir_identity(tree) == op.tree_identity {
+        return Ok(true);
+    }
+    Err(refusal(
+        "protect/restored-tree-changed",
+        "this worktree claims a restored workspace, but its directory identity could not be confirmed. Inspect the tree before using `ckpt ws adopt`",
+        detail([("workspace_id", JsonValue::from(record.workspace_id.as_str()))]),
+    ))
+}
+
 /// Was an id ever written for `record`?
 pub(crate) fn had_id(record: &Record) -> bool {
     record

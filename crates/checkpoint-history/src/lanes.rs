@@ -17,8 +17,8 @@ use crate::text::utf16_cmp;
 use checkpoint_cas::BlobReader;
 
 pub const FILES_LANE: &str = "files";
-/// The codec a save writes. Codec 1, the whole list in the manifest, is read
-/// for ever and written no more (docs/STORE-FORMAT.md §13).
+/// The newest codec a save can write. Stores with schema 1.x or 2.x still
+/// get codec 1, the whole list in the manifest (docs/STORE-FORMAT.md §13).
 pub const FILES_CODEC_VERSION: i64 = 2;
 pub const ENV_LANE: &str = "env";
 pub const ENV_CODEC_VERSION: i64 = 1;

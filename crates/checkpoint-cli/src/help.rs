@@ -712,14 +712,14 @@ and those of worktrees that Git removed 90 days ago (`ckpt protect
         summary: "move an older store to the current format",
         usage: &["ckpt upgrade [--repack] [--dry-run] [--store <dir>]"],
         about: "\
-Brings a schema 1.x store (loose objects only) to schema 2.0, which may
-hold packs. It rewrites store.json under the store lock, durably.
+Brings a schema 1.x or 2.x store to schema 3.0 for split file lists and
+automatic protection. It rewrites store.json under the store lock.
 --repack also moves loose objects smaller than 1 MiB into packs, deleting
 each loose file only after the pack is durable and the object has been read
 back from it and hashed again. Safe to interrupt and run again.
 
-Older ckpt binaries REFUSE a 2.0 store, so upgrade every machine that opens
-it first. --dry-run reports what would change and writes nothing.",
+ckpt 0.1.1 and earlier refuse a 3.0 store. Stop all writers, back up the
+store and update every copy of ckpt first. --dry-run writes nothing.",
         flags: &[
             ("--repack", "also pack the small loose objects"),
             ("--dry-run", "report only"),

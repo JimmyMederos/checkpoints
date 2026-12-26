@@ -1,4 +1,4 @@
-//! `ckpt upgrade`: a 1.x store (loose objects only) to schema 2.0, and with
+//! `ckpt upgrade`: a 1.x store (loose objects only) to schema 3.0, and with
 //! `--repack` its small loose objects into packs.
 #![cfg(unix)]
 #![allow(dead_code)]
@@ -42,8 +42,8 @@ fn upgrade_alone_bumps_the_schema_and_leaves_every_object_where_it_is() {
     let (small_before, _) = w.loose();
     let out = w.ckpt(&["upgrade"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
-    assert!(out.stdout.contains("schema 1.0 -> 2.0"), "{}", out.stdout);
-    assert_eq!(w.schema(), "2.0");
+    assert!(out.stdout.contains("schema 1.0 -> 3.0"), "{}", out.stdout);
+    assert_eq!(w.schema(), "3.0");
     assert_eq!(
         w.loose().0,
         small_before,
@@ -51,7 +51,7 @@ fn upgrade_alone_bumps_the_schema_and_leaves_every_object_where_it_is() {
     );
     assert!(w.packs().is_empty());
     w.assert_valid("after");
-    // The upgraded store is an ordinary 2.0 store: it takes saves.
+    // The upgraded store is an ordinary 3.0 store: it takes saves.
     fs::write(w.project().join("e.txt"), "echo\n").unwrap();
     assert_eq!(w.ckpt(&["save", "--files", "--root", "."]).code, 0);
     w.assert_valid("after a save");
@@ -77,7 +77,7 @@ fn repack_moves_small_objects_into_packs_and_keeps_large_ones_loose() {
         field(&report, "loose_removed").as_int(),
         Some(small_before.len() as i64)
     );
-    assert_eq!(w.schema(), "2.0");
+    assert_eq!(w.schema(), "3.0");
     let (small_after, large_after) = w.loose();
     assert!(small_after.is_empty(), "small loose left: {small_after:?}");
     assert_eq!(large_after, large_before, "the large object stays loose");
@@ -144,7 +144,7 @@ fn a_loose_object_that_does_not_hash_to_its_name_is_left_alone_and_reported() {
     // The damaged file is exactly as it was; everything else moved.
     assert_eq!(fs::read(&victim).unwrap(), bytes);
     assert_eq!(w.loose().0, vec![victim]);
-    assert_eq!(w.schema(), "2.0");
+    assert_eq!(w.schema(), "3.0");
     assert_eq!(w.packs().len(), 1);
     // verify still tells the truth about it.
     assert_eq!(w.ckpt(&["verify"]).code, 1);
@@ -171,13 +171,13 @@ fn a_busy_store_is_exit_4_and_nothing_is_touched() {
 }
 
 #[test]
-fn the_upgraded_config_names_schema_2_0_and_keeps_its_integrity() {
+fn the_upgraded_config_names_schema_3_0_and_keeps_its_integrity() {
     let w = Legacy::new("config");
     assert_eq!(w.ckpt(&["upgrade"]).code, 0);
     let text = fs::read_to_string(w.store().join("store.json")).unwrap();
     // Older binaries read exactly this field and refuse a major they do not
     // speak (store/unknown-schema-major); the stamp must verify.
-    assert!(text.contains("\"schema_version\":\"2.0\""), "{text}");
+    assert!(text.contains("\"schema_version\":\"3.0\""), "{text}");
     checkpoint_format::decode_config(&text, "store").expect("integrity verifies");
 }
 

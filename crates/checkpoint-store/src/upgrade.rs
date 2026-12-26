@@ -1,21 +1,19 @@
 //! `ckpt upgrade`: bring an older store to the schema this engine writes.
 //!
-//! A 1.x store holds loose objects only; 2.x may also hold packs
-//! (docs/STORE-FORMAT.md §11). There is no automatic path from one to the
-//! other, because a 2.x store is refused, loudly (`store/unknown-schema-major`),
-//! by every older binary: moving a store forward is a decision, so it is a
-//! command.
+//! Schema 2 added packs. Schema 3 admits split file lists and automatic
+//! protection. Only an explicit upgrade may retire older binaries, which
+//! refuse to open a newer major (`store/unknown-schema-major`).
 //!
 //! Under the store lock the upgrade
 //!
-//! 1. rewrites `store.json` with `schema_version` 2.0, durably (a crash leaves
+//! 1. rewrites `store.json` with `schema_version` 3.0, durably (a crash leaves
 //!    the old file or the new one, never a torn one; either opens);
 //! 2. with `repack`, moves the small loose objects into packs
 //!    ([`Publisher::repack_loose`]: packs durable, every object read back from
 //!    its pack and re-hashed, and only then the loose files removed).
 //!
-//! The schema is bumped FIRST on purpose: a 2.0 store with loose objects is
-//! ordinary (large objects stay loose in every 2.x store), whereas packs in a
+//! The schema is bumped FIRST on purpose: a 3.0 store with loose objects is
+//! ordinary (large objects always stay loose), whereas packs in a
 //! 1.x store would be invisible to the old binaries that still open it. Every
 //! step is idempotent; the command can be run again after a crash and finishes
 //! the job. `dry_run` takes no lock, writes nothing and reads no object.
@@ -127,22 +125,33 @@ pub fn read_config(
     decode_config(&text, &root)
 }
 
+/// Preserve the exact version of any supported minor of the latest major.
+fn schemas(config: &StoreConfig) -> (&str, &str) {
+    let from = config.schema_version().unwrap_or("?");
+    let to = if config.allows_protection() {
+        from
+    } else {
+        STORE_SCHEMA_VERSION
+    };
+    (from, to)
+}
+
 /// Upgrade (or, with `dry_run`, describe the upgrade of) one store. Waits for
 /// the store lock under the caller's lock-wait policy.
 pub fn upgrade_store(request: &UpgradeRequest) -> Result<UpgradeOutcome, CheckpointError> {
     if request.dry_run {
         let authority = PlatformRootedDir::open(&request.root)?;
         let config = read_config(&request.root, &authority)?;
-        let rewrite = !config.allows_packs();
+        let (from, to) = schemas(&config);
         let objects = if request.repack {
             repack_inventory(&authority)?
         } else {
             RepackReport::default()
         };
         return Ok(UpgradeOutcome {
-            from_schema: config.schema_version().unwrap_or("?").to_string(),
-            to_schema: STORE_SCHEMA_VERSION.to_string(),
-            schema_rewritten: rewrite,
+            from_schema: from.to_string(),
+            to_schema: to.to_string(),
+            schema_rewritten: from != to,
             repack_requested: request.repack,
             dry_run: true,
             objects,
@@ -151,10 +160,9 @@ pub fn upgrade_store(request: &UpgradeRequest) -> Result<UpgradeOutcome, Checkpo
     crate::lock::with_lock(&request.root, "upgrade", |lock| {
         let publisher = Publisher::open(&request.root)?;
         let config = read_config(&request.root, publisher.rooted())?;
-        let from_schema = config.schema_version().unwrap_or("?").to_string();
-        let rewrite = !config.allows_packs();
-        let publisher = if rewrite {
-            crate::init::write_schema_version(&publisher, &config, STORE_SCHEMA_VERSION)?;
+        let (from, to) = schemas(&config);
+        let publisher = if from != to {
+            crate::init::write_schema_version(&publisher, &config, to)?;
             crate::seam::crash_point("upgrade:config-written-nothing-repacked");
             // A fresh publisher: whether packs may be written is read from
             // store.json once, and it just changed.
@@ -168,9 +176,9 @@ pub fn upgrade_store(request: &UpgradeRequest) -> Result<UpgradeOutcome, Checkpo
             RepackReport::default()
         };
         Ok(UpgradeOutcome {
-            from_schema,
-            to_schema: STORE_SCHEMA_VERSION.to_string(),
-            schema_rewritten: rewrite,
+            from_schema: from.to_string(),
+            to_schema: to.to_string(),
+            schema_rewritten: from != to,
             repack_requested: request.repack,
             dry_run: false,
             objects,

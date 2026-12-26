@@ -94,7 +94,7 @@ fn kill_at(seam: &str, executed: &mut Vec<String>) {
     let want = expect(seam);
     assert_eq!(
         w.schema(),
-        "2.0",
+        "3.0",
         "{seam}: the schema bump is the first step"
     );
     assert_eq!(w.packs().len(), want.packs, "{seam}: packs on disk");
@@ -128,7 +128,7 @@ fn kill_at(seam: &str, executed: &mut Vec<String>) {
     assert_eq!(w.loose().1, large_before);
     w.assert_valid(&format!("after finishing a kill at {seam}"));
 
-    // And the store is a working 2.0 store.
+    // And the store is a working 3.0 store.
     std::fs::write(w.project().join("after.txt"), "written after the upgrade\n").unwrap();
     assert_eq!(w.ckpt(&["save", "--files", "--root", "."]).code, 0);
     w.assert_valid(&format!("after a save following {seam}"));

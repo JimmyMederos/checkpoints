@@ -72,7 +72,7 @@ fn init_refuses_a_future_store_without_touching_it() {
     std::fs::create_dir_all(root.path()).unwrap();
     std::fs::write(
         root.path().join(STORE_FILE),
-        r#"{"schema_version":"3.0","project":{"id":"proj"}}"#,
+        r#"{"schema_version":"4.0","project":{"id":"proj"}}"#,
     )
     .unwrap();
     std::fs::write(root.path().join("objects"), b"v3 single-file layout").unwrap();
@@ -111,7 +111,7 @@ fn fresh_config_is_canonical_integrity_stamped_and_lane_shaped() {
     let object = parsed.as_object().unwrap();
 
     // Field set and pinned values.
-    assert_eq!(object.get("schema_version"), Some(&JsonValue::from("2.0")));
+    assert_eq!(object.get("schema_version"), Some(&JsonValue::from("3.0")));
     assert_eq!(
         object.get("record_schema_version"),
         Some(&JsonValue::from("1.0"))

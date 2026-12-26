@@ -33,15 +33,16 @@ use crate::activity::{self, Activity};
 use crate::git::{failure_line, run_raw};
 use crate::policy;
 use crate::reclaim::head_name;
-use crate::registry::worktree::{had_id, id_said_by, linked, place_of, resolved};
+use crate::registry::worktree::{had_id, id_said_by, linked, place_of, resolved, restored_here};
 use crate::registry::{
-    is_history, liveness, AdoptKind, AdoptRequest, Record, Registry, MARKER_FILE, REGISTRY_DIR,
-    STATE_CREATING, STATE_READY, STATE_RECLAIMING, STATE_RECYCLING, STATE_REMOVED, STATE_RESTORING,
+    is_history, liveness, AdoptKind, AdoptRequest, MarkerState, Record, Registry, MARKER_FILE,
+    REGISTRY_DIR, STATE_CREATING, STATE_READY, STATE_RECLAIMING, STATE_RECYCLING, STATE_REMOVED,
+    STATE_RESTORING,
 };
 use crate::staging;
 
 mod status;
-pub use status::{Row, RowState};
+pub use status::{Row, RowState, Verification};
 use status::{Saw, Seen};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
@@ -202,8 +203,12 @@ pub struct Done {
 impl Run<'_> {
     /// Look at every worktree, or at the one that `only` is in.
     pub fn go(&self, only: Option<&Path>) -> Result<Done, CheckpointError> {
-        let lock = self.save.map(|_| self.registry.protect_lock());
-        let _lock = lock.transpose()?;
+        let _lock = if self.save.is_some() {
+            checkpoint_store::Publisher::open(self.registry.store())?.require_protection()?;
+            Some(self.registry.protect_lock()?)
+        } else {
+            None
+        };
         let listed = worktrees(self.project)?;
         let mut seen = Seen::read(self.registry);
         let common = self.project.common.to_string_lossy().into_owned();
@@ -337,6 +342,10 @@ impl Run<'_> {
         let new = std::slice::from_mut(&mut registered);
         self.hold(new, |_| true, &mut held, &row)?;
         row.is_of(self.registry, &registered);
+        if self.save.is_none() && !had_id(&registered) {
+            // A look from before the restore cannot cover this new worktree.
+            return Err(row.refused("restored, awaiting first scan. Run `ckpt protect --run`"));
+        }
         self.note_branch(&registered, at);
         // What a save leaves out can be something else each time, also where
         // nothing changed in the worktree: by the project's `.ckptignore`, or by
@@ -350,7 +359,7 @@ impl Run<'_> {
             row.left_out = saw.left_out.clone();
         }
         let unsaved = match saw {
-            _ if row.checkpoint.is_none() => Some("it was never saved".to_string()),
+            _ if row.checkpoint.is_none() => Some("no last save could be found".to_string()),
             None => Some("no look of a run is known that this one can be compared with".into()),
             Some(saw) => unsaved(saw, &row, &look, &rules(&left_out_now), now),
         };
@@ -417,6 +426,22 @@ impl Run<'_> {
             }
         }
         if self.save.is_none() {
+            // For reporting alone. Only a run can bind the new Git folder
+            // to the workspace, through the usual adoption checks below.
+            let marked = |r: &&Record| {
+                git.id.is_none()
+                    && r.state == STATE_READY
+                    && !had_id(r)
+                    && r.restore.is_some()
+                    && same_path(Path::new(&r.path), tree)
+                    && liveness(r).marker == MarkerState::Ok
+            };
+            if let Some(record) = records.iter().find(marked) {
+                self.registry.refuse_unless_ours(record)?;
+                if restored_here(record, tree)? {
+                    return Ok(record.clone());
+                }
+            }
             return Err(refusal(
                 "protect/not-known",
                 "ckpt does not know it yet, or not at this path; `ckpt protect --run` registers it",

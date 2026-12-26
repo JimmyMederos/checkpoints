@@ -14,6 +14,10 @@ mod expiry;
 mod timer;
 #[path = "protect/trust.rs"]
 mod trust;
+#[path = "protect/upgrade.rs"]
+mod upgrade;
+#[path = "protect/verification.rs"]
+mod verification;
 #[path = "protect/whose.rs"]
 mod whose;
 
@@ -191,7 +195,7 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     ] {
         assert!(plan.contains(said), "{said}: {plan}");
     }
-    assert!(done.contains("1 worktree(s): 1 protected"), "{done}");
+    assert!(done.contains("1 worktree(s): 1 up to date"), "{done}");
     assert!(done.contains("ckpt protect --auto"), "{done}");
     let run = world.ckpt(&["protect", "--run"]).stdout;
     assert!(!run.contains("--auto"), "{run}");
@@ -636,7 +640,7 @@ fn status_looks_itself_and_changes_nothing() {
     let out = world.ckpt(&["protect", "status"]);
     assert_eq!(out.code, 0, "{}", out.stdout);
     assert!(
-        out.stdout.contains("nothing changed since"),
+        out.stdout.contains("no changes detected since"),
         "{}",
         out.stdout
     );
@@ -936,6 +940,14 @@ fn a_restored_workspace_is_the_same_one_in_its_new_worktree() {
     assert_eq!(get(&run, &["removed"]).as_array().unwrap().len(), 0);
     let out = world.ckpt(&["ws", "restore", "mine", "--yes"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(id_file(&tree), None);
+    let pending = world.status(1);
+    let restored = row(&pending, name);
+    assert_eq!(id(&pending, name), mine);
+    assert_eq!(state(&pending, name), "not_protected");
+    assert!(text(restored, &["reason"]).contains("restored, awaiting first scan"));
+    assert!(!text(restored, &["checkpoint"]).is_empty());
+    assert!(!text(restored, &["saved_at"]).is_empty());
     assert_eq!(id_file(&tree), None);
     let run = world.run(0);
     assert_eq!(id(&run, name), mine);

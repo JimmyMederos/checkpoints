@@ -9,7 +9,7 @@ pub(super) const PROTECT: Verb = Verb {
     usage: &[
         "ckpt protect [--store <dir>] [--json]",
         "ckpt protect --run [--path <folder>] [--store <dir>] [--json]",
-        "ckpt protect status [--store <dir>] [--json]",
+        "ckpt protect status [--verify] [--store <dir>] [--json]",
         "ckpt protect --keep-removed <days|never> [--store <dir>] [--json]",
         "ckpt protect --auto [--store <dir>] [--json]",
         "ckpt protect off [--store <dir>] [--json]",
@@ -26,7 +26,9 @@ brings its files back. A worktree whose folder is not there but that Git still
 has is not. What cannot be saved is NOT PROTECTED, with the reason, and stops
 nothing.
 `status` looks at each worktree, saves nothing, and says whether something
-changed since its last save.
+changed since its last save. Up to date means no changes were detected.
+Only `status --verify` also reads back the stored files of those up-to-date
+worktrees. It skips busy or changed worktrees and removed worktrees.
 The saves of a removed worktree are kept for 90 days, or as long as
 --keep-removed says. After that `ckpt gc --yes` lets go of them, and nothing
 runs that by itself.
@@ -49,8 +51,9 @@ because of it. The project's own folder is saved by `ckpt save`.",
             "--keep-removed <days|never>",
             "only set how long the saves of a removed worktree are kept",
         ),
+        ("--verify", "with status: read back the files of each up-to-date save"),
         ("--auto", "let systemd do a run every 2 minutes"),
     ],
-    exit: "1 when a worktree is NOT PROTECTED, or on a refusal.",
+    exit: "1 when a worktree is NOT PROTECTED, on a refusal, or when --verify cannot verify every linked worktree.",
     examples: &["ckpt protect", "ckpt protect --auto", "ckpt protect status"],
 };

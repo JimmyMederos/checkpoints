@@ -161,3 +161,76 @@ fn a_removed_worktree_comes_back_as_the_last_run_saw_it() {
 fn row_of(doc: &JsonValue) -> &JsonValue {
     row(doc, "one")
 }
+
+/// An app starts the tree, then hands it to ckpt. Its last edit happens
+/// after the timer's last run. Both recovery paths must return that edit.
+#[test]
+fn a_released_external_tree_survives_cleanup_and_the_next_protection_run() {
+    let world = World::new("external-roundtrip");
+    let tree = world.at("one");
+    git(&tree, &["checkout", "-q", "-b", "agent/topic"]);
+    let base = git(&tree, &["rev-parse", "HEAD"]);
+    fs::write(tree.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    fs::write(tree.join(".ckptignore"), "target/\n").unwrap();
+    ws_sandbox::write(&tree, "target/build.out", "rebuild me");
+    let one = id(&world.set_up(), "one");
+    let adopted = world.doc(&["ws", "adopt", tree.to_str().unwrap()], 0);
+    assert_eq!(text(&adopted, &["workspace", "workspace_id"]), one);
+    let before = tip(&world, &one);
+    let files = [
+        ("a.txt", "edited\n"),
+        ("handoff.md", "start here\n"),
+        (".env", "SETTING=last\n"),
+    ];
+    for (name, body) in files {
+        fs::write(tree.join(name), body).unwrap();
+    }
+    world.doc(&["ws", "release", &one], 0);
+    let reclaim = ["ws", "reclaim", &one, "--keep-branch"];
+    world.doc(&[&reclaim[..], &["--dry-run"]].concat(), 0);
+    assert_eq!(tip(&world, &one), before);
+    let done = world.doc(&[&reclaim[..], &["--yes"]].concat(), 0);
+    let saved = text(&done, &["rescue_checkpoint"]);
+    assert_ne!(saved, before);
+    assert!(!tree.exists());
+    assert_eq!(
+        get(&world.run(0), &["removed"]).as_array().unwrap().len(),
+        0
+    );
+    world.doc(&["gc", "--yes"], 0);
+
+    let check = |dir: &Path| {
+        for (name, body) in files {
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), body);
+        }
+        assert!(!dir.join("target").exists());
+    };
+    let fresh = world.at("rescued");
+    let policy = checkpoint_fs::budget::BudgetPolicy::new();
+    let result = checkpoint_recover::recover::recover(
+        &world.store(),
+        saved,
+        Some(&fresh),
+        false,
+        &policy,
+        false,
+    )
+    .unwrap();
+    assert_eq!(result.exit_code, 0, "{}", result.receipt_json);
+    check(&fresh);
+    assert!(!fresh.join(".git").exists());
+
+    world.doc(&["ws", "restore", &one, "--yes"], 0);
+    check(&tree);
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), base);
+    assert_eq!(
+        git(&tree, &["branch", "--show-current"]).trim(),
+        "agent/topic"
+    );
+    assert_eq!(id(&world.run(0), "one"), one);
+    assert_eq!(tip(&world, &one), saved);
+    let status = world.doc(&["protect", "status", "--verify"], 0);
+    assert_eq!(state(&status, "one"), "protected");
+    assert_eq!(text(row_of(&status), &["checkpoint"]), saved);
+    assert_eq!(text(row_of(&status), &["verification"]), "verified");
+}

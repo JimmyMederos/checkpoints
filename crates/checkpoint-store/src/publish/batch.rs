@@ -44,7 +44,7 @@
 //!
 //! # Packs
 //!
-//! In a store whose schema allows packs (2.x), objects smaller than
+//! In a store whose schema allows packs (2.x and later), objects smaller than
 //! [`PACK_OBJECT_LIMIT`] do not become files at all: they are appended to a
 //! pack streamed under `tmp/` (see [`super::packs`]). That removes the
 //! per-object open/write/close, the per-object rename, and the per-object
@@ -519,6 +519,12 @@ impl Publisher {
 }
 
 impl<'p> PublishBatch<'p> {
+    pub(crate) fn allows_files_v2(&self) -> bool {
+        self.publisher
+            .store_config()
+            .is_ok_and(|config| config.allows_files_v2())
+    }
+
     /// Cheap, non-authoritative: is an object with this hash already staged
     /// by this batch, or already held at the right size? For a small object
     /// in a pack-capable store that is the in-memory pack index (no

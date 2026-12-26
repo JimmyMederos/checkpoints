@@ -303,8 +303,8 @@ pub struct Publisher {
     /// platform, exercising the content-only fail-closed path through the
     /// real production code.
     identity: Arc<dyn IdentityPolicy>,
-    /// Whether the store's schema allows packs; read from `store.json` once.
-    packs_enabled: OnceLock<bool>,
+    /// The store's write capabilities, read once from `store.json`.
+    config: OnceLock<Result<checkpoint_format::StoreConfig, CheckpointError>>,
     /// The authority-bound reader (and with it the loaded pack set).
     reader: OnceLock<checkpoint_cas::BlobReader>,
 }
@@ -439,7 +439,7 @@ impl Publisher {
             entropy,
             dedup_probe,
             identity,
-            packs_enabled: OnceLock::new(),
+            config: OnceLock::new(),
             reader: OnceLock::new(),
         }
     }
@@ -453,6 +453,31 @@ impl Publisher {
     /// rooted reads around their publications).
     pub(crate) fn rooted(&self) -> &PlatformRootedDir {
         &self.root
+    }
+
+    /// A publisher without a readable config can only write loose objects
+    /// and inline file lists. Higher-level callers check the config on open.
+    fn store_config(&self) -> Result<&checkpoint_format::StoreConfig, &CheckpointError> {
+        self.config
+            .get_or_init(|| crate::upgrade::read_config(&self.paths.root, &self.root))
+            .as_ref()
+    }
+
+    /// A protection run can publish files and register worktrees before it
+    /// advances a head. Refuse those earlier writes on legacy stores too.
+    pub fn require_protection(&self) -> Result<(), CheckpointError> {
+        if self
+            .store_config()
+            .map_err(Clone::clone)?
+            .allows_protection()
+        {
+            return Ok(());
+        }
+        Err(checkpoint_format::error::refusal(
+            "protect/upgrade-required",
+            "automatic saves need schema 3.0. Update all writers and run `ckpt upgrade`",
+            JsonObject::new(),
+        ))
     }
 
     /// The typed `cas/corrupt-object` refusal with the reader's exact
