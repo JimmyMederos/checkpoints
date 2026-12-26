@@ -38,7 +38,8 @@ pub(super) const CLEANUP: Verb = Verb {
     usage: &[
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan]",
-        "ckpt cleanup history [<project>...] [--json]",
+        "                 [--output-only] (also for plan and apply)",
+        "ckpt cleanup history [<project>...] [--find <text>] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
@@ -49,7 +50,12 @@ A merged branch or an idle directory is only evidence for review.
 
 Use -i at a terminal to inspect, sort and select numbered rows. Review
 the full paths and exclusions before confirming. Nothing starts selected.
-Use h for recovery commands, r to refresh and q to quit.
+Use suggest to mark released rows with output and no work to review.
+Use h for recovery commands, h <text> to search, r to refresh and q to quit.
+
+With --output-only, only the listed detected output is removed, without
+a rescue. The workspace stays in place. Use the flag on both plan and
+apply. Custom exclusions stay blocked.
 
 Stop writers and review exclusions first. Apply checks the selected IDs
 again. If needed it creates a private store and saves the project once.
@@ -60,6 +66,14 @@ separate purge. Concurrent writes can still race the last check.",
         (
             "-i, --interactive",
             "review and confirm selections in the terminal",
+        ),
+        (
+            "--output-only",
+            "remove only detected output and leave the tree in place",
+        ),
+        (
+            "--find <text>",
+            "search history for a path, branch, commit, workspace or save",
         ),
         ("--json", "machine-readable report with recovery commands"),
         (

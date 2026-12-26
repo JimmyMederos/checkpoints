@@ -60,6 +60,31 @@ impl Screen<'_> {
             bytes(total.handoff as f64),
             age(opts.idle)
         )?;
+        if self.output_only {
+            writeln!(
+                out,
+                "OUTPUT ONLY   Keep each worktree. No rescue or quarantine."
+            )?;
+        }
+        if total.custom != 0 {
+            writeln!(
+                out,
+                "{} in custom exclusions kept for manual review.",
+                bytes(total.custom as f64)
+            )?;
+        }
+        let suggested = self.plan.rows.iter().filter(|r| r.recommended()).count();
+        if suggested > 0 {
+            writeln!(
+                out,
+                "suggest marks {suggested} released with output and no work to review."
+            )?;
+        }
+        if self.plan.rows.len() > PAGE {
+            for (code, count) in self.plan.blockers().into_iter().take(3) {
+                writeln!(out, "  {count:>4} blocked by {code}")?;
+            }
+        }
         if self.plan.incomplete() {
             writeln!(out, "Incomplete scan. Unknown trees cannot be selected.")?;
         }
@@ -171,6 +196,14 @@ impl Screen<'_> {
             if let Some(f) = &row.facts {
                 totals.add(row, f);
             }
+        }
+        if self.output_only {
+            return writeln!(
+                out,
+                "\n{} selected  ·  {} output now  ·  keep worktrees",
+                self.selected.len(),
+                bytes(totals.output as f64)
+            );
         }
         writeln!(
             out,

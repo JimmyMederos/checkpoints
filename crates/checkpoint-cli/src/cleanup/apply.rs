@@ -109,6 +109,61 @@ fn prepare_store(
     Ok((opened, held))
 }
 
+// Serialize both cleanup modes even for an unregistered tree that has
+// no store yet. The guard creates no files inside the checkout.
+fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
+    let lock = fs::File::open(tree)?;
+    lock.try_lock()
+        .map_err(|_| error("ws/busy", "cannot lock this worktree for cleanup"))?;
+    Ok(lock)
+}
+
+/// In-place output removal never creates a store, adopts a tree, changes
+/// release state or takes a quarantine lock on the Git registration.
+pub(super) fn trim(
+    project: &Project,
+    tree: &Path,
+    row: &super::Row,
+    opts: super::Options,
+) -> Result<reclaim::delete::Removed, CliError> {
+    let registry = Registry::open(project.dir.join(DEFAULT_STORE_DIR));
+    let held = PlatformRootedDir::open(tree)?;
+    let _tree_guard = lock_tree(tree)?;
+    let _guard = row
+        .record
+        .as_ref()
+        .map(|r| crate::ws_reclaim_lock::hold_judged(&registry, r))
+        .transpose()?;
+    let marked = identity(&registry, project, tree, row.record.as_ref())?;
+    if row.handoff() && !opts.handoff || !row.handoff() && !marked {
+        return Err(changed());
+    }
+    let now = SystemTime::now();
+    if let Some(record) = row.record.as_ref().filter(|_| marked) {
+        let judged = judge(
+            &registry,
+            record,
+            opts.idle,
+            !row.handoff(),
+            opts.sudo_scan,
+            now,
+        );
+        clear(&judged.reasons)?;
+        if judged.verdict() != "candidate" {
+            return Err(changed());
+        }
+    } else {
+        clear(&activity_checks(&registry, tree, opts.idle, opts.sudo_scan, now).1)?;
+    }
+    let before = row.facts.as_ref().ok_or_else(changed)?;
+    Ok(checkpoint_workspace::inventory::trim_output(
+        project,
+        tree,
+        &held,
+        &before.fingerprint,
+    )?)
+}
+
 pub(super) fn quarantine(
     project: &Project,
     tree: &Path,
@@ -120,6 +175,7 @@ pub(super) fn quarantine(
 ) -> Result<ReclaimReport, CliError> {
     let store = project.dir.join(DEFAULT_STORE_DIR);
     let held = PlatformRootedDir::open(tree)?;
+    let _tree_guard = lock_tree(tree)?;
     recheck()?;
     let registry = Registry::open(&store);
     let marked = identity(&registry, project, tree, expected)?;

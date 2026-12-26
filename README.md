@@ -31,6 +31,7 @@ ckpt cleanup .                       # inspect this project once
 ckpt projects add ~/src/api ~/src/web
 ckpt cleanup                         # discover their current worktrees
 ckpt cleanup -i                      # sort, inspect and select at a terminal
+ckpt cleanup -i --output-only        # keep worktrees, remove detected output
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
@@ -43,11 +44,17 @@ In `ckpt cleanup -i`, type a row number to see its full path, working
 changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or
 `q` to quit. Nothing starts selected. Stop writers before you confirm.
 You can also use the `cleanup apply` commands from a plain preview.
-Only the selected worktrees enter quarantine.
+Use `suggest` to mark released worktrees with output and no work to review.
+Only the selected worktrees enter quarantine. In output-only mode they
+stay in place, with no backup or quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes
-immediately.** The other working files are saved and verified, and the
+immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
+
+Try [the disposable demo](scripts/demo-cleanup.sh) with a development
+binary on Linux. It sets up a build cache, an ignored setting, a handoff
+note and a staged draft entirely in a temporary directory.
 
 ## What it does
 

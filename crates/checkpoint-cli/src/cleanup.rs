@@ -3,6 +3,7 @@
 mod apply;
 mod interactive;
 mod plan;
+mod space;
 mod view;
 
 use std::collections::BTreeSet;
@@ -37,6 +38,7 @@ struct Options {
     idle: Duration,
     sudo_scan: bool,
     handoff: bool,
+    output_only: bool,
 }
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
@@ -55,6 +57,11 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         }
         _ => "plan",
     };
+    let find = parsed.flag("find");
+    if find.is_some_and(|query| action != "history" || query.trim().is_empty()) {
+        return Err(error("cli/usage", "use cleanup history --find <text>"));
+    }
+    let output_only = parsed.flag_bool("output-only");
     let yes = parsed.flag_bool("yes");
     let handoff = parsed.flag_bool("handoff");
     let root = parsed.flag("root");
@@ -62,7 +69,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let idle = parsed.flag("idle");
     if !parsed.rest.is_empty()
         || (action != "apply" && (yes || handoff || root.is_some()))
-        || (action == "history" && (sudo_scan || idle.is_some()))
+        || (action == "history" && (sudo_scan || idle.is_some() || output_only))
     {
         return Err(error("cli/usage", "use cleanup [plan] [projects...], cleanup history [projects...] or cleanup apply <id>... --yes"));
     }
@@ -76,6 +83,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         idle,
         sudo_scan,
         handoff,
+        output_only,
     };
     if interactive {
         return interactive::run(parsed, paths, opts, &mut std::io::stdin().lock(), stdout);
@@ -96,7 +104,10 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         return execute(parsed, stdout, &plan, paths, opts);
     }
     let history = action == "history";
-    let plan = Plan::scan(paths, opts, history)?;
+    let mut plan = Plan::scan(paths, opts, history)?;
+    if let Some(query) = find {
+        plan.filter_history(query);
+    }
     let (doc, lines) = view::report(&plan, opts, history);
     emit(parsed, &doc, &lines, stdout)?;
     Ok(if plan.incomplete() { 3 } else { 0 })
@@ -105,6 +116,11 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
 fn valid_selection(id: &str) -> bool {
     id.strip_prefix("tree-")
         .is_some_and(|hash| hash.len() == 24 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+enum Outcome {
+    Trim(checkpoint_workspace::reclaim::delete::Removed),
+    Quarantine(Box<checkpoint_workspace::reclaim::ReclaimReport>),
 }
 
 fn execute(
@@ -135,6 +151,17 @@ fn execute(
         }
         selected.push(row);
     }
+    let mut volumes = space::Volumes::default();
+    for row in &selected {
+        if let Some(parent) = Path::new(&row.path).parent() {
+            volumes.observe(parent);
+        }
+        if !opts.output_only {
+            let root = &plan.projects[row.project].project.dir;
+            volumes.observe(root);
+            volumes.observe(&root.join(DEFAULT_STORE_DIR));
+        }
+    }
     let mut failed = false;
     let mut lines = Vec::new();
     let mut actions = Vec::new();
@@ -162,15 +189,21 @@ fn execute(
             }
             Ok(facts.policy_hash)
         };
-        let result = apply::quarantine(
-            project,
-            tree,
-            row.record.as_ref(),
-            opts.idle,
-            opts.sudo_scan,
-            opts.handoff && row.handoff(),
-            recheck,
-        );
+        let result = if opts.output_only {
+            apply::trim(project, tree, row, opts).map(Outcome::Trim)
+        } else {
+            apply::quarantine(
+                project,
+                tree,
+                row.record.as_ref(),
+                opts.idle,
+                opts.sudo_scan,
+                opts.handoff && row.handoff(),
+                recheck,
+            )
+            .map(Box::new)
+            .map(Outcome::Quarantine)
+        };
         let mut entry = JsonObject::from([
             ("path", Value::from(row.path.as_str())),
             ("selection", view::text(&row.selection)),
@@ -180,7 +213,16 @@ fn execute(
             ),
         ]);
         match result {
-            Ok(done) if done.record.state == registry::STATE_QUARANTINED => {
+            Ok(Outcome::Trim(removed)) => {
+                entry.set("result", "output_removed".into());
+                entry.set("removed_files", view::number(removed.files));
+                entry.set("removed_logical_bytes", view::number(removed.bytes));
+                lines.push(format!(
+                    "Removed {} output files from {:?}. Worktree kept.",
+                    removed.files, row.path
+                ));
+            }
+            Ok(Outcome::Quarantine(done)) if done.record.state == registry::STATE_QUARANTINED => {
                 entry.set("result", "quarantined".into());
                 entry.set("receipt", done.to_json());
                 lines.push(format!(
@@ -197,7 +239,7 @@ fn execute(
                     done.rescue_checkpoint.as_deref(),
                 );
             }
-            Ok(done) => {
+            Ok(Outcome::Quarantine(done)) => {
                 failed = true;
                 entry.set("result", "unexpected".into());
                 entry.set("state", done.record.state.as_str().into());
@@ -220,7 +262,10 @@ fn execute(
         }
         actions.push(Value::Object(entry));
     }
-    if failed {
+    if failed && opts.output_only {
+        lines
+            .push("Some output may already be removed. Inspect the tree and preview again.".into());
+    } else if failed {
         lines.push(
             "Check ckpt cleanup history for any interrupted work before trying again.".into(),
         );
@@ -228,6 +273,8 @@ fn execute(
     let doc = JsonObject::from([
         ("schema", Value::Int(1)),
         ("action", "apply".into()),
+        ("output_only", opts.output_only.into()),
+        ("filesystems", volumes.finish(&mut lines)),
         ("actions", Value::Array(actions)),
     ]);
     emit(parsed, &Value::Object(doc), &lines, stdout)?;

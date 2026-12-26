@@ -47,6 +47,7 @@ pub struct Facts {
     pub untracked_excluded: u64,
     pub in_progress: Option<String>,
     pub nested: bool,
+    pub nested_path: Option<String>,
     /// An ancestor of the current HEAD of the main worktree.
     pub merged: Option<bool>,
     /// Commits absent from local remote-tracking refs. If there are no
@@ -141,6 +142,42 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
         let _ = write!(scan.facts.fingerprint, "{byte:02x}");
     }
     Ok(scan.facts)
+}
+
+/// Drop only freshly recognized, Git-ignored toolchain output. The caller
+/// owns release and activity checks. Never trust a supplied list of paths.
+pub fn trim_output(
+    project: &Project,
+    tree: &Path,
+    held: &PlatformRootedDir,
+    expected: &str,
+) -> Result<crate::reclaim::delete::Removed, checkpoint_format::CheckpointError> {
+    use crate::reclaim::{delete, mounts};
+    use checkpoint_format::{error::refusal, JsonObject};
+    let changed = |why: String| refusal("cleanup/changed", why, JsonObject::new());
+    held.assert_path_binding(tree)?;
+    if let Some(blocker) = mounts::scan_tree(tree).blockers(false).first() {
+        return Err(blocker.refuse("The worktree was left in place"));
+    }
+    let facts = inspect(project, tree).map_err(changed)?;
+    if facts.fingerprint != expected
+        || facts.custom
+        || facts.excluded.iter().any(|e| e.source == "auto")
+        || facts.output_bytes == 0
+        || !facts.unknown.is_empty()
+        || facts.staged
+        || facts.in_progress.is_some()
+        || facts.nested
+        || facts.untracked_excluded != 0
+        || facts.unpushed != Some(0)
+    {
+        return Err(changed(
+            "worktree or output policy changed. Review again".into(),
+        ));
+    }
+    let known = delete::Known::detected_only(facts.excluded.into_iter().map(|e| e.path).collect());
+    held.assert_path_binding(tree)?;
+    delete::remove_known(held, &known, &mut |_| {})
 }
 
 /// Before the first save there is no store to establish the project root.
@@ -249,6 +286,13 @@ impl Scan {
             || observe::looks_like_store(listing())
         {
             self.facts.nested = true;
+            self.facts.nested_path.get_or_insert_with(|| {
+                if prefix.is_empty() {
+                    ".".to_owned()
+                } else {
+                    prefix.trim_end_matches('/').to_owned()
+                }
+            });
             if depth > 0 {
                 return Ok(());
             }
@@ -276,6 +320,7 @@ impl Scan {
             if self.names.tracked.contains(&rel) && meta.is_dir() {
                 // A gitlink can name an unpopulated submodule without a .git.
                 self.facts.nested = true;
+                self.facts.nested_path.get_or_insert(rel);
                 continue;
             }
             if observe::is_aside_name(name) {

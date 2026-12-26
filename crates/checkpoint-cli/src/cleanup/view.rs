@@ -8,7 +8,7 @@ pub(super) fn text(value: &Option<String>) -> Value {
     value.as_deref().map_or(Value::Null, Value::from)
 }
 
-fn number(n: u64) -> Value {
+pub(super) fn number(n: u64) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
@@ -119,6 +119,7 @@ pub(super) struct Totals {
     pub(super) measured: u64,
     pub(super) allocated: u64,
     pub(super) output: u64,
+    pub(super) custom: u64,
     shared: u64,
     pub(super) eligible: u64,
     pub(super) handoff: u64,
@@ -131,6 +132,11 @@ impl Totals {
         self.measured += 1;
         self.allocated = self.allocated.saturating_add(f.allocated_bytes);
         self.output = self.output.saturating_add(f.output_bytes);
+        if f.custom {
+            for root in &f.excluded {
+                self.custom = self.custom.saturating_add(root.allocated_bytes);
+            }
+        }
         self.shared = self.shared.saturating_add(f.shared_bytes);
         if r.selection.is_some() {
             let sum = if r.handoff() {
@@ -151,6 +157,7 @@ impl Totals {
             ("allocated_bytes", number(self.allocated)),
             ("shared_bytes_excluded", number(self.shared)),
             ("detected_output_bytes", number(self.output)),
+            ("custom_excluded_bytes", number(self.custom)),
             ("candidate_output_bytes", number(self.eligible)),
             ("handoff_output_bytes", number(self.handoff)),
             ("selectable_after_purge_bytes", number(self.later)),
@@ -178,7 +185,15 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
         checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.allocated as f64),
         bytes(totals.output as f64),ready,bytes(totals.eligible as f64),handoff,
         bytes(totals.handoff as f64),keep,unknown,pending);
-    if ready + handoff > 0 {
+    if totals.custom > 0 {
+        title.push_str(&format!(
+            "\n{} in custom exclusions. Review separately. Always kept by cleanup.",
+            bytes(totals.custom as f64)
+        ));
+    }
+    if opts.output_only {
+        title.push_str("\nOutput only. Worktrees stay in place. Excluded output has no rescue.");
+    } else if ready + handoff > 0 {
         title.push_str(&format!(
             "\nSelected together, {} to save and up to {} more space after a separate purge.",
             bytes(totals.rescue as f64),
@@ -210,6 +225,8 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
         if !history && repo.errors.is_empty() {
             let status = if repo.listed.is_empty() {
                 "no linked worktrees"
+            } else if opts.output_only {
+                "output only. No store or backup will be created"
             } else if repo.store_exists {
                 "existing store"
             } else {
@@ -310,6 +327,11 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
         );
     } else {
         doc.set("idle_seconds", number(opts.idle.as_secs()));
+        doc.set("output_only", opts.output_only.into());
+        doc.set(
+            "recommended_count",
+            number(plan.rows.iter().filter(|r| r.recommended()).count() as u64),
+        );
         doc.set("totals", Value::Object(totals.json()));
         doc.set(
             "filesystems",
@@ -320,6 +342,21 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
                         let mut o = t.json();
                         o.set("device", number(dev));
                         Value::Object(o)
+                    })
+                    .collect(),
+            ),
+        );
+        let groups = plan.blockers();
+        doc.set(
+            "blockers",
+            Value::Array(
+                groups
+                    .iter()
+                    .map(|(code, count)| {
+                        Value::Object(JsonObject::from([
+                            ("code", Value::from(*code)),
+                            ("trees", number(*count as u64)),
+                        ]))
                     })
                     .collect(),
             ),
@@ -351,6 +388,7 @@ fn describe(
     let state = row.verdict();
     o.set("verdict", state.into());
     o.set("assessment", row.assessment().into());
+    o.set("recommended", row.recommended().into());
     o.set("ownership", row.ownership.into());
     o.set("released", row.released.map_or(Value::Null, Value::from));
     o.set("selection", text(&row.selection));
@@ -375,7 +413,7 @@ fn describe(
     }
     o.set("checkpoint", text(&row.checkpoint));
     o.set("verification", "not_checked".into());
-    details(row, lines);
+    details(row, lines, opts.output_only);
     let Some(f) = &row.facts else {
         o.set("evidence", Value::Null);
         return;
@@ -407,6 +445,7 @@ fn describe(
             ("staged", f.staged.into()),
             ("operation", text(&f.in_progress)),
             ("nested", f.nested.into()),
+            ("nested_path", text(&f.nested_path)),
             (
                 "merged_into_main_checkout",
                 f.merged.map_or(Value::Null, Value::Bool),
@@ -427,6 +466,9 @@ fn describe(
         if row.handoff() {
             args.push("--handoff");
         }
+        if opts.output_only {
+            args.push("--output-only");
+        }
         if opts.sudo_scan {
             args.push("--sudo-scan");
         }
@@ -436,7 +478,7 @@ fn describe(
 
 /// The terminal reviewer shows the same evidence as a printed plan, without
 /// printing a second, independently actionable apply command.
-pub(super) fn details(row: &Row, lines: &mut Vec<String>) {
+pub(super) fn details(row: &Row, lines: &mut Vec<String>, output_only: bool) {
     let state = row.verdict();
     let assessment = row.assessment();
     let branch = row
@@ -473,10 +515,11 @@ pub(super) fn details(row: &Row, lines: &mut Vec<String>) {
         signals.push(release);
     }
     lines.push(format!(
-        "    {} allocated  ·  {} output  ·  {} to save  ·  {} holders  ·  {} idle",
+        "    {} allocated  ·  {} output  ·  {} {}  ·  {} holders  ·  {} idle",
         bytes(f.allocated_bytes as f64),
         bytes(f.output_bytes as f64),
         bytes(f.rescue_bytes as f64),
+        if output_only { "kept" } else { "to save" },
         row.held,
         row.idle.map_or_else(
             || "unknown".to_string(),

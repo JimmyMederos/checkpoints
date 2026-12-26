@@ -4,9 +4,9 @@ use super::*;
 use checkpoint_format::{canonical_bytes, sha256_hex, RecordId};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::StoreReader;
-use checkpoint_workspace::activity;
-use std::collections::HashMap;
 use std::fs;
+
+mod scan;
 
 pub(super) struct Repo {
     pub project: Project,
@@ -103,118 +103,38 @@ impl Plan {
             || self.rows.iter().any(Row::unknown)
     }
 
-    pub fn scan(paths: &[String], opts: Options, history: bool) -> Result<Self, CliError> {
-        let mut plan = Self::default();
-        for (path, project) in crate::projects::roots(paths)? {
-            match project {
-                Ok(project) => plan.projects.push(Repo::discover(project, history)),
-                Err(why) => plan.unavailable.push((path, why)),
+    /// Filter only history records. Keep errors visible, even if no
+    /// receipt matches. A missing store must never look like empty history.
+    pub fn filter_history(&mut self, query: &str) {
+        let query = query.trim().to_lowercase();
+        self.rows.retain(|r| {
+            r.unknown()
+                || [
+                    Some(&r.path),
+                    r.branch.as_ref(),
+                    r.head.as_ref(),
+                    r.checkpoint.as_ref(),
+                    r.record.as_ref().map(|v| &v.workspace_id),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|s| s.to_lowercase().contains(&query))
+        });
+    }
+
+    pub fn blockers(&self) -> Vec<(&'static str, usize)> {
+        let mut groups = std::collections::BTreeMap::new();
+        for row in &self.rows {
+            if row.selection.is_none() {
+                let codes = row.reasons.iter().map(|r| r.code).collect::<BTreeSet<_>>();
+                for code in codes {
+                    *groups.entry(code).or_default() += 1;
+                }
             }
         }
-        let listed_paths = plan
-            .projects
-            .iter()
-            .flat_map(|repo| repo.listed.iter())
-            .filter_map(|at| at.path.as_deref());
-        let (counts, unreadable) = if opts.sudo_scan {
-            (HashMap::new(), None)
-        } else {
-            activity::inventory_holders(listed_paths)
-        };
-        let mut directories = HashMap::<(u64, u64), usize>::new();
-        for (n, repo) in plan.projects.iter().enumerate() {
-            let registry = Registry::open(repo.project.dir.join(DEFAULT_STORE_DIR));
-            let mut seen = BTreeSet::new();
-            for at in &repo.listed {
-                let mut row = Row::new(n, at.shown.clone(), None);
-                row.head.clone_from(&at.head);
-                row.branch.clone_from(&at.branch);
-                if let Some(tree) = at.path.as_deref() {
-                    row.path = tree.to_string_lossy().into_owned();
-                    row.held = counts.get(tree).copied().unwrap_or_default();
-                    row.unreadable = unreadable;
-                    let mut records = repo
-                        .records
-                        .iter()
-                        .filter(|r| !registry::is_history(&r.state) && Path::new(&r.path) == tree);
-                    if let Some(r) = records.next() {
-                        seen.insert(&r.workspace_id);
-                        row.record = Some(r.clone());
-                        if records.next().is_some() {
-                            row.problem("cleanup/ambiguous", "several records claim this path");
-                        }
-                    }
-                    row.inspect(repo, &registry, at, tree, opts);
-                    if let Some(f) = &row.facts {
-                        let key = (f.device, f.inode);
-                        if let Some(first) = directories.get(&key) {
-                            let original = &mut plan.rows[*first];
-                            original.problem(
-                                "cleanup/alias",
-                                "this directory was listed more than once",
-                            );
-                            row.problem(
-                                "cleanup/alias",
-                                "directory already counted in another row",
-                            );
-                            row.facts = None;
-                        } else {
-                            directories.insert(key, plan.rows.len());
-                        }
-                    }
-                } else {
-                    row.problem(
-                        "cleanup/path",
-                        "worktree path cannot be represented as UTF-8",
-                    );
-                }
-                plan.rows.push(row);
-            }
-            for r in &repo.records {
-                if seen.contains(&r.workspace_id) {
-                    continue;
-                }
-                if history {
-                    if r.reclaim.is_none() && !registry::is_history(&r.state) {
-                        continue;
-                    }
-                } else if registry::is_history(&r.state) {
-                    continue;
-                }
-                let mut row = Row::new(n, r.path.clone(), Some(r.clone()));
-                row.ownership = "registry";
-                let git = r.reclaim.as_ref().and_then(|q| q.git.as_ref());
-                row.branch = git
-                    .and_then(|g| g.branch.clone())
-                    .or_else(|| r.worktree.as_ref().and_then(|w| w.branch.clone()));
-                row.head = git.and_then(|g| g.head.clone());
-                if let Err(e) = registry.refuse_unless_ours(r) {
-                    row.problem(e.code, e.message);
-                } else {
-                    row.saved(&registry);
-                    if !history && r.state == registry::STATE_READY {
-                        row.block(
-                            "cleanup/registry-only",
-                            "outside the linked worktree list. Inspect with ckpt ws list",
-                        );
-                    }
-                }
-                plan.rows.push(row);
-            }
-        }
-        if history {
-            plan.rows.sort_by(|a, b| b.saved_at().cmp(a.saved_at()));
-        } else {
-            plan.rows.sort_by_key(|r| {
-                (
-                    r.priority(),
-                    std::cmp::Reverse(r.output_bytes()),
-                    r.assessment() != "likely_finished",
-                    std::cmp::Reverse(r.allocated()),
-                )
-            });
-        }
-        Ok(plan)
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        groups
     }
 }
 
@@ -327,6 +247,14 @@ impl Row {
         }
     }
 
+    /// Only the owner can release a workspace. A clean-looking diff, age or
+    /// remote branch never substitutes for that decision.
+    pub fn recommended(&self) -> bool {
+        self.verdict() == "candidate"
+            && self.output_bytes() > 0
+            && self.assessment() == "likely_finished"
+    }
+
     fn priority(&self) -> u8 {
         match self.verdict() {
             "candidate" => 0,
@@ -431,8 +359,17 @@ impl Row {
         for why in &facts.unknown {
             self.problem("cleanup/incomplete", why.clone());
         }
+        if facts.excluded.iter().any(|e| e.source == "auto") {
+            self.problem(
+                "cleanup/incomplete",
+                "an exclusion has no corresponding detected output root",
+            );
+        }
         if facts.untracked_excluded > 0 {
             self.block("ws/untracked-ignored", "an exclusion covers untracked files that Git does not ignore. Review the excluded directory first");
+        }
+        if opts.output_only && facts.output_bytes == 0 {
+            self.block("cleanup/no-output", "no measured build output to remove");
         }
         if facts.staged {
             self.block("ws/reclaim-staged", "preserve staged changes in Git first");
@@ -441,7 +378,13 @@ impl Row {
             self.block("ws/vcs-in-progress", "finish the Git operation first");
         }
         if facts.nested {
-            self.block("cleanup/nested", "nested repository needs review");
+            self.block(
+                "cleanup/nested",
+                format!(
+                    "nested repository or checkpoint store at {:?} needs review",
+                    facts.nested_path.as_deref().unwrap_or(".")
+                ),
+            );
         }
         if facts.custom && !facts.excluded.is_empty() {
             self.block(
@@ -570,6 +513,7 @@ impl Row {
             Value::from(self.released.unwrap_or_default()),
             Value::from(opts.idle.as_secs().to_string()),
             Value::Bool(opts.sudo_scan),
+            Value::Bool(opts.output_only),
             record,
         ]);
         let hash = sha256_hex(&canonical_bytes(&payload).ok()?);

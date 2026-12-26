@@ -6,6 +6,7 @@ fn options() -> Options {
         idle: stale::DEFAULT_IDLE,
         sudo_scan: false,
         handoff: false,
+        output_only: false,
     }
 }
 
@@ -183,4 +184,31 @@ fn row_text_cannot_drive_the_terminal() {
     assert!(!out.contains(['\x1b', '\u{202e}']));
     assert!(!out.contains("\nfake"));
     assert!(out.contains("tree"));
+}
+
+#[test]
+fn suggestions_require_release_output_and_no_work_and_never_override_explicit_marks() {
+    let mut plan = fixture();
+    plan.rows[3].facts.as_mut().unwrap().ignored = 1;
+    plan.rows[4].facts.as_mut().unwrap().output_bytes = 0;
+    let (next, log) = session(&plan, "suggest\na\nyes\n");
+    assert_eq!(
+        next,
+        Next::Apply {
+            ids: [0, 5, 6, 7, 8, 9, 10, 11]
+                .map(|i| format!("tree-{i:024x}"))
+                .to_vec(),
+            handoff: false
+        }
+    );
+    assert!(log.contains("REVIEW  ·  8 selected"));
+    let (next, _) = session(&plan, "s 4\nsuggest\na\nyes\n");
+    assert_eq!(
+        next,
+        Next::Apply {
+            ids: vec![format!("tree-{:024x}", 3)],
+            handoff: false
+        }
+    );
+    assert_eq!(session(&plan, "suggest\na\n\nq\n").0, Next::Quit);
 }

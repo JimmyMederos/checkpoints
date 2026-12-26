@@ -8,6 +8,24 @@ ckpt cleanup .                    # read-only preview of one repository
 ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
+## Keep the worktree, clear its output
+
+```sh
+ckpt cleanup --output-only .                 # preview only
+ckpt cleanup -i --output-only .              # review exact directories
+```
+
+Output-only cleanup leaves Git, the working files outside the listed roots and
+the worktree registration in place. It creates no checkpoint or quarantine.
+**Every file in the listed output directories goes immediately, including
+notes you may have put there.** Stop writers and move such files out first.
+A failed operation can leave part of the output removed.
+
+Use the same flag on plan and apply. The ID binds the mode as well as the
+tree. The usual activity, Git, ownership and exclusion checks still apply.
+Only detected roots with measurable output qualify. A custom exclusion
+never grants permission. The summary separates its size from detected output.
+
 ## Register once
 
 ```sh
@@ -50,9 +68,9 @@ files a rescue would keep. A question mark means no measurement is available.
 | `space`, `idle`, `ready` | Show largest allocation first, longest idle first or return to the original order. Numbers stay with their worktrees. |
 | `n`, `p` | Next or previous page. Enter alone returns to the list. |
 | `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
-| `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
+| `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |\n| `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
 | `a` | Review every selected path and exclusion before confirming. |
-| `h`, `q` | Read history and recovery commands, or quit. |
+| `h`, `h text`, `q` | Read history, search it or quit. |
 
 Nothing starts selected. `[ ]` marks a selectable row, `[x]` a selected one.
 The `+ work` label calls attention to changes or extra files. Check the
@@ -142,6 +160,12 @@ A changed selection needs a new preview. Each action then runs independently
 with fresh checks under the existing workspace and store guards. A later
 failure does not roll back earlier actions. Read the per-tree results.
 
+The receipt reports the change in available space on each measured filesystem
+for the whole batch. It includes new saves, other writers and delays before
+blocks become available. A negative change means less space is available.
+Use `--json` to keep the exact readings and results. Output-only cleanup
+has no rescue record in history.
+
 On first use, apply can create a private `.checkpoints` store, put local
 exclusions in Git's `info/exclude`, save the main project and adopt the
 selected worktree. This can save sensitive files. It installs no timer.
@@ -158,9 +182,11 @@ from racing the last check.
 
 ```sh
 ckpt cleanup history
-ckpt cleanup history ~/src/api --json
+ckpt cleanup history --find topic\nckpt cleanup history ~/src/api --json
 ```
 
+Search matches a path, branch, commit, workspace ID or save ID, ignoring
+case. Unreadable records and project errors stay visible.
 History reads the remaining workspace records. It is useful after losing
 the terminal output. While quarantined or held, use the printed
 `ckpt ws reclaim ... --move-back` command. For a fresh copy of the saved

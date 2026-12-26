@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Unreleased\n\n- Use `ckpt cleanup --output-only` on Linux to keep the worktree and remove only detected output after review. Preview IDs are specific to the action. The terminal adds `suggest` and progress, history accepts `--find`, and apply reports observed filesystem space changes.
 
 - **Find space in Git worktrees on Linux, even before your first save.**
   `ckpt cleanup .` previews one repository. Remember several with

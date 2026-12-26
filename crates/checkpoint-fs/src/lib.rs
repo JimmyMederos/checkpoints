@@ -27,6 +27,16 @@
 //!   handle-relative `NtCreateFile` opens (Windows; the U2 unsafe module).
 #![deny(unsafe_code)]
 
+/// Space available to the calling account on this filesystem. These are
+/// point-in-time readings. Other processes can affect the difference.
+#[cfg(target_os = "linux")]
+pub fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
+    let stat = rustix::io::retry_on_intr(|| rustix::fs::statvfs(path))?;
+    stat.f_bavail
+        .checked_mul(stat.f_frsize)
+        .ok_or_else(|| std::io::Error::other("available space overflow"))
+}
+
 pub mod account;
 pub mod apfs;
 pub mod backend;

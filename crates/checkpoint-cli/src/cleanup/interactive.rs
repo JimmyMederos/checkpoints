@@ -22,8 +22,9 @@ pub(super) fn run(
     loop {
         writeln!(out, "Scanning linked worktrees...")?;
         out.flush()?;
-        let plan = Plan::scan(paths, opts, false)?;
+        let plan = scan(paths, opts, out)?;
         let mut screen = Screen::new(&plan, color);
+        screen.output_only = opts.output_only;
         match screen.browse(paths, opts, input, out)? {
             Next::Quit => return Ok(if plan.incomplete() { 3 } else { 0 }),
             Next::Refresh => writeln!(out, "Refreshing. Selections cleared.")?,
@@ -34,11 +35,23 @@ pub(super) fn run(
                 opts.handoff = handoff;
                 writeln!(out, "Rechecking the selection...")?;
                 out.flush()?;
-                let fresh = Plan::scan(paths, opts, false)?;
+                let fresh = scan(paths, opts, out)?;
                 return execute(parsed, out, &fresh, &ids, opts);
             }
         }
     }
+}
+
+fn scan(paths: &[String], opts: Options, out: &mut impl Write) -> Result<Plan, CliError> {
+    let mut next = 0;
+    Plan::scan_progress(paths, opts, false, |done, total| {
+        if total > PAGE && (done >= next || done == total) {
+            writeln!(out, "  Inspected {done} of {total} worktrees")?;
+            out.flush()?;
+            next = done + (total / 20).max(5);
+        }
+        Ok(())
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +79,7 @@ struct Screen<'a> {
     page: usize,
     selected: BTreeSet<usize>,
     color: bool,
+    output_only: bool,
 }
 
 impl<'a> Screen<'a> {
@@ -77,6 +91,7 @@ impl<'a> Screen<'a> {
             page: 0,
             selected: BTreeSet::new(),
             color,
+            output_only: false,
         }
     }
 
@@ -100,8 +115,11 @@ impl<'a> Screen<'a> {
             match line.as_str() {
                 "q" | "quit" => return Ok(Next::Quit),
                 "r" => return Ok(Next::Refresh),
-                "h" => {
-                    let history = Plan::scan(paths, opts, true)?;
+                cmd if cmd == "h" || cmd.starts_with("h ") => {
+                    let mut history = Plan::scan(paths, opts, true)?;
+                    if let Some(query) = cmd.strip_prefix("h ") {
+                        history.filter_history(query);
+                    }
                     for line in view::report(&history, opts, true).1 {
                         writeln!(out, "{line}")?;
                     }
@@ -116,6 +134,28 @@ impl<'a> Screen<'a> {
                 }
                 "space" | "idle" | "ready" => {
                     self.sort_by(&line);
+                    self.page = 0;
+                }
+                "suggest" => {
+                    if !self.selected.is_empty() {
+                        writeln!(out, "Clear your selection with x before using suggestions.")?;
+                        continue;
+                    }
+                    self.selected = self
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.plan.rows[i].recommended())
+                        .collect();
+                    if self.selected.is_empty() {
+                        writeln!(
+                            out,
+                            "No released trees with measured output and no work to review."
+                        )?;
+                        continue;
+                    }
+                    self.order.sort_by_key(|i| !self.selected.contains(i));
+                    self.sort = "suggest";
                     self.page = 0;
                 }
                 "x" => self.selected.clear(),
@@ -197,7 +237,7 @@ impl<'a> Screen<'a> {
             row.ownership
         )?;
         let mut lines = Vec::new();
-        view::details(row, &mut lines);
+        view::details(row, &mut lines, self.output_only);
         for line in lines {
             writeln!(out, "{}", line.trim_start_matches('\n'))?;
         }
@@ -214,7 +254,7 @@ impl<'a> Screen<'a> {
             }
             writeln!(out, "    [{}] {}", why.code, why.message.escape_debug())?;
         }
-        if !repo.store_exists && row.selection.is_some() {
+        if !self.output_only && !repo.store_exists && row.selection.is_some() {
             writeln!(
                 out,
                 "    First use also creates a private store and saves the main project."
@@ -239,18 +279,27 @@ impl<'a> Screen<'a> {
             self.details(i, out)?;
         }
         self.selection_totals(out)?;
-        writeln!(
-            out,
-            "Stop all writers first. Quarantine saves and verifies the included files."
-        )?;
+        if self.output_only {
+            writeln!(
+                out,
+                "Stop all writers first. Worktrees stay in place. No rescue or quarantine."
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Stop all writers first. Quarantine saves and verifies the included files."
+            )?;
+        }
         writeln!(
             out,
             "Excluded output is DELETED IMMEDIATELY without a rescue."
         )?;
-        writeln!(
-            out,
-            "The rest stays in quarantine for at least 24h, until a separate purge."
-        )?;
+        if !self.output_only {
+            writeln!(
+                out,
+                "The rest stays in quarantine for at least 24h, until a separate purge."
+            )?;
+        }
         let handoff = !owners.is_empty();
         if handoff {
             writeln!(
@@ -273,7 +322,11 @@ impl<'a> Screen<'a> {
             match ask(
                 input,
                 out,
-                "Type yes to quarantine these exact trees or press Enter to cancel > ",
+                if self.output_only {
+                    "Type yes to delete the listed output in place or press Enter to cancel > "
+                } else {
+                    "Type yes to quarantine these exact trees or press Enter to cancel > "
+                },
             )? {
                 Some(answer) if answer == "yes" => Some(Next::Apply { ids, handoff }),
                 Some(_) => None,

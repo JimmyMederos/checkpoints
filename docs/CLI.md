@@ -1677,10 +1677,19 @@ handoff and recovery. They use the default store under each main checkout.
 
 `ckpt cleanup -i [<dir>...]` (also `--interactive`) is a
 [terminal reviewer](CLEANUP-PLAN.md#review-worktrees-in-the-terminal).
-It accepts `--idle` and `--sudo-scan`. Combining it with a subcommand,
+It accepts `--idle`, `--output-only` and `--sudo-scan`. Combining it with a subcommand,
 `--json`, `--root`, `--handoff` or `--yes` is a usage error, as is redirecting
 standard input or output. Quitting an incomplete preview returns 3.
 After confirmation the usual apply results and exit codes apply.
+
+Use `--output-only` on both preview and apply for in-place cache removal.
+It creates no rescue and leaves the worktree in place. History alone accepts
+`--find <text>` to filter recovery records. Preview responses include
+`recommended` on each row, a `recommended_count`, groups of `blockers`
+and `custom_excluded_bytes` separate from detected output. Blockers can
+overlap. Apply returns `filesystems` with measured `available_before`,
+`available_after` and signed `change_bytes` (null for unknown). Concurrent
+activity affects these readings. Output-only success is `output_removed`.
 
 Clients should use the commands below. Display the reported estimates and
 reasons. Keep the opaque selection ID with each row across sorting and

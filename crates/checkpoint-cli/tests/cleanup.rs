@@ -393,6 +393,14 @@ fn a_batch_quarantines_only_the_two_selected_external_trees() {
         array(&w.run(&["cleanup", "history"], &[0]), "receipts").len(),
         2
     );
+    let matching = w.run(&["cleanup", "history", "--find", "OtHeR"], &[0]);
+    assert_eq!(array(&matching, "receipts").len(), 1);
+    assert!(text(&array(&matching, "receipts")[0], &["path"]).ends_with("/other"));
+    assert!(array(
+        &w.run(&["cleanup", "history", "--find", "unmatched"], &[0]),
+        "receipts"
+    )
+    .is_empty());
     assert_eq!(int(&w.plan(), &["totals", "measured"]), 1);
 }
 
@@ -456,5 +464,83 @@ fn interactive_cleanup_refuses_nonterminal_and_machine_streams() {
         let doc = w.run(&["cleanup", flag, "."], &[2]);
         assert_eq!(text(&doc, &["code"]), "cli/usage");
     }
+    w.pristine();
+}
+
+#[test]
+fn output_only_binds_the_mode_and_leaves_the_tree_and_git_in_place() {
+    let w = World::new();
+    w.drafts();
+    let preview = || w.run(&["cleanup", "--output-only", "--idle", "0s"], &[0, 3]);
+    let plan = preview();
+    let row = &array(&plan, "worktrees")[0];
+    assert!(int(&plan, &["totals", "detected_output_bytes"]) > 0);
+    if reason(row, "stale/process-unreadable") {
+        assert!(get(row, &["selection"]).is_null());
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    let args = argv(row, "apply_argv");
+    assert!(args.contains(&"--output-only"));
+    let without = args
+        .iter()
+        .copied()
+        .skip(1)
+        .filter(|&s| s != "--output-only")
+        .collect::<Vec<_>>();
+    assert_eq!(text(&w.run(&without, &[1]), &["code"]), "cleanup/changed");
+    let before = git(&w.tree, &["status", "--porcelain"]);
+    fs::write(w.tree.join("target/late"), "new").unwrap();
+    assert_eq!(text(&w.run(&args[1..], &[1]), &["code"]), "cleanup/changed");
+    assert!(w.tree.join("target/late").exists());
+    let refreshed = preview();
+    let args = argv(&array(&refreshed, "worktrees")[0], "apply_argv");
+    let receipt = w.run(&args[1..], &[0]);
+    let result = &array(&receipt, "actions")[0];
+    assert_eq!(text(result, &["result"]), "output_removed");
+    assert_eq!(int(result, &["removed_files"]), 3);
+    let volume = &array(&receipt, "filesystems")[0];
+    assert_eq!(
+        int(volume, &["available_after"]) - int(volume, &["available_before"]),
+        int(volume, &["change_bytes"])
+    );
+    assert!(!w.tree.join("target").exists());
+    assert_eq!(git(&w.tree, &["status", "--porcelain"]), before);
+    assert_eq!(
+        fs::read_to_string(w.tree.join(".env")).unwrap(),
+        "ignored by Git"
+    );
+    assert_eq!(
+        fs::read_to_string(w.tree.join("notes")).unwrap(),
+        "keep this too"
+    );
+    assert_eq!(
+        fs::read_to_string(w.tree.join("tracked")).unwrap(),
+        "local edit"
+    );
+    assert!(reason(
+        &array(&preview(), "worktrees")[0],
+        "cleanup/no-output"
+    ));
+    w.pristine();
+}
+
+#[test]
+fn distinguish_manual_exclusions_nested_stores_and_automatic_output() {
+    let w = World::new();
+    w.drafts();
+    fs::write(w.tree.join(".ckptignore"), "target/\n").unwrap();
+    for child in ["heads", "objects", "records"] {
+        fs::create_dir_all(w.tree.join("fixtures/sample").join(child)).unwrap();
+    }
+    fs::write(w.tree.join("fixtures/sample/store.json"), "{}").unwrap();
+    let plan = w.run(&["cleanup", "--output-only", "--idle", "0s"], &[0, 3]);
+    let row = &array(&plan, "worktrees")[0];
+    assert!(get(row, &["selection"]).is_null());
+    assert_eq!(text(row, &["evidence", "nested_path"]), "fixtures/sample");
+    assert_eq!(int(&plan, &["totals", "detected_output_bytes"]), 0);
+    assert!(int(&plan, &["totals", "custom_excluded_bytes"]) > 0);
+    assert!(reason(row, "cleanup/exclusions") && reason(row, "cleanup/nested"));
+    assert!(!array(&plan, "blockers").is_empty());
     w.pristine();
 }

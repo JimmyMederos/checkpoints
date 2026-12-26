@@ -251,6 +251,17 @@ impl Known {
         }
     }
 
+    /// Consume only the auto-detected exclusions of a fresh, revalidated
+    /// inventory. No protected or source paths are in this authority.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn detected_only(ignored: HashSet<String>) -> Known {
+        Self {
+            ignored,
+            only_ignored: true,
+            ..Self::default()
+        }
+    }
+
     /// The same accounting, limited to removing `remove` (a recycle, see
     /// [`crate::recycle`]): each of those files goes only through the last
     /// look at its content (H75), exactly as in [`remove_known`]; every other
