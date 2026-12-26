@@ -58,7 +58,8 @@ quarantined copy stays for at least 24 hours before a separate purge.
 
 Try [the disposable demo](scripts/demo-cleanup.sh) on Linux with
 `CKPT_BIN=ckpt scripts/demo-cleanup.sh` from this repository. It sets up a build cache, an ignored setting, a handoff
-note and a staged draft entirely in a temporary directory.
+note and a staged draft entirely in a temporary directory. Quarantine the
+`auth` worktree, then type `restore` to check what comes back.
 
 ## What it does
 

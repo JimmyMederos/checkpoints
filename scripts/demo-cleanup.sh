@@ -28,7 +28,8 @@ echo 'later edit' >../draft/service.txt
 cat <<'NOTE'
 Disposable demo. All example files disappear when you exit.
 Inspect auth by number, then use s followed by its number and a to review.
-Use handoff and yes to try quarantine. The staged draft must stay put.
+Use handoff and yes to try quarantine. You'll be offered a way to undo it.
+The staged draft must stay put.
 A host that hides processes may block selection. Use q to leave.
 NOTE
 rc=0
@@ -38,12 +39,14 @@ test "$(cat ../draft/service.txt)" = 'later edit'
 echo 'Checked the staged draft and the later edit.'
 if [[ ! -d ../auth && -d .checkpoints ]]; then
   "$bin" cleanup history . --find auth
-  echo 'Recover the example now with the printed move-back command in another terminal.'
-  read -r -p 'Press Enter to finish and discard this temporary demo. ' _
-  if [[ -d ../auth ]]; then
+  read -r -p 'Type restore to undo quarantine here, or press Enter to finish. ' answer || answer=
+  if [[ "$answer" == restore ]]; then
+    "$bin" ws reclaim auth --move-back --store "$demo/project/.checkpoints"
     test "$(cat ../auth/.env)" = 'DEMO=true'
     test "$(cat ../auth/handoff.md)" = 'remember the retry limit'
-    echo 'Checked the recovered note and ignored .env.'
+    test ! -e ../auth/target/example.o
+    test "$(git -C ../auth branch --show-current)" = auth
+    echo 'The handoff note, ignored .env and Git branch are back. The 16 MiB build file is gone.'
   fi
 fi
 exit "$rc"
