@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
 
 - Measure linked worktrees on all three platforms with `ckpt cleanup inventory .`.
   Linux previews accept optional local session and pull request reports.
@@ -21,8 +21,7 @@
 - **`ckpt protect status --verify` reads back the latest up-to-date saves.**
   Ordinary status reports freshness. A restored worktree awaiting its first
   scan now shows its saved checkpoint when its identity matches.
-- **New stores use schema 3.0.** This development build identifies itself as
-  0.1.2-dev. Existing 1.x and 2.x stores keep their format for ordinary saves.
+- **New stores use schema 3.0.** Existing 1.x and 2.x stores keep their format for ordinary saves.
   Protection writes require an [explicit upgrade](docs/UPGRADING.md) so an
   older writer cannot undo an automatic save. Stop writers, back up the store
   and update all machines first. Version 0.1.1 refuses the upgraded store.

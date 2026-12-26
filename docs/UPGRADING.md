@@ -28,7 +28,7 @@ is unavailable and existing stores can stay on their current schema.
    last reader for that lane.
 3. Update every copy of `ckpt` and `checkpoint-recover`, including paths
    used by agents and automation. Check `ckpt --version` at those paths.
-   This development build reports `0.1.2-dev`.
+   Check for `0.1.2` or later.
 
 **Used an earlier development build?** Some builds reported 0.1.1 and
 wrote split file lists or automatic saves under an older schema. Use the

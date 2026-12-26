@@ -6,9 +6,10 @@
 > documented guarantees may change between versions. Linux is the main
 > platform. Windows and macOS are experimental.
 >
-> **This branch is 0.1.2-dev.** The 0.1.1 release lacks
+> **Cleanup requires 0.1.2 or later.** The 0.1.1 release lacks
 > `ckpt cleanup`, `ckpt projects` and `ckpt protect`.
-> [Build from source](#from-source) to try it. New stores require the new
+> Check `ckpt --version` after installing. If it still reports 0.1.1,
+> [build from source](#from-source). New stores require the new
 > binaries. Existing stores keep their format until you explicitly
 > [upgrade](docs/UPGRADING.md).
 
@@ -23,7 +24,7 @@ does not back up `.git`.
 
 ## Find space without setting up backups
 
-Linux, experimental. Run the [development build](#from-source) in a Git
+Linux, experimental. Run `ckpt` in a Git
 repository, even if every worktree was created by another tool.
 
 ```sh
@@ -55,8 +56,8 @@ immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
 
-Try [the disposable demo](scripts/demo-cleanup.sh) with a development
-binary on Linux. It sets up a build cache, an ignored setting, a handoff
+Try [the disposable demo](scripts/demo-cleanup.sh) on Linux with
+`CKPT_BIN=ckpt scripts/demo-cleanup.sh` from this repository. It sets up a build cache, an ignored setting, a handoff
 note and a staged draft entirely in a temporary directory.
 
 ## What it does
@@ -85,8 +86,8 @@ note and a staged draft entirely in a temporary directory.
 | Platform | State |
 |---|---|
 | Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Project registration, cleanup, worktree protection, creation, recycling, reclaim and restore are experimental. |
-| Windows | Experimental, NTFS. The core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`), workspace creation (`ws new`, with recycling, `--continue`, `--abandon` and `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws run`, `ws release`, `ws forget`, `ws verify`, `ws reclaim` and `ws restore`. |
-| macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name\|id>`, `ws release` with optional `--undo`, `ws forget`, fresh unsynced `ws new`, and `ws verify`. Store writes, restore destinations, and the destination and Git administration for fresh workspaces require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
+| Windows | Experimental, NTFS. Read-only `cleanup inventory`, the core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`), workspace creation (`ws new`, with recycling, `--continue`, `--abandon` and `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws run`, `ws release`, `ws forget`, `ws verify`, `ws reclaim` and `ws restore`. |
+| macOS | Experimental, APFS on macOS 15 or later. Supports read-only `cleanup inventory`, `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name\|id>`, `ws release` with optional `--undo`, `ws forget`, fresh unsynced `ws new`, and `ws verify`. Store writes, restore destinations, and the destination and Git administration for fresh workspaces require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
 [`docs/CAPABILITIES.md`](docs/CAPABILITIES.md) has the details for each
 capability.
@@ -135,7 +136,7 @@ Linux tests that use `--sudo-scan` require the installed helper. See
 
 ### Get an ignored note back after a worktree disappears
 
-On Linux with the development build on your `PATH`, try this in a fresh
+On Linux with `ckpt` on your `PATH`, try this in a fresh
 temporary directory. Git creates the worktree and knows nothing about the note.
 
 ```sh
