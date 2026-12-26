@@ -59,7 +59,7 @@ fn every_page_renders_and_names_every_flag_in_its_table() {
             assert!(!description.is_empty());
         }
         for flag in COMMON_FLAGS {
-            let expected = verb.name != workspace::SETUP_HOLDER_SCAN.name;
+            let expected = flags_of(verb.name).unwrap().iter().any(|f| f == flag);
             assert_eq!(
                 text.contains(&format!("--{flag}")),
                 expected,
@@ -157,6 +157,8 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         (include_str!("../ws_new_verb.rs"), &["ws new"]),
         (include_str!("../ws_verbs.rs"), &["ws status"]),
         (include_str!("../protect_verb.rs"), &["protect"]),
+        (include_str!("../cleanup.rs"), &["cleanup"]),
+        (include_str!("../projects.rs"), &["projects"]),
         (
             include_str!("../lib.rs"),
             &[
@@ -169,6 +171,7 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
                 "prove",
                 "ids",
                 "reachability",
+                "cleanup",
                 // Dispatch also scopes the original restore arguments for hints.
                 "load",
                 "take",

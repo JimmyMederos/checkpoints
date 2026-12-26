@@ -3,8 +3,8 @@
 //! A record references a lane only as `{codec_version, manifest_hash}` — an
 //! engine that does not know a lane never has to parse it to preserve it.
 //! The manifest itself is ONE canonical-JSON CAS object:
-//! `canonicalBytes({lane, codec_version, payload})`. A file list of more than
-//! a few rows is stored in parts, objects of their own that the payload names.
+//! `canonicalBytes({lane, codec_version, payload})`. In a schema 3.x store
+//! longer file lists are stored in parts that the payload names.
 //!
 //! Registration-contract refusals on the write side:
 //! - `lane/bad-name` — a lane needs a name;
@@ -93,7 +93,7 @@ pub fn write_manifest(
 }
 
 /// [`write_manifest`] as part of a batch, durable when the batch ends. A file
-/// list goes into parts (docs/STORE-FORMAT.md §13) before the manifest that
+/// list can go into parts (docs/STORE-FORMAT.md §13) before the manifest that
 /// names them. A part the store already has is compared with its stored bytes,
 /// and one that is damaged is written anew.
 pub(crate) fn write_manifest_in(
@@ -102,13 +102,13 @@ pub(crate) fn write_manifest_in(
     payload: &JsonValue,
 ) -> Result<ManifestPublication, CheckpointError> {
     spec.validate()?;
-    let payload = match spec.name.as_str() {
-        FILES_LANE => in_parts(spec, payload, batch)?,
-        _ => payload.clone(),
+    let (codec, payload) = match spec.name.as_str() {
+        FILES_LANE => files_payload(spec, payload, batch)?,
+        _ => (spec.codec_version, payload.clone()),
     };
     let manifest = JsonObject::from([
         ("lane", JsonValue::from(spec.name.as_str())),
-        ("codec_version", JsonValue::Int(spec.codec_version)),
+        ("codec_version", JsonValue::Int(codec)),
         ("payload", payload),
     ]);
     let bytes = canonical_bytes(&JsonValue::Object(manifest))?;
@@ -116,19 +116,19 @@ pub(crate) fn write_manifest_in(
     let receipt = batch.publish_bytes("blob", &bytes)?;
     Ok(ManifestPublication {
         entry: JsonObject::from([
-            ("codec_version", JsonValue::Int(spec.codec_version)),
+            ("codec_version", JsonValue::Int(codec)),
             ("manifest_hash", JsonValue::from(receipt.hash.as_str())),
         ]),
         receipt,
     })
 }
 
-/// A files payload with its `entries` stored in parts.
-fn in_parts(
+/// Choose the on-disk codec here for every writer (save, import and rescue).
+fn files_payload(
     spec: &LaneSpec,
     payload: &JsonValue,
     batch: &mut PublishBatch<'_>,
-) -> Result<JsonValue, CheckpointError> {
+) -> Result<(i64, JsonValue), CheckpointError> {
     let entries = payload
         .as_object()
         .and_then(|payload| payload.get("entries"));
@@ -139,6 +139,9 @@ fn in_parts(
             JsonObject::new(),
         ));
     };
+    if !batch.allows_files_v2() {
+        return Ok((1, payload.clone()));
+    }
     let (key, rows) = write_list(rows, &mut |part| {
         Ok(batch.publish_bytes("blob", part)?.hash)
     })?;
@@ -148,7 +151,7 @@ fn in_parts(
             stored.set(key, value.clone());
         }
     }
-    Ok(JsonValue::Object(stored))
+    Ok((FILES_CODEC_VERSION, JsonValue::Object(stored)))
 }
 
 #[cfg(test)]

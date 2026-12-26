@@ -399,23 +399,9 @@ pub(crate) fn plan_merge_packs(
 }
 
 impl Publisher {
-    /// Whether this store may hold packs: its `store.json` speaks schema
-    /// major >= 2. Read once. Anything unreadable answers `false`: writing
-    /// loose objects is always safe.
     pub(crate) fn packs_enabled(&self) -> bool {
-        *self.packs_enabled.get_or_init(|| {
-            let Ok(Some(bytes)) = self.root.read_file_bounded(
-                checkpoint_format::config::STORE_FILE,
-                ByteBudget::STORE_CONFIG,
-            ) else {
-                return false;
-            };
-            let Ok(text) = String::from_utf8(bytes) else {
-                return false;
-            };
-            checkpoint_format::decode_config(&text, &self.paths.root.display().to_string())
-                .is_ok_and(|config| config.allows_packs())
-        })
+        self.store_config()
+            .is_ok_and(|config| config.allows_packs())
     }
 
     /// The authority-bound reader over this store (shares the loaded pack

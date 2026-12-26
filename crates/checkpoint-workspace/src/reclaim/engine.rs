@@ -899,18 +899,15 @@ impl<'a> Run<'a> {
         // takes time in which a commit, a stash or an edit can land). Once the
         // delete has begun (`delete_started`) files are gone and their
         // absence must not be read as edits, so the look is made only before.
-        let began = self
-            .record
-            .reclaim
-            .as_ref()
-            .is_some_and(|info| info.delete_started);
-        let snapshot = if began {
-            // A resume compares against what the record holds: the snapshot
-            // of the last look, renewed at every stop of the gate.
-            self.record
-                .reclaim
-                .as_ref()
-                .and_then(|info| info.history_snapshot.clone())
+        let snapshot = if let Some(info) = self.record.reclaim.as_ref().filter(|r| r.delete_started)
+        {
+            // A partial tree cannot be compared with the rescue, but the
+            // index may have changed while the delete was stopped.
+            if !crate::staging::gone(&trash.path.join(".git")) {
+                self.git_gate(&trash.path, info.history_snapshot.as_deref())
+                    .map_err(|err| self.stopped_history(&err))?;
+            }
+            info.history_snapshot.clone()
         } else {
             // INVARIANT: a stale reclaim reaches the delete only through a
             // purge that compared the tree with its rescue after its grace.
@@ -1368,9 +1365,6 @@ impl<'a> Run<'a> {
                 JsonObject::new(),
             ));
         }
-        // Recorded for the message of a later stop (information only: it
-        // never authorises anything).
-        self.mark_gate_passed();
         Ok(())
     }
 
@@ -1625,11 +1619,9 @@ impl<'a> Run<'a> {
     /// or stash made while the rest was being deleted is in a `.git` that is
     /// still whole, and stops the delete there.
     ///
-    /// THE RESIDUAL WINDOW, stated plainly: a commit made after `git_gate`
-    /// and before (or while) `.git` itself is removed is lost with it. Nothing
-    /// here can close that, because the repository is the only place the
-    /// commit exists and unlinking it is the delete. It is the length of one
-    /// directory removal, not of the reclaim.
+    /// A commit or staged edit made after the final check and before
+    /// (or while) the repository is removed can still be lost. A linked
+    /// worktree's index gets one more check before its registration goes.
     fn delete(
         &self,
         trash: &Trash,
@@ -1639,7 +1631,10 @@ impl<'a> Run<'a> {
     ) -> Result<(), CheckpointError> {
         let mut before_git = || -> Result<(), CheckpointError> {
             pause_point("ws-reclaim:contents-deleted-git-standing");
-            self.git_gate(&trash.path, snapshot.as_deref())
+            self.git_gate(&trash.path, snapshot.as_deref())?;
+            // Information for a later stop only. A resume checks again.
+            self.mark_gate_passed();
+            Ok(())
         };
         let tree = trash.take_tree()?;
         let deleting = progress::step("deleting the tree");
@@ -1716,8 +1711,10 @@ impl<'a> Run<'a> {
         let cleanup = current
             .reclaim
             .as_ref()
-            .and_then(|i| i.vcs_cleanup.clone())
-            .map(|c| super::cleanup::run(&c));
+            .and_then(|i| i.vcs_cleanup.as_ref())
+            .map(super::cleanup::run_checked)
+            .transpose()
+            .map_err(|b| self.stopped(b.message, b.code))?;
         crash_point("ws-reclaim:vcs-cleaned-record-unfinished");
         let now = now_iso();
         let freed = measured_freed;

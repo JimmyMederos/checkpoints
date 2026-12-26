@@ -249,6 +249,27 @@ impl Linked {
     }
 }
 
+/// After a restore and before the first scan, the old Git id or the new
+/// marker can be copied. Check the directory the restore placed
+/// both when reporting and under the registry lock before assigning an id.
+pub(crate) fn restored_here(record: &Record, tree: &Path) -> Result<bool, CheckpointError> {
+    let Some(op) = record
+        .restore
+        .as_ref()
+        .filter(|op| op.phase == RESTORE_DONE)
+    else {
+        return Ok(false);
+    };
+    if op.tree_identity.is_some() && crate::restore::dir_identity(tree) == op.tree_identity {
+        return Ok(true);
+    }
+    Err(refusal(
+        "protect/restored-tree-changed",
+        "this worktree claims a restored workspace, but its directory identity could not be confirmed. Inspect the tree before using `ckpt ws adopt`",
+        detail([("workspace_id", JsonValue::from(record.workspace_id.as_str()))]),
+    ))
+}
+
 /// Was an id ever written for `record`?
 pub(crate) fn had_id(record: &Record) -> bool {
     record
@@ -292,5 +313,43 @@ impl Registry {
         }
         record.state = STATE_REMOVED.to_string();
         record.worktree.get_or_insert_default().removed_at = Some(now_iso());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Registry {
+    /// Validate a prospective cleanup handoff without adopting or repairing
+    /// anything. A Git id alone is enough for protection, never for release.
+    pub fn cleanup_ownership(
+        &self,
+        tree: &Path,
+        common: &Path,
+        expected: Option<&Record>,
+    ) -> Result<bool, String> {
+        let git = linked(tree)
+            .map_err(|e| e.message)?
+            .filter(|g| same_path(common, &g.common))
+            .ok_or("Git no longer identifies this linked worktree")?;
+        let Some(record) = expected else {
+            if git.id.is_some() || !crate::staging::gone(&tree.join(MARKER_FILE)) {
+                return Err("the worktree carries an unconfirmed workspace identity".into());
+            }
+            return Ok(false);
+        };
+        self.refuse_unless_ours(record).map_err(|e| e.message)?;
+        if record.state != STATE_READY
+            || !same_path(Path::new(&record.path), tree)
+            || ((git.id.is_some() || had_id(record)) && !git.is_known_as(record))
+        {
+            return Err("Git and the workspace record disagree. Inspect the registration".into());
+        }
+        if !had_id(record) && restored_here(record, tree).map_err(|e| e.message)? {
+            return Err("restored workspace awaiting its first protection scan".into());
+        }
+        match liveness(record).marker {
+            MarkerState::Ok => Ok(true),
+            MarkerState::ById => Ok(false),
+            _ => Err("missing or conflicting workspace marker".into()),
+        }
     }
 }

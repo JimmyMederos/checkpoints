@@ -635,6 +635,45 @@ fn the_folder_of_a_disk_that_is_away_is_not_an_empty_trash_area() {
     }
 }
 
+/// Start at the durable `purging` transition, after the activity and
+/// rescue checks. The working file still matches, but Git now has a draft.
+#[test]
+fn a_purge_holds_the_tree_if_the_index_changed() {
+    let sb = Sandbox::new("purge-staged");
+    if crate::git::version(&sb.0).is_none() {
+        return;
+    }
+    let mut info = info(OP, PHASE_PURGING, false);
+    info.trash_path = sb.registry_path(&[TRASH_DIR, OP]);
+    info.due_at = Some("2026-12-06T00:00:00.000Z".into());
+    let (registry, record) = sb.workspace(STATE_RECLAIMING, Some(info.clone()));
+    let path = Path::new(&info.trash_path);
+    let parent = Path::new(&record.path).parent().unwrap();
+    tree_checks::open_trash(&PlatformRootedDir::open(parent).unwrap(), parent, true).unwrap();
+    fs::rename(&record.path, path).unwrap();
+    let git = |args: &[&str]| {
+        crate::git::run_writing(path, args).unwrap_or_else(|err| panic!("{}", err.reason()))
+    };
+    git(&["init", "-q", "-b", "main"]);
+    fs::write(path.join("file.txt"), "draft").unwrap();
+    git(&["add", "file.txt"]);
+    fs::write(path.join("file.txt"), "payload").unwrap();
+
+    let ident = identity();
+    let mut run = Run::new(&registry, &ident, &record, OP);
+    run.purging = true;
+    let trash = run.reopen_trash(&record, &info).unwrap().unwrap();
+    let tree = trash.root.open_child_root(OP).unwrap();
+    let err = run
+        .in_trash(trash, tree, PHASE_PURGING, info.rescue_checkpoint.unwrap())
+        .unwrap_err();
+    assert_eq!(err.code, "ws/stale-held", "{}", err.message);
+    assert!(err.message.contains("ws/reclaim-staged"), "{}", err.message);
+    assert_eq!(registry.resolve("alpha").unwrap().state, STATE_HELD);
+    assert_eq!(git(&["show", ":file.txt"]), b"draft");
+    assert_eq!(fs::read(path.join("file.txt")).unwrap(), b"payload");
+}
+
 /// What is due is not purged where it may be another project's (HAZARDS H199).
 #[test]
 fn a_purge_asks_whose_the_tree_is() {

@@ -15,16 +15,16 @@ use crate::records::schema_version_major;
 use crate::value::{JsonObject, JsonValue};
 
 pub const STORE_FILE: &str = "store.json";
-/// The schema a NEW store is minted with. "2.x" stores may hold pack files
-/// (`objects/pack/`); "1.x" stores are loose-object only and this engine
-/// still reads AND writes them exactly as before (never writing a pack into
-/// one, so a pre-pack binary never meets a pack). A pre-pack binary refuses
-/// "2.x" by `store/unknown-schema-major`, which is the correct loud failure.
-pub const STORE_SCHEMA_VERSION: &str = "2.0";
+/// New stores and explicit upgrades use this schema. Older binaries must
+/// refuse a store before encountering a split file list or undoing a head
+/// with automatic saves they cannot recognize (H219).
+pub const STORE_SCHEMA_VERSION: &str = "3.0";
 /// Store schema majors this engine can open.
-pub const SUPPORTED_STORE_MAJORS: [i64; 2] = [1, 2];
+pub const SUPPORTED_STORE_MAJORS: [i64; 3] = [1, 2, 3];
 /// The first store schema major that may contain pack files.
 pub const STORE_PACKS_MAJOR: i64 = 2;
+/// First schema covering split file lists and automatic worktree saves.
+const STORE_PROTECTION_MAJOR: i64 = 3;
 
 /// How many rescue heads (`rescue: true`, unpromoted, not current) GC keeps
 /// before it closes the oldest. Overridable by `store.json`
@@ -91,10 +91,25 @@ impl StoreConfig {
 
     /// Whether this store's schema allows pack files to be written.
     pub fn allows_packs(&self) -> bool {
+        self.major_at_least(STORE_PACKS_MAJOR)
+    }
+
+    /// Writers targeting an older schema must keep using inline file lists.
+    /// Readers accept both codecs, including on pre-release 2.x stores.
+    pub fn allows_files_v2(&self) -> bool {
+        self.major_at_least(STORE_PROTECTION_MAJOR)
+    }
+
+    /// All writers opening this schema must recognize automatic saves (H219).
+    pub fn allows_protection(&self) -> bool {
+        self.major_at_least(STORE_PROTECTION_MAJOR)
+    }
+
+    fn major_at_least(&self, minimum: i64) -> bool {
         self.value
             .get("schema_version")
             .and_then(schema_version_major)
-            .is_some_and(|m| m >= STORE_PACKS_MAJOR)
+            .is_some_and(|m| m >= minimum)
     }
 
     pub fn project_id(&self) -> Option<&str> {
@@ -238,7 +253,7 @@ pub fn decode_config(text: &str, root: &str) -> Result<StoreConfig, CheckpointEr
 
     let found_version = object.get("schema_version");
     let major = found_version.and_then(schema_version_major);
-    if major.is_some_and(|major| major > STORE_PACKS_MAJOR) {
+    if major.is_some_and(|major| major > STORE_PROTECTION_MAJOR) {
         let found_display = found_version
             .and_then(JsonValue::as_str)
             .unwrap_or_default();
@@ -542,19 +557,28 @@ mod tests {
     }
 
     #[test]
-    fn both_supported_majors_load_and_only_two_allows_packs() {
-        for (version, packs) in [("1.0", false), ("1.9", false), ("2.0", true), ("2.4", true)] {
+    fn store_schema_controls_what_writers_can_publish() {
+        for (version, packs, files_v2) in [
+            ("1.0", false, false),
+            ("1.9", false, false),
+            ("2.0", true, false),
+            ("2.4", true, false),
+            ("3.0", true, true),
+            ("3.4", true, true),
+        ] {
             let mut config = config_object();
             config.set("schema_version", JsonValue::from(version));
             let decoded = decode_config(&stamped_text(&config), "/store").unwrap();
             assert_eq!(decoded.allows_packs(), packs, "{version}");
+            assert_eq!(decoded.allows_files_v2(), files_v2, "{version}");
+            assert_eq!(decoded.allows_protection(), files_v2, "{version}");
         }
     }
 
     #[test]
     fn unknown_schema_major_refuses() {
         let mut config = config_object();
-        config.set("schema_version", JsonValue::from("3.0"));
+        config.set("schema_version", JsonValue::from("4.0"));
         let err = decode_config(&stamped_text(&config), "/store").unwrap_err();
         assert_eq!(err.code, "store/unknown-schema-major");
         assert_eq!(
@@ -566,7 +590,7 @@ mod tests {
     #[test]
     fn unknown_major_is_refused_before_its_integrity_is_interpreted() {
         let mut stamped = stamp_config(&config_object()).unwrap();
-        stamped.set("schema_version", JsonValue::from("3.0"));
+        stamped.set("schema_version", JsonValue::from("4.0"));
         let error = decode_config(
             &canonicalize(&JsonValue::Object(stamped)).unwrap(),
             "/store",

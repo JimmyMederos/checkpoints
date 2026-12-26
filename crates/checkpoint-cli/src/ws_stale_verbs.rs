@@ -45,23 +45,25 @@ use crate::store::{resolve_store, CliError};
 mod judge;
 mod on_windows;
 mod run;
-use judge::judge;
+#[cfg(target_os = "linux")]
+pub(crate) use judge::activity_checks;
+pub(crate) use judge::judge;
 pub(crate) use run::cmd_ws_run;
 
 const SCHEMA: i64 = 1;
 
 /// `--idle` when not given.
-const DEFAULT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const DEFAULT_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 /// How a stale run plans: it may continue a stale reclaim interrupted
 /// before its move (an ordinary reclaim refuses one).
-const STALE_PLAN: ReclaimOptions = ReclaimOptions {
+pub(crate) const STALE_PLAN: ReclaimOptions = ReclaimOptions {
     keep_branch: false,
     stale: true,
     recycle: false,
 };
 
 /// `--grace` when not given.
-const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const DEFAULT_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn usage(message: &str, got: String) -> CliError {
     refusal(
@@ -104,10 +106,10 @@ pub(crate) fn parse_age(text: &str) -> Option<Duration> {
 // ---------------------------------------------------------------------
 
 /// Why a workspace is left alone. `cannot_tell` reasons make the run exit 3.
-struct Reason {
-    code: &'static str,
-    message: String,
-    cannot_tell: bool,
+pub(crate) struct Reason {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) cannot_tell: bool,
 }
 
 impl Reason {
@@ -129,11 +131,11 @@ impl Reason {
 }
 
 /// One workspace, judged.
-struct Judged {
+pub(crate) struct Judged {
     record: Record,
-    activity: Option<Activity>,
-    idle_for: Option<Duration>,
-    reasons: Vec<Reason>,
+    pub(crate) activity: Option<Activity>,
+    pub(crate) idle_for: Option<Duration>,
+    pub(crate) reasons: Vec<Reason>,
     /// `(saved files, saved bytes, freed files, freed bytes)` from the
     /// reclaim plan, when one was made.
     sizes: Option<(u64, u64, u64, u64)>,
@@ -144,13 +146,13 @@ struct Judged {
     stage: Option<&'static str>,
     /// Its `ws run` session's scope, which systemd shows has ended: the
     /// workspace counts as released, and an acting run records that.
-    ended_session: Option<String>,
+    pub(crate) ended_session: Option<String>,
     /// Who was seen using it (Windows).
     in_use: Option<Box<reclaim::InUse>>,
 }
 
 impl Judged {
-    fn verdict(&self) -> &'static str {
+    pub(crate) fn verdict(&self) -> &'static str {
         if let Some(stage) = self.stage {
             stage
         } else if self.reasons.iter().any(|r| r.cannot_tell) {

@@ -799,7 +799,7 @@ fn verify_separates_unknown_schemas_from_damage_and_success() {
 
     std::fs::write(
         &config_path,
-        r#"{"schema_version":"3.0","project":{"id":"demo"}}"#,
+        r#"{"schema_version":"4.0","project":{"id":"demo"}}"#,
     )
     .unwrap();
     let verify = fixture.run(&["verify", "--json"]);

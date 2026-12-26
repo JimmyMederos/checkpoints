@@ -16,6 +16,8 @@
 #![cfg(any(target_os = "linux", windows))]
 #![allow(dead_code)]
 
+#[path = "ws_reclaim_crash/staged.rs"]
+mod staged;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 

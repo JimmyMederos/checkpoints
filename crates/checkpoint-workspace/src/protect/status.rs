@@ -1,7 +1,7 @@
 //! What a look says of each worktree, and what the runs saw
 //! (`workspaces/protect.json`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::*;
 
@@ -28,12 +28,52 @@ impl RowState {
     }
 }
 
+/// Read-back of this checkpoint during this invocation. Never saved in `Seen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verification {
+    NotChecked,
+    Verified(String),
+    Failed,
+}
+
+impl Done {
+    /// Check only the exact checkpoints that the look found up to date.
+    /// Shared objects need reading only once per invocation.
+    pub fn verify(&mut self, store: &Path) {
+        let mut proven = HashSet::new();
+        for row in &mut self.rows {
+            if row.state != RowState::Protected {
+                continue;
+            }
+            let result = row
+                .checkpoint
+                .as_ref()
+                .ok_or_else(|| "no checkpoint found".to_string())
+                .and_then(|id| {
+                    crate::reclaim::verify_objects(store, id, &mut proven)
+                        .map_err(|err| err.message)
+                });
+            row.verification = match result {
+                Ok(_) => Verification::Verified(iso(SystemTime::now())),
+                Err(why) => {
+                    row.state = RowState::NotProtected;
+                    row.reason = Some(format!(
+                        "stored file verification failed: {why}. Run `ckpt verify`"
+                    ));
+                    Verification::Failed
+                }
+            };
+        }
+    }
+}
+
 /// One worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     /// As Git says it.
     pub path: String,
     pub state: RowState,
+    pub verification: Verification,
     /// Why it is not protected, or left alone.
     pub reason: Option<String>,
     pub name: Option<String>,
@@ -62,6 +102,7 @@ impl Row {
         Row {
             path: path.to_owned(),
             state: RowState::NotProtected,
+            verification: Verification::NotChecked,
             reason: None,
             name: None,
             workspace_id: None,
@@ -105,10 +146,17 @@ impl Row {
     }
 
     pub fn to_json(&self) -> JsonObject {
+        let (verification, at) = match &self.verification {
+            Verification::NotChecked => ("not_checked", JsonValue::Null),
+            Verification::Verified(at) => ("verified", JsonValue::from(at.as_str())),
+            Verification::Failed => ("failed", JsonValue::Null),
+        };
         let held = self.held.map_or(JsonValue::Null, JsonValue::Bool);
         JsonObject::from([
             ("path", JsonValue::from(self.path.as_str())),
             ("state", JsonValue::from(self.state.word())),
+            ("verification", JsonValue::from(verification)),
+            ("verified_at", at),
             ("reason", text(&self.reason)),
             ("name", text(&self.name)),
             ("workspace_id", text(&self.workspace_id)),

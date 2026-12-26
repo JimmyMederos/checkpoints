@@ -98,6 +98,33 @@ fn heads(store: &Store) -> Vec<(String, String)> {
 }
 
 #[test]
+fn the_store_itself_refuses_automatic_saves_on_schema_two() {
+    let store = Store::new("auto-old-schema");
+    crate::lock::with_lock(&store.root, "fixture", |_| {
+        let publisher = store.publisher();
+        let config = crate::upgrade::read_config(&store.root, publisher.rooted())?;
+        crate::init::write_schema_version(&publisher, &config, "2.0")
+    })
+    .unwrap();
+    let workspace = WorkspaceSave {
+        automatic: true,
+        ..by_hand(None)
+    };
+    let err = checkpoint_if_changed_and_tag_workspace(
+        &store.publisher(),
+        "project",
+        "root",
+        || FIXED_MS,
+        &files("auto", 1),
+        &workspace,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "protect/upgrade-required");
+    assert!(store.tip().is_none());
+    store.assert_next_claimant();
+}
+
+#[test]
 fn a_run_writes_no_row_and_a_later_save_misses_none() {
     let store = store("auto-row");
     let before = rows(&store);

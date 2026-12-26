@@ -220,6 +220,46 @@ pub(crate) fn run_preview_on_index(
     }
 }
 
+// Resetting a sparse checkout's settings can make Git expand its index in
+// memory. Silence only that performance hint. Other diagnostics still block.
+pub(crate) const SPARSE_ADVICE: &str = "advice.sparseIndexExpanded=false";
+
+pub(crate) const STAGED_DIFF: &[&str] = &[
+    "diff",
+    "--cached",
+    "--quiet",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ita-visible-in-index",
+    "--ignore-submodules=none",
+    "--",
+];
+
+/// Does the index differ from HEAD? Omitting the commit compares with the
+/// empty tree on an unborn branch. Count intent-to-add as `diff-index`
+/// does. Name the git directory explicitly: a
+/// linked registration can outlive its tree, and a missing registration
+/// must never let Git find the shared repository's index instead.
+pub(crate) fn staged(root: &Path, git_dir: &str) -> Result<bool, String> {
+    let out = run_raw(
+        root,
+        &[SPARSE_ADVICE],
+        &[("GIT_DIR", std::ffi::OsStr::new(git_dir))],
+        None,
+        None,
+        STAGED_DIFF,
+    )
+    .map_err(|err| err.reason())?;
+    if !out.stderr.trim().is_empty() {
+        return Err(failure_line(&out.stderr).to_string());
+    }
+    match out.code {
+        0 => Ok(false),
+        1 => Ok(true),
+        code => Err(format!("git diff --cached exited {code}")),
+    }
+}
+
 /// A private preview directory. Resolve the system temp directory before
 /// creating anything, since TMPDIR can point into the project or store.
 pub(crate) struct PreviewScratch(std::path::PathBuf);

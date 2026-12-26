@@ -21,6 +21,8 @@
 //!   worktree registered with it, is deleted with the tree, so unpushed
 //!   commits, stashes and other worktrees refuse, and `--keep-branch` cannot
 //!   help: nothing can be kept in a directory that is being deleted.
+//! - A staged draft can differ from both the commit and the file the
+//!   rescue saves. The index goes with either kind of tree.
 //! - A merge, rebase, cherry-pick, revert or bisect in progress refuses in
 //!   both: its state lives in git's directory for the tree and would go
 //!   with it.
@@ -168,6 +170,8 @@ pub struct GitReclaim {
     /// tree. 0 when the repository is outside the tree (a linked worktree's
     /// stashes are the shared repository's, and stay).
     pub stashes: u64,
+    /// An index different from HEAD. Recycle checks this separately.
+    pub staged: bool,
     pub in_progress: Option<&'static str>,
     /// Standalone only: other worktrees registered with this repository.
     pub other_worktrees: u64,
@@ -224,6 +228,12 @@ pub fn blockers(vcs: &VcsReclaim, keep_branch: bool) -> Vec<Blocker> {
                 "a {kind} is in progress; its state would be deleted with the tree. Finish or \
                  abort it first"
             ),
+        ));
+    } else if git.staged {
+        out.push(Blocker::verdict(
+            "ws/reclaim-staged",
+            "Git has staged changes. The rescue saves working files, and the index would be \
+             deleted. Preserve the staged version separately before reclaiming",
         ));
     }
     match git.storage {
@@ -383,6 +393,28 @@ fn gitdir_inside_tree(root: &Path) -> Option<PathBuf> {
     .then_some(resolved)
 }
 
+/// Ask the index itself, even when the worktree has moved or is gone.
+/// A writer may still be preparing a different index in its lock file.
+pub(super) fn staged(admin: &Path) -> Result<bool, String> {
+    let unlocked = || {
+        if crate::staging::gone(&admin.join("index.lock")) {
+            Ok(())
+        } else {
+            Err("index.lock is present or unreadable".to_string())
+        }
+    };
+    unlocked()?;
+    match std::fs::symlink_metadata(admin.join("index")) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("the index is not a regular file".to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    let changed = crate::git::staged(admin, ".")?;
+    unlocked()?;
+    Ok(changed)
+}
+
 pub fn probe(root: &Path) -> VcsReclaim {
     probe_with(root, true)
 }
@@ -392,9 +424,7 @@ pub fn probe(root: &Path) -> VcsReclaim {
 /// (`unheld_ref`, reported `None`): a recycle's last looks, which read
 /// whether HEAD is detached, what only it holds and an operation in
 /// progress, and its plan, which keeps the branch. It judges those refs
-/// itself, with all else in the worktree's Git directory. That is one `git
-/// rev-list` over the history fewer; everything else is asked as by
-/// [`probe`].
+/// itself, and checks the index separately (`staged`, reported false).
 pub fn probe_last_look(root: &Path) -> VcsReclaim {
     probe_with(root, false)
 }
@@ -601,7 +631,13 @@ fn probe_with(root: &Path, whole: bool) -> VcsReclaim {
         && !super::cleanup::is_quarantine_lock(&git_dir)
         && !crate::restore::git::lock_reason_of(&git_dir)
             .is_some_and(|r| crate::restore::git::is_ckpt_lock(&r));
+    let staged = match whole.then(|| staged(&git_dir)) {
+        Some(Ok(changed)) => changed,
+        Some(Err(why)) => return unreadable("the Git index", why),
+        None => false,
+    };
     VcsReclaim::Git(Box::new(GitReclaim {
+        staged,
         storage,
         root: root.to_path_buf(),
         linked,
@@ -669,6 +705,7 @@ mod tests {
             unheld_head: 0,
             unheld_ref: None,
             stashes: 0,
+            staged: false,
             in_progress: None,
             other_worktrees: 0,
             locked: false,

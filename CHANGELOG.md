@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## 0.1.2
+
+- Measure linked worktrees on all three platforms with `ckpt cleanup inventory .`.
+  Linux previews accept optional local session and pull request reports.
+  Clients can preselect exact IDs with `-i --pick` for terminal confirmation.
+
+- Use `ckpt cleanup --output-only` on Linux to keep the worktree and remove only detected output after review. Preview IDs are specific to the action. The terminal adds `suggest` and progress, history accepts `--find`, and apply reports observed filesystem space changes.
+
+- **Find space in Git worktrees on Linux, even before your first save.**
+  `ckpt cleanup .` previews one repository. Remember several with
+  `ckpt projects add` and run `ckpt cleanup` whenever space runs low.
+  [Selected cleanup](docs/CLEANUP-PLAN.md) requires fresh IDs and explicit
+  confirmation. `ckpt cleanup -i` lets you sort, inspect and review a batch
+  in the terminal. `ckpt cleanup history` prints recovery commands.
+
+- **Staged Git changes block whole-tree reclaim.** A staged draft can differ
+  from the working file and the commit. Preserve it in Git before retrying.
+  A locked or unreadable index also blocks cleanup.
+- **`ckpt protect status --verify` reads back the latest up-to-date saves.**
+  Ordinary status reports freshness. A restored worktree awaiting its first
+  scan now shows its saved checkpoint when its identity matches.
+- **New stores use schema 3.0.** Existing 1.x and 2.x stores keep their format for ordinary saves.
+  Protection writes require an [explicit upgrade](docs/UPGRADING.md) so an
+  older writer cannot undo an automatic save. Stop writers, back up the store
+  and update all machines first. Version 0.1.1 refuses the upgraded store.
 
 - **`ckpt save` leaves out detected build output.** In a project without a `.ckptignore`
   it saved `target/`, `node_modules/` and the like. It leaves them out now, as `ckpt ws
@@ -28,10 +52,10 @@
   the list that is missing or damaged costs the files in it, by name, and not the whole
   checkpoint; the next save of the same files writes it anew. Old checkpoints are not
   rewritten and are read as before.
-  **ckpt 0.1.1 and older cannot read checkpoints made by this version**: they refuse
-  (`lane/codec-too-new`), `gc` deletes nothing, and their `verify` calls such a store
-  damaged, which it is not. Update every machine that uses the store. The first save after
-  the update makes a checkpoint also when no file changed. In `verify --json` a finding
+  The first save after a store upgrade can make a checkpoint even if no
+  file changed. Earlier development builds could already write split lists
+  into 2.x stores. Keep older binaries away from those stores as well.
+  In `verify --json` a finding
   about the list has `covers` (the files it is about), and there are two new values:
   `role: "list-part"` for what names a part, and `q: "list-part-reads"` for a part that is
   not one or is in a wrong place. See

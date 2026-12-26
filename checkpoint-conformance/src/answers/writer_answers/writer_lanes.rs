@@ -6,7 +6,7 @@ use checkpoint_format::RecordId;
 use checkpoint_history::read_manifest;
 use checkpoint_history::store::StoreReader;
 use checkpoint_store::save::captured_files_lane;
-use checkpoint_store::{init_store_legacy_loose, save_prefix, SaveArgs};
+use checkpoint_store::{init_store, save_prefix, SaveArgs};
 
 use super::super::semantics::field;
 use super::super::Produced;
@@ -105,9 +105,8 @@ pub(super) fn run_writer_lanes_reconstruction(
     let store_root = base.join("store");
     let project_root = base.join("project");
 
-    let initialized =
-        init_store_legacy_loose(&store_root, &project_id, &root_id, || epoch_ms as u64)
-            .expect("writer-lanes journey: init_store");
+    let initialized = init_store(&store_root, &project_id, &root_id, || epoch_ms as u64)
+        .expect("writer-lanes journey: init_store");
 
     for (path, text, mode) in WRITER_LANES_SEEDS.iter() {
         let full = project_root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -257,9 +256,8 @@ pub(super) fn run_writer_lanes_identity(
     let base = work.join("writer-lanes-identity");
     let _ = std::fs::remove_dir_all(&base);
     let store_root = base.join("store");
-    let initialized =
-        init_store_legacy_loose(&store_root, &project_id, &root_id, || epoch_ms as u64)
-            .expect("writer-lanes identity: init_store");
+    let initialized = init_store(&store_root, &project_id, &root_id, || epoch_ms as u64)
+        .expect("writer-lanes identity: init_store");
 
     // The committed payloads, read through the verifying reader against the
     // FIXTURE (read-only; the hash gate brackets the whole run).

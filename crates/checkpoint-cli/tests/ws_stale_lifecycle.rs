@@ -467,6 +467,40 @@ fn a_quarantined_linked_worktree_is_locked_against_prune_and_its_purge_unregiste
     assert_eq!(text(&sb.record(&id), &["state"]), "reclaimed");
 }
 
+/// The working files still match the rescue. Only the index can stop
+/// this purge, and the draft must survive both the hold and the move back.
+#[test]
+fn a_draft_staged_in_quarantine_stops_the_purge() {
+    if !sudo_ok("staged-purge") || !ws_sandbox::git_available() {
+        return;
+    }
+    let sb = Sandbox::new("staged-purge");
+    let (main, wt, id) = linked_worktree(&sb);
+    stale_yes(&sb, &["--grace", "0s"]);
+    let trash = quarantined_tree(&sb);
+    let file = trash.join("src/main.rs");
+    let working = fs::read(&file).unwrap();
+    fs::write(&file, "staged draft\n").unwrap();
+    ws_sandbox::git(&trash, &["add", "src/main.rs"]);
+    let oid = ws_sandbox::git(&trash, &["rev-parse", ":src/main.rs"]);
+    fs::write(&file, &working).unwrap();
+
+    let (_, doc) = stale_yes(&sb, &[]);
+    let act = action(&doc, "wt1").unwrap();
+    assert_eq!(text(act, &["result"]), "held", "{act:?}");
+    assert!(
+        text(act, &["message"]).contains("ws/reclaim-staged"),
+        "{act:?}"
+    );
+    assert_eq!(text(&sb.record(&id), &["state"]), "held");
+    assert!(main.join(".git/worktrees/wt1/locked").is_file());
+    assert_eq!(ws_sandbox::git(&trash, &["rev-parse", ":src/main.rs"]), oid);
+    let back = sb.ckpt(&["ws", "reclaim", "wt1", "--move-back"]);
+    assert_eq!(back.code, 0, "{}{}", back.stdout, back.stderr);
+    assert_eq!(ws_sandbox::git(&wt, &["rev-parse", ":src/main.rs"]), oid);
+    assert_eq!(fs::read(wt.join("src/main.rs")).unwrap(), working);
+}
+
 #[test]
 fn moving_a_quarantined_linked_worktree_back_removes_only_its_own_lock() {
     if !sudo_ok("h114-back") || !ws_sandbox::git_available() {

@@ -141,7 +141,9 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 22] = [
+pub(crate) const TAKES_VALUE: [&str; 24] = [
+    "pick",
+    "find",
     "store",
     "project",
     "against",
@@ -189,7 +191,7 @@ fn quote_in_a_path(name: &str, value: &str) -> CheckpointError {
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-pub(crate) const BOOLEAN_FLAGS: [&str; 39] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 43] = [
     "json",
     "help",
     "yes",
@@ -229,6 +231,10 @@ pub(crate) const BOOLEAN_FLAGS: [&str; 39] = [
     "wait",
     "run",
     "auto",
+    "verify",
+    "handoff",
+    "interactive",
+    "output-only",
 ];
 
 /// Every flag some command accepts, and whether it takes a value.
@@ -297,11 +303,13 @@ pub(crate) fn parse_for_dispatch(
 
     let mut index = 0;
     while index < argv.len() {
-        // `-m` is the one short flag: git's spelling of `--message`.
-        let token = if argv[index] == "-m" && !operands_only {
-            "--message"
-        } else {
-            argv[index].as_str()
+        // Preserve a literal -i operand on every other command.
+        let token = match argv[index].as_str() {
+            "-m" if !operands_only => "--message",
+            "-i" if !operands_only && positional.first().is_some_and(|s| s == "cleanup") => {
+                "--interactive"
+            }
+            token => token,
         };
         if operands_only {
             // MUTANT:separator-does-not-end-the-flags
@@ -446,6 +454,19 @@ mod tests {
         assert_eq!(
             err.detail.get("hint"),
             Some(&JsonValue::from("write --at <value> or --at=<value>"))
+        );
+    }
+
+    #[test]
+    fn dash_i_is_specific_to_cleanup() {
+        assert!(args(&["cleanup", "-i", "."])
+            .unwrap()
+            .flag_bool("interactive"));
+        assert_eq!(args(&["cleanup", "--", "-i"]).unwrap().rest, ["-i"]);
+        assert_eq!(args(&["show", "-i"]).unwrap().positional, ["-i"]);
+        assert_eq!(
+            args(&["save", "-m", "-i"]).unwrap().flag("message"),
+            Some("-i")
         );
     }
 

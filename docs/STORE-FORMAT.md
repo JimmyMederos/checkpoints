@@ -2,8 +2,8 @@
 
 This document defines, checkably, what a Checkpoints store looks like on disk
 and which states are valid, refused, damaged or "cannot tell". It covers
-store schema 1.x (loose objects only) and schema 2.0 (loose objects plus pack
-files). It is written for anyone who needs to read, repair or independently
+store schemas 1.x (loose objects only), 2.x (packs allowed) and 3.x (packs,
+split file lists and automatic saves). It is written for anyone who needs to read, repair or independently
 reimplement a store reader, and for people who want to know what `ckpt verify`
 means by its three answers.
 
@@ -63,7 +63,7 @@ wherever `--store` points).
 | `current-head.json` | LAZY. Absent means no current head. Present: canonical `{name, updated_at}`; extra fields are ignored on read. |
 | `heads/` | Created by writers. Readers MUST treat an absent directory as an empty list. |
 | `records/` | Created by writers. Readers MUST treat an absent directory or shard as empty. |
-| `objects/` | Created by writers. `objects/<hh>/<64-hex>` are loose objects; `objects/pack/<64-hex>.pack` are pack files (schema 2.x, §11). An absent object is `cas/missing-object` at read time, a verdict about that object and not a layout violation. |
+| `objects/` | Created by writers. `objects/<hh>/<64-hex>` are loose objects; `objects/pack/<64-hex>.pack` are pack files (schema 2.x and later, §11). An absent object is `cas/missing-object` at read time, a verdict about that object and not a layout violation. |
 | `tmp/` | Created by writers. Orphan staging files are legal and swept by GC; never damage. |
 | `journal.jsonl` | LAZY. Absent = empty journal. An unreadable journal propagates; it never reads as empty. A `load` row may carry `files_before`: `{state: "saved", rescue_ref: "<head>@<serial>"}`, or `state` `"none"` (the directory held nothing to save) or `"untouched"` (no file changed); absent in rows of 0.1.1 and older. |
 | `journal-pending/<encoded-head>.json` | OPTIONAL. A save records its before and after head snapshots and a digest of the preceding journal row here before publishing the head. An unchanged retry uses it to repair the journal when the live snapshots and journal agree. |
@@ -72,7 +72,7 @@ wherever `--store` points).
 | `lock.json` | TRANSIENT. Absent or present (possibly stale or unreadable); presence is never damage. Reclaim rules are in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §4.2. |
 | `restore/restore-intent.json` | OPTIONAL. Present only across an interrupted restore. Pretty-printed JSON with a trailing newline, not canonical. |
 | `restore/restore.guard` | Long-lived once a restore has run, empty, never renamed or removed. Its OS advisory lock is held for the length of a restore (V13). Presence is never damage. |
-| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
+| `gc/<run>/` | OPTIONAL. Present only after GC runs: `decisions.jsonl`, `swept.jsonl`, `done.json`, and (schema 2.x and later) `packs.jsonl` and `removals/`, and `salvage-<pack>.json` only after recovery salvaged a damaged stranded pack (§11.5). Plain JSON rows, not canonical. |
 | `cache/` | Derived and non-authoritative: `ws new`'s tree map (`cache/git-tree-<git tree id>.json`, §12.1). Never evidence about the store; a missing, truncated or foreign cache loads empty. `cache/stat-*.bin` is a stat table older versions wrote; nothing reads it, and it may be deleted. |
 | `workspaces/` | The registry of adopted working trees (§12). |
 
@@ -139,10 +139,10 @@ malformed version in a record or store config is damage.
 
 ### 3.2 Store config (`store.json`)
 
-- `schema_version` is `"2.0"` for new stores; `"1.x"` and `"2.x"` both open.
+- `schema_version` is `"3.0"` for new stores. Majors 1, 2 and 3 open.
   `record_schema_version` stays `"1.0"`. A store may hold packs if and only if
   its major is at least 2 (`StoreConfig::allows_packs`).
-- A well-formed major above 2 is refused as `store/unknown-schema-major`.
+- A well-formed major above 3 is refused as `store/unknown-schema-major`.
   Verify reports `verify/unknown-store-schema` and exits 3. The decoder checks
   for a future version before applying current integrity rules. Otherwise a
   mismatched integrity hash is `store/config-tampered`, even if the version has
@@ -812,7 +812,7 @@ never be lowered or disabled wholesale. A store that exceeds a budget is not
 damaged: the operation refuses naming the role, the limit and the override.
 The table is in [`FS-THREAT-MODEL.md`](FS-THREAT-MODEL.md) §8.
 
-## 11. Pack files (schema 2.x)
+## 11. Pack files (schema 2.x and later)
 
 Small objects are stored in pack files so that a save writes one file and one
 fsync instead of one of each per object. Loose objects remain valid in every
@@ -983,9 +983,13 @@ Tests: `cas/tests/packs.rs :: round_trip_reads_has_size_without_loose`,
 
 ### 11.6 `ckpt upgrade`
 
-A 2.x store is refused by every older binary, so moving forward is a decision,
-and a command. Under the store lock, `ckpt upgrade` first rewrites `store.json`
-to schema 2.0 (durably; a crash leaves the old file or the new one, never a
+New stores use schema 3.0. A normal save keeps the existing store's major.
+Before [upgrading](UPGRADING.md), stop writers, back up the store and update
+each machine. A newly started ckpt 0.1.1 refuses schema 3.0 before it can
+move an automatically saved head with its older undo logic (H219).
+
+Under the store lock, `ckpt upgrade` rewrites a 1.x or 2.x store's `store.json`
+to schema 3.0 (durably; a crash leaves the old file or the new one, never a
 torn one), and with `--repack` then moves small loose objects into packs: packs
 durable, every object read back from its pack and re-hashed, and only then the
 loose files removed. Every step is idempotent; run it again after a crash.
@@ -1190,8 +1194,11 @@ One without a record goes by the head. Tests: `store/tests/gc/workspace_rescue.r
 Codec 1 keeps the whole list of a checkpoint's files in its manifest, as
 `payload.entries`. Codec 2 cuts the same list into parts, each an object of its
 own, so that a checkpoint stores the parts that changed and names the others.
-A reader accepts both, for ever; a save writes codec 2 and never codec 1. The rows are the same in both; so is the
-rest of the payload. The code is `format/src/files_list.rs`.
+Readers accept both codecs. Writers use codec 1 on 1.x and 2.x stores and
+codec 2 on 3.x stores. Upgrading a store leaves existing records untouched.
+Some development builds already wrote codec 2 to 2.x stores. An ordinary
+save cannot make those earlier records readable by ckpt 0.1.1.
+The rows and the rest of the payload are the same in both codecs. The code is `format/src/files_list.rs`.
 
 ### 13.1 Objects
 

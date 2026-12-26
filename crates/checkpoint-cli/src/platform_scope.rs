@@ -120,6 +120,8 @@ const MACOS_VERBS: &[&str] = &[
 /// Why macOS refuses a verb, for the verbs whose reason is known; a verb
 /// not named here gets the general reason.
 const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
+    ("projects", "project registration needs the Linux inventory"),
+    ("cleanup", "on-demand cleanup needs the Linux inventory"),
     ("take", MACOS_WRITES_TREES),
     ("materialize", MACOS_WRITES_TREES),
     (
@@ -227,6 +229,9 @@ pub(crate) fn refuse_unsupported_verbs_on(
     platform: Platform,
     parsed: &ParsedArgs,
 ) -> Result<(), CheckpointError> {
+    if crate::cleanup_inventory::requested(parsed) {
+        return Ok(());
+    }
     match platform {
         Platform::Windows => refuse_on_windows(parsed),
         Platform::MacOs => refuse_on_macos(parsed),
@@ -291,6 +296,16 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
 
 /// Windows: the workspace verbs that delete or replace trees.
 fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
+    if matches!(parsed.command.as_str(), "projects" | "cleanup") {
+        return Err(refusal(
+            UNSUPPORTED_ON_PLATFORM,
+            format!("`ckpt {}` is not supported on Windows yet", parsed.command),
+            JsonObject::from([
+                ("verb", JsonValue::from(parsed.command.as_str())),
+                ("platform", JsonValue::from("windows")),
+            ]),
+        ));
+    }
     if parsed.command == "protect" {
         return Err(refusal(
             UNSUPPORTED_ON_PLATFORM,
@@ -374,6 +389,8 @@ mod tests {
         for words in [
             &["ws"][..],
             &["protect"],
+            &["projects"],
+            &["cleanup"],
             &["ws", "setup-holder-scan"],
             &["ws", "no-such-verb"],
         ] {

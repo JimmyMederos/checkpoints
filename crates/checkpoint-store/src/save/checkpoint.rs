@@ -403,6 +403,11 @@ fn checkpoint_locked<F: VerbClock>(
     // The name gate runs here even though every head-store entry re-gates:
     // an invalid name refuses before ANY read or write.
     let intent = journal_intent::path(&chosen)?;
+    // Old undo/redo can rewind an automatic save (H219). Guard the write
+    // even for callers outside the CLI, before publishing any lanes.
+    if workspace.is_some_and(|w| w.automatic) {
+        publisher.require_protection()?;
+    }
     let journal = CommandJournal::with_publisher(publisher, lock, now.clone())?;
 
     let head_exists = heads.exists(&chosen)?;

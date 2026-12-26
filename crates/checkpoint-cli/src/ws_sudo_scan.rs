@@ -116,7 +116,7 @@ fn replay_with_sudo_scan(argv: &[String]) -> Option<String> {
 
 /// `word` as a POSIX shell reads it: bare when it needs no quoting. A
 /// leading `=` is quoted too (zsh expands `=cmd` to a path).
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     let plain = !word.is_empty()
         && !word.starts_with('=')
         && word

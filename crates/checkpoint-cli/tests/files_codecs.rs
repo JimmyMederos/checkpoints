@@ -106,6 +106,22 @@ impl World {
         tree(&out)
     }
 
+    /// Simulate the schema a previous version used, keeping a valid stamp.
+    fn with_schema(&self, version: &str) {
+        let path = self.store().join("store.json");
+        let mut config = checkpoint_format::parse_json_bytes(&fs::read(&path).unwrap())
+            .unwrap()
+            .into_object()
+            .unwrap();
+        config.set("schema_version", JsonValue::from(version));
+        let stamped = checkpoint_format::stamp_config(&config).unwrap();
+        fs::write(
+            path,
+            checkpoint_format::canonical_bytes(&JsonValue::Object(stamped)).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Every checkpoint's id, and the codec of its files lane.
     fn codecs(&self) -> BTreeMap<String, i64> {
         let store = StoreReader::new(self.store());
@@ -197,12 +213,81 @@ fn every_command_reads_what_codec_1_stored() {
 }
 
 #[test]
+fn an_ordinary_save_keeps_an_old_stores_codec_until_explicit_upgrade() {
+    for version in ["1.0", "2.0"] {
+        let world = World::golden("diff-and-fork");
+        world.with_schema(version);
+        let before = world.codecs();
+        let config = world.store().join("store.json");
+        let original = fs::read(&config).unwrap();
+        world.ok(&["upgrade", "--dry-run"]);
+        for at in 0..80 {
+            fs::write(world.project().join(format!("new-{at}")), format!("{at}")).unwrap();
+        }
+        world.save();
+        let after = world.codecs();
+        assert_eq!(before.len() + 1, after.len());
+        assert!(
+            after.values().all(|codec| *codec == 1),
+            "{version}: {after:?}"
+        );
+        assert_eq!(fs::read(&config).unwrap(), original);
+        assert_eq!(
+            world.store().join("objects/pack").exists(),
+            version == "2.0"
+        );
+        world.ok(&["verify"]);
+        world.ok(&["upgrade"]);
+        assert_eq!(
+            world.codecs(),
+            after,
+            "upgrade must leave records unchanged"
+        );
+        world.save();
+        let latest = world.codecs();
+        assert_eq!(latest.values().filter(|&&codec| codec == 2).count(), 1);
+        world.ok(&["verify"]);
+    }
+}
+
+#[test]
+fn a_newer_supported_minor_is_never_reported_as_downgraded() {
+    let world = World::golden("diff-and-fork");
+    world.with_schema("3.4");
+    let config = world.store().join("store.json");
+    let original = fs::read(&config).unwrap();
+    for args in [&["upgrade", "--dry-run"][..], &["upgrade"]] {
+        let report = world.ok(args);
+        assert!(report.contains("already schema 3.4"), "{report}");
+        assert_eq!(fs::read(&config).unwrap(), original);
+    }
+}
+
+#[test]
+fn a_development_store_with_codec_two_under_schema_two_is_readable_across_upgrade() {
+    let world = World::empty("dev-store");
+    world.ok(&["init"]);
+    fs::write(world.project().join("kept"), "still here").unwrap();
+    world.save();
+    let before = world.codecs();
+    assert_eq!(before.values().copied().collect::<Vec<_>>(), [2]);
+    world.with_schema("2.0");
+    world.ok(&["verify"]);
+    let files = world.files_of("main", "before");
+    world.ok(&["upgrade"]);
+    assert_eq!(world.codecs(), before);
+    world.ok(&["verify"]);
+    assert_eq!(world.files_of("main", "after"), files);
+}
+
+#[test]
 fn a_store_with_both_codecs_is_one_history_to_every_command() {
     let world = World::golden("diff-and-fork");
     let old = world.files_of("main", "old");
     let side = world.files_of("side", "side");
     let v1: Vec<String> = world.codecs().into_keys().collect();
 
+    world.ok(&["upgrade"]);
     // The same files again: the first save in codec 2 is a new checkpoint.
     let main = world.dir.join("old");
     copy_dir(&main, &world.project());
@@ -242,7 +327,7 @@ fn a_store_with_both_codecs_is_one_history_to_every_command() {
             assert_eq!(recovered, world.files_of(&id, &format!("{tag}-{at}")));
         }
     };
-    checked(&world, "loose");
+    checked(&world, "mixed");
 
     // Across the border, both ways round.
     let v1_main = v1.iter().find(|id| world.files_of(id, &id[..8]) == old);

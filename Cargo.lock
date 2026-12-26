@@ -83,7 +83,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "checkpoint-capture"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-cas"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-conformance"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-diff",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-diff"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-format",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-format"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-testdir",
  "ring",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-fs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cap-primitives",
  "cap-std",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-gitread"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-fs",
  "checkpoint-testdir",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-history"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-cas",
  "checkpoint-format",
@@ -199,14 +199,14 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-holder-scan"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-testdir",
 ]
 
 [[package]]
 name = "checkpoint-integrity"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-cas",
  "checkpoint-format",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-reconcile"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",
@@ -231,7 +231,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-recover"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-format",
  "checkpoint-fs",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",
@@ -256,11 +256,11 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-testdir"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "checkpoint-verbs"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "checkpoint-workspace"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "checkpoint-capture",
  "checkpoint-cas",

@@ -209,7 +209,7 @@ pub fn init_store(
 /// same bootstrap, then `schema_version` rewritten to `"1.0"`. Exists so the
 /// loose-only write path (the engine writes 1.x stores exactly as before and
 /// never puts a pack in one) stays testable and reproducible; new stores are
-/// 2.x. An existing store is returned unchanged.
+/// 3.x. An existing store is returned unchanged.
 pub fn init_store_legacy_loose(
     root: &Path,
     project_id: &str,
