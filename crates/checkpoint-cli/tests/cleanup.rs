@@ -440,3 +440,21 @@ fn a_removed_worktrees_save_is_history_even_if_another_tree_reuses_its_path() {
     assert_eq!(text(old, &["checkpoint"]), text(&saved, &["checkpoint"]));
     assert!(argv(old, "recovery_argv").contains(&text(old, &["checkpoint"])));
 }
+
+#[test]
+fn interactive_cleanup_refuses_nonterminal_and_machine_streams() {
+    let w = World::new();
+    for flag in ["-i", "--interactive"] {
+        let plain = Command::new(BIN)
+            .current_dir(&w.main)
+            .args(["cleanup", flag, "."])
+            .output()
+            .unwrap();
+        assert_eq!(plain.status.code(), Some(2));
+        assert!(plain.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&plain.stderr).contains("terminal"));
+        let doc = w.run(&["cleanup", flag, "."], &[2]);
+        assert_eq!(text(&doc, &["code"]), "cli/usage");
+    }
+    w.pristine();
+}

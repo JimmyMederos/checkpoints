@@ -13,7 +13,10 @@ fn number(n: u64) -> Value {
 }
 
 fn command(o: &mut JsonObject, lines: &mut Vec<String>, key: &str, args: &[&str]) {
-    if !args.iter().any(|s| s.chars().any(char::is_control)) {
+    if !args
+        .iter()
+        .any(|s| s.chars().any(crate::render::is_hidden_or_control))
+    {
         lines.push(format!(
             "    {}",
             args.iter()
@@ -112,19 +115,19 @@ pub(super) fn recovery(
 }
 
 #[derive(Default)]
-struct Totals {
-    measured: u64,
-    allocated: u64,
-    output: u64,
+pub(super) struct Totals {
+    pub(super) measured: u64,
+    pub(super) allocated: u64,
+    pub(super) output: u64,
     shared: u64,
-    eligible: u64,
-    handoff: u64,
-    later: u64,
-    rescue: u64,
+    pub(super) eligible: u64,
+    pub(super) handoff: u64,
+    pub(super) later: u64,
+    pub(super) rescue: u64,
 }
 
 impl Totals {
-    fn add(&mut self, r: &Row, f: &inventory::Facts) {
+    pub(super) fn add(&mut self, r: &Row, f: &inventory::Facts) {
         self.measured += 1;
         self.allocated = self.allocated.saturating_add(f.allocated_bytes);
         self.output = self.output.saturating_add(f.output_bytes);
@@ -346,9 +349,8 @@ fn describe(
     opts: Options,
 ) {
     let state = row.verdict();
-    let assessment = row.assessment();
     o.set("verdict", state.into());
-    o.set("assessment", assessment.into());
+    o.set("assessment", row.assessment().into());
     o.set("ownership", row.ownership.into());
     o.set("released", row.released.map_or(Value::Null, Value::from));
     o.set("selection", text(&row.selection));
@@ -373,72 +375,13 @@ fn describe(
     }
     o.set("checkpoint", text(&row.checkpoint));
     o.set("verification", "not_checked".into());
-    let branch = row
-        .branch
-        .as_deref()
-        .or_else(|| row.head.as_deref().and_then(|id| id.get(..12)))
-        .unwrap_or("unknown HEAD");
-    lines.push(format!(
-        "\n{}  {:?}  {:?}  ·  {}",
-        state.replace('_', " "),
-        row.path,
-        branch,
-        assessment.replace('_', " ")
-    ));
-    if let Some(saved) = row.checkpoint.as_deref().and_then(|id| id.get(..12)) {
-        lines.push(format!(
-            "    Last checkpoint {saved}  ·  contents not verified by preview"
-        ));
-    }
+    details(row, lines);
     let Some(f) = &row.facts else {
         o.set("evidence", Value::Null);
         return;
     };
     let mut excluded = Vec::new();
-    let mut signals = Vec::new();
-    if f.merged == Some(true) {
-        signals.push("merged into main checkout");
-    }
-    if f.upstream_gone {
-        signals.push("upstream gone");
-    }
-    if f.staged {
-        signals.push("staged changes");
-    }
-    if let Some(release) = row.released {
-        signals.push(release);
-    }
-    lines.push(format!(
-        "    {} allocated  ·  {} output  ·  {} to save  ·  {} holders  ·  {} idle",
-        bytes(f.allocated_bytes as f64),
-        bytes(f.output_bytes as f64),
-        bytes(f.rescue_bytes as f64),
-        row.held,
-        row.idle.map_or_else(
-            || "unknown".to_string(),
-            checkpoint_workspace::activity::age
-        )
-    ));
-    lines.push(format!(
-        "    {} edited  ·  {} untracked  ·  {} ignored by Git  ·  {} unpushed{}",
-        f.modified,
-        f.untracked,
-        f.ignored,
-        f.unpushed
-            .map_or_else(|| "?".to_string(), |n| n.to_string()),
-        if signals.is_empty() {
-            String::new()
-        } else {
-            format!("  ·  {}", signals.join(", "))
-        }
-    ));
     for ex in &f.excluded {
-        lines.push(format!(
-            "    Excluded {:?}  {}  ({})",
-            ex.path,
-            bytes(ex.allocated_bytes as f64),
-            ex.source.escape_debug()
-        ));
         excluded.push(Value::Object(JsonObject::from([
             ("path", ex.path.as_str().into()),
             ("source", ex.source.as_str().into()),
@@ -488,5 +431,77 @@ fn describe(
             args.push("--sudo-scan");
         }
         command(o, lines, "apply_argv", &args);
+    }
+}
+
+/// The terminal reviewer shows the same evidence as a printed plan, without
+/// printing a second, independently actionable apply command.
+pub(super) fn details(row: &Row, lines: &mut Vec<String>) {
+    let state = row.verdict();
+    let assessment = row.assessment();
+    let branch = row
+        .branch
+        .as_deref()
+        .or_else(|| row.head.as_deref().and_then(|id| id.get(..12)))
+        .unwrap_or("unknown HEAD");
+    lines.push(format!(
+        "\n{}  {:?}  {:?}  ·  {}",
+        state.replace('_', " "),
+        row.path,
+        branch,
+        assessment.replace('_', " ")
+    ));
+    if let Some(saved) = row.checkpoint.as_deref().and_then(|id| id.get(..12)) {
+        lines.push(format!(
+            "    Last checkpoint {saved}  ·  contents not verified by preview"
+        ));
+    }
+    let Some(f) = &row.facts else {
+        return;
+    };
+    let mut signals = Vec::new();
+    if f.merged == Some(true) {
+        signals.push("merged into main checkout");
+    }
+    if f.upstream_gone {
+        signals.push("upstream gone");
+    }
+    if f.staged {
+        signals.push("staged changes");
+    }
+    if let Some(release) = row.released {
+        signals.push(release);
+    }
+    lines.push(format!(
+        "    {} allocated  ·  {} output  ·  {} to save  ·  {} holders  ·  {} idle",
+        bytes(f.allocated_bytes as f64),
+        bytes(f.output_bytes as f64),
+        bytes(f.rescue_bytes as f64),
+        row.held,
+        row.idle.map_or_else(
+            || "unknown".to_string(),
+            checkpoint_workspace::activity::age
+        )
+    ));
+    lines.push(format!(
+        "    {} edited  ·  {} untracked  ·  {} ignored by Git  ·  {} unpushed{}",
+        f.modified,
+        f.untracked,
+        f.ignored,
+        f.unpushed
+            .map_or_else(|| "?".to_string(), |n| n.to_string()),
+        if signals.is_empty() {
+            String::new()
+        } else {
+            format!("  ·  {}", signals.join(", "))
+        }
+    ));
+    for ex in &f.excluded {
+        lines.push(format!(
+            "    Excluded {:?}  {}  ({})",
+            ex.path,
+            bytes(ex.allocated_bytes as f64),
+            ex.source.escape_debug()
+        ));
     }
 }

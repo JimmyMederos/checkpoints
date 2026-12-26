@@ -1,6 +1,7 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
 mod apply;
+mod interactive;
 mod plan;
 mod view;
 
@@ -40,8 +41,15 @@ struct Options {
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let mut paths = parsed.positional.as_slice();
+    let interactive = parsed.flag_bool("interactive");
     let action = match paths.split_first() {
         Some((cmd, rest)) if matches!(cmd.as_str(), "plan" | "history" | "apply") => {
+            if interactive {
+                return Err(error(
+                    "cli/usage",
+                    "use ckpt cleanup -i without a subcommand",
+                ));
+            }
             paths = rest;
             cmd.as_str()
         }
@@ -69,6 +77,9 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         sudo_scan,
         handoff,
     };
+    if interactive {
+        return interactive::run(parsed, paths, opts, &mut std::io::stdin().lock(), stdout);
+    }
     if action == "apply" {
         if !yes
             || paths.is_empty()

@@ -1,0 +1,205 @@
+//! A compact page uses stable row numbers. Only details and review show
+//! complete paths. No cursor movement or terminal mode changes.
+use super::*;
+use std::cmp::Reverse;
+
+impl Screen<'_> {
+    pub(super) fn sort_by(&mut self, order: &str) {
+        let rows = &self.plan.rows;
+        self.sort = match order {
+            "space" => {
+                self.order.sort_unstable_by_key(|&i| {
+                    (
+                        Reverse(rows[i].facts.as_ref().map(|f| f.allocated_bytes)),
+                        i,
+                    )
+                });
+                "space"
+            }
+            "idle" => {
+                self.order
+                    .sort_unstable_by_key(|&i| (Reverse(rows[i].idle), i));
+                "idle"
+            }
+            _ => {
+                self.order.sort_unstable();
+                "ready"
+            }
+        };
+    }
+
+    fn style(&self, code: &str, label: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{label}\x1b[0m")
+        } else {
+            label.into()
+        }
+    }
+
+    pub(super) fn show(&self, opts: Options, out: &mut impl Write) -> io::Result<()> {
+        let mut total = view::Totals::default();
+        let mut peak = 0;
+        for row in &self.plan.rows {
+            if let Some(f) = &row.facts {
+                total.add(row, f);
+                peak = peak.max(f.output_bytes);
+            }
+        }
+        writeln!(
+            out,
+            "\n{}   {} measured   {} on disk   {} detected output",
+            self.style("1", "WORKTREE CLEANUP"),
+            total.measured,
+            bytes(total.allocated as f64),
+            bytes(total.output as f64)
+        )?;
+        writeln!(
+            out,
+            "Ready output {}   Handoff required {}   Minimum idle {}",
+            bytes(total.eligible as f64),
+            bytes(total.handoff as f64),
+            age(opts.idle)
+        )?;
+        if self.plan.incomplete() {
+            writeln!(out, "Incomplete scan. Unknown trees cannot be selected.")?;
+        }
+        for (path, why) in &self.plan.unavailable {
+            writeln!(out, "Unavailable {path:?}  {why:?}")?;
+        }
+        for repo in &self.plan.projects {
+            for why in &repo.errors {
+                writeln!(out, "Check {:?}  {why:?}", repo.project.dir)?;
+            }
+        }
+        if self.order.is_empty() {
+            writeln!(out, "No linked worktrees to show. Use h for saved history.")?;
+        } else {
+            let header = format!(
+                "{:>4}     {:<20} {:>9} {:>9}        {:>5}  DECISION",
+                "#", "PROJECT/WORKTREE", "ON DISK", "OUTPUT", "IDLE"
+            );
+            writeln!(out, "\n{}", self.style("1", &header))?;
+            for &i in self.order.iter().skip(self.page * PAGE).take(PAGE) {
+                let row = &self.plan.rows[i];
+                let label = self.label(row);
+                let (color, verdict) = decision(row);
+                let mark = if self.selected.contains(&i) {
+                    self.style("1;36", "[x]")
+                } else if row.selection.is_some() {
+                    "[ ]".into()
+                } else {
+                    " - ".into()
+                };
+                let (size, output, bar) = match &row.facts {
+                    Some(f) => {
+                        let n = (u128::from(f.output_bytes) * 6).div_ceil(u128::from(peak.max(1)))
+                            as usize;
+                        (
+                            bytes(f.allocated_bytes as f64),
+                            bytes(f.output_bytes as f64),
+                            format!("{}{}", "█".repeat(n), "·".repeat(6 - n)),
+                        )
+                    }
+                    None => ("?".into(), "?".into(), "      ".into()),
+                };
+                let idle = row.idle.map_or_else(
+                    || "?".to_string(),
+                    |d| age(d).split_whitespace().next().unwrap_or("?").to_string(),
+                );
+                writeln!(
+                    out,
+                    "{:>4} {mark} {label:<20} {size:>9} {output:>9} {} {idle:>5}  {}",
+                    i + 1,
+                    self.style(color, &bar),
+                    self.style(color, verdict)
+                )?;
+            }
+            let pages = self.order.len().div_ceil(PAGE);
+            let page = if pages > 1 {
+                format!("   n/p page {}/{}", self.page + 1, pages)
+            } else {
+                String::new()
+            };
+            writeln!(
+                out,
+                "\nOrder [{}]  ready / space / idle{page}   Row number for details",
+                self.sort
+            )?;
+            if !opts.sudo_scan
+                && self.plan.rows.iter().any(|r| {
+                    r.reasons
+                        .iter()
+                        .any(|e| e.code == "stale/process-unreadable")
+                })
+            {
+                writeln!(out,"Process check incomplete. See ckpt ws setup-holder-scan --help and --sudo-scan.")?;
+            }
+        }
+        if !self.selected.is_empty() {
+            self.selection_totals(out)?;
+        }
+        writeln!(
+            out,
+            "s 1,2 toggle   x clear   a review   h history   r rescan   Enter list   q quit"
+        )
+    }
+
+    fn label(&self, row: &Row) -> String {
+        let project = &self.plan.projects[row.project].project.dir;
+        let root = project.file_name().unwrap_or_default().to_string_lossy();
+        let tree = Path::new(&row.path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let name = crate::render::one_line(&format!("{root}/{tree}"));
+        let count = name.chars().count();
+        if count <= 20 {
+            name
+        } else {
+            format!(
+                "{}…{}",
+                name.chars().take(8).collect::<String>(),
+                name.chars().skip(count - 11).collect::<String>()
+            )
+        }
+    }
+
+    pub(super) fn selection_totals(&self, out: &mut impl Write) -> io::Result<()> {
+        let mut totals = view::Totals::default();
+        for &i in &self.selected {
+            let row = &self.plan.rows[i];
+            if let Some(f) = &row.facts {
+                totals.add(row, f);
+            }
+        }
+        writeln!(
+            out,
+            "\n{}  ·  {} output now  ·  {} to save  ·  up to {} after purge",
+            self.style("1;36", &format!("{} selected", self.selected.len())),
+            bytes(totals.output as f64),
+            bytes(totals.rescue as f64),
+            bytes(totals.later as f64)
+        )
+    }
+}
+
+fn decision(row: &Row) -> (&'static str, &'static str) {
+    let edits = row.assessment() == "review_work";
+    match row.verdict() {
+        "candidate" => ("32", if edits { "Ready + work" } else { "Ready" }),
+        "handoff_required" => ("33", if edits { "Handoff + work" } else { "Handoff" }),
+        "cannot_tell" => ("33", "Unknown"),
+        "in_progress" => ("36", "History"),
+        _ if row.held > 0 => ("2", "In use"),
+        _ if row.facts.as_ref().is_some_and(|f| f.staged) => ("2", "Staged"),
+        _ if row
+            .facts
+            .as_ref()
+            .is_some_and(|f| f.unpushed.is_some_and(|n| n > 0)) =>
+        {
+            ("2", "Unpushed")
+        }
+        _ if row.assessment() == "active" => ("2", "Active"),
+        _ => ("2", "Keep"),
+    }
+}

@@ -37,6 +37,7 @@ pub(super) const CLEANUP: Verb = Verb {
     summary: "inspect agent worktrees and quarantine selected ones (Linux)",
     usage: &[
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan]",
         "ckpt cleanup history [<project>...] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
@@ -46,12 +47,20 @@ the list is empty. Plan and history write nothing. The main checkout
 is excluded. Estimates count allocated blocks of single-link files.
 A merged branch or an idle directory is only evidence for review.
 
+Use -i at a terminal to inspect, sort and select numbered rows. Review
+the full paths and exclusions before confirming. Nothing starts selected.
+Use h for recovery commands, r to refresh and q to quit.
+
 Stop writers and review exclusions first. Apply checks the selected IDs
 again. If needed it creates a private store and saves the project once.
 It saves and verifies working files, quarantines the tree and removes
 excluded output. Remaining files stay for at least 24 hours, until a
 separate purge. Concurrent writes can still race the last check.",
     flags: &[
+        (
+            "-i, --interactive",
+            "review and confirm selections in the terminal",
+        ),
         ("--json", "machine-readable report with recovery commands"),
         (
             "--idle <age>",
@@ -74,6 +83,7 @@ separate purge. Concurrent writes can still race the last check.",
     exit: "1 for a refused selection, 3 for incomplete inspection.",
     examples: &[
         "ckpt cleanup .",
+        "ckpt cleanup -i",
         "ckpt cleanup plan --json",
         "ckpt cleanup history",
     ],

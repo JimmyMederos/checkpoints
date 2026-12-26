@@ -30,6 +30,7 @@ repository, even if every worktree was created by another tool.
 ckpt cleanup .                       # inspect this project once
 ckpt projects add ~/src/api ~/src/web
 ckpt cleanup                         # discover their current worktrees
+ckpt cleanup -i                      # sort, inspect and select at a terminal
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
@@ -38,8 +39,11 @@ no saves. The preview shows build output, edits, ignored files, staged
 drafts, local commits and signs a worktree is still in use. It leaves the
 main checkout out of cleanup.
 
-Review the exclusions and stop writers before using a printed
-`cleanup apply` command. Only the selected worktrees enter quarantine.
+In `ckpt cleanup -i`, type a row number to see its full path, working
+changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or
+`q` to quit. Nothing starts selected. Stop writers before you confirm.
+You can also use the `cleanup apply` commands from a plain preview.
+Only the selected worktrees enter quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes
 immediately.** The other working files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.

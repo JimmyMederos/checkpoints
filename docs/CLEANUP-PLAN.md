@@ -33,6 +33,43 @@ uses the current repository. It never searches your home directory.
 Registration makes no backups. To have a save **before** another tool
 deletes a worktree, use [protect](CLI.md#every-worktree-of-a-project-ckpt-protect).
 
+## Review worktrees in the terminal
+
+```sh
+ckpt cleanup -i                     # registered projects or the current one
+ckpt cleanup -i ~/src/api --idle 7d
+```
+
+Type a command and press Enter. Each bar shows a worktree's detected
+output relative to the largest one in the scan. **On disk** includes the
+files a rescue would keep. A question mark means no measurement is available.
+
+| Input | Action |
+| --- | --- |
+| A row number | Show the full path, branch or commit, Git evidence, exclusions and reasons. |
+| `space`, `idle`, `ready` | Show largest allocation first, longest idle first or return to the original order. Numbers stay with their worktrees. |
+| `n`, `p` | Next or previous page. Enter alone returns to the list. |
+| `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
+| `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
+| `a` | Review every selected path and exclusion before confirming. |
+| `h`, `q` | Read history and recovery commands, or quit. |
+
+Nothing starts selected. `[ ]` marks a selectable row, `[x]` a selected one.
+The `+ work` label calls attention to changes or extra files. Check the
+full paths before confirming, since the list shortens long labels.
+The selected totals separate excluded output removed immediately, the
+logical size of the rescue and the estimate for a later purge.
+
+Stop all writers. For worktrees needing owner approval, type `handoff`
+only if you control all the named trees and their work is finished. The
+final prompt requires `yes`. Enter alone cancels at either prompt. After
+confirmation, ckpt rescans and checks the original IDs before writing.
+It prints the result and recovery commands, then exits. Use `h` on a
+subsequent run or `ckpt cleanup history` to find the recovery commands again.
+
+Both standard input and output must be terminals. Set `NO_COLOR` for plain
+output. For a script or desktop client, use the [JSON commands](CLI.md#project-registration-and-cleanup-on-linux).
+
 ## Read the preview
 
 ```sh

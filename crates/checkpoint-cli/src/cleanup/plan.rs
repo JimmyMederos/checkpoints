@@ -47,7 +47,7 @@ pub(super) struct Row {
 }
 
 impl Repo {
-    fn discover(project: Project, history: bool) -> Self {
+    pub(super) fn discover(project: Project, history: bool) -> Self {
         let mut errors = Vec::new();
         let mut records = Vec::new();
         let store = project.dir.join(DEFAULT_STORE_DIR);

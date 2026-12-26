@@ -183,7 +183,7 @@ fn verify_error(error: CliError) -> CliError {
     }
 }
 
-fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
+fn dispatch(argv: &[String], stdout: &mut impl Write, can_prompt: bool) -> Result<i32, CliError> {
     let (parsed, boolean_error) = args::parse_for_dispatch(argv)?;
     // Before the flags: those it took are gone too.
     if parsed.command == "restore" {
@@ -238,6 +238,14 @@ fn dispatch(argv: &[String], stdout: &mut impl Write) -> Result<i32, CliError> {
 
     if let Some(error) = boolean_error {
         return Err(error.into());
+    }
+
+    if parsed.flag_bool("interactive") && !can_prompt {
+        return Err(refusal(
+            "cli/usage",
+            "interactive cleanup needs a terminal on stdin and stdout. Omit -i for --json or redirected output",
+            JsonObject::new(),
+        ).into());
     }
 
     if known_command && parsed.flag_bool("dry-run") && parsed.flag_bool("yes") {
@@ -555,9 +563,20 @@ fn into_io(err: std::io::Error) -> CliError {
 /// refusal envelope (see [`refusal`]) on a refusal. Without `--json` output
 /// streams as it is produced and a refusal is a plain line on stderr.
 pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+    run_streams(argv, stdout, stderr, false)
+}
+
+// Only the process entry point may prompt. A library caller supplying
+// arbitrary output writers must never read answers from the user's tty.
+fn run_streams(
+    argv: &[String],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    can_prompt: bool,
+) -> i32 {
     let mut stdout = Output::new(stdout);
     let mut stderr = Output::new(stderr);
-    let code = run_verb(argv, &mut stdout, &mut stderr);
+    let code = run_verb(argv, &mut stdout, &mut stderr, can_prompt);
     // Warnings raised after a verb's work was done (a lock release that could
     // not take its guard) never change the result, but they are not silent.
     for warning in checkpoint_store::take_late_warnings() {
@@ -566,18 +585,23 @@ pub fn run_with(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Writ
     code
 }
 
-fn run_verb(argv: &[String], stdout: &mut impl Write, stderr: &mut impl Write) -> i32 {
+fn run_verb(
+    argv: &[String],
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    can_prompt: bool,
+) -> i32 {
     if let Some(code) = version::answer(argv, stdout, stderr) {
         return code;
     }
     if !refusal::json_requested(argv) {
-        return match dispatch(argv, stdout) {
+        return match dispatch(argv, stdout, can_prompt) {
             Ok(code) => code,
             Err(err) => refusal::report_text(&err, stdout, stderr),
         };
     }
     let mut held: Vec<u8> = Vec::new();
-    match dispatch(argv, &mut held) {
+    match dispatch(argv, &mut held, false) {
         Ok(code) => {
             if let Err(err) = stdout.write_all(&held).and_then(|()| stdout.flush()) {
                 let _ = writeln!(stderr, "ckpt: could not write to stdout: {err}");
@@ -635,7 +659,9 @@ pub fn run_os(args: Vec<std::ffi::OsString>) -> i32 {
 
 /// Run the CLI against the process streams.
 pub fn run(argv: &[String]) -> i32 {
+    use std::io::IsTerminal;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
-    run_with(argv, &mut stdout, &mut stderr)
+    let can_prompt = stdout.is_terminal() && std::io::stdin().is_terminal();
+    run_streams(argv, &mut stdout, &mut stderr, can_prompt)
 }

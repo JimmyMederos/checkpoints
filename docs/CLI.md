@@ -1672,7 +1672,23 @@ recorded when it began.
 
 [The cleanup guide](CLEANUP-PLAN.md) covers the commands, estimates,
 handoff and recovery. They use the default store under each main checkout.
-`--store` does not apply to these commands. All accept `--json`.
+`--store` does not apply to these commands. All noninteractive forms accept
+`--json`.
+
+`ckpt cleanup -i [<dir>...]` (also `--interactive`) is a
+[terminal reviewer](CLEANUP-PLAN.md#review-worktrees-in-the-terminal).
+It accepts `--idle` and `--sudo-scan`. Combining it with a subcommand,
+`--json`, `--root`, `--handoff` or `--yes` is a usage error, as is redirecting
+standard input or output. Quitting an incomplete preview returns 3.
+After confirmation the usual apply results and exit codes apply.
+
+Clients should use the commands below. Display the reported estimates and
+reasons. Keep the opaque selection ID with each row across sorting and
+filtering. Discard selections on refresh. Ask for explicit owner consent
+when required and use a separate final confirmation. Pass only the chosen
+IDs to apply. Use the same project scope and options as the preview.
+For explicit paths spanning several projects, group IDs by project and
+use `--root` for each group. Present partial results even on a nonzero exit.
 
 - `projects add <dir>...`, `projects [list]` and `projects remove <dir>...`
   return schema 1, the action, a changed count and project rows. Add and

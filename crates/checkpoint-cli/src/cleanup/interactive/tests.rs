@@ -1,0 +1,186 @@
+use super::*;
+use checkpoint_testdir::TestDir;
+
+fn options() -> Options {
+    Options {
+        idle: stale::DEFAULT_IDLE,
+        sudo_scan: false,
+        handoff: false,
+    }
+}
+
+fn fixture() -> Plan {
+    let dir = TestDir::new("cleanup-screen");
+    let root = dir.join("my-project");
+    let project = Project {
+        dir: root.clone(),
+        common: root.join(".git"),
+    };
+    let rows = (0..12)
+        .map(|i| {
+            let blocked = i == 2;
+            let handoff = i == 1;
+            let output = (i as u64 + 1) * 1024;
+            Row {
+                project: 0,
+                path: format!("/work/tree-{}", i + 1),
+                branch: Some(format!("topic-{i}")),
+                head: None,
+                record: None,
+                ownership: if handoff { "external" } else { "managed" },
+                released: (!handoff).then_some("explicit"),
+                reasons: if blocked {
+                    vec![plan::Reason {
+                        code: "ws/reclaim-staged",
+                        message: "staged draft".into(),
+                        unknown: false,
+                    }]
+                } else {
+                    vec![]
+                },
+                facts: Some(inventory::Facts {
+                    allocated_bytes: output + 512,
+                    output_bytes: output,
+                    rescue_bytes: 512,
+                    staged: blocked,
+                    untracked: u64::from(handoff),
+                    unpushed: Some(0),
+                    excluded: vec![inventory::Excluded {
+                        path: "target".into(),
+                        source: "cachedir-tag".into(),
+                        allocated_bytes: output,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                idle: Some(Duration::from_secs(if handoff { 864_000 } else { 86_400 })),
+                checkpoint: None,
+                selection: (!blocked).then(|| format!("tree-{i:024x}")),
+                held: 0,
+                unreadable: Some(0),
+            }
+        })
+        .collect();
+    Plan {
+        projects: vec![plan::Repo::discover(project, true)],
+        rows,
+        unavailable: vec![],
+    }
+}
+
+fn session(plan: &Plan, commands: &str) -> (Next, String) {
+    let mut out = Vec::new();
+    let result = Screen::new(plan, false)
+        .browse(&[], options(), &mut commands.as_bytes(), &mut out)
+        .unwrap();
+    (result, String::from_utf8(out).unwrap())
+}
+
+#[test]
+fn stable_numbers_across_pages_and_sort_orders() {
+    let plan = fixture();
+    let mut screen = Screen::new(&plan, false);
+    screen.toggle("1,12").unwrap();
+    screen.sort_by("space");
+    assert_eq!(screen.order[0], 11);
+    screen.sort_by("idle");
+    assert_eq!(screen.order[0], 1);
+    screen.sort_by("ready");
+    assert_eq!(screen.order[0], 0);
+    let mut out = Vec::new();
+    let result = screen
+        .browse(
+            &[],
+            options(),
+            &mut &b"n\np\nidle\nspace\na\nyes\n"[..],
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        Next::Apply {
+            ids: vec![format!("tree-{:024x}", 0), format!("tree-{:024x}", 11)],
+            handoff: false
+        }
+    );
+    let output = String::from_utf8(out).unwrap();
+    assert!(output.contains("page 2/2"));
+    assert!(output.contains("13.0 KiB output now"));
+    assert!(!output.contains("Type handoff"));
+    assert!(!output.contains("ckpt cleanup apply"));
+}
+
+#[test]
+fn blocked_duplicate_and_out_of_range_numbers_never_partly_select() {
+    let plan = fixture();
+    let mut screen = Screen::new(&plan, false);
+    screen.toggle("1").unwrap();
+    for bad in ["0", "1 2 3", "2,2", "2 13", "1 2 garbage", "*", "1-2", ","] {
+        assert!(screen.toggle(bad).is_err());
+        assert_eq!(screen.selected, BTreeSet::from([0]));
+    }
+    let (action, out) = session(&plan, "3\ns 1,3\na\nyes\nq\n");
+    assert_eq!(action, Next::Quit);
+    assert!(out.contains("staged draft"));
+    assert!(out.contains("Selection unchanged"));
+    assert!(!out.contains("Type yes"));
+}
+
+#[test]
+fn full_review_and_owner_confirmation_precede_apply() {
+    let plan = fixture();
+    let (next, log) = session(&plan, "s 1 2\na\nhandoff\nyes\n");
+    assert_eq!(
+        next,
+        Next::Apply {
+            ids: vec![format!("tree-{:024x}", 0), format!("tree-{:024x}", 1)],
+            handoff: true
+        }
+    );
+    let review = log.split_once("REVIEW").unwrap().1;
+    let (before, after) = review.split_once("Type handoff").unwrap();
+    for required in [
+        "/work/tree-1",
+        "/work/tree-2",
+        "1 untracked",
+        "Excluded \"target\"",
+        "DELETED IMMEDIATELY",
+        "main project",
+        "Owner handoff required for row 2",
+    ] {
+        assert!(before.contains(required), "{before}");
+    }
+    assert!(after.contains("Type yes"));
+}
+
+#[test]
+fn cancellation_refresh_eof_and_partial_lines_never_approve() {
+    let plan = fixture();
+    for script in [
+        "",
+        "yes\n",
+        "s 1\nq\n",
+        "s 1\nx\na\nyes\n",
+        "s 1\na\n",
+        "s 1\na\nyes",
+        "s 1\na\n\nq\n",
+        "s 2\na\nyes\nyes\n",
+        "s 2\na\nhandoff\n",
+        "s 2\na\nhandoff\nno\na\nyes\n",
+        "s 1\ns 1\na\nyes\n",
+    ] {
+        assert_eq!(session(&plan, script).0, Next::Quit, "{script:?}");
+    }
+    assert_eq!(session(&plan, "s 1\nr\na\nyes\n").0, Next::Refresh);
+}
+
+#[test]
+fn row_text_cannot_drive_the_terminal() {
+    let mut plan = fixture();
+    plan.rows[0].path = "/tmp/tree\x1b[2J\nfake".into();
+    plan.rows[0].branch = Some("a\u{202e}b".into());
+    let (_, out) = session(&plan, "1\nq\n");
+    assert!(!out.contains(['\x1b', '\u{202e}']));
+    assert!(!out.contains("\nfake"));
+    assert!(out.contains("tree"));
+}
