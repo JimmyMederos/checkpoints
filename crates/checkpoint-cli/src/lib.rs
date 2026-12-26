@@ -41,6 +41,7 @@ pub mod answers;
 pub mod args;
 #[cfg(target_os = "linux")]
 mod cleanup;
+mod cleanup_inventory;
 mod diff_verb;
 mod discover;
 pub mod emit;
@@ -291,6 +292,7 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
         #[cfg(target_os = "linux")]
         "projects" => projects::cmd_projects(parsed, stdout),
+        "cleanup" if cleanup_inventory::requested(parsed) => cleanup_inventory::run(parsed, stdout),
         #[cfg(target_os = "linux")]
         "cleanup" => cleanup::cmd_cleanup(parsed, stdout),
         "protect" => protect_verb::cmd_protect(parsed, stdout),

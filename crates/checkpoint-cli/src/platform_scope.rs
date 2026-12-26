@@ -229,6 +229,9 @@ pub(crate) fn refuse_unsupported_verbs_on(
     platform: Platform,
     parsed: &ParsedArgs,
 ) -> Result<(), CheckpointError> {
+    if crate::cleanup_inventory::requested(parsed) {
+        return Ok(());
+    }
     match platform {
         Platform::Windows => refuse_on_windows(parsed),
         Platform::MacOs => refuse_on_macos(parsed),

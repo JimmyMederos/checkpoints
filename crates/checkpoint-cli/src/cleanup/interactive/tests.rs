@@ -214,3 +214,24 @@ fn suggestions_require_release_output_and_no_work_and_never_override_explicit_ma
     );
     assert_eq!(session(&plan, "suggest\na\n\nq\n").0, Next::Quit);
 }
+
+#[test]
+fn desktop_picks_are_all_or_nothing_and_still_need_review() {
+    let mut plan = fixture();
+    let mut screen = Screen::new(&plan, false);
+    let first = format!("tree-{:024x}", 0);
+    let second = format!("tree-{:024x}", 1);
+    assert!(screen.preselect(&format!("{first},{first}")).is_err());
+    assert!(screen
+        .preselect(&format!("{first},tree-{:024x}", 2))
+        .is_err());
+    assert!(screen.selected.is_empty());
+    assert!(screen.preselect(&format!("{second},{first}")).is_ok());
+    assert_eq!(screen.selected, BTreeSet::from([0, 1]));
+    assert!(screen
+        .review(&mut &b"\n"[..], &mut Vec::new())
+        .unwrap()
+        .is_none());
+    plan.rows[1].selection = Some(first.clone());
+    assert!(Screen::new(&plan, false).preselect(&first).is_err());
+}

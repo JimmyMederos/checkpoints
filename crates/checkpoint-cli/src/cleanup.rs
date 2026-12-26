@@ -45,6 +45,11 @@ struct Options {
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let mut paths = parsed.positional.as_slice();
     let interactive = parsed.flag_bool("interactive");
+    if let Some(picks) = parsed.flag("pick") {
+        if !interactive || !picks.split(',').all(valid_selection) {
+            return Err(error("cli/usage", "use cleanup -i --pick <id>[,<id>...]"));
+        }
+    }
     let action = match paths.split_first() {
         Some((cmd, rest)) if matches!(cmd.as_str(), "plan" | "history" | "apply") => {
             if interactive {
@@ -122,6 +127,17 @@ fn valid_selection(id: &str) -> bool {
         .is_some_and(|hash| hash.len() == 24 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn selection_index(plan: &Plan, id: &str) -> Result<usize, CliError> {
+    let mut matching = plan
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.selection.as_deref() == Some(id));
+    matching.next().filter(|_| matching.next().is_none()).map(|(i,_)| i).ok_or_else(|| {
+        error("cleanup/changed", format!("{id} no longer matches exactly one eligible worktree. Preview again with the same projects and options"))
+    })
+}
+
 enum Outcome {
     Trim(checkpoint_workspace::reclaim::delete::Removed),
     Quarantine(Box<checkpoint_workspace::reclaim::ReclaimReport>),
@@ -138,13 +154,7 @@ fn execute(
     // permission. Each tree is still checked again when its turn comes.
     let mut selected = Vec::new();
     for id in ids {
-        let mut matching = plan
-            .rows
-            .iter()
-            .filter(|r| r.selection.as_ref() == Some(id));
-        let row = matching.next().filter(|_| matching.next().is_none()).ok_or_else(|| {
-            error("cleanup/changed", format!("{id} no longer matches exactly one eligible worktree. Preview again with the same projects and options"))
-        })?;
+        let row = &plan.rows[selection_index(plan, id)?];
         if row.handoff() && !opts.handoff {
             return Err(error(
                 "cleanup/handoff-required",

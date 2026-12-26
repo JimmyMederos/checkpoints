@@ -36,14 +36,18 @@ pub(super) const CLEANUP: Verb = Verb {
     group: Group::Workspaces,
     summary: "inspect agent worktrees and quarantine selected ones (Linux)",
     usage: &[
+        "ckpt cleanup inventory <project> [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
-        "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan]",
+        "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
         "                 [--output-only] (also for plan and apply)",
         "ckpt cleanup history [<project>...] [--find <text>] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
-    about: "Without paths, inspect registered projects or the current repository if
+    about: "Inventory measures logical bytes on Linux, Windows and macOS. It cannot
+authorize cleanup. The other modes are Linux only.
+
+Without paths, inspect registered projects or the current repository if
 the list is empty. Plan and history write nothing. The main checkout
 is excluded. Estimates count allocated blocks of single-link files.
 A merged branch or an idle directory is only evidence for review.
@@ -70,6 +74,10 @@ separate purge. Concurrent writes can still race the last check.",
         (
             "--output-only",
             "remove only detected output and leave the tree in place",
+        ),
+        (
+            "--pick <ids>",
+            "preselect comma-separated preview IDs in -i, still requires confirmation",
         ),
         (
             "--find <text>",

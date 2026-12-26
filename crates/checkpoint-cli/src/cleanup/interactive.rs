@@ -19,12 +19,21 @@ pub(super) fn run(
 ) -> Result<i32, CliError> {
     let color = std::env::var_os("NO_COLOR").is_none()
         && std::env::var("TERM").is_ok_and(|term| !term.is_empty() && term != "dumb");
+    let mut picks = parsed.flag("pick");
     loop {
         writeln!(out, "Scanning linked worktrees...")?;
         out.flush()?;
         let plan = scan(paths, opts, out)?.with_context(parsed)?;
         let mut screen = Screen::new(&plan, color);
         screen.output_only = opts.output_only;
+        if let Some(ids) = picks.take() {
+            screen.preselect(ids)?;
+            writeln!(
+                out,
+                "{} marked for review. No changes made.",
+                screen.selected.len()
+            )?;
+        }
         match screen.browse(paths, opts, input, out)? {
             Next::Quit => return Ok(if plan.incomplete() { 3 } else { 0 }),
             Next::Refresh => writeln!(out, "Refreshing. Selections cleared.")?,
@@ -93,6 +102,17 @@ impl<'a> Screen<'a> {
             color,
             output_only: false,
         }
+    }
+
+    fn preselect(&mut self, ids: &str) -> Result<(), CliError> {
+        let mut selected = BTreeSet::new();
+        for id in ids.split(',') {
+            if !selected.insert(selection_index(self.plan, id)?) {
+                return Err(error("cli/usage", "--pick needs distinct IDs"));
+            }
+        }
+        self.selected = selected;
+        Ok(())
     }
 
     fn index(&self, token: &str) -> Option<usize> {

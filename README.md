@@ -35,6 +35,9 @@ ckpt cleanup -i --output-only        # keep worktrees, remove detected output
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
+On Windows and macOS, run `ckpt cleanup inventory .` to see linked
+worktrees and logical file sizes. Only Linux offers cleanup decisions.
+
 Registration remembers the repositories. It starts no service and makes
 no saves. The preview shows build output, edits, ignored files, staged
 drafts, local commits and signs a worktree is still in use. It leaves the

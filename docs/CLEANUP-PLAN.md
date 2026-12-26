@@ -8,6 +8,21 @@ ckpt cleanup .                    # read-only preview of one repository
 ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
+## Measure from a desktop client
+
+On Linux, Windows and macOS, `ckpt cleanup inventory . --json` lists the
+linked worktrees of one repository, including the size of files under
+excluded roots. These are logical bytes, including separate counts of hard
+links. They cannot predict free space. Missing sizes are null and an
+incomplete inventory exits 3. There is no activity check, selection ID or
+cleanup permission.
+
+On Linux a client can pass IDs from a fresh plan back to
+`ckpt cleanup -i . --pick <id>,<id>` in the project directory. Use the same
+mode and options. Missing, changed or duplicate selections stop the review.
+The terminal still asks the owner for any handoff and requires confirmation.
+Refreshing clears all marks, including those from the client.
+
 ## Keep the worktree, clear its output
 
 ```sh
@@ -68,7 +83,8 @@ files a rescue would keep. A question mark means no measurement is available.
 | `space`, `idle`, `ready` | Show largest allocation first, longest idle first or return to the original order. Numbers stay with their worktrees. |
 | `n`, `p` | Next or previous page. Enter alone returns to the list. |
 | `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
-| `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |\n| `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
+| `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |
+| `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
 | `a` | Review every selected path and exclusion before confirming. |
 | `h`, `h text`, `q` | Read history, search it or quit. |
 
@@ -222,7 +238,8 @@ from racing the last check.
 
 ```sh
 ckpt cleanup history
-ckpt cleanup history --find topic\nckpt cleanup history ~/src/api --json
+ckpt cleanup history --find topic
+ckpt cleanup history ~/src/api --json
 ```
 
 Search matches a path, branch, commit, workspace ID or save ID, ignoring
