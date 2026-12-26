@@ -319,7 +319,9 @@ jobs:
         # Apple silicon runs the same steps in the macos-arm64 job below.
         runner: [macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    # One APFS pass took 51 minutes on a slow Intel runner. Allow for the
+    # build and two complete passes on the same machine.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
