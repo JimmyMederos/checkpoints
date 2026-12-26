@@ -18,6 +18,7 @@ pub(super) struct Repo {
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub context: Option<context::Source>,
     pub projects: Vec<Repo>,
     pub unavailable: Vec<(String, String)>,
     pub rows: Vec<Row>,
@@ -30,6 +31,7 @@ pub(super) struct Reason {
 }
 
 pub(super) struct Row {
+    pub signals: context::Signals,
     pub project: usize,
     pub path: String,
     pub branch: Option<String>,
@@ -141,6 +143,7 @@ impl Plan {
 impl Row {
     fn new(project: usize, path: String, record: Option<Record>) -> Self {
         Self {
+            signals: context::Signals::default(),
             project,
             path,
             branch: None,
@@ -166,7 +169,7 @@ impl Row {
         });
     }
 
-    fn problem(&mut self, code: &'static str, message: impl Into<String>) {
+    pub(super) fn problem(&mut self, code: &'static str, message: impl Into<String>) {
         self.selection = None;
         self.reasons.push(Reason {
             code,
@@ -253,6 +256,7 @@ impl Row {
         self.verdict() == "candidate"
             && self.output_bytes() > 0
             && self.assessment() == "likely_finished"
+            && !self.signals.pulls.iter().any(|(_, state)| state == "OPEN")
     }
 
     fn priority(&self) -> u8 {

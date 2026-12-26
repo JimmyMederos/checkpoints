@@ -1691,6 +1691,11 @@ overlap. Apply returns `filesystems` with measured `available_before`,
 `available_after` and signed `change_bytes` (null for unknown). Concurrent
 activity affects these readings. Output-only success is `output_removed`.
 
+On Linux an optional `--context <absolute-file>` for plan, interactive
+review and apply supplies [session and pull request observations](CLEANUP-PLAN.md#agent-and-pull-request-context)
+for one project. Each plan row reports `agent`, `session_state` and
+`pull_requests`. External observations cannot authorize a cleanup.
+
 Clients should use the commands below. Display the reported estimates and
 reasons. Keep the opaque selection ID with each row across sorting and
 filtering. Discard selections on refresh. Ask for explicit owner consent

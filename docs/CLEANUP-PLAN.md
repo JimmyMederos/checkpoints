@@ -139,6 +139,46 @@ can inspect those processes when explicitly requested with `--sudo-scan`.
   estimates. A new store, initial project save and rescues can consume
   space before any is freed. Leave enough room for those writes.
 
+## Agent and pull request context
+
+An agent host can export a small JSON snapshot outside the repository. Use
+an absolute path, one main checkout, and the exact worktree paths and HEADs
+from the plan. Supply a canonical path for every session. Running agents
+report `active`, uncertain shutdowns report `unknown` and only a completed
+session reports `ended`. Replace the report atomically after a transition.
+
+```json
+{
+  "schema": 1,
+  "project": "/src/api",
+  "sessions": [
+    {"path": "/work/api-auth", "head": "81f6b4e0be7a801d5e3ad73c9d6d6b52690ec535", "agent": "builder", "state": "ended"}
+  ],
+  "pull_requests": [
+    {"number": 17, "state": "MERGED", "headRefName": "auth", "headRefOid": "81f6b4e0be7a801d5e3ad73c9d6d6b52690ec535"}
+  ]
+}
+```
+
+```sh
+ckpt cleanup -i /src/api --context /run/user/1000/agent-report.json
+```
+
+The pull request array accepts the output of
+`gh pr list --state all --json number,state,headRefName,headRefOid`
+for that project. Checkpoints contacts no service. Only matching branch
+names and exact commit IDs get labels. A reported open PR removes a tree
+from bulk suggestions. Merged and closed PRs never grant owner consent,
+including squash merges. A missing entry proves nothing.
+
+A session with a different HEAD, an active session or uncertain shutdown
+blocks that tree. Only known-ended sessions are informational. The optional
+file is limited to 1 MiB. An invalid file stops the command. Supply it on
+both plan and apply. Changing the report invalidates the IDs. An agent host
+should still release managed workspaces through `ckpt ws release` only
+after all writers have stopped. A separate scan without context has only
+local evidence. This integration imposes no lock on another program.
+
 ## Confirm only the trees you chose
 
 Stop agents, builds and other writers first. Review the printed command for

@@ -75,6 +75,10 @@ separate purge. Concurrent writes can still race the last check.",
             "--find <text>",
             "search history for a path, branch, commit, workspace or save",
         ),
+        (
+            "--context <file>",
+            "optional session and GitHub report, absolute path, one project",
+        ),
         ("--json", "machine-readable report with recovery commands"),
         (
             "--idle <age>",

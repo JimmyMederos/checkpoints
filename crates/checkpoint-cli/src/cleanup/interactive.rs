@@ -22,7 +22,7 @@ pub(super) fn run(
     loop {
         writeln!(out, "Scanning linked worktrees...")?;
         out.flush()?;
-        let plan = scan(paths, opts, out)?;
+        let plan = scan(paths, opts, out)?.with_context(parsed)?;
         let mut screen = Screen::new(&plan, color);
         screen.output_only = opts.output_only;
         match screen.browse(paths, opts, input, out)? {
@@ -35,7 +35,7 @@ pub(super) fn run(
                 opts.handoff = handoff;
                 writeln!(out, "Rechecking the selection...")?;
                 out.flush()?;
-                let fresh = scan(paths, opts, out)?;
+                let fresh = scan(paths, opts, out)?.with_context(parsed)?;
                 return execute(parsed, out, &fresh, &ids, opts);
             }
         }

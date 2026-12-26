@@ -23,6 +23,7 @@ fn fixture() -> Plan {
             let handoff = i == 1;
             let output = (i as u64 + 1) * 1024;
             Row {
+                signals: context::Signals::default(),
                 project: 0,
                 path: format!("/work/tree-{}", i + 1),
                 branch: Some(format!("topic-{i}")),
@@ -63,6 +64,7 @@ fn fixture() -> Plan {
         })
         .collect();
     Plan {
+        context: None,
         projects: vec![plan::Repo::discover(project, true)],
         rows,
         unavailable: vec![],

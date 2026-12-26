@@ -544,3 +544,59 @@ fn distinguish_manual_exclusions_nested_stores_and_automatic_output() {
     assert!(!array(&plan, "blockers").is_empty());
     w.pristine();
 }
+
+#[test]
+fn session_and_hosting_evidence_restrict_but_never_authorize_cleanup() {
+    let w = World::new();
+    w.drafts();
+    let head = git(&w.tree, &["rev-parse", "HEAD"]).trim().to_owned();
+    let report = w.base.join("sessions.json");
+    let file = report.to_str().unwrap();
+    let write = |state: &str, oid: &str| {
+        fs::write(
+            &report,
+            format!(
+                r#"{{
+        "schema":1,"project":{:?},
+        "sessions":[{{"path":{:?},"head":"{oid}","agent":"worker","state":"{state}"}}],
+        "pull_requests":[
+          {{"number":13,"state":"MERGED","headRefName":"topic","headRefOid":"{head}"}},
+          {{"number":42,"state":"OPEN","headRefName":"other","headRefOid":"{head}"}}]
+        }}"#,
+                w.main, w.tree
+            ),
+        )
+        .unwrap();
+    };
+    let row = || {
+        array(
+            &w.run(&["cleanup", "--context", file, "--idle", "0s"], &[0, 3]),
+            "worktrees",
+        )[0]
+        .clone()
+    };
+    write("active", &head);
+    let active = row();
+    assert!(reason(&active, "cleanup/session"));
+    assert!(get(&active, &["selection"]).is_null());
+    write("ended", "old");
+    assert!(reason(&row(), "cleanup/context-stale"));
+    write("ended", &head);
+    let ended = row();
+    assert_eq!(text(&ended, &["agent"]), "worker");
+    assert_eq!(array(&ended, "pull_requests").len(), 1);
+    assert_eq!(int(&array(&ended, "pull_requests")[0], &["number"]), 13);
+    if !reason(&ended, "stale/process-unreadable") {
+        let args = argv(&ended, "apply_argv");
+        assert!(args.contains(&"--handoff") && args.contains(&"--context"));
+        assert_ne!(
+            text(&ended, &["selection"]),
+            text(&w.only(), &["selection"])
+        );
+        write("active", &head);
+        assert_eq!(text(&w.run(&args[1..], &[1]), &["code"]), "cleanup/changed");
+    }
+    fs::write(&report, b"{}").unwrap();
+    w.run(&["cleanup", "--context", file], &[2]);
+    w.pristine();
+}

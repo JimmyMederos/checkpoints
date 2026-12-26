@@ -299,7 +299,14 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
                 totals.add(row, f);
                 devices.entry(f.device).or_default().add(row, f);
             }
-            describe(&mut o, &mut lines, row, project, opts);
+            describe(
+                &mut o,
+                &mut lines,
+                row,
+                project,
+                opts,
+                plan.context.as_ref(),
+            );
         }
         for r in &row.reasons {
             if r.code == "cleanup/handoff-required" && row.selection.is_some() {
@@ -384,7 +391,9 @@ fn describe(
     row: &Row,
     project: &Project,
     opts: Options,
+    context: Option<&context::Source>,
 ) {
+    row.signals.json(o);
     let state = row.verdict();
     o.set("verdict", state.into());
     o.set("assessment", row.assessment().into());
@@ -466,6 +475,9 @@ fn describe(
         if row.handoff() {
             args.push("--handoff");
         }
+        if let Some(source) = context {
+            args.extend(["--context", &source.path]);
+        }
         if opts.output_only {
             args.push("--output-only");
         }
@@ -493,6 +505,7 @@ pub(super) fn details(row: &Row, lines: &mut Vec<String>, output_only: bool) {
         branch,
         assessment.replace('_', " ")
     ));
+    row.signals.describe(lines);
     if let Some(saved) = row.checkpoint.as_deref().and_then(|id| id.get(..12)) {
         lines.push(format!(
             "    Last checkpoint {saved}  ·  contents not verified by preview"

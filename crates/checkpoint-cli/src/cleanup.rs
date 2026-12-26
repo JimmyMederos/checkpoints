@@ -1,6 +1,7 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
 mod apply;
+mod context;
 mod interactive;
 mod plan;
 mod space;
@@ -57,6 +58,9 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         }
         _ => "plan",
     };
+    if action == "history" && parsed.flag("context").is_some() {
+        return Err(error("cli/usage", "history does not accept --context"));
+    }
     let find = parsed.flag("find");
     if find.is_some_and(|query| action != "history" || query.trim().is_empty()) {
         return Err(error("cli/usage", "use cleanup history --find <text>"));
@@ -100,11 +104,11 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
             ));
         }
         let roots = root.into_iter().map(str::to_owned).collect::<Vec<_>>();
-        let plan = Plan::scan(&roots, opts, false)?;
+        let plan = Plan::scan(&roots, opts, false)?.with_context(parsed)?;
         return execute(parsed, stdout, &plan, paths, opts);
     }
     let history = action == "history";
-    let mut plan = Plan::scan(paths, opts, history)?;
+    let mut plan = Plan::scan(paths, opts, history)?.with_context(parsed)?;
     if let Some(query) = find {
         plan.filter_history(query);
     }
@@ -189,7 +193,9 @@ fn execute(
             }
             Ok(facts.policy_hash)
         };
-        let result = if opts.output_only {
+        let result = if let Some(Err(err)) = plan.context.as_ref().map(context::Source::unchanged) {
+            Err(err)
+        } else if opts.output_only {
             apply::trim(project, tree, row, opts).map(Outcome::Trim)
         } else {
             apply::quarantine(
