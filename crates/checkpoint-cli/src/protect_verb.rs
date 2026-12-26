@@ -229,7 +229,7 @@ fn go(
 }
 
 /// `parsed` for another command, with this store and this root, and as text.
-fn as_command(parsed: &ParsedArgs, store: &Path, root: &Path) -> ParsedArgs {
+pub(crate) fn as_command(parsed: &ParsedArgs, store: &Path, root: &Path) -> ParsedArgs {
     let mut args = parsed.clone();
     let kept = ["project", "lock-timeout"];
     args.flags.retain(|(flag, _)| kept.contains(&flag.as_str()));
@@ -419,7 +419,7 @@ fn said(run: impl FnOnce(&mut Vec<u8>) -> Result<i32, CliError>) -> Result<Vec<S
 
 /// The project to make a store for: the folder `cwd`, when that is the whole
 /// main worktree of a repository.
-fn new_project(parsed: &ParsedArgs, cwd: &Path) -> Result<Project, CliError> {
+pub(crate) fn new_project(parsed: &ParsedArgs, cwd: &Path) -> Result<Project, CliError> {
     crate::in_workspace::refuse_init(parsed)?;
     let (common, is_linked) = protect::repository(cwd)?.ok_or_else(|| no_git(cwd))?;
     let cwd = real_path(cwd)?;

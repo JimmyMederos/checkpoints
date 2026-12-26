@@ -1,149 +1,140 @@
-# A read-only cleanup plan for agent worktrees
+# Find space in agent worktrees
 
-**Proposed for the next milestone, Linux first.** The example command below
-is a design target. Today, `ckpt ws reclaim --stale --released-only --dry-run`
-previews one store's registered workspaces.
-
-The first screen should answer three questions. Where did the space go?
-Which workspaces have their owners finished with? What could I recover if I
-let one go?
+Linux, experimental. Start in a Git repository. No existing Checkpoints
+store, agent integration, timer or prior save is required.
 
 ```sh
-ckpt cleanup plan ~/src/api ~/src/web --json
+ckpt cleanup .                    # read-only preview of one repository
+ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
-Accept explicit project directories, defaulting to the current project.
-Never search a home directory. A project without a store still gets an
-inventory. The command has no apply flag, writes no files, takes no writer
-locks and never installs or invokes a privileged helper. It must work
-without an agent integration, a daemon, a network connection or Git hosting.
+## Register once
 
-## What the user sees
-
-Start with released candidates, ordered by estimated disposable build
-output. Group the rest by reason, with a drill-down to each tree. Keep
-unknown sizes visible. Give each row a path, branch or detached commit,
-owner evidence, release evidence, exclusions and the last known checkpoint.
-An existing recovery command should name the specific save it would read.
-Say when changes still need a final save. Omit recovery commands when no
-usable save is known. Show ongoing and interrupted operations separately.
-
-For example, an externally created tree with a readable checkpoint and no
-handoff stays with its app. A released tree with a staged draft stays put
-even when its working file matches HEAD. A tree with only an untracked note
-can qualify for review if the rescue would include that note.
-
-## One decision per tree
-
-1. **Discover.** Use the Git common directory to group repeated roots.
-   List linked worktrees once per repository with `protect::worktrees`.
-   Exclude the main checkout from cleanup. Read the local registry if one
-   exists. Include entries Git cannot see, including held and quarantined
-   trees. Expose damaged registry files and per-project errors. Keep
-   historical saves separate from live disk totals.
-2. **Establish identity.** Use Git's administrative directory, the workspace
-   ID, store ownership and the marker nonce. Detect aliases by directory
-   identity. A reused path, copied ID, ambiguous store, inaccessible volume
-   or pending restore cannot transfer a release. Never combine two trees
-   solely because the paths match. A protection run may save an app's tree
-   without an in-tree marker. That gives it recovery history only.
-3. **Establish release.** Require a matching ready workspace and marker,
-   plus `ws release` or an existing `ws run` session proven ended without
-   a keep request. Respect release undo. Age, branch merge, a closed PR,
-   a clean Git diff and an absent process cannot substitute for release.
-   An unconfirmed session or process scan blocks selection.
-4. **Apply existing checks.** For eligible trees, use the same idle,
-   holder, policy, mount, nested repository, branch, index and operation
-   checks as the released-only stale preview. Keep all reason codes.
-   Never turn the stale preview's `approve` suggestion into a candidate.
-   Show discrepancies between saved and current policy. A known failed
-   read-back or an unaccounted exclusion blocks the recommendation.
-5. **Report.** Give a concrete reason and the least invasive next step.
-   A candidate is an invitation to review. No part of this report grants
-   deletion authority. If inspection fails, continue with other projects
-   and return an incomplete report with a nonzero exit status.
-
-Proposed JSON shape for one row, with illustrative values
-
-```json
-{
-  "project": "/src/api",
-  "path": "/work/agent-7",
-  "workspace_id": null,
-  "branch": "feature/search",
-  "ownership": "external",
-  "release": null,
-  "verdict": "keep",
-  "reasons": ["handoff_required"],
-  "checkpoint": null,
-  "verification": "not_checked",
-  "excluded": [],
-  "rescue_logical_bytes": null,
-  "output_allocated_bytes": null,
-  "recovery_argv": null
-}
+```sh
+ckpt projects add ~/src/api ~/src/web
+ckpt projects list
+ckpt cleanup
+ckpt projects remove ~/src/web
 ```
 
-Version the enclosing report and include observation time, per-project
-errors, rows and totals per filesystem. Distinguish `candidate`, `keep`,
-`cannot_tell` and `in_progress`. Carry the existing lifecycle state for a
-held or quarantined tree. Escape paths for display, retain argument arrays
-in JSON and omit marker secrets, file contents and environment values.
+The next scan asks Git for the **current** linked worktrees of each project,
+including ones created since registration or by another tool. Paths inside
+a linked tree also identify the project. Git needs a main checkout with a
+real `.git` directory. The main checkout itself is never a cleanup target.
 
-## Count space conservatively
+The private project list lives at `$XDG_STATE_HOME/ckpt/projects.json`,
+defaulting to `~/.local/state/ckpt/projects.json`. Adding a project records
+its path and directory identities. Removing one forgets only that entry.
+A missing or replaced project is reported alongside the others. Inspect it
+before removing the stale entry by its original path and adding it again.
 
-- Separate the logical size of files to save from the allocated blocks of
-  disposable output. The existing preview's `saves.bytes` and `frees.bytes`
-  are logical sizes. Neither predicts net free space.
-- Show each excluded root and its source. A directory name, Git ignore
-  rule or user exclusion alone cannot prove that all its contents are
-  rebuildable. Flag custom exclusions for review. Reuse existing toolchain
-  detection and guard tracked files and nested repositories.
-- Count regular files without following links or crossing mounts. Deduplicate
-  hard links by device and inode across the report. Exclude bytes that still
-  have links outside the candidate set. Keep sparse files, shared extents,
-  open files, concurrent builds and unknown store growth explicit in estimates.
-  Never promise a physical saving from logical sizes.
-- Show what could go at quarantine separately from what could go after
-  the grace period (24 hours by default). Moving a directory on one volume
-  frees no blocks. A future executor should measure actual space before and
-  after on both the tree and store volumes. Keep rescue retention and
-  `gc` separate from workspace cleanup.
+Explicit paths bypass the list. With no paths and an empty list, cleanup
+uses the current repository. It never searches your home directory.
+Registration makes no backups. To have a save **before** another tool
+deletes a worktree, use [protect](CLI.md#every-worktree-of-a-project-ckpt-protect).
 
-## Build it in small steps
+## Read the preview
 
-1. Extract the read-only facts and verdict from
-   [the stale command](../crates/checkpoint-cli/src/ws_stale_verbs/judge.rs)
-   into `checkpoint-workspace`. Keep CLI formatting and mutation outside.
-   Reuse [reclaim planning](../crates/checkpoint-workspace/src/reclaim/mod.rs)
-   and the existing registration checks. First prove the existing single-store
-   JSON verdicts still agree, including unknowns.
-2. Add discovery and aggregation. Bound parallel walks, skip expensive
-   checks for non-owned trees and make detailed sizing optional when a
-   walk is costly. Use read-only Git queries with optional locks, external
-   filters, hooks and lazy network fetches disabled. Where a safe query
-   is unavailable, report the missing evidence. Never invoke setup,
-   adoption, repair or the saving path to obtain facts.
-3. Test a project with no store, repeated roots, multiple stores, a missing
-   disk, a reused path, an active agent, a staged-only draft, hidden files,
-   custom exclusions, hard links, sparse output and an interrupted purge.
-   Compare the worktrees, Git administration, registry and store before
-   and after. Run on a read-only fixture. Require zero writes, no duplicated
-   bytes and no active or unowned candidates. Measure time and peak memory
-   with hundreds of mostly external trees.
+```sh
+ckpt cleanup plan --idle 7d
+ckpt cleanup plan --json
+```
 
-## What follows the planner
+The first rows are released candidates, then worktrees that need a handoff.
+Within those groups, the largest detected output comes first.
 
-Pilot one agent integration at session end. The owner stops writers while
-it still has the tree, explicitly hands it over, saves and verifies the last
-edits, then records release. A failed step leaves the tree in place. Keep
-Git responsible for commits, branches and the index. Worktree creation and
-warm reuse stay optional.
+| Verdict | What to do |
+| --- | --- |
+| `candidate` | A managed workspace was released explicitly or its recorded session ended. Review the path, working changes and excluded output. |
+| `handoff_required` | A tree belongs to another tool or has no confirmed release. Only its owner can confirm that work is finished. |
+| `keep` | Read the reasons. A process, Git lock, staged draft, recent write, local commit or custom exclusion can keep a tree in place. |
+| `cannot_tell` | Evidence is missing or inconsistent. Resolve the problem and scan again. |
+| `in_progress` | Inspect the existing operation and its recovery options in `ckpt cleanup history` or `ckpt ws list`. |
 
-Only then add a confirmation action scoped to the exact selected identities.
-Recheck each tree under the existing guards, save and verify a fresh rescue,
-quarantine through the existing engine and retain a recovery receipt. A
-changed identity, policy, release, process or Git state cancels that item.
-Never translate a selection into a blanket stale sweep. Rehearse interruption,
-move-back, purge and independent recovery of a final ignored note before
-enabling unattended cleanup.
+A separate assessment highlights activity, work to review and trees that
+look finished. A merged branch means the worktree commit is an ancestor of
+the **current main checkout's HEAD**. Unpushed counts use locally available
+remote-tracking refs. Missing upstream evidence is also local. No fetch or
+hosting service is involved. These signals can be stale, and a squash merge
+can hide ancestry. None grants permission to remove anything. With no
+remote-tracking refs, local commits block this workflow.
+
+The idle threshold defaults to 24 hours. Use a whole number with `s`, `m`,
+`h` or `d`. On hosts that hide processes from the current account, the
+preview still shows sizes and Git evidence, exits 3 and withholds affected
+selections. The optional [holder helper](CLI.md#installing-the-holder-scan-helper)
+can inspect those processes when explicitly requested with `--sudo-scan`.
+
+### Which bytes count
+
+- **Allocated** counts regular file blocks, excluding Git administration,
+  the workspace marker, hard-linked files and directory overhead. Sparse
+  file holes are free. Shared extents such as reflinks can inflate estimates.
+- **Detected output** includes blocked trees. The separate released and
+  handoff figures show output in selectable trees. Review each listed
+  exclusion. Everything in excluded output, even a personal note inside a
+  build directory, can be deleted immediately and cannot be recovered from
+  the rescue.
+- **To save** counts logical bytes selected for the rescue, including
+  untracked files and Git-ignored files outside excluded output. Custom
+  `.ckptignore` exclusions block this cleanup workflow. The preview reads
+  saved checkpoint records without verifying every saved object.
+- **After purge** estimates the remaining allocated bytes for selectable
+  trees. JSON also breaks totals down by filesystem device. These are gross
+  estimates. A new store, initial project save and rescues can consume
+  space before any is freed. Leave enough room for those writes.
+
+## Confirm only the trees you chose
+
+Stop agents, builds and other writers first. Review the printed command for
+each tree. For example, with IDs from a fresh preview in the default scope,
+
+```sh
+ckpt cleanup apply <released-id> --yes
+ckpt cleanup apply <external-id> --yes --handoff
+```
+
+Use the printed `--root` for a one-off project and repeat the preview's
+idle and process-scan options. Multiple distinct IDs can be supplied in
+one command. There is no wildcard. A handoff confirms that you control
+those selected trees and their owners have finished. It gives no lasting
+permission to a later cleanup.
+
+Apply scans again and validates the entire selection before its first write.
+A changed selection needs a new preview. Each action then runs independently
+with fresh checks under the existing workspace and store guards. A later
+failure does not roll back earlier actions. Read the per-tree results.
+
+On first use, apply can create a private `.checkpoints` store, put local
+exclusions in Git's `info/exclude`, save the main project and adopt the
+selected worktree. This can save sensitive files. It installs no timer.
+Even a stopped operation can leave these preparations or a rescue behind.
+
+The existing reclaim engine saves and verifies working files before moving
+the tree into quarantine. A Git index can contain a different draft from
+the working file, so staged changes block cleanup. Checkpoints does not
+back up Git history or the index. Directory and file metadata catch many
+changes between preview and confirmation. No scan can prevent a writer
+from racing the last check.
+
+## Get a worktree or its files back
+
+```sh
+ckpt cleanup history
+ckpt cleanup history ~/src/api --json
+```
+
+History reads the remaining workspace records. It is useful after losing
+the terminal output. While quarantined or held, use the printed
+`ckpt ws reclaim ... --move-back` command. For a fresh copy of the saved
+files, use the printed `checkpoint-recover` command with its full checkpoint
+ID and an unused destination. A split rescue needs all its parts. After
+purge, use the printed `ckpt ws restore ... --dry-run` and review it first.
+
+Quarantine lasts at least 24 hours. Passing the deadline alone does nothing.
+A separately configured stale sweep can purge eligible trees.
+`ckpt ws reclaim --stale --purge-only --yes` acts on **all due quarantines
+in that store**. Inspect `ckpt ws reclaim --stale --dry-run` first.
+A purge compares against the rescue and can hold a changed tree for review.
+See the [stale workspace rules](CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale)
+and keep an independent backup of the store.

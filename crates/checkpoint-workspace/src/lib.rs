@@ -45,6 +45,8 @@ mod darwin;
 pub mod git;
 mod git_attrs;
 mod git_metadata;
+#[cfg(target_os = "linux")]
+pub mod inventory;
 pub mod observe;
 pub mod policy;
 pub mod protect;

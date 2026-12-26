@@ -12,7 +12,7 @@ fn there(path: &Path) -> std::io::Result<bool> {
     }
 }
 
-pub(super) fn judge(
+pub(crate) fn judge(
     registry: &Registry,
     record: &Record,
     idle: Duration,
@@ -171,20 +171,15 @@ pub(super) fn judge(
             ),
         ));
     }
-    let (seen, asked) = activity::observe(registry, Path::new(&record.path), sudo_scan);
-    let scan = match asked {
-        _ if !sudo_scan => activity::SudoScan::Off,
-        Ok(()) => activity::SudoScan::Ran,
-        Err(why) => {
-            judged
-                .reasons
-                .push(Reason::unknown("stale/sudo-scan-failed", why));
-            activity::SudoScan::Failed
-        }
-    };
-    let now = on_windows::after_the_look(now);
-    judged.idle_for = seen.idle_for(now);
-    activity_reasons(&seen, now, idle, scan, &mut judged.reasons);
+    let (seen, idle_for) = observe_activity(
+        registry,
+        Path::new(&record.path),
+        idle,
+        sudo_scan,
+        now,
+        &mut judged.reasons,
+    );
+    judged.idle_for = idle_for;
     judged.activity = Some(seen);
     // The existing reclaim checks: uncommitted and unpushed work, stashes,
     // nested repositories, mounts, what is saved and what is freed. A plan
@@ -235,6 +230,60 @@ pub(super) fn judge(
         judged.stage = Some("approve");
     }
     judged
+}
+
+/// A worktree needs the same process, ownership and idle checks even
+/// before an explicit handoff has given it a registry record.
+#[cfg(target_os = "linux")]
+pub(crate) fn activity_checks(
+    registry: &Registry,
+    tree: &Path,
+    idle: Duration,
+    sudo_scan: bool,
+    now: SystemTime,
+) -> (Activity, Vec<Reason>) {
+    // Even a bind mount on the same device can lead out of the tree.
+    use checkpoint_fs::mounts;
+    let reason = match (mounts::is_mount_point(tree), mounts::nested_mounts(tree)) {
+        (Err(e), _) | (_, Err(e)) => Reason::unknown("ws/cannot-tell", e.0),
+        (Ok(true), _) => Reason::skip(
+            "ws/tree-is-mount",
+            "the worktree itself is a mount point".into(),
+        ),
+        (_, Ok(paths)) if !paths.is_empty() => Reason::skip(
+            "ws/nested-mount",
+            format!("mount inside the worktree at {:?}", paths[0]),
+        ),
+        _ => {
+            let mut reasons = Vec::new();
+            let (seen, _) = observe_activity(registry, tree, idle, sudo_scan, now, &mut reasons);
+            return (seen, reasons);
+        }
+    };
+    (Activity::default(), vec![reason])
+}
+
+fn observe_activity(
+    registry: &Registry,
+    tree: &Path,
+    idle: Duration,
+    sudo_scan: bool,
+    now: SystemTime,
+    reasons: &mut Vec<Reason>,
+) -> (Activity, Option<Duration>) {
+    let (seen, asked) = activity::observe(registry, tree, sudo_scan);
+    let scan = match asked {
+        _ if !sudo_scan => activity::SudoScan::Off,
+        Ok(()) => activity::SudoScan::Ran,
+        Err(why) => {
+            reasons.push(Reason::unknown("stale/sudo-scan-failed", why));
+            activity::SudoScan::Failed
+        }
+    };
+    let now = on_windows::after_the_look(now);
+    activity_reasons(&seen, now, idle, scan, reasons);
+    let elapsed = seen.idle_for(now);
+    (seen, elapsed)
 }
 
 fn activity_reasons(

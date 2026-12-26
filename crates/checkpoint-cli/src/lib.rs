@@ -39,6 +39,8 @@
 
 pub mod answers;
 pub mod args;
+#[cfg(target_os = "linux")]
+mod cleanup;
 mod diff_verb;
 mod discover;
 pub mod emit;
@@ -53,6 +55,8 @@ mod log_view;
 mod materialize_verb;
 pub mod mutations;
 mod platform_scope;
+#[cfg(target_os = "linux")]
+mod projects;
 mod protect_timer;
 mod protect_verb;
 pub mod refusal;
@@ -277,6 +281,10 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "gc" => gc_verb::cmd_gc(parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
+        #[cfg(target_os = "linux")]
+        "projects" => projects::cmd_projects(parsed, stdout),
+        #[cfg(target_os = "linux")]
+        "cleanup" => cleanup::cmd_cleanup(parsed, stdout),
         "protect" => protect_verb::cmd_protect(parsed, stdout),
         "restore-files" => restore_files_verb::cmd_restore_files(parsed, stdout),
         "materialize" => materialize_verb::cmd_materialize(parsed, stdout),

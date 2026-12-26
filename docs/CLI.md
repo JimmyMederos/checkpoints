@@ -25,9 +25,12 @@ build time overrides both (empty records none).
 | 3 | cannot tell | A check could not determine integrity, or the store, head, or record uses an unsupported schema |
 | 4 | store busy | `lock/timeout`: another writer held the store lock for the whole `--lock-timeout` (default 30 s; `0` = do not wait; `CKPT_LOCK_TIMEOUT`). Nothing was changed; run the command again. Retryable, unlike 1. |
 
-A usage error (2) touches nothing. A refusal (1) is decided before the first
-effect of the verb; the destructive verbs rescue before they delete, and a
-reclaim that was interrupted says so and is finished by running it again. Exit
+A usage error (2) touches nothing. For a `cleanup apply` batch, inspect each
+action even on exit 1. Other selections may already be in quarantine, and a
+stopped action can leave a store, registration or rescue. For an ordinary
+refusal (1), the command stops before its first effect. The destructive verbs rescue
+before they delete, and a reclaim that was interrupted says so and is
+finished by running it again. Exit
 3 means the answer is unknown, not "fine": treat it as a failure to confirm.
 
 If a downstream reader closes stdout or stderr early, `ckpt` keeps the verb's
@@ -1664,6 +1667,32 @@ sha256 of `# ckpt auto-detected build output, v1` and then each pattern, one
 per line. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
+
+## Project registration and cleanup on Linux
+
+[The cleanup guide](CLEANUP-PLAN.md) covers the commands, estimates,
+handoff and recovery. They use the default store under each main checkout.
+`--store` does not apply to these commands. All accept `--json`.
+
+- `projects add <dir>...`, `projects [list]` and `projects remove <dir>...`
+  return schema 1, the action, a changed count and project rows. Add and
+  remove report only changes. List returns 3 for unverifiable entries.
+- `cleanup [plan] [<dir>...]` returns schema 1, `action`, `inspected_at`,
+  `incomplete`, `idle_seconds`, `projects`, `worktrees`, `counts`, `totals` and
+  `filesystems`. Each worktree has `assessment`, `verdict`, `reasons`
+  and a nullable `selection`. Use `evidence` when available. A missing
+  measurement means unknown. Exit 3 reports partial results.
+- `cleanup apply <id>... --yes` rechecks the selections. Include
+  `--handoff` when required. Use the preview's idle age and scan mode.
+  A stale or ambiguous selection refuses the batch with `cleanup/changed`
+  before any write. A missing handoff gives `cleanup/handoff-required`.
+  Once execution starts, inspect `actions` even on failure. A successful
+  row has `result` equal to `quarantined`, a verification receipt and
+  recovery arguments. A stopped row includes a code and message.
+- `cleanup history [<dir>...]` reads the registry. Its `receipts` may
+  include `move_back_argv`, `restore_preview_argv` and `recovery_argv`.
+  Treat these as argument arrays. Never pass them through a shell.
+  History can also return 3 for incomplete results.
 
 ## Every worktree of a project: `ckpt protect`
 

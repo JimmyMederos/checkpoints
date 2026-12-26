@@ -1,0 +1,80 @@
+//! Commands that work across projects without opening a store up front.
+use super::{workspace, Group, Verb, COMMON_FLAGS};
+
+pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
+    match verb.name {
+        "cleanup" | "projects" => &[],
+        name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
+        _ => &COMMON_FLAGS,
+    }
+}
+
+pub(super) const PROJECTS: Verb = Verb {
+    name: "projects",
+    group: Group::Workspaces,
+    summary: "remember local Git projects for cleanup (Linux)",
+    usage: &[
+        "ckpt projects add <directory>... [--json]",
+        "ckpt projects [list] [--json]",
+        "ckpt projects remove <directory>... [--json]",
+    ],
+    about: "A private list in $XDG_STATE_HOME/ckpt (default ~/.local/state/ckpt).
+Adding a repository makes no save and starts no timer. A linked worktree
+and the main checkout name the same project. Removing a project only
+forgets the entry. Its worktrees and saved files stay where they are.",
+    flags: &[("--json", "machine-readable project list or changes")],
+    exit: "3 when a listed project could not be confirmed.",
+    examples: &[
+        "ckpt projects add .",
+        "ckpt projects list",
+        "ckpt projects remove .",
+    ],
+};
+
+pub(super) const CLEANUP: Verb = Verb {
+    name: "cleanup",
+    group: Group::Workspaces,
+    summary: "inspect agent worktrees and quarantine selected ones (Linux)",
+    usage: &[
+        "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup history [<project>...] [--json]",
+        "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
+        "                   [--idle <age>] [--sudo-scan] [--json]",
+    ],
+    about: "Without paths, inspect registered projects or the current repository if
+the list is empty. Plan and history write nothing. The main checkout
+is excluded. Estimates count allocated blocks of single-link files.
+A merged branch or an idle directory is only evidence for review.
+
+Stop writers and review exclusions first. Apply checks the selected IDs
+again. If needed it creates a private store and saves the project once.
+It saves and verifies working files, quarantines the tree and removes
+excluded output. Remaining files stay for at least 24 hours, until a
+separate purge. Concurrent writes can still race the last check.",
+    flags: &[
+        ("--json", "machine-readable report with recovery commands"),
+        (
+            "--idle <age>",
+            "minimum inactivity, default 24h (e.g. 7d or 90m)",
+        ),
+        (
+            "--sudo-scan",
+            "use the installed holder helper for unreadable processes",
+        ),
+        ("--root <project>", "limit apply to this project"),
+        (
+            "--handoff",
+            "confirm ownership and completion of selected unreleased or external trees",
+        ),
+        (
+            "--yes",
+            "required with apply to authorize the exact selected trees",
+        ),
+    ],
+    exit: "1 for a refused selection, 3 for incomplete inspection.",
+    examples: &[
+        "ckpt cleanup .",
+        "ckpt cleanup plan --json",
+        "ckpt cleanup history",
+    ],
+};

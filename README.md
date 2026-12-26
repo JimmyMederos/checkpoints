@@ -6,7 +6,8 @@
 > documented guarantees may change between versions. Linux is the main
 > platform. Windows and macOS are experimental.
 >
-> **This branch is 0.1.2-dev.** The 0.1.1 release lacks `ckpt protect`.
+> **This branch is 0.1.2-dev.** The 0.1.1 release lacks
+> `ckpt cleanup`, `ckpt projects` and `ckpt protect`.
 > [Build from source](#from-source) to try it. New stores require the new
 > binaries. Existing stores keep their format until you explicitly
 > [upgrade](docs/UPGRADING.md).
@@ -19,6 +20,30 @@ Checkpoints (`ckpt`) saves working files from Git worktrees created by any
 tool. You can preview a cleanup, reclaim a finished workspace and bring
 it back later. Git keeps the commits, branches and staging area. Checkpoints
 does not back up `.git`.
+
+## Find space without setting up backups
+
+Linux, experimental. Run the [development build](#from-source) in a Git
+repository, even if every worktree was created by another tool.
+
+```sh
+ckpt cleanup .                       # inspect this project once
+ckpt projects add ~/src/api ~/src/web
+ckpt cleanup                         # discover their current worktrees
+ckpt cleanup history                 # find past rescues and recovery commands
+```
+
+Registration remembers the repositories. It starts no service and makes
+no saves. The preview shows build output, edits, ignored files, staged
+drafts, local commits and signs a worktree is still in use. It leaves the
+main checkout out of cleanup.
+
+Review the exclusions and stop writers before using a printed
+`cleanup apply` command. Only the selected worktrees enter quarantine.
+An external tree needs an explicit owner handoff. **Excluded output goes
+immediately.** The other working files are saved and verified, and the
+quarantined copy stays for at least 24 hours before a separate purge.
+[See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
 
 ## What it does
 
@@ -45,7 +70,7 @@ does not back up `.git`.
 
 | Platform | State |
 |---|---|
-| Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Worktree protection, creation, recycling, reclaim and restore are experimental. |
+| Linux | Supported: save, history, diff, verify and fresh-output recovery, plus `ws adopt`, `ws status`, `ws list` and `ws save`. Project registration, cleanup, worktree protection, creation, recycling, reclaim and restore are experimental. |
 | Windows | Experimental, NTFS. The core store commands (`init`, `save`, `log`, `heads`, `diff`, `load`, `take`, `restore-files`, `gc`, `verify`, `prove`), workspace creation (`ws new`, with recycling, `--continue`, `--abandon` and `--sync`), `ws adopt`, `ws save`, `ws list`, `ws status`, `ws path`, `ws run`, `ws release`, `ws forget`, `ws verify`, `ws reclaim` and `ws restore`. |
 | macOS | Experimental, APFS on macOS 15 or later. Supports `init`, `save`, `load`, `restore-files`, the history commands (`undo`, `redo`, `fork`, `delete`, `overwrite`), `gc`, `log`, `heads`, `journal`, `show`, `graph`, `diff`, `size-report`, `verify`, `ids`, `reachability`, `ws status`, `ws list` with optional `--status` and `--all`, `ws path <name\|id>`, `ws release` with optional `--undo`, `ws forget`, fresh unsynced `ws new`, and `ws verify`. Store writes, restore destinations, and the destination and Git administration for fresh workspaces require APFS. Other commands and workspace modes refuse with `cli/unsupported-on-macos`. |
 
@@ -227,7 +252,7 @@ limitations, such as the instant before an unlink (H76, H101).
 | [CLI.md](docs/CLI.md) | Commands, exit codes, `--json` output and refusals |
 | [CAPABILITIES.md](docs/CAPABILITIES.md) | What is supported, experimental or refused, per platform |
 | [UPGRADING.md](docs/UPGRADING.md) | Compatibility, backups and the explicit store upgrade |
-| [CLEANUP-PLAN.md](docs/CLEANUP-PLAN.md) | Proposed read-only cleanup preview across projects |
+| [CLEANUP-PLAN.md](docs/CLEANUP-PLAN.md) | Find worktrees across projects, review exclusions and recover a cleanup |
 | [RELEASING.md](docs/RELEASING.md) | How releases are built and published, and what each archive holds |
 | [SUPPORTED-WORKFLOW.md](docs/SUPPORTED-WORKFLOW.md) | The supported Linux save-and-recover workflow |
 | [LINUX-RECYCLE-WORKFLOW.md](docs/LINUX-RECYCLE-WORKFLOW.md) | Creating, releasing and recycling agent workspaces |

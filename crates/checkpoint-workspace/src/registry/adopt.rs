@@ -161,11 +161,23 @@ pub(super) fn leads_to(path: &Path, folder: checkpoint_fs::HandleIdentity) -> bo
     PlatformRootedDir::open(path).is_ok_and(|dir| dir.identity() == folder)
 }
 
+#[cfg(target_os = "linux")]
+impl Listing {
+    /// The one live record selected at this path, or still no record there.
+    pub fn matches_cleanup(&self, tree: &Path, expected: Option<&Record>) -> bool {
+        let mut here = self
+            .records
+            .iter()
+            .filter(|r| !is_history(&r.state) && Path::new(&r.path) == tree);
+        self.damaged.is_empty() && here.next() == expected && here.next().is_none()
+    }
+}
+
 impl Registry {
     /// Register an existing working tree. See the module docs for what it
     /// writes; it never moves, renames or deletes anything.
     pub fn adopt(&self, request: AdoptRequest<'_>) -> Result<AdoptOutcome, CheckpointError> {
-        self.adopt_with(request, true)
+        self.adopt_with(request, true, |_, _| Ok(()))
     }
 
     /// [`Registry::adopt`] of a linked Git worktree that writes nothing into it.
@@ -175,13 +187,42 @@ impl Registry {
         &self,
         request: AdoptRequest<'_>,
     ) -> Result<AdoptOutcome, CheckpointError> {
-        self.adopt_with(request, false)
+        self.adopt_with(request, false, |_, _| Ok(()))
+    }
+
+    /// An explicit cleanup handoff may only mark the selected, still
+    /// unmarked worktree. Another adoption, a new session or an ownership
+    /// change since the preview must stop it before the first write.
+    #[cfg(target_os = "linux")]
+    pub fn adopt_for_cleanup(
+        &self,
+        request: AdoptRequest<'_>,
+        held: &PlatformRootedDir,
+        common: &Path,
+        expected: Option<&Record>,
+    ) -> Result<AdoptOutcome, CheckpointError> {
+        self.adopt_with(request, true, |listing, opened| {
+            held.assert_path_binding(request.tree)?;
+            if opened.identity() != held.identity()
+                || !listing.matches_cleanup(request.tree, expected)
+                || (expected.is_none() && registered_by_another_path(listing, held).is_some())
+                || self.cleanup_ownership(request.tree, common, expected) != Ok(false)
+            {
+                return Err(refusal(
+                    "ws/stale-changed",
+                    "the worktree or its registration changed before handoff",
+                    JsonObject::new(),
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn adopt_with(
         &self,
         request: AdoptRequest<'_>,
         mark: bool,
+        confirm: impl FnOnce(&Listing, &PlatformRootedDir) -> Result<(), CheckpointError>,
     ) -> Result<AdoptOutcome, CheckpointError> {
         if let Some(name) = request.name {
             validate_name(name)?;
@@ -232,11 +273,15 @@ impl Registry {
         #[cfg(windows)]
         checkpoint_format::seam::pause_point("ws-adopt:looked-before-lock");
         let outcome = self.locked("ws-adopt", || {
-            let hold = |_listing: &Listing| {
+            let hold = |listing: &Listing| {
                 #[cfg(windows)]
-                return admitted.unclaimed(self, _listing, &tree, &store_real);
+                let selected = admitted.unclaimed(self, listing, &tree, &store_real)?;
                 #[cfg(not(windows))]
-                PlatformRootedDir::open(&tree).map(|dir| HeldTree { dir })
+                let selected = HeldTree {
+                    dir: PlatformRootedDir::open(&tree)?,
+                };
+                confirm(listing, &selected.dir)?;
+                Ok(selected)
             };
             self.adopt_locked(&request, mark, hold, &tree_text, &store_real)
         })?;

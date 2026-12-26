@@ -279,21 +279,21 @@ fn current_uid() -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn scan_processes(tree: &Path, activity: &mut Activity) {
-    use checkpoint_holder_scan::Judgement;
-    use std::os::unix::ffi::OsStrExt;
+fn process_dirs(activity: &mut Activity) -> Vec<(u32, PathBuf)> {
     use std::os::unix::fs::MetadataExt;
+    let mut candidates = Vec::new();
     let Some(me) = current_uid() else {
-        return;
+        return candidates;
     };
     let Ok(procs) = std::fs::read_dir("/proc") else {
-        return;
+        return candidates;
     };
     activity.process_scan = true;
-    let tree_bytes = tree.as_os_str().as_bytes();
-    let own_pid = std::process::id();
-    let mut candidates = Vec::new();
-    for entry in procs.flatten() {
+    for entry in procs {
+        let Ok(entry) = entry else {
+            activity.process_scan = false;
+            continue;
+        };
         let Some(pid) = entry
             .file_name()
             .to_str()
@@ -301,21 +301,67 @@ fn scan_processes(tree: &Path, activity: &mut Activity) {
         else {
             continue;
         };
-        if pid == own_pid {
+        if pid == std::process::id() {
             continue;
         }
-        let dir = entry.path();
-        let owner = match std::fs::metadata(&dir) {
-            Ok(meta) => meta.uid(),
-            // Exited since the listing.
-            Err(_) => continue,
-        };
-        if owner != me {
-            activity.other_account_processes += 1;
-            continue;
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.uid() == me => candidates.push((pid, entry.path())),
+            Ok(_) => activity.other_account_processes += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => activity.process_scan = false,
         }
-        candidates.push((pid, dir));
     }
+    candidates
+}
+
+/// Inventory only. Read each process once regardless of the number of
+/// trees. Do not retain the paths a process has open. The executor always
+/// asks again for the specific tree, under its own guards.
+#[cfg(target_os = "linux")]
+pub fn inventory_holders<'a>(
+    trees: impl Iterator<Item = &'a Path>,
+) -> (std::collections::HashMap<&'a Path, usize>, Option<usize>) {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut counts: std::collections::HashMap<_, usize> = trees.map(|p| (p, 0)).collect();
+    if counts.is_empty() {
+        return (counts, Some(0));
+    }
+    let mut activity = Activity::default();
+    let mut unreadable = 0;
+    for (_, dir) in process_dirs(&mut activity) {
+        let mut found = std::collections::HashSet::new();
+        let result = checkpoint_holder_scan::inspect_process(&dir, |path| {
+            for path in std::iter::once(path).chain(path.strip_suffix(b" (deleted)")) {
+                if !path.starts_with(b"/") {
+                    continue;
+                }
+                for parent in Path::new(OsStr::from_bytes(path)).ancestors() {
+                    if let Some((root, _)) = counts.get_key_value(parent) {
+                        found.insert(*root);
+                    }
+                }
+            }
+            false
+        });
+        for root in found {
+            if let Some(count) = counts.get_mut(root) {
+                *count += 1;
+            }
+        }
+        if result == checkpoint_holder_scan::Judgement::Unreadable {
+            unreadable += 1;
+        }
+    }
+    (counts, activity.process_scan.then_some(unreadable))
+}
+
+#[cfg(target_os = "linux")]
+fn scan_processes(tree: &Path, activity: &mut Activity) {
+    use checkpoint_holder_scan::Judgement;
+    use std::os::unix::ffi::OsStrExt;
+    let candidates = process_dirs(activity);
+    let tree_bytes = tree.as_os_str().as_bytes();
     let proc_dirs: Vec<PathBuf> = candidates.iter().map(|(_, dir)| dir.clone()).collect();
     let answers = checkpoint_holder_scan::judge_processes(&proc_dirs, tree_bytes);
     for ((pid, dir), answer) in candidates.into_iter().zip(answers) {

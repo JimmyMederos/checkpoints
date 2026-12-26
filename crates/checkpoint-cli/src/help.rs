@@ -63,7 +63,6 @@ const COMMON_LINE: &str = "Common options (`ckpt help options`):
   --store <dir>  --json  --lock-timeout <secs>  --project <id>";
 
 pub(crate) const VERBS: &[Verb] = &[
-    // ---------------------------------------------------------------- inspect
     Verb {
         name: "init",
         group: Group::Inspect,
@@ -303,7 +302,6 @@ why for each. It writes nothing; add the lines yourself if you agree.",
         exit: "",
         examples: &["ckpt size-report", "ckpt size-report --limit 20"],
     },
-    // ----------------------------------------------------------------- travel
     Verb {
         name: "load",
         group: Group::Travel,
@@ -581,7 +579,8 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
         exit: "",
         examples: &["ckpt redo"],
     },
-    // ------------------------------------------------------------- workspaces
+    cleanup::PROJECTS,
+    cleanup::CLEANUP,
     protect::PROTECT,
     Verb {
         name: "ws status",
@@ -646,7 +645,6 @@ build output (`ws new --recycle`).",
     workspace::VERIFY,
     reclaim::RECLAIM,
     restore::RESTORE,
-    // ------------------------------------------------------------ maintenance
     Verb {
         name: "verify",
         group: Group::Maintenance,
@@ -787,10 +785,10 @@ marker names its default store. Run `ckpt help ws <subcommand>` for options.",
 /// ones. `None` for a name with no page.
 pub fn flags_of(command: &str) -> Option<Vec<String>> {
     let verb = lookup(command)?;
-    if verb.name == workspace::SETUP_HOLDER_SCAN.name {
-        return Some(vec!["help".to_string()]);
-    }
-    let mut flags: Vec<String> = COMMON_FLAGS.iter().map(|f| f.to_string()).collect();
+    let mut flags: Vec<String> = cleanup::common(verb)
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
     flags.push("help".to_string());
     for (left, _) in verb.flags {
         flags.extend(flag_names(left));
@@ -853,7 +851,6 @@ fn lookup(name: &str) -> Option<&'static Verb> {
 pub(crate) fn overview() -> String {
     let mut out = String::from(
         "ckpt - save points for whole project directories
-
 Usage: ckpt <command> [options]       ckpt help <command> for one command
 
 ",
@@ -956,7 +953,7 @@ fn page(verb: &Verb) -> String {
             out.push_str(&format!("  {example}\n"));
         }
     }
-    if verb.name != workspace::SETUP_HOLDER_SCAN.name {
+    if !cleanup::common(verb).is_empty() {
         out.push('\n');
         out.push_str(COMMON_LINE);
     }
@@ -987,6 +984,7 @@ pub(crate) fn help_text(topic: &[String]) -> Result<String, CliError> {
     }
 }
 
+mod cleanup;
 mod options;
 mod protect;
 mod reclaim;

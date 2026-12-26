@@ -16,6 +16,7 @@ const SYNONYMS: &[(&str, &str)] = &[("base", "rev")];
 /// refusal still points to the command's options.
 const NEVER_SUGGESTED: &[&str] = &[
     "yes",
+    "handoff",
     "force",
     "abort",
     "abandon",

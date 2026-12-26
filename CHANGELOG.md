@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Find space in Git worktrees on Linux, even before your first save.**
+  `ckpt cleanup .` previews one repository. Remember several with
+  `ckpt projects add` and run `ckpt cleanup` whenever space runs low.
+  [Selected cleanup](docs/CLEANUP-PLAN.md) requires fresh IDs and explicit
+  confirmation. `ckpt cleanup history` prints recovery commands.
+
 - **Staged Git changes block whole-tree reclaim.** A staged draft can differ
   from the working file and the commit. Preserve it in Git before retrying.
   A locked or unreadable index also blocks cleanup.

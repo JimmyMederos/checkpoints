@@ -334,6 +334,17 @@ pub enum Judgement {
 /// [`MAX_MAPS_BYTES`] is unreadable, never clear.
 #[cfg(target_os = "linux")]
 pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
+    inspect_process(proc_dir, |path| under(tree, path))
+}
+
+/// Run the same bounded, per-thread inspection for more than one directory.
+/// Returning true finishes on that path. A visitor that collects several
+/// matches returns false and must still handle an unreadable result.
+#[cfg(target_os = "linux")]
+pub fn inspect_process(
+    proc_dir: &std::path::Path,
+    mut matches: impl FnMut(&[u8]) -> bool,
+) -> Judgement {
     use std::io::{ErrorKind, Read};
     use std::os::unix::ffi::OsStrExt;
     // NotFound / ESRCH: the thing being read went away.
@@ -356,7 +367,7 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
     'tasks: for task in &task_dirs {
         for how in ["cwd", "root"] {
             match std::fs::read_link(task.join(how)) {
-                Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                Ok(target) if matches(target.as_os_str().as_bytes()) => {
                     let path = target.as_os_str().as_bytes().to_vec();
                     return Judgement::Holds { how, path };
                 }
@@ -380,7 +391,7 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
                 return Judgement::Unreadable;
             };
             match std::fs::read_link(entry.path()) {
-                Ok(target) if under(tree, target.as_os_str().as_bytes()) => {
+                Ok(target) if matches(target.as_os_str().as_bytes()) => {
                     let path = target.as_os_str().as_bytes().to_vec();
                     return Judgement::Holds { how: "fd", path };
                 }
@@ -405,7 +416,7 @@ pub fn judge_process(proc_dir: &std::path::Path, tree: &[u8]) -> Judgement {
                     if let Some(path) = maps
                         .split(|b| *b == b'\n')
                         .filter_map(map_path)
-                        .find(|path| under(tree, path))
+                        .find(|path| matches(path))
                     {
                         return Judgement::Holds {
                             how: "map",
