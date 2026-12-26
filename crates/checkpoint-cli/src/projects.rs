@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use checkpoint_format::error::refusal;
 use checkpoint_format::{canonical_bytes, parse_json_bytes, JsonObject, JsonValue};
-use checkpoint_fs::{lexical_resolve, ByteBudget, PlatformRootedDir, PublishOptions};
+use checkpoint_fs::{
+    lexical_resolve, ntfs::same_path, ByteBudget, PlatformRootedDir, PublishOptions,
+};
 use checkpoint_workspace::protect::{self, Project};
 
 use crate::args::ParsedArgs;
@@ -259,6 +261,7 @@ fn edit(add: bool, paths: &[String]) -> Result<Vec<Root>, CliError> {
         .mode(0o700)
         .create(&dir)?;
     let root = open(&dir)?;
+    // waits: the project catalog and its directory lock are Linux-only.
     let lock = File::open(&dir)?;
     lock.lock()?;
     root.assert_path_binding(&dir)?;
@@ -269,11 +272,12 @@ fn edit(add: bool, paths: &[String]) -> Result<Vec<Root>, CliError> {
         // resolve as a subdirectory of another registered project.
         let found = entries
             .iter()
-            .position(|e| Path::new(&e.path) == named)
+            .position(|e| same_path(Path::new(&e.path), &named))
             .or_else(|| {
                 located.as_ref().and_then(|wanted| {
                     entries
                         .iter()
+                        // real-path: match the exact catalog spelling or the directory identity.
                         .position(|e| e.path == wanted.path || e.identity == wanted.identity)
                 })
             });

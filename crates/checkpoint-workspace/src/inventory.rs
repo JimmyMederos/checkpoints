@@ -217,6 +217,7 @@ impl Rules {
         self.custom.unwrap_or_else(|| {
             self.roots
                 .iter()
+                // real-path: match a detector's relative rule name exactly.
                 .find(|r| r.path == rel)
                 .map_or("auto", |r| r.kind.name())
         })

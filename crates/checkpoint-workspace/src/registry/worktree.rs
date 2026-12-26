@@ -338,7 +338,7 @@ impl Registry {
         };
         self.refuse_unless_ours(record).map_err(|e| e.message)?;
         if record.state != STATE_READY
-            || Path::new(&record.path) != tree
+            || !same_path(Path::new(&record.path), tree)
             || ((git.id.is_some() || had_id(record)) && !git.is_known_as(record))
         {
             return Err("Git and the workspace record disagree. Inspect the registration".into());

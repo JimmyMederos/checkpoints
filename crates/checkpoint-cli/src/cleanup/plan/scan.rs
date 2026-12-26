@@ -1,5 +1,6 @@
 //! Discovery order is stable regardless of which inventory finishes first.
 use super::*;
+use checkpoint_fs::ntfs::same_path;
 use checkpoint_workspace::activity;
 use std::collections::HashMap;
 
@@ -74,10 +75,9 @@ impl Plan {
                     row.path = tree.to_string_lossy().into_owned();
                     row.held = counts.get(tree).copied().unwrap_or_default();
                     row.unreadable = unreadable;
-                    let mut records = repo
-                        .records
-                        .iter()
-                        .filter(|r| !registry::is_history(&r.state) && Path::new(&r.path) == tree);
+                    let mut records = repo.records.iter().filter(|r| {
+                        !registry::is_history(&r.state) && same_path(Path::new(&r.path), tree)
+                    });
                     if let Some(r) = records.next() {
                         row.record = Some(r.clone());
                         if records.next().is_some() {

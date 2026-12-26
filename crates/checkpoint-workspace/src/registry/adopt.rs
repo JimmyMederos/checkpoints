@@ -168,7 +168,7 @@ impl Listing {
         let mut here = self
             .records
             .iter()
-            .filter(|r| !is_history(&r.state) && Path::new(&r.path) == tree);
+            .filter(|r| !is_history(&r.state) && same_path(Path::new(&r.path), tree));
         self.damaged.is_empty() && here.next() == expected && here.next().is_none()
     }
 }

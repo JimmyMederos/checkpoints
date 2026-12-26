@@ -112,6 +112,7 @@ fn prepare_store(
 // Serialize both cleanup modes even for an unregistered tree that has
 // no store yet. The guard creates no files inside the checkout.
 fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
+    // waits: only the Linux cleanup commands take this directory lock.
     let lock = fs::File::open(tree)?;
     lock.try_lock()
         .map_err(|_| error("ws/busy", "cannot lock this worktree for cleanup"))?;
