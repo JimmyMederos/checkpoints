@@ -258,3 +258,22 @@ in that store**. Inspect `ckpt ws reclaim --stale --dry-run` first.
 A purge compares against the rescue and can hold a changed tree for review.
 See the [stale workspace rules](CLI.md#stale-workspaces-ws-release-and-ws-reclaim---stale)
 and keep an independent backup of the store.
+
+## Reproduce a scan measurement
+
+On Linux with Python 3 and Git, run the benchmark with one or more builds
+that support `cleanup plan`. Build them with the same Cargo profile.
+
+```sh
+scripts/bench-cleanup.py /path/to/before/ckpt /path/to/after/ckpt
+```
+
+The fixture has 64 detached worktrees with 240 source files each, a marked
+build cache in every tree and a draft in every third tree. The script times
+three previews per build against the same fixture, reversing order each
+round. It stops if verdicts, assessments, eligibility, blocker codes or
+output and rescue estimates differ. An exit 3 means process or other checks
+were incomplete. A timing from such a run describes a partial preview.
+
+Use `--trees` and `--runs` to vary the workload. The test never applies a
+plan. Filesystem, cache state and competing builds can all affect the result.
