@@ -2,6 +2,7 @@
 //! Estimates and change detection only. A rescue still needs its own verification.
 
 pub mod archive;
+pub mod discovery;
 mod evidence;
 mod fixture;
 mod reuse;

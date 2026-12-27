@@ -109,13 +109,13 @@ fn prepare_store(
     Ok((opened, held))
 }
 
-// Serialize both cleanup modes even for an unregistered tree that has
-// no store yet. The guard creates no files inside the checkout.
-fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
-    // waits: only the Linux cleanup commands take this directory lock.
+// Claim and session writers take this lock before the account lock. Both
+// cleanup modes take it before the final ownership check, even without a store.
+pub(crate) fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
+    // waits: Linux-only directory lock, always nonblocking.
     let lock = fs::File::open(tree)?;
     lock.try_lock()
-        .map_err(|_| error("ws/busy", "cannot lock this worktree for cleanup"))?;
+        .map_err(|_| error("ws/busy", "cannot lock this worktree"))?;
     Ok(lock)
 }
 
@@ -126,10 +126,13 @@ pub(super) fn in_place(
     tree: &Path,
     row: &super::Row,
     opts: super::Options,
+    plan: &super::Plan,
 ) -> Result<super::Outcome, CliError> {
     let registry = Registry::open(project.dir.join(DEFAULT_STORE_DIR));
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
+    held.assert_path_binding(tree)?;
+    plan.recheck_ownership(tree)?;
     let _guard = row
         .record
         .as_ref()
@@ -182,6 +185,7 @@ pub(super) fn quarantine(
     let store = project.dir.join(DEFAULT_STORE_DIR);
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
+    held.assert_path_binding(tree)?;
     recheck()?;
     let registry = Registry::open(&store);
     let marked = identity(&registry, project, tree, expected)?;

@@ -1668,6 +1668,18 @@ per line. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 
+## Agent sessions on Linux
+
+[Agent sessions](AGENT-SESSIONS.md) use the same private state as build
+claims. All forms accept `--json`.
+
+- `agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
+  returns `session.session_id`, `env`, Git evidence and `finish_argv`.
+- `agent status [<id>]` inspects one session. `agent list` lists sessions.
+- `agent finish [<id>]` ends this session and its optional build claim.
+  Automation must pass the ID or set `CKPT_AGENT_SESSION`. A terminal
+  can confirm the current session. Finish does not release a workspace.
+
 ## Coordinating external Cargo builds on Linux
 
 See [agent setup and the verdict table](AGENT-BUILDS.md). Each command
@@ -1688,6 +1700,10 @@ accepts `--json` and returns schema 1 with an `action`.
   project, path, agent, checkout, timestamps, Cargo evidence, process
   evidence, sizes, verdict and reason. Exit 3 indicates partial results.
   Registration changes during inspection invalidate the observations.
+- `builds plan <target> [--idle <age>] [--sudo-scan]` checks a released
+  target and returns a build-specific `selection` and `apply_argv`.
+  `builds apply <target> <id> --yes` rechecks with the same options and
+  archives eligible files. See [recovery and limits](BUILD-RECLAIM.md).
 
 ## Project registration and cleanup on Linux
 

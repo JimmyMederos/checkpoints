@@ -141,7 +141,10 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 24] = [
+pub(crate) const TAKES_VALUE: [&str; 27] = [
+    "task",
+    "agent",
+    "target",
     "pick",
     "find",
     "store",
@@ -169,7 +172,7 @@ pub(crate) const TAKES_VALUE: [&str; 24] = [
 ];
 
 /// Those of them that are a folder or a file.
-const PATHS: [&str; 5] = ["store", "root", "to", "into", "path"];
+const PATHS: [&str; 6] = ["target", "store", "root", "to", "into", "path"];
 
 /// No Windows path holds a `"`, but Windows PowerShell passes one: of `'C:\a
 /// b\'` it makes `"C:\a b\"`, where the `\` takes the end of the quotes away,

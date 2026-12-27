@@ -96,16 +96,19 @@ parent starts no timer.
 | --- | --- |
 | `in_use` | Leave it alone. A process holds the target or an agent has claimed it. |
 | `recent` | Wait for the idle interval after changes and release. |
-| `needs_owner` | Identify who used it. No release was recorded. |
+| `needs_owner` | Identify who used it. A release or the original checkout identity is missing. |
 | `preserve` | Inspect unexpected contents, missing Cargo evidence or changes after release. |
 | `unknown` | Resolve missing activity or clock evidence. Check the errors list too. |
 | `review_released` | A released, idle build with no observed holders. Review contents, dependencies and rebuild cost with its owner. |
 
 Every verdict is advisory. A file in a build directory may be unique.
-No external directory gets a cleanup ID, delete command or recovery
-promise. An external build claim is independent of `ws release` and
-cannot approve a worktree handoff. Worktree policy, quarantine, archive
-and restore use their existing live checks.
+For a released target, [preview a verified archive](BUILD-RECLAIM.md)
+with `ckpt builds plan <target>`. The scan itself issues no approval.
+Only a separate, confirmed build plan may remove its listed originals.
+Unclaimed builds are always for inspection. A claim also protects the
+checkout while active. A release never authorizes a worktree handoff.
+Use an [agent session](AGENT-SESSIONS.md) to hold a checkout and target
+together across commands.
 
 A scan reports regular-file allocation. Hard-linked files count once per
 target under `hardlinked_bytes` and stay out of `allocated_bytes`. Shared
@@ -121,5 +124,16 @@ By default review requires 24 hours of inactivity. A short
 `--idle` is useful for testing. Exit 3 indicates an incomplete scan
 or stale status. Check both `targets` and `errors` in the JSON result.
 A change to claims or parent registrations invalidates the build section
-of the saved report. Worktree observations remain visible. Run
-`ckpt cleanup scan` to refresh both.
+of the saved report. Ownership changes can hide affected worktrees as
+well. Run `ckpt cleanup scan` to refresh both.
+
+### Upgrading from 0.1.3-rc.1
+
+Use the same version for every agent and timer on an account. The first
+claim, release or session edit upgrades the private build catalog to schema
+2. Older writers refuse the new file. A parent registration alone stays
+compatible. Legacy releases have no saved checkout identity and cannot
+authorize archival. Active legacy claims protect all worktrees of the associated project
+because a moved checkout cannot be traced. Reconcile those claims and
+release them only when the writers stop. For future work start a new claim before
+the build. Do not claim historic output just to make it removable.

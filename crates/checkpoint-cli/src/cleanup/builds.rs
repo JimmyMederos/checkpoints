@@ -1,5 +1,4 @@
-//! External Cargo output is advisory only. Claims coordinate cooperating
-//! clients, and never turn a directory into a worktree or an apply target.
+//! Build coordination and verified archival. Build IDs and worktree IDs are disjoint.
 use super::*;
 use crate::projects;
 use checkpoint_fs::ntfs::{path_within, real_path, same_path};
@@ -13,7 +12,13 @@ use std::process::Command;
 mod catalog;
 mod inspect;
 mod measure;
-use catalog::{identity, real, Catalog, Claim, Root};
+mod reclaim;
+use catalog::{identity, lock_account, real, Root};
+pub(super) use catalog::{Catalog, Claim, Owner};
+
+pub(super) fn ownership() -> Result<(Vec<Owner>, String), CliError> {
+    Catalog::read()?.ownership()
+}
 pub(super) use inspect::{dashboard, snapshot, validate_snapshot};
 
 pub(super) fn live(opts: Options) -> Result<JsonObject, CliError> {
@@ -73,6 +78,42 @@ fn remove(parent: &str) -> Result<bool, CliError> {
 }
 
 fn claim(checkout: &str, target: &str, agent: &str) -> Result<Claim, CliError> {
+    let checkout = real(checkout)?;
+    let tree = Path::new(&checkout);
+    let held = PlatformRootedDir::open(tree)?;
+    let _tree = super::lock_tree(tree)?;
+    Catalog::edit(|state| {
+        let claim = claim_in(state, &checkout, target, agent)?;
+        held.assert_path_binding(tree)?;
+        Ok(claim)
+    })
+}
+
+fn validate_checkout(r: &Root, checkout: &str) -> Result<(), CliError> {
+    let tree = Path::new(checkout);
+    let repo = projects::registered_project(Path::new(&r.project))?;
+    if protect::top(tree).as_deref() != Some(tree)
+        || !protect::repository(tree)?.is_some_and(|(common, _)| common == repo.common)
+        || (tree != repo.dir
+            && !protect::worktrees(&repo)?
+                .iter()
+                .any(|w| w.path.as_deref() == Some(tree) && w.prunable.is_none()))
+    {
+        return Err(error(
+            "builds/checkout",
+            "name the registered main checkout or one of its linked worktrees",
+        ));
+    }
+
+    Ok(())
+}
+
+pub(super) fn claim_in(
+    state: &mut Catalog,
+    checkout: &str,
+    target: &str,
+    agent: &str,
+) -> Result<Claim, CliError> {
     if agent.trim().is_empty()
         || agent.len() > 128
         || agent.chars().any(crate::render::is_hidden_or_control)
@@ -84,104 +125,105 @@ fn claim(checkout: &str, target: &str, agent: &str) -> Result<Claim, CliError> {
     }
     let checkout = real(checkout)?;
     let path = real(target)?;
-    Catalog::edit(|state| {
-        let r = state.parent(&path).ok_or_else(|| {
-            error(
-                "builds/unregistered",
-                "add the target's immediate parent with ckpt builds add",
-            )
-        })?;
-        let dir = r.open()?;
-        let tree = Path::new(&checkout);
-        let repo = projects::registered_project(Path::new(&r.project))?;
-        if protect::top(tree).as_deref() != Some(tree)
-            || !protect::repository(tree)?.is_some_and(|(common, _)| common == repo.common)
-            || (tree != repo.dir
-                && !protect::worktrees(&repo)?
-                    .iter()
-                    .any(|w| w.path.as_deref() == Some(tree) && w.prunable.is_none()))
-        {
-            return Err(error(
-                "builds/checkout",
-                "name the registered main checkout or one of its linked worktrees",
-            ));
-        }
-        let target = Path::new(&path);
-        let name = target
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(usage)?;
-        let child = dir.open_child_root_no_xdev(name)?;
-        if protect::repository(target)?.is_some()
-            || projects::state_dir().is_some_and(|d| d.starts_with(target))
-            || child.metadata(".checkpoints")?.is_some()
-        {
-            return Err(error(
-                "builds/target",
-                "choose an external build directory outside repositories and state",
-            ));
-        }
-        let identity = identity(&path)?;
-        child.assert_path_binding(target)?;
-        if state.claims.iter().any(|c| {
-            c.released.is_none()
-                && (same_path(Path::new(&c.path), Path::new(&path)) || c.identity == identity)
-        }) {
-            return Err(error(
-                "builds/claimed",
-                "an agent already holds this target. Check ckpt builds list",
-            ));
-        }
-        let mut nonce = [0; 16];
-        // waits: the Linux-only build coordinator reads a kernel nonce.
-        fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-        let claim = Claim {
-            path,
-            identity,
-            checkout,
-            agent: agent.to_owned(),
-            id: format!("build-{:032x}", u128::from_le_bytes(nonce)),
-            started: stamp(SystemTime::now()),
-            released: None,
-        };
-        state
-            .claims
-            .retain(|c| !same_path(Path::new(&c.path), Path::new(&claim.path)));
-        state.claims.push(claim.clone());
-        Ok(claim)
-    })
+    let r = state.parent(&path).ok_or_else(|| {
+        error(
+            "builds/unregistered",
+            "add the target's immediate parent with ckpt builds add",
+        )
+    })?;
+    let dir = r.open()?;
+    validate_checkout(r, &checkout)?;
+    let checkout_id = Some(identity(&checkout)?);
+    let target = Path::new(&path);
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(usage)?;
+    let child = dir.open_child_root_no_xdev(name)?;
+    if protect::repository(target)?.is_some()
+        || projects::state_dir().is_some_and(|d| d.starts_with(target))
+        || child.metadata(".checkpoints")?.is_some()
+    {
+        return Err(error(
+            "builds/target",
+            "choose an external build directory outside repositories and state",
+        ));
+    }
+    let identity = identity(&path)?;
+    child.assert_path_binding(target)?;
+    if state.claims.iter().any(|c| {
+        c.released.is_none()
+            && (same_path(Path::new(&c.path), Path::new(&path)) || c.identity == identity)
+    }) {
+        return Err(error(
+            "builds/claimed",
+            "an agent already holds this target. Check ckpt builds list",
+        ));
+    }
+    let mut nonce = [0; 16];
+    // waits: the Linux-only build coordinator reads a kernel nonce.
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let claim = Claim {
+        path,
+        identity,
+        checkout_id,
+        checkout,
+        agent: agent.to_owned(),
+        id: format!("build-{:032x}", u128::from_le_bytes(nonce)),
+        started: stamp(SystemTime::now()),
+        released: None,
+    };
+    state
+        .claims
+        .retain(|c| !same_path(Path::new(&c.path), Path::new(&claim.path)));
+    state.claims.push(claim.clone());
+    Ok(claim)
 }
 
 fn release(id: &str) -> Result<Claim, CliError> {
     Catalog::edit(|state| {
-        let record = state
-            .claims
-            .iter_mut()
-            .find(|c| c.id == id)
-            .ok_or_else(|| {
-                error(
-                    "builds/unknown-claim",
-                    "claim no longer current. Check ckpt builds list",
-                )
-            })?;
-        // Preserve the original time on a retry. Release is always about this
-        // particular claim, even if its mount went away or its path was reused.
-        if record.released.is_none() {
-            record.released = Some(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .and_then(|t| t.as_nanos().try_into().ok())
-                    .ok_or_else(|| {
-                        error(
-                            "builds/clock",
-                            "invalid release time, check the system clock",
-                        )
-                    })?,
-            );
+        if state
+            .sessions
+            .iter()
+            .any(|s| s.is_active() && s.claim_id.as_deref() == Some(id))
+        {
+            return Err(error(
+                "builds/in-session",
+                "finish the owning agent session before releasing its build",
+            ));
         }
-        Ok(record.clone())
+        release_in(state, id)
     })
+}
+
+pub(super) fn release_in(state: &mut Catalog, id: &str) -> Result<Claim, CliError> {
+    let record = state
+        .claims
+        .iter_mut()
+        .find(|c| c.id == id)
+        .ok_or_else(|| {
+            error(
+                "builds/unknown-claim",
+                "claim no longer current. Check ckpt builds list",
+            )
+        })?;
+    // Preserve the original time on a retry. Release is always about this
+    // particular claim, even if its mount went away or its path was reused.
+    if record.released.is_none() {
+        record.released = Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|t| t.as_nanos().try_into().ok())
+                .ok_or_else(|| {
+                    error(
+                        "builds/clock",
+                        "invalid release time, check the system clock",
+                    )
+                })?,
+        );
+    }
+    Ok(record.clone())
 }
 
 fn launch(parsed: &ParsedArgs, c: &Claim) -> Result<i32, CliError> {
@@ -229,6 +271,13 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
         .split_first()
         .map_or(("list", &[][..]), |(c, a)| (c.as_str(), a));
     let has_child = !parsed.rest.is_empty();
+    if matches!(cmd, "plan" | "apply") && !has_child && (cmd == "apply") == parsed.flag_bool("yes")
+    {
+        return reclaim::run(parsed, out, cmd, args);
+    }
+    if parsed.flag_bool("yes") {
+        return Err(usage());
+    }
     if (cmd != "scan" && (parsed.flag("idle").is_some() || parsed.flag_bool("sudo-scan")))
         || (cmd == "run") != has_child
     {

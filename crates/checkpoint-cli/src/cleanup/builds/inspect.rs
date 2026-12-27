@@ -162,6 +162,7 @@ fn classify(
 }
 
 fn row(
+    state: &Catalog,
     t: &Target<'_>,
     idle: Duration,
     mut held: usize,
@@ -177,8 +178,24 @@ fn row(
         held += retry.holders.len();
         known = result.is_ok() && retry.process_scan && retry.unreadable_processes.is_empty();
     }
+    let owner = match t.claim {
+        None => "unclaimed",
+        Some(c) => match (c.checkout_id.as_deref(), identity(&c.checkout)) {
+            (Some(expected), Ok(current)) if current == expected => "verified",
+            (Some(_), Ok(_)) => "replaced",
+            (_, Err(_)) => "unavailable",
+            (None, Ok(_)) => "unverified",
+        },
+    };
     let (verdict, reason) = if identity(&t.path).is_ok_and(|id| id == t.identity) {
-        classify(t, idle, held, known, now)
+        let check = classify(t, idle, held, known, now);
+        if t.claim.is_some_and(|c| state.active_for(c)) {
+            ("in_use", "build or checkout has an active owner")
+        } else if check.0 == "review_released" && owner != "verified" {
+            ("needs_owner", "original checkout unavailable or changed")
+        } else {
+            check
+        }
     } else {
         ("unknown", "target changed during inspection")
     };
@@ -202,6 +219,7 @@ fn row(
             t.claim.map_or(Value::Null, Claim::released_at),
         ),
         ("cargo_marker", t.cargo.into()),
+        ("checkout_status", owner.into()),
         ("allocated_bytes", view::number(t.size.allocated)),
         ("hardlinked_bytes", view::number(t.size.linked)),
         (
@@ -235,7 +253,7 @@ pub(super) fn scan(state: &Catalog, idle: Duration, sudo: bool) -> Result<JsonOb
     let mut review = 0u64;
     let mut verdicts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for t in &targets {
-        let item = row(t, idle, counts[Path::new(&t.path)], &pending, sudo);
+        let item = row(state, t, idle, counts[Path::new(&t.path)], &pending, sudo);
         let verdict = item
             .get("verdict")
             .and_then(Value::as_str)
@@ -316,6 +334,43 @@ pub(in crate::cleanup) fn snapshot(doc: &mut JsonObject, opts: Options) -> Resul
 // stale build observations without discarding unrelated worktrees.
 pub(in crate::cleanup) fn validate_snapshot(doc: &mut JsonObject) -> Result<(), CliError> {
     let state = Catalog::read()?;
+    let (owners, generation) = state.ownership()?;
+    let old = doc.remove("ownership_key");
+    if old.as_ref().and_then(Value::as_str).unwrap_or_default() != generation {
+        doc.set("ownership_changed", true.into());
+        doc.set("incomplete", true.into());
+        // Status must not touch the checkouts. A matching identity also
+        // withdraws an old path after git worktree move. A release without
+        // a current holder can't reconstruct which rows have changed.
+        if let Some(Value::Array(mut rows)) = doc.remove("worktrees") {
+            rows.retain(|value| {
+                let Some(row) = value.as_object() else {
+                    return false;
+                };
+                let path = row.get("path").and_then(Value::as_str);
+                let id = row.get("checkout_id").and_then(Value::as_str);
+                !owners.is_empty()
+                    && id.is_some()
+                    && !owners.iter().any(|o| {
+                        path == Some(&o.checkout)
+                            || o.identity.as_deref() == id
+                            || o.legacy_project.as_deref().is_some_and(|p| {
+                                Some(p) == row.get("project").and_then(Value::as_str)
+                            })
+                    })
+            });
+            doc.set("worktrees", Value::Array(rows));
+        }
+    }
+    // Always read active sessions from the account record. Task text,
+    // session IDs and claim IDs never go in saved reports.
+    let sessions = state
+        .sessions
+        .iter()
+        .filter(|s| s.is_active())
+        .map(|s| s.summary())
+        .collect();
+    doc.set("sessions", Value::Array(sessions));
     let key = doc.remove("build_key");
     if (!state.roots.is_empty() || key.is_some())
         && key.as_ref().and_then(Value::as_str) != Some(state.key()?.as_str())
@@ -408,6 +463,6 @@ pub(in crate::cleanup) fn dashboard(doc: &JsonObject, lines: &mut Vec<String>, a
         );
     }
     if !all {
-        lines.push("  Inspect live with ckpt builds scan. External builds are review only.".into());
+        lines.push("  Inspect with ckpt builds scan. Preview released output with ckpt builds plan <target>.".into());
     }
 }

@@ -18,6 +18,9 @@ pub struct Binary {
     pub mode: u32,
     device: u64,
     inode: u64,
+    // External targets need not be named "target". Keep schema-1 recovery
+    // names separate from the exact source path and digest the user saw.
+    external: Option<(String, String)>,
 }
 
 /// A schema-1 output path, length and permission bits. Recovery must not
@@ -71,6 +74,7 @@ pub(super) fn candidate(
         mode: meta.mode() & 0o777,
         device: meta.dev(),
         inode: meta.ino(),
+        external: None,
     })
 }
 
@@ -160,16 +164,47 @@ fn read(dir: &PlatformRootedDir, name: &str, limit: u64) -> Result<Vec<u8>, Chec
 }
 
 impl Binary {
+    /// Use the same admission rules and recovery format for an explicitly
+    /// selected external Cargo output. The caller checks Cargo layout and
+    /// uniqueness of recovery names across the entire batch.
+    pub fn external(target: &PlatformRootedDir, rel: &str, meta: &Metadata) -> Option<Self> {
+        let profile = rel.split_once('/')?.0;
+        let name = rel.rsplit_once('/')?.1;
+        if Some(meta.uid()) != checkpoint_fs::account::effective_uid() {
+            return None;
+        }
+        let mut binary = candidate(target, rel, &format!("target/{profile}/{name}"), meta)?;
+        let (len, hash) = target
+            .hash_file_streaming(rel, ByteBudget::custom("Cargo output", binary.size))
+            .ok()??;
+        if len.bytes != binary.size {
+            return None;
+        }
+        binary.external = Some((rel.to_owned(), hash));
+        Some(binary)
+    }
+
+    pub fn source(&self) -> &str {
+        self.external.as_ref().map_or(&self.path, |(rel, _)| rel)
+    }
+
+    pub fn planned_hash(&self) -> Option<&str> {
+        self.external.as_ref().map(|(_, hash)| hash.as_str())
+    }
+
     pub fn copy(
         &self,
         tree: &PlatformRootedDir,
         dest: &PlatformRootedDir,
     ) -> Result<Copy, CheckpointError> {
-        let bytes = read(tree, &self.path, self.size)?;
+        let bytes = read(tree, self.source(), self.size)?;
         if bytes.len() as u64 != self.size {
             return Err(stop("executable changed while archiving"));
         }
         let hash = sha256_hex(&bytes);
+        if self.planned_hash().is_some_and(|expected| expected != hash) {
+            return Err(stop("executable changed since preview"));
+        }
         let packed = gzip(bytes, false, self.size + (1 << 20))?;
         // Leave room for the receipt and directory entries, even for a
         // single binary. Never trade the original for a larger archive.
@@ -213,7 +248,7 @@ impl Binary {
     ) -> Result<(), CheckpointError> {
         // The guarded removal displaces just this entry and rolls it back
         // on any refusal. A concurrent replacement at the old name stays.
-        tree.remove_entry_no_xdev_guarded(&self.path, &|entry| {
+        tree.remove_entry_no_xdev_guarded(self.source(), &|entry| {
             let Existing::File(file) = entry else {
                 return Err(stop("executable replaced"));
             };

@@ -10,13 +10,15 @@ const FILE: &str = "builds.json";
 const MAX: ByteBudget = ByteBudget::custom("build registrations", 2 << 20);
 
 #[derive(Default)]
-pub(super) struct Catalog {
+pub(in crate::cleanup) struct Catalog {
+    generation: u64,
+    pub sessions: Vec<agent::Session>,
     pub roots: Vec<Root>,
     pub claims: Vec<Claim>,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Root {
+pub(in crate::cleanup) struct Root {
     pub path: String,
     pub identity: String,
     pub project: String,
@@ -24,10 +26,11 @@ pub(super) struct Root {
 }
 
 #[derive(Clone)]
-pub(super) struct Claim {
+pub(in crate::cleanup) struct Claim {
     pub path: String,
     pub identity: String,
     pub checkout: String,
+    pub checkout_id: Option<String>,
     pub agent: String,
     pub id: String,
     pub started: String,
@@ -104,6 +107,23 @@ impl Root {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::cleanup) struct Owner {
+    pub checkout: String,
+    pub identity: Option<String>,
+    pub legacy_project: Option<String>,
+}
+
+impl Owner {
+    pub fn matches(&self, path: &Path) -> bool {
+        same_path(Path::new(&self.checkout), path)
+            || self
+                .identity
+                .as_deref()
+                .is_some_and(|id| projects::identity(path).is_ok_and(|current| current == id))
+    }
+}
+
 impl Claim {
     pub fn released_at(&self) -> Value {
         self.released.map_or(Value::Null, |ns| {
@@ -116,6 +136,7 @@ impl Claim {
             ("path", self.path.as_str().into()),
             ("identity", self.identity.as_str().into()),
             ("checkout", self.checkout.as_str().into()),
+            ("checkout_id", view::text(&self.checkout_id)),
             ("agent", self.agent.as_str().into()),
             ("claim_id", self.id.as_str().into()),
             ("claimed_at", self.started.as_str().into()),
@@ -134,7 +155,10 @@ impl Claim {
 fn decode(bytes: &[u8]) -> Option<Catalog> {
     let mut doc = parse_json_bytes(bytes).ok()?.into_object()?;
     if doc.remove("checksum")?.as_str()? != sha256_hex(&canonical_bytes(&doc.clone().into()).ok()?)
-        || doc.get("schema")?.as_int()? != 1
+        || !matches!(
+            (doc.get("schema")?.as_int()?, doc.get("sessions")),
+            (1, None) | (2, Some(_))
+        )
     {
         return None;
     }
@@ -181,9 +205,22 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
             identity: field(c, "identity")?,
             agent: field(c, "agent")?,
             checkout: field(c, "checkout")?,
+            checkout_id: match c.get("checkout_id") {
+                None | Some(Value::Null) => None,
+                _ => Some(field(c, "checkout_id")?),
+            },
             started: field(c, "claimed_at")?,
             released,
         });
+    }
+    if doc.get("schema")?.as_int()? == 2 {
+        state.sessions = agent::decode(&doc, &state.claims)?;
+        state.generation = doc.get("generation")?.as_str()?.parse().ok()?;
+        if state.generation == 0 {
+            return None;
+        }
+    } else if doc.get("generation").is_some() {
+        return None;
     }
     Some(state)
 }
@@ -210,8 +247,85 @@ impl Catalog {
         ])
     }
 
+    fn record(&self) -> JsonObject {
+        let mut doc = self.doc();
+        // v1 writers must refuse, rather than silently drop, active sessions.
+        if self.generation != 0 || !self.sessions.is_empty() {
+            doc.set("generation", self.generation.to_string().into());
+            doc.set("schema", 2.into());
+            doc.set(
+                "sessions",
+                Value::Array(self.sessions.iter().map(|s| s.value()).collect()),
+            );
+        }
+        doc
+    }
+
+    // A released output is still held if another active job owns its
+    // checkout. A legacy claim lacks a directory identity, so a move could
+    // place its checkout anywhere in the same repository.
+    pub fn active_for(&self, claim: &Claim) -> bool {
+        let shared = |path: &str, id: Option<&String>| {
+            same_path(Path::new(path), Path::new(&claim.checkout))
+                || id.is_some() && id == claim.checkout_id.as_ref()
+        };
+        self.sessions.iter().any(|s| {
+            s.is_active()
+                && (shared(&s.checkout, Some(&s.identity))
+                    || s.target
+                        .as_deref()
+                        .is_some_and(|p| same_path(Path::new(p), Path::new(&claim.path))))
+        }) || self.claims.iter().any(|c| {
+            c.released.is_none()
+                && (c.identity == claim.identity
+                    || shared(&c.checkout, c.checkout_id.as_ref())
+                    || c.checkout_id.is_none()
+                        && self
+                            .parent(&c.path)
+                            .zip(self.parent(&claim.path))
+                            .is_some_and(|(old, new)| {
+                                same_path(Path::new(&old.project), Path::new(&new.project))
+                            }))
+        })
+    }
+
+    pub fn ownership(&self) -> Result<(Vec<Owner>, String), CliError> {
+        if self.generation == 0 && self.sessions.is_empty() && self.claims.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        let mut record = self.record();
+        record.remove("roots");
+        let key = sha256_hex(&canonical_bytes(&record.into())?);
+        let mut paths = BTreeSet::new();
+        paths.extend(
+            self.claims
+                .iter()
+                .filter(|c| c.released.is_none())
+                .map(|c| Owner {
+                    checkout: c.checkout.clone(),
+                    identity: c.checkout_id.clone(),
+                    legacy_project: if c.checkout_id.is_none() {
+                        self.parent(&c.path).map(|root| root.project.clone())
+                    } else {
+                        None
+                    },
+                }),
+        );
+        paths.extend(
+            self.sessions
+                .iter()
+                .filter(|s| s.is_active())
+                .map(|s| Owner {
+                    checkout: s.checkout.clone(),
+                    identity: Some(s.identity.clone()),
+                    legacy_project: None,
+                }),
+        );
+        Ok((paths.into_iter().collect(), key))
+    }
+
     pub fn key(&self) -> Result<String, CliError> {
-        Ok(sha256_hex(&canonical_bytes(&self.doc().into())?))
+        Ok(sha256_hex(&canonical_bytes(&self.record().into())?))
     }
 
     pub fn load(root: &PlatformRootedDir) -> Result<Self, CliError> {
@@ -234,26 +348,25 @@ impl Catalog {
     }
 
     pub fn edit<T>(change: impl FnOnce(&mut Self) -> Result<T, CliError>) -> Result<T, CliError> {
+        let (root, _guard) = lock_account()?;
         let dir = projects::state_dir()
-            .filter(|d| d.is_dir())
-            .ok_or_else(|| {
-                error(
-                    "builds/no-project",
-                    "register a project with ckpt projects add first",
-                )
-            })?;
-        let root = projects::open(&dir)?;
-        // waits: account directory locks are Linux-only.
-        let lock = File::open(&dir)?;
-        lock.lock()?;
-        root.assert_path_binding(&dir)?;
+            .ok_or_else(|| error("builds/no-project", "state location changed"))?;
         let mut state = Self::load(&root)?;
+        let old = state.ownership()?.1;
         let result = change(&mut state)?;
-        let mut doc = state.doc();
+        // A start/release/remove cycle must never resurrect a preview ID.
+        if old != state.ownership()?.1 {
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| error("builds/full", "ownership generation exhausted"))?;
+        }
+        let mut doc = state.record();
         doc.set("checksum", state.key()?.into());
         let bytes = canonical_bytes(&doc.into())?;
         // A successful claim must always leave room for its own release.
-        let reserve = state.claims.iter().filter(|c| c.released.is_none()).count() * 48;
+        let reserve = state.claims.iter().filter(|c| c.released.is_none()).count() * 48
+            + state.sessions.iter().filter(|s| s.is_active()).count() * 64;
         if (bytes.len() + reserve) as u64 > MAX.bytes {
             return Err(error("builds/full", "build registrations exceed 2 MiB"));
         }
@@ -261,4 +374,21 @@ impl Catalog {
         root.durable_write_with_mode(FILE, &bytes, 0o600, PublishOptions::DURABLE)?;
         Ok(result)
     }
+}
+
+pub(super) fn lock_account() -> Result<(PlatformRootedDir, File), CliError> {
+    let dir = projects::state_dir()
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| {
+            error(
+                "builds/no-project",
+                "register a project with ckpt projects add first",
+            )
+        })?;
+    let root = projects::open(&dir)?;
+    // waits: account directory locks are Linux-only.
+    let lock = File::open(&dir)?;
+    lock.lock()?;
+    root.assert_path_binding(&dir)?;
+    Ok((root, lock))
 }

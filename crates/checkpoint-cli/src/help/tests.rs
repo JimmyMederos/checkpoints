@@ -158,6 +158,7 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
         (include_str!("../ws_verbs.rs"), &["ws status"]),
         (include_str!("../protect_verb.rs"), &["protect"]),
         (include_str!("../cleanup.rs"), &["cleanup"]),
+        (include_str!("../cleanup/agent.rs"), &["agent"]),
         (include_str!("../cleanup/builds.rs"), &["builds"]),
         (include_str!("../projects.rs"), &["projects"]),
         (

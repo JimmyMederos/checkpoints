@@ -581,6 +581,7 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
     },
     cleanup::PROJECTS,
     cleanup::BUILDS,
+    cleanup::AGENT,
     cleanup::CLEANUP,
     protect::PROTECT,
     Verb {
@@ -881,7 +882,6 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
     out.push_str(
         "Commands that delete or overwrite files (load, take, restore-files, ws reclaim)
 print a plan first: --dry-run stops there, --yes goes on and keeps a rescue head.
-
 Common options: --store <dir>  --json  --lock-timeout <secs>
 (`ckpt help options`). Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell,
 4 store busy. `ckpt --version` names the build. Details: docs/CLI.md.",

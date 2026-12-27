@@ -249,6 +249,16 @@ fn dispatch(argv: &[String], stdout: &mut impl Write, can_prompt: bool) -> Resul
         ).into());
     }
 
+    #[cfg(target_os = "linux")]
+    if !can_prompt && cleanup::agent::needs_prompt(&parsed) {
+        return Err(refusal(
+            "cli/usage",
+            "provide a session ID or set CKPT_AGENT_SESSION",
+            JsonObject::new(),
+        )
+        .into());
+    }
+
     if known_command && parsed.flag_bool("dry-run") && parsed.flag_bool("yes") {
         return Err(refusal(
             "cli/usage",
@@ -290,6 +300,8 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "gc" => gc_verb::cmd_gc(parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
+        #[cfg(target_os = "linux")]
+        "agent" => cleanup::agent::run(parsed, stdout),
         #[cfg(target_os = "linux")]
         "builds" => cleanup::builds::run(parsed, stdout),
         #[cfg(target_os = "linux")]

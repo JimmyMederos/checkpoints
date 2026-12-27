@@ -30,12 +30,31 @@ repository, even if every worktree was created by another tool.
 ```sh
 ckpt cleanup .                       # inspect this project once
 ckpt projects add ~/src/api ~/src/web
-ckpt cleanup                         # discover their current worktrees
+ckpt cleanup                         # one screen with review options and risks
+ckpt cleanup plan                    # inspect each worktree and its exclusions
 ckpt cleanup -i                      # sort, inspect and select at a terminal
 ckpt cleanup -i --output-only        # keep worktrees, remove detected output
 ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
+
+Try the overview on a disposable project with
+`CKPT_BIN=ckpt scripts/demo-cleanup.sh --overview`. This works over SSH
+without a terminal. The fixture checks that the preview leaves a staged
+draft, a later edit, an ignored setting and a handoff note intact.
+
+**For an agent working in an existing checkout**, start a session in that
+checkout. Keep the returned ID until the last writer stops.
+
+```sh
+ckpt agent start --agent ui-42 --task "Fix keyboard navigation" --json
+ckpt agent status
+ckpt agent finish "$session_id"       # use session.session_id from start
+```
+
+A [session](docs/AGENT-SESSIONS.md) protects the checkout from cleanup.
+Finishing ends that protection. It leaves the files and Git history alone.
+See the [agent instructions](skills/checkpoints/SKILL.md) for automation.
 
 **For agents building outside Git**, the 0.1.3 release candidate can
 track Cargo output across sessions. From a registered main checkout,
@@ -50,7 +69,10 @@ ckpt builds scan --json
 
 Existing Cargo directories are discovered without hooks. The
 [agent guide](docs/AGENT-BUILDS.md) covers explicit claim and release
-hooks, interrupted jobs and review. External output is inspection only.
+hooks, interrupted jobs and review. Once a claimed target has been released
+and idle for a day, `ckpt builds plan ~/builds/app/ui` can preview a
+[verified archive of eligible executables](docs/BUILD-RECLAIM.md). Unclaimed
+output stays put.
 
 **For a headless Linux box**, register the projects once, then run these
 commands from any directory. The following features require the current
@@ -79,7 +101,7 @@ main checkout out of cleanup.
 In `ckpt cleanup -i`, type a row number to see its full path, working
 changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or
 `q` to quit. Nothing starts selected. Stop writers before you confirm.
-You can also use the `cleanup apply` commands from a plain preview.
+You can also review the `cleanup apply` commands in `ckpt cleanup plan`.
 Type `merged` to see clean worktrees whose commits are already in the main
 checkout’s history. In that view, `s page` marks just the visible merged
 handoffs for review. Use `suggest` for released worktrees with output.

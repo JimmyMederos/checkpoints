@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # An isolated walkthrough. Every path belongs to this temporary demo.
 set -euo pipefail
+if (( $# > 1 )) || [[ $# == 1 && $1 != --overview ]]; then
+  echo "Usage: $0 [--overview]" >&2
+  exit 2
+fi
 bin=$(command -v "${CKPT_BIN:-ckpt}") || { echo 'Set CKPT_BIN to the ckpt executable.' >&2; exit 2; }
 bin=$(realpath "$bin")
 demo=$(mktemp -d /tmp/ckpt-demo.XXXXXXXX)
 trap 'rm -rf -- "$demo"' EXIT
 export HOME="$demo" XDG_STATE_HOME="$demo/state" XDG_CONFIG_HOME="$demo/config" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR CKPT_SUDO_SCAN
+unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR CKPT_SUDO_SCAN CKPT_AGENT_SESSION
 mkdir "$demo/project"
 cd "$demo/project"
 git init -q -b main
@@ -25,6 +29,20 @@ echo 'DEMO=true' >../auth/.env
 echo 'draft in index' >../draft/service.txt
 git -C ../draft add service.txt
 echo 'later edit' >../draft/service.txt
+if [[ ${1:-} == --overview ]]; then
+  echo 'Private demo. One agent is editing a draft while another left build output.'
+  mkdir -p ../builds/draft/debug
+  echo '{}' >../builds/draft/.rustc_info.json
+  "$bin" projects add . >/dev/null
+  "$bin" builds add . "$demo/builds" >/dev/null
+  "$bin" agent start "$demo/draft" --agent editor --task 'Preserve both drafts' --target "$demo/builds/draft" >/dev/null
+  "$bin" cleanup --idle 0s || [[ $? == 3 ]]
+  test "$(git -C ../draft show :service.txt)" = 'draft in index'
+  test "$(cat ../draft/service.txt)" = 'later edit'
+  [[ -f ../auth/handoff.md && -f ../auth/.env && -f ../auth/target/example.o ]]
+  echo 'Both drafts, the ignored setting, the handoff note and the build file survived the preview.'
+  exit 0
+fi
 cat <<'NOTE'
 Disposable demo. All example files disappear when you exit.
 Inspect auth by number, then use s followed by its number and a to review.

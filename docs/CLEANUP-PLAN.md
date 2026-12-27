@@ -8,6 +8,32 @@ ckpt cleanup .                    # read-only preview of one repository
 ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
+## Start with one screen
+
+Use `ckpt cleanup` for the live overview across registered projects. With
+none registered it uses the current Git project. The overview shows the
+largest review options and separates worktrees from external targets.
+Use `ckpt cleanup plan` to see the full evidence and commands. An explicit
+project path still gives a detailed preview. Neither command writes a report.
+
+The JSON field `review` counts overlapping signals. For example, a checkout
+can contain local edits and share a committed tree with another checkout.
+For each repository, a bounded Git query compares its linked heads with
+the last 2,048 first-parent commits of the main checkout. Where available,
+`worktrees[].snapshot` gives the committed tree ID, number of peers and a
+matching mainline commit. `possible_squash` means identical committed files
+with different commits and no confirmed ancestor relationship. It cannot
+confirm a particular merge. Changes after a squash can also obscure a match.
+Missing evidence stays absent. No comparison ever changes eligibility.
+
+An active [session](AGENT-SESSIONS.md) or build claim blocks selection,
+including in the policy and output modes. New records follow a checkout
+by directory identity if it moves. A 24-hour reminder means check with
+the owner. No timeout grants permission. Changing ownership anywhere
+on the account invalidates old plans. When offline status detects a change
+it withholds affected rows and reports incomplete data. Refresh before
+relying on totals. Session task text and IDs stay out of the report.
+
 ## Headless Linux
 
 Register the main repositories once. Run these commands as the account
@@ -39,7 +65,8 @@ For builds outside Git, [approve a build parent](AGENT-BUILDS.md).
 `cleanup scan` then refreshes that inventory too. `cleanup status` shows
 the largest external targets separately from worktree estimates. Type
 `b` during interactive review to inspect all registered build parents
-and `h` for recovery history. External targets cannot be selected.
+and `h` for recovery history. External targets have their own
+[archive plan](BUILD-RECLAIM.md) and cannot be selected as worktrees.
 
 ### Reading the report
 

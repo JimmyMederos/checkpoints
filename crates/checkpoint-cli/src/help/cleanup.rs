@@ -3,7 +3,7 @@ use super::{workspace, Group, Verb, COMMON_FLAGS};
 
 pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
     match verb.name {
-        "cleanup" | "projects" | "builds" => &[],
+        "cleanup" | "projects" | "builds" | "agent" => &[],
         name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
         _ => &COMMON_FLAGS,
     }
@@ -51,7 +51,8 @@ pub(super) const CLEANUP: Verb = Verb {
     ],
     about: "Inventory measures logical bytes on Linux, Windows and macOS. It cannot
 authorize cleanup. Other modes are Linux only. Plan and history write nothing.
-Without paths, plan inspects registered projects or the current repository.
+Without paths, cleanup summarizes registered projects or the current repo.
+Use cleanup plan for the full evidence and the commands for each tree.
 The main checkout is excluded. Stop writers and review exclusions first.
 Use -i to inspect, select and confirm. Nothing starts selected. Use merged
 for handoffs, suggest for output, b for builds, h for history, q to quit.
@@ -131,6 +132,8 @@ pub(super) const BUILDS: Verb = Verb {
         "ckpt builds scan [--idle <age>] [--sudo-scan]",
         "ckpt builds claim <checkout> <target> <agent>",
         "ckpt builds release <claim-id>",
+        "ckpt builds plan <target> [--idle <age>] [--sudo-scan]",
+        "ckpt builds apply <target> <id> --yes [--idle <age>] [--sudo-scan]",
         "ckpt builds run <checkout> <target> <agent> -- <command> [args...]",
     ],
     about: "Register the Git project with ckpt projects add first. Approve a parent
@@ -140,8 +143,9 @@ unclaimed ones. List reads the private records without scanning.
 Use an existing target directory. Claim reserves it until release. Run
 sets CARGO_TARGET_DIR, runs the command in the checkout, then releases
 on exit. If interrupted, check list and release only after writers stop.
-These commands never delete output. Use cleanup status after cleanup scan
-to see worktrees and builds together.",
+Plan checks a released target for eligible Cargo binaries. Apply requires
+a fresh ID and --yes. It verifies an archive before removing those files.
+Use ckpt cleanup recover to recover copies in a new directory.",
     flags: &[
         (
             "--json",
@@ -149,12 +153,10 @@ to see worktrees and builds together.",
         ),
         (
             "--idle <age>",
-            "scan only, minimum inactivity for review, default 24h",
+            "minimum inactivity for scan, plan and apply, default 24h",
         ),
-        (
-            "--sudo-scan",
-            "scan only, retry with the installed holder helper",
-        ),
+        ("--sudo-scan", "retry with the installed holder helper"),
+        ("--yes", "authorize this exact build archive plan"),
     ],
     exit: "3 for incomplete inspection. Run returns the child exit code.",
     examples: &[
@@ -162,5 +164,34 @@ to see worktrees and builds together.",
         "ckpt builds scan --json",
         "ckpt builds run . ~/builds/ui agent-7 -- cargo check",
         "ckpt builds list --json",
+    ],
+};
+
+pub(super) const AGENT: Verb = Verb {
+    name: "agent",
+    group: Group::Workspaces,
+    summary: "reserve a checkout and optional Cargo target (Linux)",
+    usage: &[
+        "ckpt agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]",
+        "ckpt agent status [<id>]",
+        "ckpt agent list",
+        "ckpt agent finish [<id>]",
+    ],
+    about: "Register the main checkout with ckpt projects add first. Start protects
+an existing checkout until finish. A target must be under a registered
+build parent. Keep the session ID for finish or set CKPT_AGENT_SESSION.
+Terminal finish can confirm the current checkout. With --json supply an
+ID or set the variable. Sessions never expire or authorize deletion.",
+    flags: &[
+        ("--task <text>", "describe the work in private state"),
+        ("--agent <name>", "label the owner"),
+        ("--target <dir>", "claim an external Cargo target too"),
+        ("--json", "machine-readable session details"),
+    ],
+    exit: "1 when ownership cannot be established.",
+    examples: &[
+        "ckpt agent start --task 'Fix parser' --json",
+        "ckpt agent list",
+        "ckpt agent finish <id>",
     ],
 };

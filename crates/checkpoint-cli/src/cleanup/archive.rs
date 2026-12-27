@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub(super) struct Receipt {
     pub path: PathBuf,
     pub files: usize,
+    pub archive_allocated_bytes: u64,
     pub doc: Value,
 }
 
@@ -102,6 +103,31 @@ pub(super) fn run(
         Ok(fresh)
     };
     let facts = recheck()?;
+    save(
+        project,
+        tree,
+        held,
+        id,
+        &facts.binaries,
+        opts.sudo_scan,
+        || recheck().map(drop),
+    )
+}
+
+/// Share durability, verification, and guarded removal across both kinds
+/// of output. The caller must refresh its own authority after compression.
+pub(super) fn save(
+    project: &Project,
+    tree: &Path,
+    held: &PlatformRootedDir,
+    id: &str,
+    binaries: &[inventory::archive::Binary],
+    sudo_scan: bool,
+    recheck: impl FnOnce() -> Result<(), CliError>,
+) -> Result<Receipt, CliError> {
+    if !(1..=32).contains(&binaries.len()) {
+        return Err(stop("an output archive must contain 1 to 32 files"));
+    }
     let base = directory(project).ok_or_else(|| stop("no archive directory"))?;
     let folder = create(&base, tree, project)?;
     // Never overwrite or reuse an interrupted attempt.
@@ -112,9 +138,9 @@ pub(super) fn run(
     }
     let mut copies = Vec::new();
     let mut files = Vec::new();
-    for binary in &facts.binaries {
+    for binary in binaries {
         let copy = binary.copy(held, &dest)?;
-        files.push(Value::Object(JsonObject::from([
+        let mut file = JsonObject::from([
             ("source", binary.path.as_str().into()),
             ("gzip", copy.name.as_str().into()),
             (
@@ -131,7 +157,11 @@ pub(super) fn run(
             ("original_bytes", view::number(binary.size)),
             ("allocated_bytes", view::number(binary.allocated)),
             ("archive_allocated_bytes", view::number(copy.allocated)),
-        ])));
+        ]);
+        if binary.planned_hash().is_some() {
+            file.set("external_source", binary.source().into());
+        }
+        files.push(Value::Object(file));
         copies.push(copy);
     }
     let doc = Value::Object(JsonObject::from([
@@ -141,6 +171,13 @@ pub(super) fn run(
         ("files", Value::Array(files)),
     ]));
     let manifest = canonical_bytes(&doc).map_err(|_| stop("cannot encode archive manifest"))?;
+    if manifest.len() as u64 > ByteBudget::STORE_CONFIG.bytes
+        || ![tree, &path]
+            .iter()
+            .all(|p| p.is_absolute() && p.to_str().is_some_and(|s| s.len() <= 4096))
+    {
+        return Err(stop("archive receipt exceeds recovery limits"));
+    }
     if !dest
         .durable_write_noreplace(
             "manifest.json",
@@ -155,17 +192,17 @@ pub(super) fn run(
     // No original moves until ALL copies and their manifest are durable.
     // Compression can take time. Repeat the worktree and process checks.
     recheck()?;
-    let (seen, asked) = checkpoint_workspace::activity::holders(tree, opts.sudo_scan);
+    let (seen, asked) = checkpoint_workspace::activity::holders(tree, sudo_scan);
     if asked.is_err()
         || !seen.process_scan
         || !seen.unreadable_processes.is_empty()
         || !seen.holders.is_empty()
     {
         return Err(stop(
-            "worktree is in use or the process check is incomplete",
+            "output directory is in use or the process check is incomplete",
         ));
     }
-    for (binary, copy) in facts.binaries.iter().zip(&copies) {
+    for (binary, copy) in binaries.iter().zip(&copies) {
         held.assert_path_binding(tree)?;
         dest.assert_path_binding(&path)?;
         if dest
@@ -180,6 +217,7 @@ pub(super) fn run(
     Ok(Receipt {
         path,
         files: copies.len(),
+        archive_allocated_bytes: copies.iter().map(|c| c.allocated).sum(),
         doc,
     })
 }

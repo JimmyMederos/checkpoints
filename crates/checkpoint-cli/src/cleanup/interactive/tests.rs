@@ -65,6 +65,7 @@ fn fixture() -> Plan {
         })
         .collect();
     Plan {
+        ownership_key: String::new(),
         history_find: None,
         context: None,
         projects: vec![plan::Repo::discover(project, true)],

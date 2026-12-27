@@ -102,7 +102,10 @@ fn serialized_claims_and_old_releases_cannot_steal_a_directory() {
         if out.status.success() {
             ids.push(text(&doc, &["claim", "claim_id"]).to_string())
         } else {
-            assert_eq!(text(&doc, &["code"]), "builds/claimed")
+            assert!(matches!(
+                text(&doc, &["code"]),
+                "builds/claimed" | "ws/busy"
+            ))
         }
     }
     assert_eq!(ids.len(), 1);
@@ -178,18 +181,35 @@ fn replacing_target_or_parent_invalidates_evidence() {
 }
 
 #[test]
-fn a_claim_invalidates_only_the_cached_build_section() {
+fn a_claim_withdraws_the_cached_checkout_and_build_but_keeps_unrelated_rows() {
     let w = init();
-    let doc = w.run(&["cleanup", "scan"], &[0, 3]);
+    let other = w.base.join("other");
+    git(&w.main, &["worktree", "add", "-q", "--detach", s(&other)]);
+    let refresh = || w.run(&["cleanup", "scan", "--idle", "0s"], &[0, 3]);
+    let doc = refresh();
     assert_eq!(array(get(&doc, &["builds"]), "targets").len(), 1);
     let doc = w.run(&["cleanup", "status"], &[0, 3]);
     let id = claim(&w);
     let cached = w.run(&["cleanup", "status"], &[3]);
-    assert_eq!(array(&cached, "worktrees"), array(&doc, "worktrees"));
+    let before = array(&doc, "worktrees");
+    assert_eq!(before.len(), 2);
+    let other_row = before
+        .iter()
+        .find(|r| text(r, &["path"]) == s(&other))
+        .unwrap();
+    assert_eq!(array(&cached, "worktrees"), std::slice::from_ref(other_row));
     assert_eq!(get(&cached, &["builds", "stale"]), &true.into());
     assert!(array(get(&cached, &["builds"]), "targets").is_empty());
-    w.run(&["cleanup", "scan"], &[0, 3]);
+    refresh();
     let doc = w.run(&["cleanup", "status"], &[0, 3]);
+    let tree = array(&doc, "worktrees")
+        .iter()
+        .find(|r| text(r, &["path"]) == s(&w.tree))
+        .unwrap();
+    assert_eq!(get(tree, &["reused"]), &false.into());
+    assert_eq!(text(tree, &["recommendation"]), "keep");
+    assert_eq!(text(tree, &["assessment"]), "active");
+    assert!(array(tree, "reasons").contains(&"cleanup/claimed".into()));
     let row = &array(get(&doc, &["builds"]), "targets")[0];
     assert_eq!(text(row, &["verdict"]), "in_use");
     assert_eq!(text(row, &["agent"]), "agent 7");
@@ -231,6 +251,9 @@ fn corrupt_state_is_never_silently_overwritten() {
     assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
     fs::write(&path, b"{}").unwrap();
     w.run(&["builds", "add", ".", s(&dir(&w))], &[1]);
+    let doc = w.run(&["cleanup", "plan", ".", "--idle", "0s"], &[1]);
+    assert_eq!(text(&doc, &["code"]), "builds/invalid");
+    w.run(&["cleanup", "history"], &[0]);
     assert_eq!(fs::read(&path).unwrap(), b"{}");
 }
 
@@ -353,4 +376,150 @@ fn runner_cannot_start_until_claim_and_checkout_are_valid() {
     git(&escaped, &["init", "-q"]);
     w.run(&["builds", "claim", s(&escaped), s(&target(&w)), "x"], &[1]);
     w.run(&["builds", "add", ".", s(&w.base)], &[1]);
+}
+
+fn assert_claimed(row: &Value) {
+    assert!(reason(row, "cleanup/claimed"), "{row:?}");
+    assert_eq!(text(row, &["assessment"]), "active");
+    assert!(get(row, &["selection"]).is_null());
+    assert_eq!(get(row, &["merged_handoff"]), &false.into());
+    assert_eq!(get(row, &["recommended"]), &false.into());
+    assert!(row.as_object().unwrap().get("apply_argv").is_none());
+}
+
+#[test]
+fn claim_prevents_handoff_and_release_does_not_revive_the_old_approval() {
+    let w = init();
+    let before = w.only();
+    let id = claim(&w);
+    assert_claimed(&w.only());
+    let scoped = w.run(&["cleanup", "plan", ".", "--idle", "0s"], &[0, 3]);
+    assert_claimed(&array(&scoped, "worktrees")[0]);
+    if reason(&before, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    let args = argv(&before, "apply_argv");
+    let stale = || assert_eq!(text(&w.run(&args[1..], &[1]), &["code"]), "cleanup/changed");
+    stale();
+    release(&w, &id);
+    let after = w.only();
+    assert_eq!(text(&after, &["verdict"]), "handoff_required");
+    assert_ne!(text(&after, &["selection"]), text(&before, &["selection"]));
+    stale();
+    // Forgetting a build root must not rewind the ownership generation.
+    w.run(&["builds", "remove", s(&dir(&w))], &[0]);
+    stale();
+    w.pristine();
+    assert!(w.tree.join("tracked").is_file());
+}
+
+#[test]
+fn cleanup_guard_excludes_claims_and_ownership_covers_output_and_archive() {
+    let w = init();
+    let file = cargo_output(&w);
+    let guard = fs::File::open(&w.tree).unwrap();
+    guard.try_lock().unwrap();
+    let doc = w.run(
+        &["builds", "claim", s(&w.tree), s(&target(&w)), "agent"],
+        &[1],
+    );
+    assert_eq!(text(&doc, &["code"]), "ws/busy");
+    assert!(array(&w.run(&["builds", "list"], &[0]), "claims").is_empty());
+    drop(guard);
+    claim(&w);
+    for flag in ["--output-only", "--archive-output"] {
+        let doc = w.run(&["cleanup", "plan", flag, "--idle", "0s"], &[0, 3]);
+        assert_claimed(&array(&doc, "worktrees")[0]);
+    }
+    assert!(file.is_file());
+}
+
+#[test]
+fn explicit_workspace_release_does_not_override_an_active_build() {
+    let w = init();
+    w.run(&["protect"], &[0]);
+    w.run(&["ws", "adopt", s(&w.tree)], &[0]);
+    let managed = w.only();
+    w.run(&["ws", "release", text(&managed, &["workspace_id"])], &[0]);
+    claim(&w);
+    let row = w.only();
+    assert_eq!(text(&row, &["released"]), "explicit");
+    assert_claimed(&row);
+}
+
+#[test]
+fn moving_a_checkout_either_side_of_claim_protects_old_and_new_paths() {
+    let mut w = init();
+    w.run(&["cleanup", "scan", "--idle", "0s"], &[0, 3]);
+    let renamed = w.base.join("renamed");
+    git(&w.main, &["worktree", "move", s(&w.tree), s(&renamed)]);
+    w.tree = renamed;
+    claim(&w);
+    // The cached observation and current claim refer to different paths.
+    let stale = w.run(&["cleanup", "status"], &[3]);
+    assert!(array(&stale, "worktrees").is_empty());
+    let again = w.base.join("moved again");
+    git(&w.main, &["worktree", "move", s(&w.tree), s(&again)]);
+    let row = w.only();
+    assert_eq!(text(&row, &["path"]), s(&again));
+    assert_claimed(&row);
+}
+
+#[test]
+fn a_claim_and_release_between_refreshes_force_fresh_evidence() {
+    let w = init();
+    let refresh = || w.run(&["cleanup", "scan", "--idle", "0s"], &[0, 3]);
+    let before = refresh();
+    assert_eq!(
+        get(
+            &array(&before, "worktrees")[0],
+            &["merged_into_main_checkout"]
+        ),
+        &true.into()
+    );
+    let id = claim(&w);
+    release(&w, &id);
+    let after = refresh();
+    assert_eq!(int(&after, &["inspected"]), 1);
+    assert_eq!(int(&after, &["reused"]), 0);
+}
+
+#[test]
+fn legacy_claim_without_identity_cannot_be_bypassed_by_moving_the_tree() {
+    use checkpoint_format::{canonical_bytes, parse_json_bytes, sha256_hex};
+    let w = init();
+    let id = claim(&w);
+    let path = w.base.join("state/ckpt/builds.json");
+    let mut v1 = parse_json_bytes(&fs::read(&path).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    for field in ["checksum", "sessions", "generation"] {
+        v1.remove(field);
+    }
+    v1.set("schema", 1.into());
+    let Some(Value::Array(mut claims)) = v1.remove("claims") else {
+        panic!()
+    };
+    let Value::Object(claim) = &mut claims[0] else {
+        panic!()
+    };
+    claim.remove("checkout_id");
+    v1.set("claims", Value::Array(claims));
+    v1.set(
+        "checksum",
+        sha256_hex(&canonical_bytes(&v1.clone().into()).unwrap()).into(),
+    );
+    fs::write(&path, canonical_bytes(&v1.into()).unwrap()).unwrap();
+    let moved = w.base.join("renamed");
+    git(&w.main, &["worktree", "move", s(&w.tree), s(&moved)]);
+    assert_claimed(&w.only());
+    release(&w, &id);
+    assert!(!reason(&w.only(), "cleanup/claimed"));
+    let data = scan(&w);
+    let row = &array(&data, "targets")[0];
+    assert_eq!(text(row, &["checkout_status"]), "unavailable");
+    assert_ne!(text(row, &["verdict"]), "review_released");
+    assert_eq!(int(&w.plan(), &["review", "unverified_checkouts"]), 1);
 }

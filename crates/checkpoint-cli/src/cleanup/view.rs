@@ -452,6 +452,9 @@ fn describe(
     let state = row.verdict();
     o.set("verdict", state.into());
     o.set("assessment", row.assessment().into());
+    let (kind, input) = report::recommendation(row);
+    o.set("recommendation", kind.into());
+    o.set("input_bytes", number(input));
     o.set("recommended", row.recommended().into());
     o.set("merged_handoff", row.merged_handoff().into());
     o.set("ownership", row.ownership.into());

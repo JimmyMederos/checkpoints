@@ -19,6 +19,7 @@ pub(super) struct Repo {
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub ownership_key: String,
     pub history_find: Option<String>,
     pub context: Option<context::Source>,
     pub projects: Vec<Repo>,
@@ -107,7 +108,32 @@ impl Repo {
     }
 }
 
+fn ownership_changed() -> CliError {
+    error(
+        "cleanup/changed",
+        "build or agent ownership changed. Review a new cleanup plan",
+    )
+}
+
 impl Plan {
+    // Don't publish a preview assembled across different ownership states.
+    pub fn check_ownership_key(&self) -> Result<(), CliError> {
+        if builds::ownership()?.1 != self.ownership_key {
+            return Err(ownership_changed());
+        }
+        Ok(())
+    }
+
+    // Called with the checkout locked. Claim and session writers take the
+    // same lock before publishing ownership. A release alone is no handoff.
+    pub fn recheck_ownership(&self, tree: &Path) -> Result<(), CliError> {
+        let (active, key) = builds::ownership()?;
+        if key != self.ownership_key || active.iter().any(|owner| owner.matches(tree)) {
+            return Err(ownership_changed());
+        }
+        Ok(())
+    }
+
     pub fn incomplete(&self) -> bool {
         !self.unavailable.is_empty()
             || self.projects.iter().any(|p| !p.errors.is_empty())
@@ -188,6 +214,10 @@ impl Row {
         });
     }
 
+    fn claimed(&self) -> bool {
+        self.reasons.iter().any(|r| r.code == "cleanup/claimed")
+    }
+
     pub fn unknown(&self) -> bool {
         self.reasons.iter().any(|r| r.unknown)
     }
@@ -236,6 +266,9 @@ impl Row {
 
     // Suggestions rank evidence. They never decide which trees may be selected.
     pub fn assessment(&self) -> &'static str {
+        if self.claimed() {
+            return "active";
+        }
         let Some(f) = &self.facts else {
             return "unavailable";
         };
@@ -461,7 +494,7 @@ impl Row {
         if let Some(r) = self
             .record
             .as_ref()
-            .filter(|_| !self.unknown() && !facts.nested && marked)
+            .filter(|_| !self.unknown() && !self.claimed() && !facts.nested && marked)
         {
             let judged = stale::judge(registry, r, opts.idle, true, opts.sudo_scan, now);
             if judged.ended_session.is_some() {
@@ -498,8 +531,14 @@ impl Row {
 
     // Run privileged checks serially, only for processes the shared preview
     // could not inspect. The executor still gathers new evidence under lock.
-    fn finish(&mut self, repo: &Repo, pending: &activity::Activity, opts: Options) {
-        if self.facts.is_none() {
+    fn finish(
+        &mut self,
+        repo: &Repo,
+        pending: &activity::Activity,
+        opts: Options,
+        ownership_key: &str,
+    ) {
+        if self.facts.is_none() || self.claimed() {
             return;
         }
         if self.ownership != "managed" {
@@ -522,7 +561,10 @@ impl Row {
             }
         }
         if self.reasons.is_empty() {
-            self.selection = self.facts.as_ref().and_then(|f| self.id(repo, f, opts));
+            self.selection = self
+                .facts
+                .as_ref()
+                .and_then(|f| self.id(repo, f, opts, ownership_key));
             if self.selection.is_none() {
                 self.problem(
                     "cleanup/identity",
@@ -556,13 +598,20 @@ impl Row {
         }
     }
 
-    fn id(&self, repo: &Repo, facts: &inventory::Facts, opts: Options) -> Option<String> {
+    fn id(
+        &self,
+        repo: &Repo,
+        facts: &inventory::Facts,
+        opts: Options,
+        ownership_key: &str,
+    ) -> Option<String> {
         let record = self.record.as_ref().map_or(Value::Null, Record::to_json);
         let payload = Value::Array(vec![
             Value::from(repo.project.common.to_string_lossy().as_ref()),
             Value::from(self.path.as_str()),
             Value::from(facts.fingerprint.as_str()),
             Value::from(self.ownership),
+            Value::from(ownership_key),
             Value::from(self.released.unwrap_or_default()),
             Value::from(opts.idle.as_secs().to_string()),
             Value::Bool(opts.sudo_scan),

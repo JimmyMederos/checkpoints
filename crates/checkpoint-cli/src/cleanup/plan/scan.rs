@@ -97,7 +97,34 @@ impl Plan {
         mut progress: impl FnMut(usize, usize) -> std::io::Result<()>,
     ) -> Result<Self, CliError> {
         let advisory = refresh.is_some();
-        let mut plan = Self::default();
+        let (active, ownership_key) = if history {
+            Default::default()
+        } else {
+            builds::ownership()?
+        };
+        if let Some(cache) = refresh.as_deref_mut() {
+            cache.check_ownership(&ownership_key);
+        }
+        // A worktree can move while it is claimed. Check both the original
+        // name and directory identity, with at most one stat per lookup.
+        let paths = active
+            .iter()
+            .map(|o| Path::new(&o.checkout))
+            .collect::<BTreeSet<_>>();
+        let identities = active
+            .iter()
+            .filter_map(|o| o.identity.as_deref())
+            .collect::<BTreeSet<_>>();
+        let held_tree = |tree: &Path| {
+            paths.contains(tree)
+                || (!identities.is_empty()
+                    && crate::projects::identity(tree)
+                        .is_ok_and(|id| identities.contains(id.as_str())))
+        };
+        let mut plan = Self {
+            ownership_key,
+            ..Self::default()
+        };
         for (path, project) in roots {
             match project {
                 Ok(project) => plan.projects.push(Repo::discover(project, history)),
@@ -118,6 +145,11 @@ impl Plan {
             .then_some(pending.unreadable_processes.len());
         let mut directories = HashMap::<(u64, u64), usize>::new();
         for (n, repo) in plan.projects.iter().enumerate() {
+            let legacy = active
+                .iter()
+                .filter_map(|o| o.legacy_project.as_deref())
+                .any(|p| same_path(Path::new(p), &repo.project.dir));
+            let claimed = |tree: &Path| legacy || held_tree(tree);
             let registry = Registry::open(repo.project.dir.join(DEFAULT_STORE_DIR));
             let mut seen = BTreeSet::new();
             let claims = |r: &Record, tree: &Path| {
@@ -137,6 +169,12 @@ impl Plan {
                         if records.next().is_some() {
                             row.problem("cleanup/ambiguous", "several records claim this path");
                         }
+                    }
+                    if claimed(tree) {
+                        row.block(
+                            "cleanup/claimed",
+                            "an active build claim or agent session owns this checkout",
+                        );
                     }
                     row.inspect(repo, &registry, at, tree, opts, advisory);
                 } else {
@@ -185,7 +223,7 @@ impl Plan {
                     if advisory && row.archive_bytes() > 0 {
                         mode.archive_output = true;
                     }
-                    row.finish(repo, &pending, mode);
+                    row.finish(repo, &pending, mode, &plan.ownership_key);
                     plan.rows.push(row);
                 }
                 progress(completed, total)?;
@@ -208,6 +246,7 @@ impl Plan {
                             || counts.get(tree) != Some(&0)
                             || unreadable.is_none()
                             || (!opts.sudo_scan && unreadable != Some(0))
+                            || claimed(tree)
                             || !cache.reuse(&repo.project, at, tree)
                     })
                     .cloned()
@@ -261,6 +300,7 @@ impl Plan {
         if history {
             plan.rows.sort_by(|a, b| b.saved_at().cmp(a.saved_at()));
         } else {
+            plan.check_ownership_key()?;
             plan.rows.sort_by_key(|r| {
                 (
                     r.priority(),

@@ -61,6 +61,16 @@ impl Size {
         path: &Path,
         depth: usize,
     ) -> Result<(), CliError> {
+        self.visit(dir, path, depth, &mut |_, _| Ok(()))
+    }
+
+    pub fn visit(
+        &mut self,
+        dir: &PlatformRootedDir,
+        path: &Path,
+        depth: usize,
+        observe: &mut impl FnMut(&Path, &fs::Metadata) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
         if depth > self.budget.max_depth.min(128) {
             return Err(error("builds/depth", "target exceeds scan depth"));
         }
@@ -118,8 +128,10 @@ impl Size {
             }
             if meta.is_dir() {
                 let child = dir.open_child_root_no_xdev(name)?;
-                self.walk(&child, &full, depth + 1)?;
+                observe(&full, &meta)?;
+                self.visit(&child, &full, depth + 1, observe)?;
             } else if meta.is_file() {
+                observe(&full, &meta)?;
                 let bytes = meta.blocks().saturating_mul(512);
                 if meta.nlink() == 1 {
                     self.allocated = self.allocated.saturating_add(bytes);

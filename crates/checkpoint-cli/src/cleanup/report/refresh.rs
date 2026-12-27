@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 pub(in crate::cleanup) struct Refresh {
+    ownership_key: String,
     previous: HashMap<String, JsonObject>,
     refs: HashMap<String, Option<String>>,
     reused: Vec<JsonObject>,
@@ -17,6 +18,7 @@ impl Refresh {
             doc.get("idle_seconds") == Some(&view::number(opts.idle.as_secs()))
                 && doc.get("sudo_scan") == Some(&opts.sudo_scan.into())
         }) {
+            this.ownership_key = field(&old, "ownership_key").to_owned();
             for item in old
                 .get("worktrees")
                 .and_then(Value::as_array)
@@ -28,6 +30,13 @@ impl Refresh {
             }
         }
         this
+    }
+
+    pub(in crate::cleanup) fn check_ownership(&mut self, key: &str) {
+        // A claim may have started and ended without writing to its checkout.
+        if self.ownership_key != key {
+            self.previous.clear();
+        }
     }
 
     pub(in crate::cleanup) fn begin_project(&mut self, project: &Project) {
@@ -57,6 +66,7 @@ impl Refresh {
             || at.prunable.is_some()
             || at.head.is_none()
             || field(&row, "project") != name
+            || !projects::identity(tree).is_ok_and(|id| id == field(&row, "checkout_id"))
             || field(&row, "references") != key
             || row.get("head") != Some(&view::text(&at.head))
             || row.get("branch") != Some(&view::text(&at.branch))
@@ -122,11 +132,25 @@ impl Refresh {
             rows.push(JsonObject::from([
                 ("project", project.as_ref().into()),
                 ("path", row.path.as_str().into()),
+                (
+                    "checkout_id",
+                    view::text(&projects::identity(Path::new(&row.path)).ok()),
+                ),
                 ("head", view::text(&row.head)),
+                (
+                    "operation",
+                    facts.map_or(Value::Null, |f| view::text(&f.in_progress)),
+                ),
                 ("branch", view::text(&row.branch)),
                 ("ownership", row.ownership.into()),
                 ("verdict", row.verdict().into()),
                 ("assessment", row.assessment().into()),
+                (
+                    "merged_into_main_checkout",
+                    facts
+                        .and_then(|f| f.merged)
+                        .map_or(Value::Null, Value::Bool),
+                ),
                 ("reasons", Value::Array(reasons)),
                 (
                     "allocated_bytes",
@@ -173,6 +197,7 @@ impl Refresh {
         });
         JsonObject::from([
             ("schema", 1.into()),
+            ("ownership_key", plan.ownership_key.as_str().into()),
             ("incomplete", plan.incomplete().into()),
             ("inspected_at", start.into()),
             ("finished_at", stamp(SystemTime::now()).into()),
@@ -189,7 +214,7 @@ impl Refresh {
     }
 }
 
-fn recommendation(row: &Row) -> (&'static str, u64) {
+pub(in crate::cleanup) fn recommendation(row: &Row) -> (&'static str, u64) {
     if row.selection.is_none() {
         ("keep", 0)
     } else if row.archive_bytes() > 0 {

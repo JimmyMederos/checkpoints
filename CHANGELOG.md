@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.1.3-rc.2
+
+- Linux [agent sessions](docs/AGENT-SESSIONS.md) and build claims
+  protect active checkouts from cleanup. Ownership changes invalidate
+  earlier approvals. Upgrade all agents together before using sessions.
+- `ckpt cleanup` now summarizes the largest review options, signs of
+  unfinished work and possible squash merges. `ckpt cleanup plan`
+  retains full detail. Matching committed files never release a tree.
+- [External Cargo archives](docs/BUILD-RECLAIM.md) add explicit plan and
+  apply commands for released, idle targets. Recovery uses the existing
+  history and fresh-directory restore workflow.
+
 ## 0.1.3-rc.1
 
 - Linux agents can [reserve external Cargo build directories](docs/AGENT-BUILDS.md)

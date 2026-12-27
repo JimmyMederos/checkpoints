@@ -1,6 +1,8 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
+pub(crate) mod agent;
 mod apply;
+pub(crate) use apply::lock_tree;
 mod archive;
 pub(crate) mod builds;
 mod context;
@@ -9,6 +11,7 @@ mod plan;
 mod policy;
 mod recover;
 mod report;
+mod review;
 mod space;
 mod timer;
 mod view;
@@ -204,17 +207,32 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         plan.filter_history(query);
     }
     let (mut doc, mut lines, mut incomplete) = view::report(&plan, opts, history);
+    if !history && !paths.is_empty() && !output_only && !archive_output {
+        if let Value::Object(report) = &mut doc {
+            review::enrich(report, &plan);
+            lines.extend(review::summarize(report));
+        }
+    }
     // Only the unscoped preview covers all account registrations. IDs,
     // apply, history and policy remain strictly worktree operations.
     if !history && paths.is_empty() && !output_only && !archive_output {
         if let Value::Object(ref mut report) = doc {
             builds::snapshot(report, opts)?;
+            report.set("ownership_key", plan.ownership_key.as_str().into());
+            review::enrich(report, &plan);
             builds::validate_snapshot(report)?;
+            plan.check_ownership_key()?;
+            let summary = review::summarize(report);
             if let Some(section) = report.get("builds").and_then(Value::as_object) {
                 let mut top = Vec::new();
                 builds::dashboard(section, &mut top, false);
                 lines.splice(0..0, top);
                 incomplete |= section.get("incomplete") == Some(&Value::Bool(true));
+            }
+            if parsed.positional.is_empty() {
+                lines = review::screen(report, summary);
+            } else {
+                lines.extend(summary);
             }
         }
     }
@@ -298,6 +316,7 @@ fn execute(
         let project = &plan.projects[row.project].project;
         let tree = Path::new(&row.path);
         let recheck = || {
+            plan.recheck_ownership(tree)?;
             if by_policy {
                 crate::projects::registered_project(&project.dir)?;
             }
@@ -325,7 +344,7 @@ fn execute(
         let result = if let Some(Err(err)) = plan.context.as_ref().map(context::Source::unchanged) {
             Err(err)
         } else if opts.output_only || opts.archive_output {
-            apply::in_place(project, tree, row, opts)
+            apply::in_place(project, tree, row, opts, plan)
         } else {
             apply::quarantine(
                 project,

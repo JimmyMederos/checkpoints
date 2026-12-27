@@ -900,3 +900,6 @@ mod report;
 
 #[path = "cleanup/builds.rs"]
 mod builds;
+
+#[path = "cleanup/discovery.rs"]
+mod discovery;

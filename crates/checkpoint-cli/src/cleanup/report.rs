@@ -6,17 +6,17 @@ use checkpoint_format::{canonical_bytes, parse_iso_ms_utc, parse_json_bytes, sha
 use checkpoint_fs::{ByteBudget, PlatformRootedDir, PublishOptions};
 
 mod refresh;
-pub(super) use refresh::Refresh;
+pub(super) use refresh::{recommendation, Refresh};
 
 const FILE: &str = "cleanup.json";
 const MAX: ByteBudget = ByteBudget::custom("cleanup report", 16 << 20);
 const MAX_REUSE: Duration = Duration::from_secs(2 * 3600);
 const STALE: Duration = Duration::from_secs(75 * 60);
 
-fn field<'a>(obj: &'a JsonObject, key: &str) -> &'a str {
+pub(super) fn field<'a>(obj: &'a JsonObject, key: &str) -> &'a str {
     obj.get(key).and_then(Value::as_str).unwrap_or_default()
 }
-fn count(obj: &JsonObject, key: &str) -> u64 {
+pub(super) fn count(obj: &JsonObject, key: &str) -> u64 {
     obj.get(key)
         .and_then(Value::as_int)
         .and_then(|v| v.try_into().ok())
@@ -114,6 +114,8 @@ pub(super) fn run(parsed: &ParsedArgs, out: &mut impl Write, scan: bool) -> Resu
     }
     let mut report = refresh.finish(&plan, started, opts);
     builds::snapshot(&mut report, opts)?;
+    review::enrich(&mut report, &plan);
+    plan.check_ownership_key()?;
     report.set("finished_at", stamp(SystemTime::now()).into());
     let mut saved = report.clone();
     saved.set("catalog", catalog.as_str().into());
@@ -146,6 +148,7 @@ fn render(
     use crate::emit::bytes;
     use checkpoint_workspace::activity::age;
     builds::validate_snapshot(&mut doc)?;
+    let summary = review::summarize(&mut doc);
     let rows = doc
         .get("worktrees")
         .and_then(Value::as_array)
@@ -280,6 +283,7 @@ fn render(
     for group in groups.chunks(3) {
         lines.push(group.join("  ·  "));
     }
+    lines.extend(summary);
     if let Some(section) = doc.get("builds").and_then(Value::as_object) {
         if !groups.is_empty() {
             lines.push(String::new());
