@@ -9,6 +9,8 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_workspace::git::{self, GitFacts, Vcs};
 use std::io::Read;
 
+mod runner;
+
 const GUIDE: &str = include_str!("../../../../skills/checkpoints/SKILL.md");
 const ENV: &str = "CKPT_AGENT_SESSION";
 const KEEP_FINISHED: usize = 256;
@@ -16,6 +18,8 @@ const KEEP_FINISHED: usize = 256;
 #[derive(Clone)]
 pub(super) struct Session {
     id: String,
+    pub(super) runner: bool,
+    source: String,
     agent: String,
     task: String,
     project: String,
@@ -44,6 +48,8 @@ impl Session {
     fn fields(&self) -> JsonObject {
         JsonObject::from([
             ("agent", self.agent.as_str().into()),
+            ("runner", self.runner.into()),
+            ("target_source", self.source.as_str().into()),
             ("checkout", self.checkout.as_str().into()),
             ("project", self.project.as_str().into()),
             ("target", text(&self.target)),
@@ -119,7 +125,32 @@ pub(super) fn decode(doc: &JsonObject, claims: &[builds::Claim]) -> Option<Vec<S
                 field(k).map(Some)
             }
         };
+        let target = optional("target")?;
+        let source = match o.get("target_source") {
+            Some(_) => field("target_source")?,
+            None if doc.get("schema")?.as_int()? == 2 => {
+                if target.is_some() { "explicit" } else { "none" }.into()
+            }
+            _ => return None,
+        };
+        let runner = match o.get("runner") {
+            Some(v) => v.as_bool()?,
+            None if doc.get("schema")?.as_int()? == 2 => false,
+            _ => return None,
+        };
+        if !matches!(
+            (source.as_str(), target.is_some()),
+            ("none" | "unregistered", false)
+                | (
+                    "explicit" | "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR",
+                    true
+                )
+        ) {
+            return None;
+        }
         let s = Session {
+            runner,
+            source,
             id: field("session_id")?,
             agent: field("agent")?,
             task: field("task")?,
@@ -127,7 +158,7 @@ pub(super) fn decode(doc: &JsonObject, claims: &[builds::Claim]) -> Option<Vec<S
             identity: field("identity")?,
             project: field("project")?,
             head: optional("head")?,
-            target: optional("target")?,
+            target,
             claim_id: optional("claim_id")?,
             started_at: field("started_at")?,
             finished_at: optional("finished_at")?,
@@ -159,6 +190,7 @@ pub(super) fn decode(doc: &JsonObject, claims: &[builds::Claim]) -> Option<Vec<S
                     || !same_path(Path::new(&claim.checkout), Path::new(&s.checkout))
                     || claim.checkout_id.as_ref() != Some(&s.identity)
                     || claim.agent != s.agent
+                    || claim.source != s.source
                 {
                     return None;
                 }
@@ -225,12 +257,22 @@ fn inspect(tree: &Path) -> Option<Box<GitFacts>> {
     }
 }
 
-fn start(
-    parsed: &ParsedArgs,
-    path: Option<&str>,
-) -> Result<(Session, Option<Box<GitFacts>>), CliError> {
+struct Started {
+    session: Session,
+    previous: Option<Session>,
+    claim: Option<builds::Claim>,
+    previous_claim: Option<builds::Claim>,
+    facts: Option<Box<GitFacts>>,
+    cwd: std::path::PathBuf,
+    cwd_id: String,
+    registered: bool,
+    lease: Option<runner::Lease>,
+}
+
+fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Started, CliError> {
     let task = parsed
         .flag("task")
+        .or(wrapped.then_some("Wrapped command"))
         .filter(|s| printable(s, 512))
         .ok_or_else(|| {
             error(
@@ -245,7 +287,9 @@ fn start(
             "give --agent a printable label up to 128 bytes",
         ));
     }
+    let cwd = std::path::absolute(path.unwrap_or("."))?;
     let checkout = checkout(path)?;
+    let cwd_id = projects::identity(&cwd).map_err(|why| error("agent/changed", why))?;
     let tree = Path::new(&checkout);
     if projects::state_dir().is_some_and(|state| path_within(&state, tree)) {
         return Err(error(
@@ -257,13 +301,21 @@ fn start(
     let _lock = super::lock_tree(tree)?;
     held.assert_path_binding(tree)?;
     let identity = projects::identity(tree).map_err(|why| error("agent/changed", why))?;
+    let registered = parsed.flag_bool("register") && projects::register_checkout(&checkout)?;
     let main = project(tree)?;
     // Keep Git status (potentially slow) outside the account-wide lock.
     let facts = inspect(tree);
+    let verified = if parsed.flag("target").is_none() {
+        builds::automatic::verified_release(&cwd, &identity)
+    } else {
+        None
+    };
     let mut nonce = [0; 16];
     // waits: Linux-only session IDs use a kernel nonce.
     std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    let session = Catalog::edit(|state| {
+    let id = format!("agent-{:032x}", u128::from_le_bytes(nonce));
+    let lease = wrapped.then(|| runner::Lease::new(&id)).transpose()?;
+    Catalog::edit(|state| {
         if state.sessions.iter().any(|s| {
             s.is_active() && (s.identity == identity || same_path(Path::new(&s.checkout), tree))
         }) {
@@ -275,10 +327,26 @@ fn start(
         if project(tree)? != main {
             return Err(checkout_error());
         }
-        let claim = parsed
-            .flag("target")
-            .map(|target| builds::claim_in(state, &checkout, target, agent))
-            .transpose()?;
+        let detected = match parsed.flag("target") {
+            Some(target) => builds::automatic::Detection {
+                target: Some(target.to_owned()),
+                status: "explicit",
+            },
+            None => builds::automatic::detect(state, &cwd)?,
+        };
+        let (claim, previous_claim) = if let Some(target) = detected.target {
+            let (c, old) = builds::claim_in(
+                state,
+                &checkout,
+                &target,
+                agent,
+                detected.status,
+                verified.as_deref(),
+            )?;
+            (Some(c), old)
+        } else {
+            (None, None)
+        };
         held.assert_path_binding(tree)?;
         if claim
             .as_ref()
@@ -287,25 +355,38 @@ fn start(
             return Err(checkout_error());
         }
         let s = Session {
-            id: format!("agent-{:032x}", u128::from_le_bytes(nonce)),
+            id,
+            runner: wrapped,
+            source: detected.status.into(),
             checkout: checkout.clone(),
             project: main,
             identity,
             agent: agent.into(),
             task: task.into(),
             target: claim.as_ref().map(|c| c.path.clone()),
-            claim_id: claim.map(|c| c.id),
+            claim_id: claim.as_ref().map(|c| c.id.clone()),
             started_at: stamp(SystemTime::now()),
             head: facts.as_ref().and_then(|f| f.head.clone()),
             finished_at: None,
         };
-        state
+        let previous = state
             .sessions
-            .retain(|old| !same_path(Path::new(&old.checkout), tree));
+            .iter()
+            .position(|old| same_path(Path::new(&old.checkout), tree))
+            .map(|i| state.sessions.remove(i));
         state.sessions.push(s.clone());
-        Ok(s)
-    })?;
-    Ok((session, facts))
+        Ok(Started {
+            session: s,
+            previous,
+            claim,
+            previous_claim,
+            cwd,
+            cwd_id,
+            registered,
+            lease,
+            facts,
+        })
+    })
 }
 
 pub(crate) fn needs_prompt(p: &ParsedArgs) -> bool {
@@ -341,7 +422,7 @@ fn lookup(id: Option<&str>) -> Result<Session, CliError> {
         .ok_or_else(unknown)
 }
 
-fn finish(id: &str) -> Result<Session, CliError> {
+fn finish(id: &str, lease: Option<&runner::Lease>) -> Result<Session, CliError> {
     Catalog::edit(|state| {
         // Re-select by exact ID after a prompt or another process's edit.
         let i = state
@@ -351,6 +432,9 @@ fn finish(id: &str) -> Result<Session, CliError> {
             .ok_or_else(unknown)?;
         if !state.sessions[i].is_active() {
             return Ok(state.sessions[i].clone());
+        }
+        if state.sessions[i].runner && lease.is_none() {
+            runner::ensure_stopped(id)?;
         }
         let mut session = state.sessions.remove(i);
         if let Some(claim) = &session.claim_id {
@@ -417,18 +501,30 @@ fn report(
 ) {
     lines.push(s.line());
     doc.set("session", s.detail().into());
+    doc.set("target_source", s.source.as_str().into());
     doc.set("git", git_report(facts, lines));
     if let Some(target) = &s.target {
-        lines.push(format!("Build target {target:?}"));
+        lines.push(format!("Build target {target:?} ({})", s.source));
+    } else if s.source == "unregistered" {
+        lines.push("External Cargo target outside approved parents. No build reservation.".into());
     }
     if started {
         let mut env = JsonObject::from([(ENV, s.id.as_str().into())]);
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(path) = exe.to_str() {
+                env.set("CKPT_AGENT_BIN", path.into());
+            }
+        }
         if let Some(target) = &s.target {
             env.set("CARGO_TARGET_DIR", target.as_str().into());
         }
         doc.set("env", env.into());
     }
-    let advice = if s.is_active() {
+    let supervised = s.runner && s.is_active() && !matches!(runner::running(&s.id), Ok(false));
+    doc.set("runner_active", supervised.into());
+    let advice = if supervised {
+        "The runner owns this session. It will check for background jobs and finish on exit."
+    } else if s.is_active() {
         "Review changes, ignored files and local commits. Preserve wanted work and stop builds before finishing."
     } else {
         "Session finished. Files, Git branches and workspace release state are untouched. Review remaining work before cleanup."
@@ -453,6 +549,9 @@ fn report(
         );
     }
     let bin = executable();
+    if supervised {
+        return;
+    }
     if s.is_active() {
         if started {
             command(
@@ -495,10 +594,14 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
         return Ok(0);
     }
     let (cmd, args) = parsed.positional.split_first().ok_or_else(usage)?;
-    if !parsed.rest.is_empty()
+    let wrapped = cmd == "run";
+    if wrapped == parsed.rest.is_empty()
+        || parsed.rest.first().is_some_and(String::is_empty)
         || args.len() > 1
         || parsed.flags.iter().any(|(k, _)| {
-            k != "json" && (cmd != "start" || !matches!(k.as_str(), "task" | "target" | "agent"))
+            k != "json"
+                && (!matches!(cmd.as_str(), "start" | "run")
+                    || !matches!(k.as_str(), "task" | "target" | "agent" | "register"))
         })
     {
         return Err(usage());
@@ -516,9 +619,19 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                 Value::Array(state.sessions.iter().map(|s| s.detail().into()).collect()),
             );
         }
-        "start" => {
-            let (s, facts) = start(parsed, arg)?;
-            report(&mut doc, &mut lines, &s, facts.as_deref(), true);
+        "run" | "start" => {
+            let job = start(parsed, arg, wrapped)?;
+            doc.set("registered", job.registered.into());
+            if wrapped {
+                return runner::run(parsed, out, job, doc);
+            }
+            report(
+                &mut doc,
+                &mut lines,
+                &job.session,
+                job.facts.as_deref(),
+                true,
+            );
         }
         "finish" | "status" => {
             // Never let a stale or malformed environment ID fall back to a
@@ -563,7 +676,7 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                         return Err(error("agent/cancelled", "session left active"));
                     }
                 }
-                s = finish(&s.id)?;
+                s = finish(&s.id, None)?;
             }
             report(&mut doc, &mut lines, &s, facts.as_deref(), false);
         }

@@ -147,6 +147,12 @@ fn classify(
     let Some(release) = t.claim.and_then(|c| c.released) else {
         return ("needs_owner", "no recorded handoff");
     };
+    if t.claim.is_some_and(|c| c.review_only) {
+        return (
+            "needs_owner",
+            "automatic reservation covered pre-existing output without a handoff",
+        );
+    }
     let ns = i128::from(release);
     if t.size.latest_ns > ns {
         return ("preserve", "changed since agent release");
@@ -220,6 +226,11 @@ fn row(
         ),
         ("cargo_marker", t.cargo.into()),
         ("checkout_status", owner.into()),
+        (
+            "target_source",
+            t.claim.map_or(Value::Null, |c| c.source.as_str().into()),
+        ),
+        ("review_only", t.claim.is_some_and(|c| c.review_only).into()),
         ("allocated_bytes", view::number(t.size.allocated)),
         ("hardlinked_bytes", view::number(t.size.linked)),
         (

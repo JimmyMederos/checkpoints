@@ -32,6 +32,33 @@ claims. It refuses while a claim is active. Removing a project from
 `ckpt projects` blocks scans of its registered parents. Remove build
 parents explicitly if you no longer want their records.
 
+## Use the agent's existing Cargo environment
+
+```sh
+mkdir -p ~/builds/app/ui
+CARGO_TARGET_DIR=~/builds/app/ui ckpt agent run -- codex
+```
+
+Both `agent run` and `agent start` coordinate the checkout and target
+in one reservation. Choose a separate directory per writer. A competing
+reservation fails before launch. The runner sets an absolute
+`CARGO_TARGET_DIR` for the child. A manual start returns it in `env`.
+
+- `target_source` reports `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR`,
+  `explicit` for an overriding `--target`, `unregistered` for an unmanaged
+  location or `none` when neither variable supplies a path.
+- Relative environment paths use the job's starting directory. Only
+  existing, real, immediate children of approved parents qualify.
+  Conflicting managed paths, aliases, missing children and another
+  project's parent stop the launch. Outside approved parents the
+  environment passes through with no reservation. Cargo configuration
+  files and command-line overrides such as `--target-dir` are not inspected.
+- An inherited directory may contain work from before the reservation.
+  It starts with `review_only` unless empty or the same checkout previously
+  released the same trusted target and a metadata scan found no later
+  changes. A review-only claim protects the running job. Its release
+  cannot authorize an archive, even after the idle period.
+
 ## Give an agent a build directory
 
 Choose an existing directory directly under an approved parent. Use a
@@ -45,15 +72,16 @@ ckpt builds run . ~/builds/app/ui ui-42 -- cargo test --locked
 
 The wrapper records a claim before spawning the command, sets
 `CARGO_TARGET_DIR` to the absolute directory and starts the command in
-the specified checkout. It waits for the direct child and records a
-release even after a nonzero child exit. It passes arguments directly,
+the specified checkout. A normal exit, including a nonzero exit, releases
+the claim. A signal, surviving descendant or changed checkout or target
+leaves it active for review. The wrapper passes arguments directly,
 without invoking a shell. Only run a command and project you trust.
 A program can ignore the environment variable, write elsewhere or leave
 descendants. Use explicit claims for jobs that run in the background.
 
 For JSON, put `--json` before `--`. The child's stdout and stderr both go
-to stderr. The one JSON document on stdout includes `action`, `claim`
-and `exit_code`. The wrapper returns the child's exit code on successful
+to stderr. The one JSON document on stdout includes `action`, `claim`,
+`release_pending` and `exit_code`. The wrapper returns the child's exit code on successful
 coordination, or 128 plus the signal number for a signaled child. Read
 the JSON to distinguish child failures from CLI failures.
 
@@ -127,12 +155,13 @@ A change to claims or parent registrations invalidates the build section
 of the saved report. Ownership changes can hide affected worktrees as
 well. Run `ckpt cleanup scan` to refresh both.
 
-### Upgrading from 0.1.3-rc.1
+### Upgrading the account catalog
 
-Use the same version for every agent and timer on an account. The first
-claim, release or session edit upgrades the private build catalog to schema
-2. Older writers refuse the new file. A parent registration alone stays
-compatible. Legacy releases have no saved checkout identity and cannot
+Upgrade every agent and timer on the account to 0.1.3-rc.3 or later
+before using the runner or automatic claims. This build
+reads schemas 1 and 2. Wrapped sessions and automatic claims write schema
+3 so older writers refuse to erase their protections. A parent registration
+alone stays compatible. Legacy releases have no saved checkout identity and cannot
 authorize archival. Active legacy claims protect all worktrees of the associated project
 because a moved checkout cannot be traced. Reconcile those claims and
 release them only when the writers stop. For future work start a new claim before

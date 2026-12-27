@@ -1,6 +1,11 @@
 //! Ending this process, and what the OS says about this host and other
 //! processes (Unix).
 
+#[cfg(target_os = "linux")]
+mod supervise;
+#[cfg(target_os = "linux")]
+pub use supervise::{run_supervised, SuperviseError};
+
 /// End this process at once, the way a power cut or `kill -9` would: no
 /// unwinding, no destructors, no buffered output flushed, and no core dump,
 /// so no crash reporter is started. Unix sends SIGKILL to the process;

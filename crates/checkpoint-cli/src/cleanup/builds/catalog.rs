@@ -35,6 +35,8 @@ pub(in crate::cleanup) struct Claim {
     pub id: String,
     pub started: String,
     pub released: Option<u64>,
+    pub source: String,
+    pub review_only: bool,
 }
 
 pub(super) fn real(path: &str) -> Result<String, CliError> {
@@ -140,6 +142,8 @@ impl Claim {
             ("agent", self.agent.as_str().into()),
             ("claim_id", self.id.as_str().into()),
             ("claimed_at", self.started.as_str().into()),
+            ("target_source", self.source.as_str().into()),
+            ("review_only", self.review_only.into()),
             ("released_at", self.released_at()),
             // Decimal text avoids rounding through JSON number implementations.
             (
@@ -157,11 +161,12 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
     if doc.remove("checksum")?.as_str()? != sha256_hex(&canonical_bytes(&doc.clone().into()).ok()?)
         || !matches!(
             (doc.get("schema")?.as_int()?, doc.get("sessions")),
-            (1, None) | (2, Some(_))
+            (1, None) | (2 | 3, Some(_))
         )
     {
         return None;
     }
+    let schema = doc.get("schema")?.as_int()?;
     let mut state = Catalog::default();
     let mut paths = BTreeSet::new();
     let field = |o: &JsonObject, key: &str| {
@@ -199,7 +204,23 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
             Value::Null => None,
             v => Some(v.as_str()?.parse().ok()?),
         };
+        let (source, review_only) = if schema == 3 {
+            let source = field(c, "target_source")?;
+            let review = c.get("review_only")?.as_bool()?;
+            if !matches!(
+                source.as_str(),
+                "explicit" | "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR"
+            ) || (review && source == "explicit")
+            {
+                return None;
+            }
+            (source, review)
+        } else {
+            ("explicit".to_owned(), false)
+        };
         state.claims.push(Claim {
+            source,
+            review_only,
             path,
             id,
             identity: field(c, "identity")?,
@@ -213,7 +234,7 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
             released,
         });
     }
-    if doc.get("schema")?.as_int()? == 2 {
+    if schema >= 2 {
         state.sessions = agent::decode(&doc, &state.claims)?;
         state.generation = doc.get("generation")?.as_str()?.parse().ok()?;
         if state.generation == 0 {
@@ -252,7 +273,11 @@ impl Catalog {
         // v1 writers must refuse, rather than silently drop, active sessions.
         if self.generation != 0 || !self.sessions.is_empty() {
             doc.set("generation", self.generation.to_string().into());
-            doc.set("schema", 2.into());
+            // Older writers must not lose runner locks or turn historical
+            // output into a handoff when editing an unrelated project.
+            let guarded = self.sessions.iter().any(|s| s.runner)
+                || self.claims.iter().any(|c| c.source != "explicit");
+            doc.set("schema", if guarded { 3.into() } else { 2.into() });
             doc.set(
                 "sessions",
                 Value::Array(self.sessions.iter().map(|s| s.value()).collect()),

@@ -141,8 +141,8 @@ outside Git. Scan inspects its direct Cargo target directories, including
 unclaimed ones. List reads the private records without scanning.
 
 Use an existing target directory. Claim reserves it until release. Run
-sets CARGO_TARGET_DIR, runs the command in the checkout, then releases
-on exit. If interrupted, check list and release only after writers stop.
+sets CARGO_TARGET_DIR and releases after a normal exit with no remaining
+descendants. Check list after interruption. Stop writers before release.
 Plan checks a released target for eligible Cargo binaries. Apply requires
 a fresh ID and --yes. It verifies an archive before removing those files.
 Use ckpt cleanup recover to recover copies in a new directory.",
@@ -173,25 +173,35 @@ pub(super) const AGENT: Verb = Verb {
     summary: "reserve a checkout and optional Cargo target (Linux)",
     usage: &[
         "ckpt agent [--json]",
-        "ckpt agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]",
+        "ckpt agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]",
+        "ckpt agent start [--register] --task <text> [<checkout>]",
+        "               [--agent <name>] [--target <dir>] (also run)",
         "ckpt agent status [<id>]",
         "ckpt agent list",
         "ckpt agent finish [<id>]",
     ],
-    about: "Run ckpt agent to read the bundled instructions. Use ckpt projects add .
-once per project. Start protects your checkout until finish.
-A target needs a registered build parent. Keep the session ID for finish
-or set CKPT_AGENT_SESSION.
-Terminal finish can confirm the current checkout. With --json supply an
-ID or set the variable. Sessions never expire or authorize deletion.",
+    about: "Run ckpt agent to read the bundled instructions. Run wraps a command
+in a session. It finishes on normal exit, including nonzero, unless a
+descendant remains or ownership is uncertain. Check agent list after
+interruption. Start and finish are for separate runner hooks.
+
+Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
+approved build parents. Use ckpt builds add to approve one. To finish
+manually supply the session ID or CKPT_AGENT_SESSION. Terminal finish
+can confirm the current checkout. Sessions never expire or delete files.",
     flags: &[
+        ("--register", "remember this Git project before starting"),
         ("--task <text>", "describe the work in private state"),
         ("--agent <name>", "label the owner"),
         ("--target <dir>", "claim an external Cargo target too"),
-        ("--json", "machine-readable session details"),
+        (
+            "--json",
+            "session details. Put before -- to send child output to stderr",
+        ),
     ],
-    exit: "1 when ownership cannot be established.",
+    exit: "Run returns the child exit code, or 128 plus its signal. Check release_pending.",
     examples: &[
+        "ckpt agent run --register -- cargo test",
         "ckpt agent start --task 'Fix parser' --json",
         "ckpt agent list",
         "ckpt agent finish <id>",

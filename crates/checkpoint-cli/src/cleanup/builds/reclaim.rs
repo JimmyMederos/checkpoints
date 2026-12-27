@@ -43,6 +43,12 @@ fn select(
     let released = claim
         .released
         .ok_or_else(|| error("builds/claimed", "the build claim is still active"))?;
+    if claim.review_only {
+        return Err(error(
+            "builds/needs-owner",
+            "this automatic reservation covered pre-existing output without a recorded handoff",
+        ));
+    }
     let (_, ownership) = state.ownership()?;
     if state.active_for(claim) {
         return Err(error(

@@ -4,7 +4,9 @@ Use [build registration and claims](AGENT-BUILDS.md) to track a dedicated
 `CARGO_TARGET_DIR`. Discovery works even for old, unclaimed directories.
 Archiving requires a completed claim that records the target and checkout
 identities. A scan result, agent label, or old claim without a checkout
-identity cannot authorize a removal.
+identity cannot authorize a removal. Automatic reservations of unverified
+old output stay `review_only`. Even after release, planning an archive
+for that output fails with `builds/needs-owner`.
 
 ## Inspect one target
 

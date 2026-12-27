@@ -260,6 +260,11 @@ pub(crate) fn roots(paths: &[String]) -> Result<Vec<Root>, CliError> {
         .collect())
 }
 
+/// Idempotent enrollment for the same checkout the caller is about to use.
+pub(crate) fn register_checkout(path: &str) -> Result<bool, CliError> {
+    Ok(!edit(true, &[path.to_owned()])?.is_empty())
+}
+
 /// Lock the directory because every save replaces the file.
 /// Resolve Git paths before taking the lock. A stale entry can always
 /// be removed by its last known absolute path, even on a missing drive.

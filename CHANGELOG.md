@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.3-rc.3
+
+- On Linux, `ckpt agent run --register -- <command>` manages a session
+  around a foreground job. Start and run recognize existing Cargo targets
+  under approved parents. Previously unowned output stays review-only.
+  Upgrade all agents and timers together before using the new catalog.
+- `ckpt builds run` keeps its claim after a signal, a change of checkout
+  or target identity, or a background process surviving the command.
 
 - Linux archives put `SKILL.md` next to the executable. `ckpt agent`
   prints the same instructions. Agent session responses include commands

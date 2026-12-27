@@ -2,6 +2,7 @@
 use super::*;
 use crate::projects;
 use checkpoint_fs::ntfs::{path_within, real_path, same_path};
+use checkpoint_fs::process::{run_supervised, SuperviseError};
 use checkpoint_fs::PlatformRootedDir;
 use std::fs;
 use std::io::Read;
@@ -9,6 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
+pub(super) mod automatic;
 mod catalog;
 mod inspect;
 mod measure;
@@ -83,7 +85,7 @@ fn claim(checkout: &str, target: &str, agent: &str) -> Result<Claim, CliError> {
     let held = PlatformRootedDir::open(tree)?;
     let _tree = super::lock_tree(tree)?;
     Catalog::edit(|state| {
-        let claim = claim_in(state, &checkout, target, agent)?;
+        let (claim, _) = claim_in(state, &checkout, target, agent, "explicit", None)?;
         held.assert_path_binding(tree)?;
         Ok(claim)
     })
@@ -113,7 +115,9 @@ pub(super) fn claim_in(
     checkout: &str,
     target: &str,
     agent: &str,
-) -> Result<Claim, CliError> {
+    source: &str,
+    verified: Option<&str>,
+) -> Result<(Claim, Option<Claim>), CliError> {
     if agent.trim().is_empty()
         || agent.len() > 128
         || agent.chars().any(crate::render::is_hidden_or_control)
@@ -163,7 +167,32 @@ pub(super) fn claim_in(
     let mut nonce = [0; 16];
     // waits: the Linux-only build coordinator reads a kernel nonce.
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+    let previous = state
+        .claims
+        .iter()
+        .position(|c| same_path(Path::new(&c.path), target))
+        .map(|i| state.claims.remove(i));
+    // An environment variable can point at old, unowned data. An automatic
+    // reservation must not silently turn that data into archive candidates.
+    let review_only = source != "explicit"
+        && !previous.as_ref().is_some_and(|c| {
+            !c.review_only
+                && c.identity == identity
+                && c.checkout_id == checkout_id
+                && c.released.is_some()
+                && verified == Some(&c.id)
+        })
+        && !child
+            .walk_list(
+                &child.walk_root()?,
+                "",
+                checkpoint_fs::ByteBudget::custom("empty build directory", 1),
+            )
+            .is_ok_and(|entries| entries.is_empty());
+    child.assert_path_binding(target)?;
     let claim = Claim {
+        source: source.into(),
+        review_only,
         path,
         identity,
         checkout_id,
@@ -173,11 +202,8 @@ pub(super) fn claim_in(
         started: stamp(SystemTime::now()),
         released: None,
     };
-    state
-        .claims
-        .retain(|c| !same_path(Path::new(&c.path), Path::new(&claim.path)));
     state.claims.push(claim.clone());
-    Ok(claim)
+    Ok((claim, previous))
 }
 
 fn release(id: &str) -> Result<Claim, CliError> {
@@ -226,43 +252,53 @@ pub(super) fn release_in(state: &mut Catalog, id: &str) -> Result<Claim, CliErro
     Ok(record.clone())
 }
 
-fn launch(parsed: &ParsedArgs, c: &Claim) -> Result<i32, CliError> {
+fn paths_match(c: &Claim) -> bool {
+    real(&c.path).is_ok()
+        && identity(&c.path).ok().as_ref() == Some(&c.identity)
+        && real(&c.checkout).is_ok()
+        && identity(&c.checkout).is_ok_and(|id| Some(id) == c.checkout_id)
+}
+
+fn launch(parsed: &ParsedArgs, c: &Claim) -> Result<(i32, bool), CliError> {
     let (program, args) = parsed.rest.split_first().ok_or_else(usage)?;
-    if real(&c.path).is_err() || identity(&c.path)? != c.identity {
+    if !paths_match(c) {
         return Err(error(
             "builds/changed",
-            format!("target changed before launch. Inspect claim {}", c.id),
+            format!(
+                "checkout or target changed before launch. Inspect claim {}",
+                c.id
+            ),
         ));
     }
     let mut command = Command::new(program);
     command
         .args(args)
         .current_dir(&c.checkout)
-        .env("CARGO_TARGET_DIR", &c.path);
+        .env("CARGO_TARGET_DIR", &c.path)
+        .env_remove("CARGO_BUILD_TARGET_DIR");
     if parsed.flag_bool("json") {
         command.stdout(std::io::stderr().as_fd().try_clone_to_owned()?);
     }
-    let mut child = command.spawn().map_err(|e| {
-        error(
+    let (status, drained) = run_supervised(&mut command).map_err(|err| match err {
+        SuperviseError::BeforeSpawn(e) => error(
             "builds/spawn",
             format!(
                 "could not start command ({e}). Check the target and release {} when done",
                 c.id
             ),
-        )
-    })?;
-    let status = child.wait().map_err(|e| {
-        error(
+        ),
+        SuperviseError::Wait(e) => error(
             "builds/wait",
             format!(
                 "could not confirm exit ({e}). Claim {} remains active",
                 c.id
             ),
-        )
+        ),
     })?;
-    Ok(status
+    let exit = status
         .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    Ok((exit, drained && status.signal().is_none() && paths_match(c)))
 }
 
 pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError> {
@@ -338,10 +374,18 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
         ("claim" | "run", [checkout, target, agent]) => {
             let mut c = claim(checkout, target, agent)?;
             if cmd == "run" {
-                exit = launch(parsed, &c)?;
-                c = release(&c.id)?;
+                let (code, finished) = launch(parsed, &c)?;
+                exit = code;
                 doc.set("exit_code", i64::from(exit).into());
-                lines.push(format!("Released {} after child exit {exit}", c.id));
+                doc.set("release_pending", (!finished).into());
+                if finished {
+                    c = release(&c.id)?;
+                    lines.push(format!("Released {} after child exit {exit}", c.id));
+                } else {
+                    lines.push(format!(
+                        "Claim {} remains active after child exit {exit}. Verify paths and stop all writers before release.", c.id
+                    ));
+                }
             } else {
                 lines.push(format!(
                     "Claimed {:?} for {:?}. Finish with ckpt builds release {}",

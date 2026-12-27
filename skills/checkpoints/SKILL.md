@@ -8,7 +8,8 @@ description: Use Checkpoints (ckpt) on Linux when the user or project requests i
 Run commands in the assigned checkout, even when the tool lives elsewhere.
 Use the trusted `ckpt` binary the user pointed to, the one beside this
 file in the downloaded package, or the installed command. Keep using that
-same executable by absolute path across shell calls. Keep the user's
+same executable by absolute path across shell calls. A trusted wrapper
+also provides its path in `CKPT_AGENT_BIN`. Keep the user's
 account and XDG state directory. No global installation or repo edits
 are needed for setup.
 
@@ -20,12 +21,19 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
 
 ## Work on a coding task in a trusted checkout
 
-1. Before editing, run `ckpt agent start --task 'short non-sensitive summary' --json`.
-   If the project is unregistered and the user authorized setup, register
-   it as above and retry once. For an assigned external Cargo target
-   under an approved build parent, include `--target /absolute/path` at
-   start. Never claim old output just to make it eligible for cleanup.
-2. Keep `session.session_id` with this job. Pass the returned `env` to
+1. If `CKPT_AGENT_SESSION` is set, run `ckpt agent status --json`. Check
+   that the session is active and belongs to this job and checkout.
+   Stop and report any mismatch. Reuse the session and its Cargo target.
+   With `runner_active`, leave finish to the runner. Never launch a second
+   session or pass this job's environment into an unrelated checkout.
+2. Otherwise run `ckpt agent start --task 'short non-sensitive summary' --json`
+   before editing. Include `--register` if the user authorized project
+   setup. An existing Cargo target directly under an approved parent is
+   reserved automatically from `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`.
+   Check `session.target` before relying on that reservation. Use
+   `--target /absolute/path` for an explicitly assigned directory.
+   Never claim old output just to make it eligible for cleanup.
+   Keep `session.session_id` with this job. Pass the returned `env` to
    child processes, including Cargo. Run returned argv arrays as separate
    arguments, never as shell text. If a session already exists, resume
    only with this job's known ID and a matching active checkout. Never
@@ -36,8 +44,9 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
    skip. Ignored files such as `.env` can exist even when it is zero.
    Check local commits and Git operations. Report outstanding work,
    missing evidence and test results without exposing file contents.
-4. Once this job and all its writers have stopped, run `finish_argv` or
-   `ckpt agent finish ID --json` with the exact saved ID. On interruption
+4. Only finish a session you started manually. Once this job and all
+   writers have stopped, run `finish_argv` or `ckpt agent finish ID --json`
+   with the exact saved ID. Leave wrapped jobs to the runner. On interruption
    or uncertain ownership, leave the session active and report its ID.
    Sessions survive restarts.
 

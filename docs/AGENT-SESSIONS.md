@@ -22,11 +22,47 @@ For a binary already on PATH, use this shorter instruction.
 
 Use the same line in project instructions if you want it to persist
 across tasks. This works with an agent that can read files and run local
-commands. It depends on the agent following the instructions. A runner
-that needs to enforce the lifecycle can call the same commands directly.
+commands. The guide relies on the agent following instructions. To
+manage the session independently, wrap the foreground command below.
 A setup-only request registers the project and leaves no session running.
 Registration puts the project in the account catalog, so any existing
 inventory timer includes it on the next scan.
+
+## Launch an agent or a build
+
+Run the downloaded binary from a trusted checkout. Use the same version
+for all jobs and timers sharing the [account catalog](AGENT-BUILDS.md#upgrading-the-account-catalog).
+
+```sh
+/path/to/ckpt agent run --register -- codex
+/path/to/ckpt agent run --task 'Test parser' -- cargo test --locked
+```
+
+Replace everything after `--` with the command and arguments you normally
+run. The command inherits the terminal and working directory. If you
+give a checkout or subdirectory before `--`, the command starts there.
+No shell is added. Checkpoints stores your task label, defaulting to
+`Wrapped command`, and leaves command arguments out of its catalog.
+
+Both `run` and `start` accept `--register` to remember the project once.
+It is safe to repeat. Registration persists even if a later step fails.
+A failed launch rolls back the session and claim. The child receives
+`CKPT_AGENT_SESSION`, the runner path in `CKPT_AGENT_BIN` when available,
+and any [coordinated Cargo target](AGENT-BUILDS.md). Inside the job,
+`"$CKPT_AGENT_BIN" agent status --json` reports `runner_active`.
+Manual finish is refused while the runner owns the session.
+
+A normal exit, even a test failure, closes the session and its claim.
+A signal, surviving descendant, changed directory identity or uncertain
+exit leaves them active. Inspect the session before finishing by ID.
+Killing only the wrapper can leave the child running. Work handed to a
+separate service can outlive the process tree. Use manual sessions for
+jobs whose writers are managed outside that tree.
+
+Pass `--json` before `--` for one receipt on stdout. Both child streams
+then go to stderr. Check `exit_code`, `release_pending` and `pending_reason`.
+The runner returns the child's exit code or 128 plus its signal number
+when it can record the outcome. A zero exit alone does not imply release.
 
 ## Start and finish a task
 
@@ -54,7 +90,7 @@ Starting a session requires no store, adoption, checkpoint or background
 service. It does not create a branch or change your index. Use trusted
 repositories because Git status can invoke configured clean filters.
 
-## Integrate a runner
+## Integrate separate start and finish hooks
 
 The following Bash example uses `jq`. An existing target must be a direct
 child of a [registered external build parent](AGENT-BUILDS.md). Omit
@@ -117,6 +153,10 @@ location and directory identity.
   `advice`, `status_argv`, `finish_argv` and an `env` object for the caller.
   The returned Checkpoints commands use the running binary's absolute
   path when available. This also works from a different directory.
+- `registered` means this invocation newly added the project.
+  `session.runner` records how it started. A live runner omits
+  `finish_argv` from status. Check `target_source` and `session.target`
+  to confirm which build directory, if any, was reserved.
 - `status` and `finish` use an explicit ID first, then
   `CKPT_AGENT_SESSION`. With neither, status looks up the current checkout.
   For finish, JSON and redirected I/O require an ID or the environment

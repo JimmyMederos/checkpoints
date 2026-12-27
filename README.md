@@ -24,14 +24,26 @@ does not back up `.git`.
 
 ## Give it to your agent
 
-On Linux, extract the archive somewhere your agent can access. Send one
-line with the actual path, followed by your task.
+With Linux 0.1.3-rc.3 or later, extract the archive somewhere your agent can access. From a
+trusted checkout, launch your usual agent through the downloaded binary.
+For example, to run Codex, use
+
+```sh
+/path/to/ckpt agent run --register -- codex
+```
+
+This remembers the project and reserves the checkout before Codex starts.
+The runner finishes the session when the job exits. If background work
+survives or the runner is interrupted, check `ckpt agent list` before
+releasing anything. No agent configuration or service is required.
+
+Already inside an agent? Send one line with the actual path and your task.
 
 > Use Checkpoints for this repo. Follow `/path/to/checkpoints/SKILL.md` before editing.
 
 Already installed the command? Tell your agent to run `ckpt agent` and
 follow the instructions it prints. Both routes use the
-[same guide](skills/checkpoints/SKILL.md). No plugin or service is required.
+[same guide](skills/checkpoints/SKILL.md).
 
 The agent registers this project once and holds a session while it works.
 The session protects the checkout from Checkpoints cleanup. It makes no
@@ -80,11 +92,14 @@ approve a parent once. Agents can then claim a directory for a command.
 ```sh
 mkdir -p ~/builds/app/ui
 ckpt builds add . ~/builds/app
-ckpt builds run . ~/builds/app/ui ui-42 -- cargo test
+CARGO_TARGET_DIR=~/builds/app/ui ckpt agent run --agent ui-42 -- cargo test
 ckpt builds scan --json
 ```
 
-Existing Cargo directories are discovered without hooks. The
+The runner automatically reserves the existing directory from the Cargo
+environment. Pre-existing output without a known owner stays available
+for inspection only. Upgrade all agents and timers on the account
+[together](docs/AGENT-BUILDS.md#upgrading-the-account-catalog). The
 [agent guide](docs/AGENT-BUILDS.md) covers explicit claim and release
 hooks, interrupted jobs and review. Once a claimed target has been released
 and idle for a day, `ckpt builds plan ~/builds/app/ui` can preview a

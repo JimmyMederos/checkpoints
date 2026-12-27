@@ -1676,7 +1676,13 @@ claims. All forms accept `--json`.
 - `agent` prints the bundled instructions without reading the project
   or account. With `--json`, the fields are `schema`, `action`,
   `executable` and `instructions`.
-- `agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
+- `agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]`
+  wraps one foreground job. Use `--json` before `--` for a receipt with
+  `exit_code`, `release_pending` and `pending_reason`. Child output then
+  goes to stderr. Run and start both accept `--agent` and `--target`,
+  recognize approved Cargo environment paths, and report `target_source`.
+  `--register` persists the project even if the command fails to launch.
+- `agent start [--register] --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
   returns `session.session_id`, `env`, Git evidence, `status_argv` and
   `finish_argv`. These argument arrays use the running executable's path
   when available, so they work without a PATH change.
@@ -1699,7 +1705,8 @@ accepts `--json` and returns schema 1 with an `action`.
   `builds release <claim-id>` returns the updated claim.
   `builds run <checkout> <target> <agent> -- <command> [args...]` handles
   both steps. Pass `--json` before `--` to reserve stdout for the JSON
-  receipt. Inspect `exit_code` for the child's result.
+  receipt. Inspect `exit_code` for the child's result and
+  `release_pending` for a claim that still needs review.
 - `builds scan [--idle <age>] [--sudo-scan]` reports `targets`, `errors`,
   `incomplete`, `groups`, `allocated_bytes` and `review_bytes`. Rows give
   project, path, agent, checkout, timestamps, Cargo evidence, process

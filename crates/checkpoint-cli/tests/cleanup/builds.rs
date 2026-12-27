@@ -523,3 +523,35 @@ fn legacy_claim_without_identity_cannot_be_bypassed_by_moving_the_tree() {
     assert_ne!(text(row, &["verdict"]), "review_released");
     assert_eq!(int(&w.plan(), &["review", "unverified_checkouts"]), 1);
 }
+
+#[test]
+fn build_runner_retains_the_claim_after_a_signal_or_replaced_target() {
+    for (script, code) in [
+        ("kill -TERM $$", 143),
+        (
+            r#"mv "$CARGO_TARGET_DIR" "$CARGO_TARGET_DIR.moved" && mkdir "$CARGO_TARGET_DIR""#,
+            0,
+        ),
+    ] {
+        let w = init();
+        let out = cmd(&w)
+            .args([
+                "run",
+                ".",
+                s(&target(&w)),
+                "builder",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let doc = checkpoint_format::parse_json_bytes(&out.stdout).unwrap();
+        assert_eq!(get(&doc, &["release_pending"]), &true.into());
+        assert!(get(&doc, &["claim", "released_at"]).is_null());
+        let id = text(&doc, &["claim", "claim_id"]);
+        release(&w, id);
+    }
+}
