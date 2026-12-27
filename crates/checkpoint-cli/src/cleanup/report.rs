@@ -281,7 +281,9 @@ fn render(
         lines.push(group.join("  ·  "));
     }
     if let Some(section) = doc.get("builds").and_then(Value::as_object) {
-        lines.push(String::new());
+        if !groups.is_empty() {
+            lines.push(String::new());
+        }
         builds::dashboard(section, &mut lines, false);
     }
     let ranked = items.iter().filter(|r| count(r, "input_bytes") > 0).count();

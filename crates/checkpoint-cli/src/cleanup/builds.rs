@@ -241,7 +241,10 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
         ("list", []) => {
             let state = Catalog::read()?;
             doc = state.doc();
-            lines.push(format!("{} registered build parents", state.roots.len()));
+            lines.push(format!(
+                "Registered build parents  ·  {}",
+                state.roots.len()
+            ));
             for r in &state.roots {
                 lines.push(format!("  {:?}  for {:?}", r.path, r.project));
             }

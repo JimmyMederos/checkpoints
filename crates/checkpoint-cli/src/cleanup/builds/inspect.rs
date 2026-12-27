@@ -346,23 +346,35 @@ pub(in crate::cleanup) fn dashboard(doc: &JsonObject, lines: &mut Vec<String>, a
     if incomplete(doc) {
         lines.push("External build scan incomplete. Unknown targets need inspection.".into());
     }
+    let unit = if rows.len() == 1 {
+        "directory"
+    } else {
+        "directories"
+    };
     lines.push(format!(
-        "External builds  ·  {} directories  ·  {} allocated  ·  {} released for review",
+        "External builds  ·  {} {unit}  ·  {} allocated  ·  {} released for review",
         rows.len(),
         number(doc, "allocated_bytes"),
         number(doc, "review_bytes")
     ));
-    for t in rows
-        .iter()
-        .filter_map(Value::as_object)
-        .take(if all { usize::MAX } else { 5 })
-    {
+    let limit = if all { rows.len() } else { rows.len().min(5) };
+    for t in rows.iter().take(limit).filter_map(Value::as_object) {
         let text = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("-");
+        let label = match text("verdict") {
+            "review_released" => "review",
+            "needs_owner" => "check owner",
+            "preserve" => "keep",
+            "recent" => "recent",
+            "in_use" => "in use",
+            _ => "unknown",
+        };
+        let agent = t
+            .get("agent")
+            .and_then(Value::as_str)
+            .map_or_else(|| "unclaimed".to_string(), |name| format!("{name:?}"));
         lines.push(format!(
-            "  {:>10}  {:<16} {:?}  {:?}",
+            "  {:>10}  {label:<11}  {agent}  {:?}",
             number(t, "allocated_bytes"),
-            text("verdict"),
-            text("agent"),
             text("path")
         ));
         if all {
@@ -372,6 +384,9 @@ pub(in crate::cleanup) fn dashboard(doc: &JsonObject, lines: &mut Vec<String>, a
                 text("reason")
             ));
         }
+    }
+    if rows.len() > limit {
+        lines.push(format!("  Showing the {limit} largest external builds."));
     }
     for e in doc
         .get("errors")
