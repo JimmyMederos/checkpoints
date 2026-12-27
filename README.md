@@ -22,6 +22,23 @@ tool. You can preview a cleanup, reclaim a finished workspace and bring
 it back later. Git keeps the commits, branches and staging area. Checkpoints
 does not back up `.git`.
 
+## Give it to your agent
+
+On Linux, extract the archive somewhere your agent can access. Send one
+line with the actual path, followed by your task.
+
+> Use Checkpoints for this repo. Follow `/path/to/checkpoints/SKILL.md` before editing.
+
+Already installed the command? Tell your agent to run `ckpt agent` and
+follow the instructions it prints. Both routes use the
+[same guide](skills/checkpoints/SKILL.md). No plugin or service is required.
+
+The agent registers this project once and holds a session while it works.
+The session protects the checkout from Checkpoints cleanup. It makes no
+backup and grants no permission to delete files. For subsequent tasks,
+keep the line in your agent's project instructions or repeat it in the
+task. [How sessions work](docs/AGENT-SESSIONS.md)
+
 ## Find space without setting up backups
 
 Linux, experimental. Run `ckpt` in a Git

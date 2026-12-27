@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Linux archives put `SKILL.md` next to the executable. `ckpt agent`
+  prints the same instructions. Agent session responses include commands
+  that work directly from the extracted folder without installing it.
+
 ## 0.1.3-rc.2
 
 - Linux [agent sessions](docs/AGENT-SESSIONS.md) and build claims

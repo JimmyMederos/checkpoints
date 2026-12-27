@@ -39,6 +39,9 @@ again.
 | `ckpt-x86_64-apple-darwin.tar.gz` | macos-15-intel | same |
 | `ckpt-x86_64-pc-windows-msvc.zip` | windows-2022 | `ckpt.exe`, `checkpoint-recover.exe` (static C runtime) |
 
+Linux archives include `SKILL.md` beside `ckpt`. Packaging verifies that
+it matches the output of `ckpt agent` byte for byte.
+
 Every archive also holds the licenses and the README. The binaries come from
 the `dist` profile (stripped, thin LTO) and carry the commit they were built
 from: `ckpt --version`.

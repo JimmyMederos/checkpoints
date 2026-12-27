@@ -127,7 +127,13 @@ jobs:
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage"
           cp "target/$TARGET/dist/ckpt$exe" "target/$TARGET/dist/checkpoint-recover$exe" "$stage/"
-          if [ "$RUNNER_OS" = Linux ]; then cp "target/$TARGET/dist/ckpt-holder-scan" "$stage/"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            mkdir -p "$stage/docs" "$stage/skills/checkpoints"
+            cp "target/$TARGET/dist/ckpt-holder-scan" skills/checkpoints/SKILL.md "$stage/"
+            cp skills/checkpoints/SKILL.md "$stage/skills/checkpoints/"
+            cp docs/{AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,CLI}.md "$stage/docs/"
+            "$stage/ckpt" agent | cmp - "$stage/SKILL.md"
+          fi
           cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
           cd "$RUNNER_TEMP"
           if [ "${{ matrix.archive }}" = zip ]; then

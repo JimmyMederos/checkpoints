@@ -1673,8 +1673,13 @@ recorded when it began.
 [Agent sessions](AGENT-SESSIONS.md) use the same private state as build
 claims. All forms accept `--json`.
 
+- `agent` prints the bundled instructions without reading the project
+  or account. With `--json`, the fields are `schema`, `action`,
+  `executable` and `instructions`.
 - `agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
-  returns `session.session_id`, `env`, Git evidence and `finish_argv`.
+  returns `session.session_id`, `env`, Git evidence, `status_argv` and
+  `finish_argv`. These argument arrays use the running executable's path
+  when available, so they work without a PATH change.
 - `agent status [<id>]` inspects one session. `agent list` lists sessions.
 - `agent finish [<id>]` ends this session and its optional build claim.
   Automation must pass the ID or set `CKPT_AGENT_SESSION`. A terminal

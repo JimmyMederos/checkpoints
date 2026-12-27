@@ -6,6 +6,28 @@ cleanup, including when no editor or build process is running. It can
 also reserve one external Cargo target. A session survives a reboot and
 has no timeout.
 
+## Point an agent at a download
+
+Extract the Linux archive in a trusted location accessible to the
+agent. The file `SKILL.md` sits next to `ckpt`. Give the agent its
+absolute path and a task. For example, if you extracted to
+`/home/me/tools/checkpoints`, send this message.
+
+> Use Checkpoints for this repo. Follow `/home/me/tools/checkpoints/SKILL.md`.
+> Fix the failing parser test and report what you changed.
+
+For a binary already on PATH, use this shorter instruction.
+
+> Use Checkpoints for this repo. Run `ckpt agent` and follow the printed guide before editing.
+
+Use the same line in project instructions if you want it to persist
+across tasks. This works with an agent that can read files and run local
+commands. It depends on the agent following the instructions. A runner
+that needs to enforce the lifecycle can call the same commands directly.
+A setup-only request registers the project and leaves no session running.
+Registration puts the project in the account catalog, so any existing
+inventory timer includes it on the next scan.
+
 ## Start and finish a task
 
 Register the main project once with `ckpt projects add ~/src/app`. A
@@ -87,9 +109,14 @@ location and directory identity.
 
 ## Command contract
 
+- Bare `ckpt agent` prints the bundled skill without opening Git or
+  account state. With `--json` it returns `action: "guide"`, the executable
+  path and the same text in `instructions`.
 - `start` accepts a printable task of up to 512 bytes and an optional
   printable agent name of up to 128 bytes. It returns `session`, `git`,
-  `advice`, `finish_argv` and an `env` object for the caller.
+  `advice`, `status_argv`, `finish_argv` and an `env` object for the caller.
+  The returned Checkpoints commands use the running binary's absolute
+  path when available. This also works from a different directory.
 - `status` and `finish` use an explicit ID first, then
   `CKPT_AGENT_SESSION`. With neither, status looks up the current checkout.
   For finish, JSON and redirected I/O require an ID or the environment
@@ -109,4 +136,5 @@ location and directory identity.
 To give a compatible agent the workflow, copy the
 [checkpoints skill folder](../skills/checkpoints/SKILL.md) into its
 skills directory. For Codex, the default destination is
-`~/.codex/skills/checkpoints/SKILL.md`. The skill expects `ckpt` on PATH.
+`~/.codex/skills/checkpoints/SKILL.md`. When copying just the skill, put
+`ckpt` on PATH or tell the agent the executable's absolute path.

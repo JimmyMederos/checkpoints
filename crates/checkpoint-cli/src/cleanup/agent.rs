@@ -9,6 +9,7 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_workspace::git::{self, GitFacts, Vcs};
 use std::io::Read;
 
+const GUIDE: &str = include_str!("../../../../skills/checkpoints/SKILL.md");
 const ENV: &str = "CKPT_AGENT_SESSION";
 const KEEP_FINISHED: usize = 256;
 
@@ -398,6 +399,15 @@ fn git_report(facts: Option<&GitFacts>, lines: &mut Vec<String>) -> Value {
     .into()
 }
 
+// An extracted binary need not be on PATH. Resolve it in the CLI, never
+// from a checkout or an untrusted field in a session.
+fn executable() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| "ckpt".to_owned())
+}
+
 fn report(
     doc: &mut JsonObject,
     lines: &mut Vec<String>,
@@ -442,24 +452,48 @@ fn report(
             ],
         );
     }
+    let bin = executable();
     if s.is_active() {
+        if started {
+            command(
+                doc,
+                lines,
+                "status_argv",
+                &[&bin, "agent", "status", &s.id, "--json"],
+            );
+        }
         command(
             doc,
             lines,
             "finish_argv",
-            &["ckpt", "agent", "finish", &s.id, "--json"],
+            &[&bin, "agent", "finish", &s.id, "--json"],
         );
     } else {
         command(
             doc,
             lines,
             "plan_argv",
-            &["ckpt", "cleanup", "plan", &s.project, "--json"],
+            &[&bin, "cleanup", "plan", &s.project, "--json"],
         );
     }
 }
 
 pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError> {
+    // A bare invocation teaches the workflow, even outside Git and
+    // before there is any account state. It never starts a session.
+    if parsed.positional.is_empty()
+        && parsed.rest.is_empty()
+        && parsed.flags.iter().all(|(k, _)| k == "json")
+    {
+        let doc = JsonObject::from([
+            ("schema", 1.into()),
+            ("action", "guide".into()),
+            ("executable", executable().into()),
+            ("instructions", GUIDE.into()),
+        ]);
+        emit(parsed, &doc.into(), &[GUIDE.trim_end().to_owned()], out)?;
+        return Ok(0);
+    }
     let (cmd, args) = parsed.positional.split_first().ok_or_else(usage)?;
     if !parsed.rest.is_empty()
         || args.len() > 1

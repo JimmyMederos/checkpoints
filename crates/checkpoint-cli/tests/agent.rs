@@ -371,3 +371,76 @@ fn simultaneous_starts_share_one_winner_and_one_claim() {
         text(&start, &["session", "claim_id"])
     );
 }
+
+#[test]
+fn guide_is_read_only_before_install_registration_or_git() {
+    let home = TestDir::new("agent-guide");
+    let invoke = || {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(&*home)
+            .env_clear()
+            .env("HOME", &*home)
+            .env("PATH", "")
+            .arg("agent");
+        cmd
+    };
+    let guide = include_str!("../../../skills/checkpoints/SKILL.md");
+    let out = invoke().output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, guide.as_bytes());
+    let doc = run(invoke(), 0);
+    assert_eq!(text(&doc, &["action"]), "guide");
+    assert_eq!(text(&doc, &["instructions"]), guide);
+    assert!(std::path::Path::new(text(&doc, &["executable"])).is_absolute());
+    for flags in [&["--task", "test"][..], &["--", "start"]] {
+        let out = invoke().args(flags).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+    assert_eq!(fs::read_dir(&*home).unwrap().count(), 0);
+}
+
+#[test]
+fn portable_handoff_runs_returned_arguments_from_another_directory() {
+    let w = World::new();
+    // The tool is outside the checkout, the agent starts inside a linked
+    // tree, and its next shell opens in a third directory.
+    let tools = w.base.join("tools 'one'");
+    fs::create_dir(&tools).unwrap();
+    let binary = tools.join("ckpt");
+    fs::copy(BIN, &binary).unwrap();
+    let state = w.base.join("new account");
+    let cmd = |args: &[&str], dir: &std::path::Path| {
+        let mut command = Command::new(&binary);
+        command
+            .current_dir(dir)
+            .env("HOME", &*w.base)
+            .env("XDG_STATE_HOME", &state)
+            .env_remove("CKPT_AGENT_SESSION")
+            .env_remove("CKPT_SUDO_SCAN")
+            .args(args);
+        command
+    };
+    for n in [1, 0] {
+        let registered = run(cmd(&["projects", "add", "."], &w.tree), 0);
+        assert_eq!(int(&registered, &["changed"]), n);
+    }
+    let start = run(cmd(&["agent", "start", "--task", "test"], &w.tree), 0);
+    let follow = |doc: &Value, key: &str| {
+        let args = rows(doc, key)
+            .iter()
+            .map(|a| a.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(args[0], binary.to_str().unwrap());
+        assert_eq!(args.last(), Some(&"--json"));
+        let out = cmd(&args[1..], &w.base).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        parse_json_bytes(&out.stdout).unwrap()
+    };
+    let status = follow(&start, "status_argv");
+    assert!(active(&status));
+    assert_eq!(id(&status), id(&start));
+    let finished = follow(&status, "finish_argv");
+    assert!(!active(&finished));
+    assert_eq!(id(&finished), id(&start));
+    assert_eq!(rows(&finished, "plan_argv")[0].as_str(), binary.to_str());
+}

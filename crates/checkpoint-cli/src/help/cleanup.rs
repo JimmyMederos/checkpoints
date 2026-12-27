@@ -172,14 +172,16 @@ pub(super) const AGENT: Verb = Verb {
     group: Group::Workspaces,
     summary: "reserve a checkout and optional Cargo target (Linux)",
     usage: &[
+        "ckpt agent [--json]",
         "ckpt agent start --task <text> [--agent <name>] [--target <dir>] [<checkout>]",
         "ckpt agent status [<id>]",
         "ckpt agent list",
         "ckpt agent finish [<id>]",
     ],
-    about: "Register the main checkout with ckpt projects add first. Start protects
-an existing checkout until finish. A target must be under a registered
-build parent. Keep the session ID for finish or set CKPT_AGENT_SESSION.
+    about: "Run ckpt agent to read the bundled instructions. Use ckpt projects add .
+once per project. Start protects your checkout until finish.
+A target needs a registered build parent. Keep the session ID for finish
+or set CKPT_AGENT_SESSION.
 Terminal finish can confirm the current checkout. With --json supply an
 ID or set the variable. Sessions never expire or authorize deletion.",
     flags: &[
