@@ -3,6 +3,50 @@
 Releases are built by `.github/workflows/release.yml` on GitHub-hosted
 runners. Pushing a `v*` tag publishes one.
 
+## Linux 0.1.3 review point
+
+0.1.2 can inspect ordinary Git worktrees and rescue wanted files before
+cleanup. For 0.1.3, a developer should also be able to hand an existing
+checkout to an agent, keep concurrent Cargo builds separate and get space
+back after the job. No service or prior checkpoint should be necessary.
+
+Run the check on a **trusted native Linux archive** with its `SHA256SUMS`
+beside it. Use `--sums FILE` for a separate checksum file. It needs Python
+3.10+, Git, Cargo with rustc and a linker, and Bubblewrap with unprivileged
+namespaces. These are test dependencies only.
+
+```sh
+python3 scripts/check-linux-candidate.py "/path/to/ckpt-$(uname -m)-unknown-linux-gnu.tar.gz"
+```
+
+The release workflow runs this check on both Linux architectures before
+upload. It checks the digest and bundled guide, then runs the packaged
+CLI offline with a disposable home, private process list and read-only
+host filesystem. A pass requires all of the following.
+
+- Preview an unregistered project without creating a store or registering
+  it. Protect staged and unstaged edits and a live agent's worktree and build.
+- Reuse a warm target in its own checkout. Reject an assigned target
+  from another checkout. For two versions of the same crate, run the
+  passing test in A and observe the *intended failing test* and Cargo
+  exit 101 in B, with a third job holding a separate reservation.
+- Reject a stale cleanup approval. After a fresh explicit handoff, move
+  the tree back with the last edit, ignored settings and branch intact.
+- Archive a real executable, measure fewer allocated blocks for the gzip
+  copy, then recover to a new directory and compare SHA-256 with the original.
+
+Exit zero and a JSON receipt identify the tested archive, build and payload
+savings. The figure excludes metadata and is not a free-space guarantee.
+On failure, keep the failing case, fix the cause and rerun on a fresh
+package. Missing process visibility or an unavailable sandbox fails the
+check. Never substitute a live catalog or skip a refusal.
+
+A local pass qualifies the archive for review. Hosted builds, installer
+checks and platform CI still gate publication. Unattended deletion, agent
+scheduling and a new Git workflow are outside the 0.1.3 scope. Coordination
+covers participating jobs. Cargo overrides, unknown prior writers and
+source timestamp changes within one checkout remain outside this check.
+
 ## Cut a release
 
 1. On a branch, set `version` under `[workspace.package]` in `Cargo.toml`
@@ -60,6 +104,6 @@ one.
 
 ## Trying the workflow without releasing
 
-A pull request that changes the workflow or either installer runs every
-build, smoke test and installer test, and publishes nothing. So does a manual
-run (Actions, release, Run workflow).
+Pull requests that change the workflow, the Linux acceptance script or
+either installer run the build and test matrix without publishing. A
+manual run does the same (Actions, release, Run workflow).

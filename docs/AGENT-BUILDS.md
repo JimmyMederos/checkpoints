@@ -56,6 +56,12 @@ an existing setting. Disable the old default before choosing another.
   identity. Cargo can otherwise treat a different tree's sources with
   older timestamps as already built. Empty released targets can pass
   between linked worktrees of the same project.
+- From 0.1.3-rc.5, a nonempty target with a recorded claim from another
+  checkout (or a missing checkout identity) is refused before launch.
+  This includes inherited paths, `--target`, `builds claim` and `builds run`.
+  On `builds/checkout-mismatch`, use `agent run --allocate` or an empty
+  directory. A first claim cannot establish who built pre-existing files.
+  Use a fresh directory if their origin is uncertain.
 - The allocator prefers recent releases for this checkout, with a warm
   build ahead of an empty directory. It inspects up to eight candidates,
   skipping active claims, observable holders, busy Cargo locks, changed

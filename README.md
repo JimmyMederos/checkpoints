@@ -24,7 +24,10 @@ does not back up `.git`.
 
 ## Give it to your agent
 
-On Linux, extract the archive somewhere your agent can access. From a
+The agent runner requires a Linux 0.1.3 candidate (rc.3 or later).
+The published 0.1.2 supports cleanup previews without the runner.
+
+Extract the Linux archive somewhere your agent can access. From a
 trusted checkout, launch your usual agent through the downloaded binary.
 For example, to run Codex, use
 
@@ -33,7 +36,8 @@ For example, to run Codex, use
 ```
 
 For a Rust project, add `--allocate` before `--` to get a private Cargo
-target without choosing a directory. Available in 0.1.3-rc.4 and later.
+target without choosing a directory (rc.4 or later). Use rc.5 or later
+to also catch known cross-checkout reuse of an assigned target.
 
 This remembers the project and reserves the checkout before Codex starts.
 The runner finishes the session when the job exits. If background work

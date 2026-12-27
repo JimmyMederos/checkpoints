@@ -89,7 +89,7 @@ fn serialized_claims_and_old_releases_cannot_steal_a_directory() {
     for id in 0..6 {
         runners.push(
             cmd(&w)
-                .args(["claim", ".", s(&path), &format!("owner-{id}")])
+                .args(["claim", s(&w.tree), s(&path), &format!("owner-{id}")])
                 .stdout(Stdio::piped())
                 .spawn()
                 .unwrap(),
@@ -278,7 +278,7 @@ fn killing_the_wrapper_leaves_a_claim_that_an_operator_can_reconcile() {
     let mut runner = cmd(&w)
         .args([
             "run",
-            ".",
+            s(&w.tree),
             s(&target(&w)),
             "interrupt",
             "--",

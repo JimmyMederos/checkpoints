@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3-rc.5
+
+- Linux build reservations refuse to pass nonempty targets with a known
+  claim to a different checkout, including through Cargo environment
+  variables and explicit paths. This prevents running another worktree's
+  stale test binary. Choose `ckpt agent run --allocate` or an empty target.
+- Linux release archives now have an offline acceptance check for agent
+  coordination, cleanup and recovery.
+
 ## 0.1.3-rc.4
 
 - On Linux, `ckpt agent run --register --allocate -- <command>` assigns

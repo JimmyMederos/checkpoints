@@ -196,6 +196,11 @@ fn a_session_and_its_optional_build_claim_are_one_transaction() {
     assert!(get(&rows(&list, "claims")[0], &["released_at"])
         .as_str()
         .is_some());
+    assert_eq!(snapshot(&path), before);
+    // The second session uses a different checkout. Only an empty
+    // target may cross that boundary, even after an explicit release.
+    fs::remove_file(path.join("artifacts")).unwrap();
+    let empty = snapshot(&path);
     let other = w.run(
         &[
             "agent",
@@ -214,7 +219,7 @@ fn a_session_and_its_optional_build_claim_are_one_transaction() {
         &["released_at"]
     )
     .is_null());
-    assert_eq!(snapshot(&path), before);
+    assert_eq!(snapshot(&path), empty);
 }
 
 #[test]

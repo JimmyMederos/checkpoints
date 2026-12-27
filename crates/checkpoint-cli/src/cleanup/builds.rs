@@ -189,6 +189,20 @@ pub(super) fn claim_in(
             "an agent already holds this target. Check ckpt builds list",
         ));
     }
+    // Cargo can treat another worktree's older sources as fresh. A release
+    // ends the reservation, but only an empty target can change checkouts.
+    // Match the directory identity even if the target has been renamed.
+    if state.claims.iter().any(|c| {
+        c.identity == identity
+            && (c.checkout_id != checkout_id
+                || !same_path(Path::new(&c.checkout), Path::new(&checkout)))
+    }) && !empty(&child)?
+    {
+        return Err(error(
+            "builds/checkout-mismatch",
+            "this target may contain another checkout's build. Use an empty target or ckpt agent run --allocate",
+        ));
+    }
     let mut nonce = [0; 16];
     // waits: the Linux-only build coordinator reads a kernel nonce.
     fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;

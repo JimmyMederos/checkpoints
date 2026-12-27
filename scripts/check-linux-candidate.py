@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Exercise a trusted Linux release archive offline, in a disposable namespace."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess as sp
+import sys
+import tarfile
+import tempfile
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def unpack(archive, sums, root):
+    name = f"ckpt-{platform.machine()}-unknown-linux-gnu"
+    require(archive.name == name + ".tar.gz", f"expected {name}.tar.gz")
+    contents = archive.read_bytes()
+    sha = hashlib.sha256(contents).hexdigest()
+    matches = [line.split()[0] for line in sums.read_text().splitlines()
+               if line.split()[1:] == [archive.name]]
+    require(matches == [sha], f"missing, ambiguous or incorrect SHA256 for {archive.name}")
+    with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as package:
+        for item in ("ckpt", "SKILL.md", "skills/checkpoints/SKILL.md"):
+            member = package.getmember(f"{name}/{item}")
+            require(member.isfile(), f"expected a regular file for {item}")
+            dest = root / item
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(package.extractfile(member).read())
+            dest.chmod(member.mode & 0o777)
+    return sha
+
+
+def run(cwd, *args, expect=0, env=None):
+    p = sp.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=90)
+    require(p.returncode == expect,
+            f"{args} in {cwd} exited {p.returncode}, expected {expect}\n{p.stdout}{p.stderr}")
+    return p
+
+
+def fixture(root):
+    main, draft, spare = (root / name for name in ("main", "draft", "spare"))
+    run(root, "git", "init", "-qb", "main", main)
+    (main / "Cargo.toml").write_text('[package]\nname="checkdemo"\nversion="0.1.0"\nedition="2021"\n')
+    (main / ".gitignore").write_text("Cargo.lock\ntarget/\n.env\n")
+    (main / "tracked").write_text("base")
+    (main / "src").mkdir()
+    (main / "src/lib.rs").write_text("#[test] fn from_a() { assert_eq!(2+2,4); }\n")
+    run(main, "git", "add", ".")
+    run(main, "git", "-c", "user.name=Demo", "-c", "user.email=demo@example.org", "commit", "-qm", "base")
+    run(main, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    for tree in (draft, spare):
+        run(main, "git", "worktree", "add", "-qb", tree.name, tree)
+
+    # Same package, different tests. Both sources predate the first build.
+    # Sharing the target can make Cargo report success by running from_a in B.
+    (draft / "src/lib.rs").write_text("#[test] fn from_b() { assert_eq!(2+2,5); }\n")
+    (draft / "tracked").write_text("index version")
+    run(draft, "git", "add", "tracked")
+    (draft / "tracked").write_text("later edit")
+    (spare / ".env").write_text("ignored settings")
+    (spare / "handoff").write_text("draft note")
+    target = spare / "target"
+    target.mkdir()
+    (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    (target / "output").write_bytes(b"x" * (8 << 20))
+    return main, draft, spare
+
+
+def check(root, archive, sums):
+    sha = unpack(archive, sums, root)
+    ckpt = root / "ckpt"
+    version = json.loads(run(root, ckpt, "--version", "--json").stdout)
+    require(version["os"] == "linux" and version["arch"] == platform.machine(), version)
+    guide = run(root, ckpt, "agent").stdout.encode()
+    require(guide and guide == (root / "SKILL.md").read_bytes()
+            == (root / "skills/checkpoints/SKILL.md").read_bytes(), "agent guide mismatch")
+    main, draft, spare = fixture(root)
+
+    def cli(*args, cwd=main, refusal=None, env=None):
+        p = run(cwd, ckpt, args[0], "--json", *args[1:], expect=int(bool(refusal)), env=env)
+        doc = json.loads(p.stdout)
+        if refusal:
+            require(doc["code"] == refusal, f"expected {refusal}, got {doc}")
+        return doc
+
+    def plan():
+        doc = cli("cleanup", "plan", ".", "--idle", "0s")
+        require(not doc["incomplete"] and not doc["projects"][0]["errors"], doc)
+        rows = {Path(r["path"]): r for r in doc["worktrees"]}
+        require(not rows[draft]["selection"] and any(
+            r["code"] == "ws/reclaim-staged" for r in rows[draft]["reasons"]), rows[draft])
+        return rows[spare]
+
+    preview = plan()
+    require(preview["verdict"] == "handoff_required" and preview["selection"]
+            and not (main / ".checkpoints").exists(), preview)
+    require(not cli("projects", "list")["projects"], "preview registered a project")
+
+    cargo = ("cargo", "test", "--lib", "--offline")
+    runner = (ckpt, "agent", "run", "--json", "--allocate")
+
+    def tested(p, name, status):
+        doc = json.loads(p.stdout)
+        outcome = "FAILED" if status else "ok"
+        require(p.returncode == doc["exit_code"] == status and not doc["release_pending"]
+                and doc["session"]["state"] == "finished" and f"test {name} ... {outcome}" in p.stderr,
+                f"expected {name} with exit {status}\n{p.stdout}{p.stderr}")
+        return Path(doc["session"]["target"])
+
+    first = run(main, *runner, "--register", "--", *cargo)
+    target = tested(first, "from_a", 0)
+    warm = run(main, *runner, "--", *cargo)
+    require(tested(warm, "from_a", 0) == target and json.loads(warm.stdout)["target_source"] == "reused",
+            "same checkout lost its warm target")
+    for args, env in [(("--target", target), None), ((), dict(os.environ, CARGO_TARGET_DIR=str(target)))]:
+        cli("agent", "run", *args, "--", *cargo, cwd=draft, env=env, refusal="builds/checkout-mismatch")
+
+    # Keep a real foreground job open until the second checkout has finished.
+    hold = 'echo "$CARGO_TARGET_DIR"; read -r go; exec "$@"'
+    with sp.Popen([*runner, "--", "sh", "-ec", hold, "job", *cargo], cwd=spare,
+                  stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE, text=True) as job:
+        try:
+            active = Path(job.stderr.readline().strip())
+            require(active.is_absolute() and active != target, f"unexpected active target {active}")
+            blocked = plan()
+            require(not blocked["selection"] and any(
+                r["code"] == "cleanup/claimed" for r in blocked["reasons"]), blocked)
+            cli("agent", "run", "--", "touch", "launched", cwd=spare, refusal="agent/busy")
+            require(not (spare / "launched").exists(), "competing child launched")
+            cli("builds", "plan", active, "--idle", "0s", refusal="builds/claimed")
+            failed = run(draft, *runner, "--", *cargo, expect=101)
+            other = tested(failed, "from_b", 101)
+            require(other not in (target, active), "worktrees shared a target")
+        finally:
+            out, err = job.communicate("go\n", timeout=90)
+        require(tested(sp.CompletedProcess(job.args, job.returncode, out, err), "from_a", 0) == active,
+                "active reservation changed")
+
+    def apply(row, refusal=None):
+        require(row["verdict"] == "handoff_required" and row["selection"], row)
+        return cli("cleanup", "apply", row["selection"], "--idle", "0s", "--handoff", "--yes",
+                   refusal=refusal)
+
+    stale = plan()
+    (spare / "handoff").write_text("last-minute edit")
+    apply(stale, "cleanup/changed")
+    require((spare / "target/output").is_file(), "stale approval removed output")
+    action, = apply(plan())["actions"]
+    require(action["result"] == "quarantined" and action["receipt"]["objects_verified"] > 0
+            and not spare.exists(), action)
+    back = action["move_back_argv"]
+    require(back[:3] == ["ckpt", "ws", "reclaim"] and "--move-back" in back, back)
+    cli(*back[1:])
+    require((spare / ".env").read_text() == "ignored settings"
+            and (spare / "handoff").read_text() == "last-minute edit"
+            and not (spare / "target").exists()
+            and run(spare, "git", "branch", "--show-current").stdout.strip() == "spare",
+            "worktree recovery mismatch")
+
+    build = cli("builds", "plan", target, "--idle", "0s")
+    hashes = {f["source"]: digest(target / f["source"]) for f in build["files"]}
+    require(hashes and build["selection"] and Path(build["target"]) == target, build)
+    before = sum((target / f).stat().st_blocks * 512 for f in hashes)
+    applied = cli("builds", "apply", target, build["selection"], "--idle", "0s", "--yes")
+    saved = applied["allocation_reduction_bytes"]
+    output = applied["archive"]
+    after = sum((Path(output["directory"]) / f["gzip"]).stat().st_blocks * 512 for f in output["files"])
+    require(saved == before - after > 0 and len(output["files"]) == len(hashes), applied)
+    dest = root / "recovered"
+    cli("cleanup", "recover", output["directory"], dest)
+    for f in output["files"]:
+        original = f["external_source"]
+        require(not (target / original).exists() and digest(dest / f["source"]) == hashes.pop(original),
+                f"archive recovery mismatch for {original}")
+    require(not hashes and (draft / "tracked").read_text() == "later edit"
+            and run(draft, "git", "show", ":tracked").stdout == "index version"
+            and "from_b" in (draft / "src/lib.rs").read_text(), "unfinished work changed")
+    print(json.dumps({
+        **version,
+        "archive_sha256": sha,
+        "result": "pass",
+        "cargo_failure_exit": failed.returncode,
+        "distinct_targets": len({target, active, other}),
+        "recovered_executables": len(output["files"]),
+        "allocation_reduction_bytes": saved,
+    }, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("--sums", type=Path, help="default: SHA256SUMS beside archive")
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    archive = args.archive.resolve()
+    sums = (args.sums or archive.with_name("SHA256SUMS")).resolve()
+    if args.inside:
+        tmp = Path.cwd()
+        require(tmp.parent == Path("/tmp") and tmp.is_mount() and tmp == Path(os.environ["HOME"])
+                and tmp == Path(os.environ["TMPDIR"]), "expected a disposable mount")
+        with tempfile.TemporaryDirectory(prefix="release test ", dir=tmp) as scratch:
+            check(Path(scratch), archive, sums)
+        return
+
+    # Use the actual toolchain, without rustup proxies, host Cargo config,
+    # project registration, inherited agent variables or a privileged scanner.
+    cargo = (sp.check_output(["rustup", "which", "cargo"], text=True).strip()
+             if shutil.which("rustup") else shutil.which("cargo"))
+    require(cargo, "Cargo is required")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        env = dict(PATH=f"{Path(cargo).parent}:/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
+                   LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", CARGO_NET_OFFLINE="true")
+        result = sp.run(["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-net",
+                         "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+                         "--tmpfs", tmp, "--chdir", tmp, sys.executable, "-I", Path(__file__).resolve(),
+                         archive, "--sums", sums, "--inside"], env=env, timeout=240)
+        sys.exit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()

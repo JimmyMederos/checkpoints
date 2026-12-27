@@ -282,30 +282,67 @@ fn a_noop_agent_cannot_turn_old_unowned_output_into_a_handoff() {
 }
 
 #[test]
-fn replacing_the_target_or_switching_checkouts_does_not_transfer_a_handoff() {
-    for replace_target in [false, true] {
-        let w = World::new();
-        let start = check(w.start().env(TARGET, &w.target), 0);
-        assert_eq!(get(&w.claims()[0], &["review_only"]), &false.into());
-        fs::write(w.target.join(".rustc_info.json"), "{}").unwrap();
-        w.finish(&start);
-        let mut next = w.start();
-        if replace_target {
-            fs::rename(&w.target, w.base.join("original")).unwrap();
-            fs::create_dir(&w.target).unwrap();
-            fs::write(w.target.join(".rustc_info.json"), "{}").unwrap();
-        } else {
-            let other = w.base.join("linked");
-            git(
-                &w.main,
-                &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
-            );
-            next.current_dir(other);
-        }
-        let start = check(next.env(TARGET, &w.target), 0);
-        assert_eq!(get(&w.claims()[0], &["review_only"]), &true.into());
-        w.finish(&start);
+fn replacing_the_target_does_not_transfer_a_handoff() {
+    let w = World::new();
+    let start = check(w.start().env(TARGET, &w.target), 0);
+    assert_eq!(get(&w.claims()[0], &["review_only"]), &false.into());
+    fs::write(w.target.join(".rustc_info.json"), "{}").unwrap();
+    w.finish(&start);
+    fs::rename(&w.target, w.base.join("original")).unwrap();
+    fs::create_dir(&w.target).unwrap();
+    fs::write(w.target.join(".rustc_info.json"), "{}").unwrap();
+    let start = check(w.start().env(TARGET, &w.target), 0);
+    assert_eq!(get(&w.claims()[0], &["review_only"]), &true.into());
+    w.finish(&start);
+}
+
+#[test]
+fn only_empty_released_targets_can_switch_checkouts() {
+    let w = World::new();
+    let other = w.base.join("linked");
+    git(
+        &w.main,
+        &["worktree", "add", "-q", "--detach", other.to_str().unwrap()],
+    );
+    let start = check(w.start().env(TARGET, &w.target), 0);
+    fs::write(w.target.join("old-binary"), "previous build").unwrap();
+    w.finish(&start);
+    let claims = w.claims();
+    let sessions = check(w.cmd("agent").arg("list"), 0);
+    let refused = |cmd: &mut Command| {
+        let doc = check(cmd.current_dir(&other), 1);
+        assert_eq!(text(&doc, &["code"]), "builds/checkout-mismatch");
+        assert!(!other.join("launched").exists());
+        assert_eq!(w.claims(), claims);
+        assert_eq!(check(w.cmd("agent").arg("list"), 0), sessions);
+    };
+    for key in [TARGET, BUILD] {
+        refused(
+            w.cmd("agent")
+                .env(key, &w.target)
+                .args(["run", "--", "touch", "launched"]),
+        );
     }
+    refused(w.start().arg("--target").arg(&w.target));
+    refused(
+        w.cmd("builds")
+            .args(["claim", "."])
+            .arg(&w.target)
+            .arg("job"),
+    );
+    let renamed = w.parent.join("renamed");
+    fs::rename(&w.target, &renamed).unwrap();
+    refused(
+        w.cmd("builds")
+            .args(["run", "."])
+            .arg(&renamed)
+            .args(["job", "--", "touch", "launched"]),
+    );
+    fs::rename(&renamed, &w.target).unwrap();
+    fs::remove_file(w.target.join("old-binary")).unwrap();
+    let start = check(w.start().current_dir(&other).env(TARGET, &w.target), 0);
+    assert_eq!(get(&w.claims()[0], &["review_only"]), &false.into());
+    w.finish(&start);
 }
 
 #[test]
