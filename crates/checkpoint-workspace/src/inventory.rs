@@ -1,6 +1,7 @@
 //! A read-only inventory of a linked worktree. No store or registration required.
 //! Estimates and change detection only. A rescue still needs its own verification.
 
+pub mod archive;
 mod evidence;
 mod fixture;
 #[cfg(test)]
@@ -37,6 +38,8 @@ pub struct Facts {
     /// Allocated bytes in detected output, excluding custom rules.
     pub output_bytes: u64,
     pub excluded: Vec<Excluded>,
+    /// Populated only by the archive preview. Never authority to trim a root.
+    pub binaries: Vec<archive::Binary>,
     pub policy_hash: Option<String>,
     pub custom: bool,
     pub newest_change: Option<SystemTime>,
@@ -77,6 +80,10 @@ pub struct Excluded {
 /// Inspect only a linked worktree belonging to this repository. The listing
 /// and the tree can have diverged by the time we reach this row.
 pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
+    inspect_mode(project, tree, false)
+}
+
+pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Facts, String> {
     let root_meta = fs::symlink_metadata(tree).map_err(|e| e.to_string())?;
     if !root_meta.is_dir() {
         return Err("the worktree is not a real directory".into());
@@ -124,6 +131,13 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
     digest.update(rules.custom.unwrap_or("auto"));
     digest.update(rules.hash.as_deref().unwrap_or_default());
     let mut scan = Scan {
+        archive: archive
+            && facts.custom
+            && names.tracked.contains("Cargo.toml")
+            && root
+                .metadata("Cargo.toml")
+                .map_err(|e| e.message)?
+                .is_some_and(|m| m.kind == checkpoint_fs::EntryKind::File),
         facts,
         rules,
         names,
@@ -141,6 +155,9 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
         scan.facts.newest_change = Some(changed(&root_meta));
     }
     scan.walk(&root, tree, "", 0, None, None)?;
+    if archive {
+        archive::classify(tree, &mut scan.facts)?;
+    }
     for byte in scan.digest.finalize() {
         use std::fmt::Write;
         let _ = write!(scan.facts.fingerprint, "{byte:02x}");
@@ -229,6 +246,7 @@ impl Rules {
 }
 
 struct Scan<'a> {
+    archive: bool,
     fixtures: fixture::Fixtures<'a>,
     facts: Facts,
     rules: Rules,
@@ -409,6 +427,11 @@ impl Scan<'_> {
                     fixture,
                 )?;
             } else if meta.is_file() || meta.is_symlink() {
+                if self.archive && excluded.is_some() && self.facts.binaries.len() < 32 {
+                    if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
+                        self.facts.binaries.push(file);
+                    }
+                }
                 self.file(&meta, &rel, excluded);
             } else {
                 self.unknown("the tree contains special files that a rescue would skip");

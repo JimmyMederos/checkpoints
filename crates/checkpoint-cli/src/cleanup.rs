@@ -1,6 +1,7 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
 mod apply;
+mod archive;
 mod context;
 mod interactive;
 mod plan;
@@ -40,6 +41,7 @@ struct Options {
     sudo_scan: bool,
     handoff: bool,
     output_only: bool,
+    archive_output: bool,
 }
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
@@ -71,6 +73,13 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         return Err(error("cli/usage", "use cleanup history --find <text>"));
     }
     let output_only = parsed.flag_bool("output-only");
+    let archive_output = parsed.flag_bool("archive-output");
+    if output_only && archive_output {
+        return Err(error(
+            "cli/usage",
+            "choose either --output-only or --archive-output",
+        ));
+    }
     let yes = parsed.flag_bool("yes");
     let handoff = parsed.flag_bool("handoff");
     let root = parsed.flag("root");
@@ -78,7 +87,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let idle = parsed.flag("idle");
     if !parsed.rest.is_empty()
         || (action != "apply" && (yes || handoff || root.is_some()))
-        || (action == "history" && (sudo_scan || idle.is_some() || output_only))
+        || (action == "history" && (sudo_scan || idle.is_some() || output_only || archive_output))
     {
         return Err(error("cli/usage", "use cleanup [plan] [projects...], cleanup history [projects...] or cleanup apply <id>... --yes"));
     }
@@ -93,6 +102,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         sudo_scan: action != "history" && crate::ws_sudo_scan::sudo_scan_requested(sudo_scan)?,
         handoff,
         output_only,
+        archive_output,
     };
     if interactive {
         return interactive::run(parsed, paths, opts, &mut std::io::stdin().lock(), stdout);
@@ -140,6 +150,7 @@ fn selection_index(plan: &Plan, id: &str) -> Result<usize, CliError> {
 
 enum Outcome {
     Trim(checkpoint_workspace::reclaim::delete::Removed),
+    Archive(archive::Receipt),
     Quarantine(Box<checkpoint_workspace::reclaim::ReclaimReport>),
 }
 
@@ -170,7 +181,13 @@ fn execute(
         if let Some(parent) = Path::new(&row.path).parent() {
             volumes.observe(parent);
         }
-        if !opts.output_only {
+        if opts.archive_output {
+            if let Some(dir) = crate::projects::state_dir() {
+                if let Some(ancestor) = dir.ancestors().find(|p| p.is_dir()) {
+                    volumes.observe(ancestor);
+                }
+            }
+        } else if !opts.output_only {
             let root = &plan.projects[row.project].project.dir;
             volumes.observe(root);
             volumes.observe(&root.join(DEFAULT_STORE_DIR));
@@ -205,8 +222,8 @@ fn execute(
         };
         let result = if let Some(Err(err)) = plan.context.as_ref().map(context::Source::unchanged) {
             Err(err)
-        } else if opts.output_only {
-            apply::trim(project, tree, row, opts).map(Outcome::Trim)
+        } else if opts.output_only || opts.archive_output {
+            apply::in_place(project, tree, row, opts)
         } else {
             apply::quarantine(
                 project,
@@ -229,6 +246,15 @@ fn execute(
             ),
         ]);
         match result {
+            Ok(Outcome::Archive(receipt)) => {
+                lines.push(format!(
+                    "Archived {} executables from {:?} in {:?}. Worktree kept.",
+                    receipt.files, row.path, receipt.path
+                ));
+                lines.push("    Recover copies inside the archive with gzip -dkr target. See manifest.json for the original paths, hashes and modes.".into());
+                entry.set("result", "output_archived".into());
+                entry.set("archive", receipt.doc);
+            }
             Ok(Outcome::Trim(removed)) => {
                 entry.set("result", "output_removed".into());
                 entry.set("removed_files", view::number(removed.files));
@@ -278,7 +304,12 @@ fn execute(
         }
         actions.push(Value::Object(entry));
     }
-    if failed && opts.output_only {
+    if failed && opts.archive_output {
+        lines.push(
+            "Some files may already be archived. Check cleanup history and the original paths."
+                .into(),
+        );
+    } else if failed && opts.output_only {
         lines
             .push("Some output may already be removed. Inspect the tree and preview again.".into());
     } else if failed {
@@ -290,6 +321,7 @@ fn execute(
         ("schema", Value::Int(1)),
         ("action", "apply".into()),
         ("output_only", opts.output_only.into()),
+        ("archive_output", opts.archive_output.into()),
         ("filesystems", volumes.finish(&mut lines)),
         ("actions", Value::Array(actions)),
     ]);

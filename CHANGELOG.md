@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Linux cleanup scans independent linked worktrees in bounded parallel batches
+  even when the repository also has managed workspaces. Process checks stay
+  serial. Use `ckpt cleanup --archive-output` to preview a separate workflow
+  for [verified gzip copies of excluded Cargo executables](docs/CLEANUP-PLAN.md#archive-excluded-cargo-executables).
+
 - Linux cleanup recognizes fully tracked sample stores after comparing every
   entry with Git. The preview honors `CKPT_SUDO_SCAN=1` and shares one
   process scan across external worktrees. In `ckpt cleanup -i`, type

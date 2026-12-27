@@ -33,6 +33,7 @@ ckpt projects add ~/src/api ~/src/web
 ckpt cleanup                         # discover their current worktrees
 ckpt cleanup -i                      # sort, inspect and select at a terminal
 ckpt cleanup -i --output-only        # keep worktrees, remove detected output
+ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
@@ -56,6 +57,9 @@ stay in place, with no backup or quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes
 immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
+For custom-excluded Cargo binaries, `--archive-output` verifies private
+gzip copies before removing individual originals. Use `ckpt cleanup history`
+to find the archives.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
 
 Try [the disposable demo](scripts/demo-cleanup.sh) on Linux with

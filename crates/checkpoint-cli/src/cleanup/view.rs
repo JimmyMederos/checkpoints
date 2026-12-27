@@ -120,6 +120,7 @@ pub(super) struct Totals {
     pub(super) allocated: u64,
     pub(super) output: u64,
     pub(super) custom: u64,
+    pub(super) archive: u64,
     shared: u64,
     pub(super) eligible: u64,
     pub(super) handoff: u64,
@@ -139,6 +140,10 @@ impl Totals {
         }
         self.shared = self.shared.saturating_add(f.shared_bytes);
         if r.selection.is_some() {
+            if !f.binaries.is_empty() {
+                self.archive += r.archive_bytes();
+                return;
+            }
             let sum = if r.handoff() {
                 &mut self.handoff
             } else {
@@ -158,6 +163,7 @@ impl Totals {
             ("shared_bytes_excluded", number(self.shared)),
             ("detected_output_bytes", number(self.output)),
             ("custom_excluded_bytes", number(self.custom)),
+            ("selectable_archive_input_bytes", number(self.archive)),
             ("candidate_output_bytes", number(self.eligible)),
             ("handoff_output_bytes", number(self.handoff)),
             ("selectable_after_purge_bytes", number(self.later)),
@@ -180,26 +186,33 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
         ("cannot_tell", number(unknown as u64)),
         ("in_progress", number(pending as u64)),
     ]);
-    let mut title = format!(
+    let mut title = if opts.archive_output {
+        format!("Archive Cargo output  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} in custom exclusions\nReleased {ready}  ·  Needs handoff {handoff}  ·  Keep {keep}  ·  Unknown {unknown}  ·  In progress {pending}",
+            checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.custom as f64))
+    } else {
+        format!(
         "Worktree cleanup  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} allocated  ·  {} detected output\nReleased {} ({} output)  ·  Needs handoff {} ({} output)  ·  Keep {}  ·  Unknown {}  ·  In progress {}",
         checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.allocated as f64),
         bytes(totals.output as f64),ready,bytes(totals.eligible as f64),handoff,
-        bytes(totals.handoff as f64),keep,unknown,pending);
+        bytes(totals.handoff as f64),keep,unknown,pending)
+    };
     let merged = plan.rows.iter().filter(|r| r.merged_handoff()).count();
     if merged > 0 {
         title.push_str(&format!(
             "\n{merged} clean handoffs with commits in the main checkout's history. Type merged in -i to review them first."
         ));
     }
-    if totals.custom > 0 {
+    if opts.archive_output {
+        title.push_str(&format!("\nArchive only  ·  {} before compression across selectable trees. Verify gzip copies before removing originals. Worktrees stay in place.",bytes(totals.archive as f64)));
+    } else if totals.custom > 0 {
         title.push_str(&format!(
-            "\n{} in custom exclusions. Review separately. Always kept by cleanup.",
+            "\n{} in custom exclusions kept. Preview eligible Cargo binaries with --archive-output.",
             bytes(totals.custom as f64)
         ));
     }
     if opts.output_only {
         title.push_str("\nOutput only. Worktrees stay in place. Excluded output has no rescue.");
-    } else if ready + handoff > 0 {
+    } else if !opts.archive_output && ready + handoff > 0 {
         title.push_str(&format!(
             "\nSelected together, {} to save and up to {} more space after a separate purge.",
             bytes(totals.rescue as f64),
@@ -217,9 +230,18 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
     let mut projects = Vec::new();
     for repo in &plan.projects {
         let dir = &repo.project.dir;
+        let archive_dir = archive::directory(&repo.project)
+            .filter(|p| opts.archive_output || (history && p.is_dir()))
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(folder) = &archive_dir {
+            lines.push(format!(
+                "  Output archives for {dir:?}  ·  {folder:?}  ·  see each manifest.json"
+            ));
+        }
         projects.push(Value::Object(JsonObject::from([
             ("project", dir.to_string_lossy().as_ref().into()),
             ("store_exists", repo.store_exists.into()),
+            ("archive_directory", text(&archive_dir)),
             (
                 "errors",
                 Value::Array(repo.errors.iter().cloned().map(Value::from).collect()),
@@ -231,6 +253,8 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
         if !history && repo.errors.is_empty() {
             let status = if repo.listed.is_empty() {
                 "no linked worktrees"
+            } else if opts.archive_output {
+                "private gzip copies, no checkpoint store changes"
             } else if opts.output_only {
                 "output only. No store or backup will be created"
             } else if repo.store_exists {
@@ -341,6 +365,7 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
     } else {
         doc.set("idle_seconds", number(opts.idle.as_secs()));
         doc.set("output_only", opts.output_only.into());
+        doc.set("archive_output", opts.archive_output.into());
         doc.set("sudo_scan", opts.sudo_scan.into());
         doc.set(
             "recommended_count",
@@ -387,7 +412,11 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
         {
             lines.push("\nProcess inspection incomplete. See ckpt ws setup-holder-scan --help and --sudo-scan.".into());
         }
-        lines.push("\nPreview only. Estimates exclude hard links and do not deduct new saves. Stop writers and review excluded output before applying.".into());
+        if opts.archive_output {
+            lines.push("\nPreview only. Input sizes do not predict savings. Stop writers before archiving. Original paths and modes are recorded in manifest.json.".into());
+        } else {
+            lines.push("\nPreview only. Estimates exclude hard links and do not deduct new saves. Stop writers and review excluded output before applying.".into());
+        }
     }
     (Value::Object(doc), lines)
 }
@@ -430,7 +459,7 @@ fn describe(
     }
     o.set("checkpoint", text(&row.checkpoint));
     o.set("verification", "not_checked".into());
-    details(row, lines, opts.output_only);
+    details(row, lines, opts.output_only || opts.archive_output);
     let Some(f) = &row.facts else {
         o.set("evidence", Value::Null);
         return;
@@ -453,6 +482,16 @@ fn describe(
             ("logical_bytes", number(f.logical_bytes)),
             ("shared_bytes_excluded", number(f.shared_bytes)),
             ("output_bytes", number(f.output_bytes)),
+            ("archive_input_bytes", number(row.archive_bytes())),
+            (
+                "archive_files",
+                Value::Array(
+                    f.binaries
+                        .iter()
+                        .map(|b| Value::from(b.path.as_str()))
+                        .collect(),
+                ),
+            ),
             ("rescue_files", number(f.rescue_files)),
             ("rescue_bytes", number(f.rescue_bytes)),
             ("untracked_excluded", number(f.untracked_excluded)),
@@ -489,6 +528,8 @@ fn describe(
         }
         if opts.output_only {
             args.push("--output-only");
+        } else if opts.archive_output {
+            args.push("--archive-output");
         }
         if opts.sudo_scan {
             args.push("--sudo-scan");
@@ -561,6 +602,13 @@ pub(super) fn details(row: &Row, lines: &mut Vec<String>, output_only: bool) {
             format!("  ·  {}", signals.join(", "))
         }
     ));
+    for b in &f.binaries {
+        lines.push(format!(
+            "    Archive and remove {:?}  ·  {} before compression",
+            b.path,
+            bytes(b.allocated as f64)
+        ));
+    }
     if f.tracked_stores > 0 {
         lines.push(format!(
             "    Store layouts matching Git and included as project files  ·  {}",

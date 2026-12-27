@@ -188,6 +188,11 @@ impl Row {
     pub fn output_bytes(&self) -> u64 {
         self.facts.as_ref().map_or(0, |f| f.output_bytes)
     }
+    pub fn archive_bytes(&self) -> u64 {
+        self.facts
+            .as_ref()
+            .map_or(0, |f| f.binaries.iter().map(|b| b.allocated).sum())
+    }
     pub fn allocated(&self) -> u64 {
         self.facts.as_ref().map_or(0, |f| f.allocated_bytes)
     }
@@ -366,7 +371,7 @@ impl Row {
         if at.head.is_none() {
             self.problem("cleanup/no-head", "no Git commit was reported");
         }
-        let facts = match inventory::inspect(&repo.project, tree) {
+        let facts = match inventory::inspect_mode(&repo.project, tree, opts.archive_output) {
             Ok(f) => f,
             Err(why) => {
                 self.problem("cleanup/inspection", why);
@@ -384,6 +389,12 @@ impl Row {
         }
         if facts.untracked_excluded > 0 {
             self.block("ws/untracked-ignored", "an exclusion covers untracked files that Git does not ignore. Review the excluded directory first");
+        }
+        if opts.archive_output && facts.binaries.is_empty() {
+            self.block(
+                "cleanup/no-archive",
+                "no eligible custom-excluded Cargo executables",
+            );
         }
         if opts.output_only && facts.output_bytes == 0 {
             self.block("cleanup/no-output", "no measured build output to remove");
@@ -403,7 +414,7 @@ impl Row {
                 ),
             );
         }
-        if facts.custom && !facts.excluded.is_empty() {
+        if facts.custom && !facts.excluded.is_empty() && facts.binaries.is_empty() {
             self.block(
                 "cleanup/exclusions",
                 "custom rules exclude files. Review them before using workspace tools",
@@ -544,7 +555,11 @@ impl Row {
             Value::from(self.released.unwrap_or_default()),
             Value::from(opts.idle.as_secs().to_string()),
             Value::Bool(opts.sudo_scan),
-            Value::Bool(opts.output_only),
+            if opts.archive_output {
+                Value::from(archive::directory(&repo.project)?.to_str()?)
+            } else {
+                Value::Bool(opts.output_only)
+            },
             record,
         ]);
         let hash = sha256_hex(&canonical_bytes(&payload).ok()?);

@@ -222,6 +222,52 @@ fn a_real_store_name_or_a_second_store_inside_a_fixture_stays_protected() {
 }
 
 #[test]
+fn archive_removal_rechecks_the_original_and_the_verified_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let root = PlatformRootedDir::open(&w.tree).unwrap();
+    let dest = PlatformRootedDir::open(&w.base)
+        .unwrap()
+        .create_private_child_root("archive")
+        .unwrap();
+    let file = w.tree.join("target/release/demo");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mut bytes = vec![17; 2 << 20];
+    bytes[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\x3e\0");
+    fs::write(&file, &bytes).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = root
+        .open_child_root("target")
+        .unwrap()
+        .open_child_root("release")
+        .unwrap();
+    let entry = archive::candidate(
+        &dir,
+        "demo",
+        "target/release/demo",
+        &fs::metadata(&file).unwrap(),
+    )
+    .unwrap();
+    let copy = entry.copy(&root, &dest).unwrap();
+    let zipped = w.base.join("archive").join(&copy.name);
+    let valid = fs::read(&zipped).unwrap();
+    fs::write(&zipped, "corrupt").unwrap();
+    assert!(entry.remove_verified(&root, &dest, &copy).is_err());
+    assert!(fs::read(&file).unwrap() == bytes);
+    fs::write(&zipped, valid).unwrap();
+    bytes[300] ^= 7;
+    fs::write(&file, &bytes).unwrap();
+    assert!(entry.remove_verified(&root, &dest, &copy).is_err());
+    assert!(fs::read(&file).unwrap() == bytes);
+    fs::rename(&file, w.base.join("old")).unwrap();
+    bytes[300] ^= 7;
+    fs::write(&file, &bytes).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(entry.remove_verified(&root, &dest, &copy).is_err());
+    assert!(file.exists());
+}
+
+#[test]
 fn hard_links_sparse_files_and_symlinks_do_not_inflate_output() {
     let w = World::new();
     let root = w.output();

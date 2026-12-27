@@ -1,0 +1,215 @@
+//! Opt-in archival of orphan Cargo binaries. Git exclusions and an ELF
+//! header are discovery evidence only. A verified, durable gzip copy is
+//! required for each individual removal. No directory is ever removed.
+use super::{evidence, Facts, Metadata, MetadataExt, Path, PlatformRootedDir};
+use crate::git;
+use checkpoint_format::{error::refusal, sha256_hex, CheckpointError, JsonObject};
+use checkpoint_fs::{ByteBudget, Existing, PublishOptions};
+use std::io::Read;
+use std::process::Command;
+
+const MAX: u64 = 192 << 20;
+
+#[derive(Clone, Debug)]
+pub struct Binary {
+    pub path: String,
+    pub allocated: u64,
+    pub size: u64,
+    pub mode: u32,
+    device: u64,
+    inode: u64,
+}
+
+pub(super) fn candidate(
+    dir: &PlatformRootedDir,
+    name: &str,
+    rel: &str,
+    meta: &Metadata,
+) -> Option<Binary> {
+    let (profile, _) = rel.rsplit_once('/')?;
+    if !matches!(profile, "target/debug" | "target/release")
+        || !name.as_bytes().first()?.is_ascii_alphanumeric()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        || name.len() > 128
+        || !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7102 != 0o100
+        || !(1 << 20..=MAX).contains(&meta.len())
+        // Linkers leave small holes. Savings are compared to real disk
+        // allocation, never the apparent length, even for sparse binaries.
+        || meta.blocks() * 512 < 1 << 20
+    {
+        return None;
+    }
+    // No execution or dynamic loading, even to identify the toolchain.
+    let mut header = [0; 20];
+    dir.open_regular_file(name)
+        .ok()??
+        .read_exact(&mut header)
+        .ok()?;
+    if &header[..4] != b"\x7fELF"
+        || !matches!(header[4], 1 | 2)
+        || header[5..7] != [1, 1]
+        || !matches!(&header[16..18], [2 | 3, 0])
+        || header[18..20] == [0, 0]
+    {
+        return None;
+    }
+    Some(Binary {
+        path: rel.to_owned(),
+        allocated: meta.blocks() * 512,
+        size: meta.len(),
+        mode: meta.mode() & 0o777,
+        device: meta.dev(),
+        inode: meta.ino(),
+    })
+}
+
+pub(super) fn classify(tree: &Path, facts: &mut Facts) -> Result<(), String> {
+    let files = &mut facts.binaries;
+    // Never authorize a mixed directory. Require Git's answer for every
+    // file in addition to the index and ordinary untracked-file checks.
+    if files.is_empty()
+        || facts.nested
+        || !facts.unknown.is_empty()
+        || facts.untracked_excluded != 0
+        // real-path: literal root-relative Cargo output rule, not a recorded path.
+        || !matches!(facts.excluded.as_slice(), [e] if e.path == "target" && e.files == files.len() as u64)
+    {
+        files.clear();
+        return Ok(());
+    }
+    let mut args = vec!["check-ignore", "--"];
+    args.extend(files.iter().map(|f| f.path.as_str()));
+    let ignored = evidence::run(tree, &args)?;
+    if ignored
+        .split(|b| *b == b'\n')
+        .filter(|p| !p.is_empty())
+        .ne(files.iter().map(|f| f.path.as_bytes()))
+    {
+        files.clear();
+    }
+    Ok(())
+}
+
+fn stop(why: impl Into<String>) -> CheckpointError {
+    refusal("cleanup/archive", why.into(), JsonObject::new())
+}
+
+// A fixed executable, no shell, no filenames or inherited gzip options.
+// The subprocess and both pipes have the workspace's usual bounds.
+fn gzip(input: Vec<u8>, restore: bool, limit: u64) -> Result<Vec<u8>, CheckpointError> {
+    let mut command = Command::new("/usr/bin/gzip");
+    command
+        .env_clear()
+        .arg(if restore { "-dc" } else { "-n1c" });
+    let result = git::output_bounded(
+        &mut command,
+        git::subprocess_timeout_secs(),
+        Some(input),
+        Some(limit),
+    )
+    .map_err(|e| stop(e.reason("gzip")))?;
+    if !result.status.success() || !result.stderr.is_empty() {
+        return Err(stop("gzip failed. The original was kept"));
+    }
+    Ok(result.stdout)
+}
+
+pub struct Copy {
+    pub name: String,
+    pub hash: String,
+    pub allocated: u64,
+    compressed: String,
+}
+
+fn read(dir: &PlatformRootedDir, name: &str, limit: u64) -> Result<Vec<u8>, CheckpointError> {
+    dir.read_file_bounded(name, ByteBudget::custom("archived executable", limit))?
+        .ok_or_else(|| stop("file disappeared while archiving"))
+}
+
+impl Binary {
+    pub fn copy(
+        &self,
+        tree: &PlatformRootedDir,
+        dest: &PlatformRootedDir,
+    ) -> Result<Copy, CheckpointError> {
+        let bytes = read(tree, &self.path, self.size)?;
+        if bytes.len() as u64 != self.size {
+            return Err(stop("executable changed while archiving"));
+        }
+        let hash = sha256_hex(&bytes);
+        let packed = gzip(bytes, false, self.size + (1 << 20))?;
+        // Leave room for the receipt and directory entries, even for a
+        // single binary. Never trade the original for a larger archive.
+        if packed.len() as u64 + 65536 >= self.allocated {
+            return Err(stop("insufficient compression. The original was kept"));
+        }
+        let name = format!("{}.gz", self.path);
+        if !dest
+            .durable_write_noreplace(&name, &packed, Some(0o600), PublishOptions::DURABLE)?
+            .dir_synced
+        {
+            return Err(stop("could not sync the archive directory"));
+        }
+        let compressed = sha256_hex(&packed);
+        drop(packed);
+        let saved = read(dest, &name, self.size)?;
+        let restored = gzip(saved, true, self.size)?;
+        let allocated = dest
+            .open_regular_file(&name)?
+            .ok_or_else(|| stop("archive missing"))?
+            .metadata()
+            .map_err(|e| stop(e.to_string()))?
+            .blocks()
+            * 512;
+        if sha256_hex(&restored) != hash || allocated + 65536 >= self.allocated {
+            return Err(stop("archive did not verify or save space"));
+        }
+        Ok(Copy {
+            name,
+            hash,
+            allocated,
+            compressed,
+        })
+    }
+
+    pub fn remove_verified(
+        &self,
+        tree: &PlatformRootedDir,
+        dest: &PlatformRootedDir,
+        copy: &Copy,
+    ) -> Result<(), CheckpointError> {
+        // The guarded removal displaces just this entry and rolls it back
+        // on any refusal. A concurrent replacement at the old name stays.
+        tree.remove_entry_no_xdev_guarded(&self.path, &|entry| {
+            let Existing::File(file) = entry else {
+                return Err(stop("executable replaced"));
+            };
+            let meta = file.metadata().map_err(|e| stop(e.to_string()))?;
+            if meta.dev() != self.device
+                || meta.ino() != self.inode
+                || meta.nlink() != 1
+                || meta.mode() & 0o7777 != self.mode
+                || meta.len() != self.size
+                || Some(meta.uid()) != checkpoint_fs::account::effective_uid()
+            {
+                return Err(stop("executable identity changed"));
+            }
+            let mut bytes = Vec::new();
+            file.take(self.size + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| stop(e.to_string()))?;
+            if sha256_hex(&bytes) != copy.hash
+                || !dest
+                    .hash_file_streaming(&copy.name, ByteBudget::custom("gzip copy", self.size))?
+                    .is_some_and(|(_, hash)| hash == copy.compressed)
+            {
+                return Err(stop("executable or archive changed"));
+            }
+            Ok(())
+        })
+    }
+}

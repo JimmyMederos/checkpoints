@@ -7,6 +7,7 @@ fn options() -> Options {
         sudo_scan: false,
         handoff: false,
         output_only: false,
+        archive_output: false,
     }
 }
 

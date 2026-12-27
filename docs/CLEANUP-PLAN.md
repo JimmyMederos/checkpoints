@@ -41,6 +41,60 @@ tree. The usual activity, Git, ownership and exclusion checks still apply.
 Only detected roots with measurable output qualify. A custom exclusion
 never grants permission. The summary separates its size from detected output.
 
+## Archive excluded Cargo executables
+
+```sh
+ckpt cleanup --archive-output .       # read-only preview
+ckpt cleanup -i --archive-output .    # select and review exact files
+```
+
+This Linux mode is for worktrees where a custom `.ckptignore` excludes
+`target/` and little remains of a Cargo build. A custom rule alone never
+authorizes deletion. The scan requires a tracked, regular `Cargo.toml`,
+one excluded root named `target` and a positive Git ignore check for every
+file. It accepts up to 32 single-link ELF executables directly under
+`target/debug` or `target/release`. Each must occupy at least 1 MiB and
+have a logical length of at most 192 MiB. Other files, links, protected
+metadata, a staged change or uncertain evidence block selection. Review
+the names. A file in a build directory may be irreplaceable.
+
+The preview reports **input allocation**. Actual savings depend on the
+contents and filesystem. Apply requires `/usr/bin/gzip`, spare space and
+the same project and activity checks as other modes. Stop writers before
+confirming. Checkpoints saves all listed files for one tree in a fresh
+private directory. It reads back each compressed file, decompresses it
+and compares the SHA-256 of the restored bytes to the original. If a copy
+fails verification or leaves less than 64 KiB of headroom, no original
+in that tree is removed. After syncing the manifest, the executor checks
+the tree and processes again and verifies the original and its archive
+at each removal. It leaves the worktree, Git registration, directories
+and checkpoint store in place.
+
+### Recover an archived file
+
+`ckpt cleanup history .` shows the project's archive directory under
+`$XDG_STATE_HOME/ckpt`, defaulting to `~/.local/state/ckpt`. Each run
+creates a private folder for each selected tree. Open its `manifest.json`
+to check the original worktree, paths, SHA-256 hashes and Unix modes.
+From that folder, recover copies with standard gzip.
+
+```sh
+gzip -dkr target                      # keep the .gz files
+sha256sum target/debug/example        # compare with the manifest
+```
+
+The copies stay in the archive folder. Check the hash, then copy the
+file back to an absent destination and restore the recorded mode if
+needed. File contents and permission bits are recorded. Timestamps,
+owners, ACLs and extended attributes are outside this format. Only run
+executables you trust.
+
+Archives have no automatic expiry. Keep them until you have verified that
+the files can be replaced. A failure or interruption can leave partial
+archives, and some originals may already have moved if removal had begun.
+Check both locations. A retry uses a fresh directory and never overwrites
+a previous archive.
+
 ## Register once
 
 ```sh
@@ -171,7 +225,7 @@ inventory never need the helper.
   the rescue.
 - **To save** counts logical bytes selected for the rescue, including
   untracked files and Git-ignored files outside excluded output. Custom
-  `.ckptignore` exclusions block this cleanup workflow. The preview reads
+  `.ckptignore` exclusions block quarantine and output-only removal. The preview reads
   saved checkpoint records without verifying every saved object.
 - **After purge** estimates the remaining allocated bytes for selectable
   trees. JSON also breaks totals down by filesystem device. These are gross

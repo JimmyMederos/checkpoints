@@ -47,16 +47,29 @@ impl Screen<'_> {
         for row in &self.plan.rows {
             if let Some(f) = &row.facts {
                 total.add(row, f);
-                peak = peak.max(f.output_bytes);
+                peak = peak.max(if self.archive_output {
+                    row.archive_bytes()
+                } else {
+                    f.output_bytes
+                });
             }
         }
         writeln!(
             out,
-            "\n{}   {} measured   {} on disk   {} detected output",
+            "\n{}   {} measured   {} on disk   {} {}",
             self.style("1", "WORKTREE CLEANUP"),
             total.measured,
             bytes(total.allocated as f64),
-            bytes(total.output as f64)
+            bytes(if self.archive_output {
+                total.custom
+            } else {
+                total.output
+            } as f64),
+            if self.archive_output {
+                "custom exclusions"
+            } else {
+                "detected output"
+            }
         )?;
         let count = |verdict| {
             self.plan
@@ -93,16 +106,18 @@ impl Screen<'_> {
                 )?;
             }
         }
-        if self.output_only {
+        if self.archive_output {
+            writeln!(out, "ARCHIVE   {} eligible before compression. Verify gzip copies, then remove originals.", bytes(total.archive as f64))?;
+        } else if self.output_only {
             writeln!(
                 out,
                 "OUTPUT ONLY   Keep each worktree. No rescue or quarantine."
             )?;
         }
-        if total.custom != 0 {
+        if !self.archive_output && total.custom != 0 {
             writeln!(
                 out,
-                "{} in custom exclusions kept for manual review.",
+                "{} in custom exclusions kept. Try --archive-output for Cargo binaries.",
                 bytes(total.custom as f64)
             )?;
         }
@@ -150,11 +165,15 @@ impl Screen<'_> {
                 };
                 let (size, output, bar) = match &row.facts {
                     Some(f) => {
-                        let n = (u128::from(f.output_bytes) * 6).div_ceil(u128::from(peak.max(1)))
-                            as usize;
+                        let output = if self.archive_output {
+                            row.archive_bytes()
+                        } else {
+                            f.output_bytes
+                        };
+                        let n = (u128::from(output) * 6).div_ceil(u128::from(peak.max(1))) as usize;
                         (
                             bytes(f.allocated_bytes as f64),
-                            bytes(f.output_bytes as f64),
+                            bytes(output as f64),
                             format!("{}{}", "█".repeat(n), "·".repeat(6 - n)),
                         )
                     }
@@ -229,6 +248,14 @@ impl Screen<'_> {
             if let Some(f) = &row.facts {
                 totals.add(row, f);
             }
+        }
+        if self.archive_output {
+            return writeln!(
+                out,
+                "\n{} selected  ·  {} before compression  ·  keep worktrees",
+                self.selected.len(),
+                bytes(totals.archive as f64)
+            );
         }
         if self.output_only {
             return writeln!(

@@ -25,7 +25,7 @@ fn fail(code: &'static str, message: impl Into<String>) -> CliError {
     refusal(code, message.into(), JsonObject::new()).into()
 }
 
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let absolute = |var| {
         std::env::var_os(var)
             .map(PathBuf::from)
@@ -99,7 +99,7 @@ impl Entry {
     }
 }
 
-fn open(dir: &Path) -> Result<PlatformRootedDir, CliError> {
+pub(crate) fn open(dir: &Path) -> Result<PlatformRootedDir, CliError> {
     // The user may relocate the XDG base. Never follow a link at our
     // directory or file into a project.
     let root = PlatformRootedDir::open(dir.parent().expect("state folder has a parent"))?

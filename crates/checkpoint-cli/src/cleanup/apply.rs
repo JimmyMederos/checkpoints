@@ -121,12 +121,12 @@ fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
 
 /// In-place output removal never creates a store, adopts a tree, changes
 /// release state or takes a quarantine lock on the Git registration.
-pub(super) fn trim(
+pub(super) fn in_place(
     project: &Project,
     tree: &Path,
     row: &super::Row,
     opts: super::Options,
-) -> Result<reclaim::delete::Removed, CliError> {
+) -> Result<super::Outcome, CliError> {
     let registry = Registry::open(project.dir.join(DEFAULT_STORE_DIR));
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
@@ -157,12 +157,14 @@ pub(super) fn trim(
         clear(&activity_checks(&registry, tree, opts.idle, opts.sudo_scan, now).1)?;
     }
     let before = row.facts.as_ref().ok_or_else(changed)?;
-    Ok(checkpoint_workspace::inventory::trim_output(
-        project,
-        tree,
-        &held,
-        &before.fingerprint,
-    )?)
+    if opts.archive_output {
+        let id = row.selection.as_deref().ok_or_else(changed)?;
+        return super::archive::run(project, tree, &held, id, before, opts)
+            .map(super::Outcome::Archive);
+    }
+    Ok(super::Outcome::Trim(
+        checkpoint_workspace::inventory::trim_output(project, tree, &held, &before.fingerprint)?,
+    ))
 }
 
 pub(super) fn quarantine(

@@ -39,7 +39,7 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup inventory <project> [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
-        "                 [--output-only] (also for plan and apply)",
+        "                 [--output-only | --archive-output] (also plan/apply)",
         "ckpt cleanup history [<project>...] [--find <text>] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
@@ -59,9 +59,9 @@ In that order, s page marks only the visible merged handoffs for review.
 Use suggest to mark released rows with output and no work to review.
 Use h for recovery commands, h <text> to search, r to refresh and q to quit.
 
-With --output-only, only the listed detected output is removed, without
-a rescue. The workspace stays in place. Use the flag on both plan and
-apply. Custom exclusions stay blocked.
+Both output modes keep the worktree. Use the same mode to plan and apply.
+--output-only deletes detected output without rescue. --archive-output
+verifies gzip copies of eligible custom-excluded Cargo binaries first.
 
 Stop writers and review exclusions first. Apply checks the selected IDs
 again. If needed it creates a private store and saves the project once.
@@ -78,6 +78,10 @@ separate purge. Concurrent writes can still race the last check.",
             "remove only detected output and leave the tree in place",
         ),
         (
+            "--archive-output",
+            "archive eligible Cargo binaries in private state",
+        ),
+        (
             "--pick <ids>",
             "mark comma-separated preview IDs for review in -i",
         ),
@@ -87,7 +91,7 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--context <file>",
-            "optional session and GitHub report, absolute path, one project",
+            "session and GitHub report, absolute path, one project",
         ),
         ("--json", "machine-readable report with recovery commands"),
         (
@@ -101,7 +105,7 @@ separate purge. Concurrent writes can still race the last check.",
         ("--root <project>", "limit apply to this project"),
         (
             "--handoff",
-            "confirm ownership and completion of selected unreleased or external trees",
+            "confirm you control the trees and all work is done",
         ),
         (
             "--yes",

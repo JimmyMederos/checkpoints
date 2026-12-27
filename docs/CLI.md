@@ -1677,7 +1677,7 @@ handoff and recovery. They use the default store under each main checkout.
 
 `ckpt cleanup -i [<dir>...]` (also `--interactive`) is a
 [terminal reviewer](CLEANUP-PLAN.md#review-worktrees-in-the-terminal).
-It accepts `--idle`, `--output-only` and `--sudo-scan`. Combining it with a subcommand,
+It accepts `--idle`, `--sudo-scan` and either `--output-only` or `--archive-output`. Combining it with a subcommand,
 `--json`, `--root`, `--handoff` or `--yes` is a usage error, as is redirecting
 standard input or output. Quitting an incomplete preview returns 3.
 After confirmation the usual apply results and exit codes apply.
@@ -1690,6 +1690,19 @@ and `custom_excluded_bytes` separate from detected output. Blockers can
 overlap. Apply returns `filesystems` with measured `available_before`,
 `available_after` and signed `change_bytes` (null for unknown). Concurrent
 activity affects these readings. Output-only success is `output_removed`.
+
+Use `--archive-output` on both preview and apply to [archive excluded
+Cargo executables](CLEANUP-PLAN.md#archive-excluded-cargo-executables).
+Check `archive_output`, `evidence.archive_files` and
+`evidence.archive_input_bytes`. The total `selectable_archive_input_bytes`
+counts allocated input blocks before compression. The project field
+`archive_directory` names the private archive root in this mode and in
+history when it exists. Successful actions return `output_archived` and
+an `archive` object matching the stored manifest. Each file includes
+`source`, `gzip`, `sha256`, `mode`, sizes and `unpack_argv` for recovering
+a copy in the private folder. The original worktree is never the unpack
+destination. The archive location is bound to the selection. Use the
+same state directory when reviewing, applying and looking up archives.
 
 On Linux an optional `--context <absolute-file>` for plan, interactive
 review and apply supplies [session and pull request observations](CLEANUP-PLAN.md#agent-and-pull-request-context)
@@ -1717,7 +1730,7 @@ use `--root` for each group. Present partial results even on a nonzero exit.
   A stale or ambiguous selection refuses the batch with `cleanup/changed`
   before any write. A missing handoff gives `cleanup/handoff-required`.
   Once execution starts, inspect `actions` even on failure. A successful
-  row has `result` equal to `quarantined`, a verification receipt and
+  quarantine row has `result` equal to `quarantined`, a verification receipt and
   recovery arguments. A stopped row includes a code and message.
 - `cleanup history [<dir>...]` reads the registry. Its `receipts` may
   include `move_back_argv`, `restore_preview_argv` and `recovery_argv`.
