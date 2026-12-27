@@ -79,11 +79,11 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--pick <ids>",
-            "preselect comma-separated preview IDs in -i, still requires confirmation",
+            "mark comma-separated preview IDs for review in -i",
         ),
         (
             "--find <text>",
-            "search history for a path, branch, commit, workspace or save",
+            "find a path, branch, commit, workspace or save",
         ),
         (
             "--context <file>",
@@ -96,7 +96,7 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--sudo-scan",
-            "use the installed holder helper for unreadable processes (or CKPT_SUDO_SCAN=1)",
+            "retry via the installed helper (or CKPT_SUDO_SCAN=1)",
         ),
         ("--root <project>", "limit apply to this project"),
         (
