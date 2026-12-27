@@ -98,6 +98,129 @@ fn blocks(path: &Path) -> u64 {
     fs::symlink_metadata(path).unwrap().blocks() * 512
 }
 
+fn commit_fixture(w: &World, name: &str) -> PathBuf {
+    let root = w.tree.join(name);
+    for folder in ["heads", "objects", "records"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("item"), b"sample").unwrap();
+    }
+    fs::write(root.join("store.json"), b"{}").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "versioned example"]);
+    root
+}
+
+#[test]
+fn exact_committed_layouts_are_counted_as_rescued_project_files() {
+    let w = World::new();
+    let before = w.facts();
+    let first = commit_fixture(&w, "a sample");
+    commit_fixture(&w, "a sample 2");
+    let f = w.facts();
+    assert!(!f.nested && f.unknown.is_empty(), "{f:?}");
+    assert_eq!(f.tracked_stores, 2);
+    assert_eq!(f.rescue_files, before.rescue_files + 8);
+    assert_eq!(f.rescue_bytes, before.rescue_bytes + 40);
+    let dirty = first.join("objects/item");
+    fs::write(&dirty, b"change").unwrap();
+    let changed = w.facts();
+    assert_eq!(changed.nested_path.as_deref(), Some("a sample"));
+    assert_ne!(changed.fingerprint, f.fingerprint);
+    fs::remove_file(&dirty).unwrap();
+    assert!(w.facts().nested);
+    fs::write(&dirty, b"sample").unwrap();
+    assert!(!w.facts().nested);
+    fs::rename(first.join("heads"), w.base.join("heads")).unwrap();
+    assert!(w.facts().nested);
+    fs::rename(w.base.join("heads"), first.join("heads")).unwrap();
+    fs::hard_link(&dirty, w.base.join("other")).unwrap();
+    assert!(w.facts().nested);
+    fs::remove_file(&dirty).unwrap();
+    symlink(w.base.join("other"), &dirty).unwrap();
+    assert!(w.facts().nested);
+}
+
+#[test]
+fn verification_checks_raw_bytes_file_modes_and_a_shared_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let root = commit_fixture(&w, "example");
+    let file = root.join("objects/item");
+    git(&w.tree, &["config", "core.filemode", "false"]);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(w.facts().nested);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(w.tree.join(".gitattributes"), "example/objects/item text\n").unwrap();
+    fs::write(&file, b"same\n").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "normalize endings"]);
+    fs::write(&file, b"same\r\n").unwrap();
+    assert!(w.facts().nested);
+    fs::write(&file, b"same\n").unwrap();
+    assert!(!w.facts().nested);
+    let other = commit_fixture(&w, "second");
+    for dir in [&root, &other] {
+        fs::File::create(dir.join("records/item"))
+            .unwrap()
+            .set_len(4 << 20)
+            .unwrap();
+    }
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "over the aggregate limit"]);
+    let facts = w.facts();
+    assert_eq!(facts.tracked_stores, 1);
+    assert_eq!(facts.nested_path.as_deref(), Some("second"));
+}
+
+#[test]
+fn a_clean_git_status_cannot_excuse_hidden_files_exclusions_or_metadata() {
+    let w = World::new();
+    let root = commit_fixture(&w, "example");
+    let extra = root.join("objects/.env");
+    fs::write(&extra, "private").unwrap();
+    assert!(w.facts().nested);
+    fs::remove_file(&extra).unwrap();
+    for path in ["empty", ".git", ".checkpoints"] {
+        fs::create_dir(root.join(path)).unwrap();
+        assert!(w.facts().nested, "{path}");
+        fs::remove_dir(root.join(path)).unwrap();
+    }
+    fs::write(w.tree.join(IGNORE_FILE), "example/records/\n").unwrap();
+    assert!(w.facts().nested);
+    fs::remove_file(w.tree.join(IGNORE_FILE)).unwrap();
+    assert!(!w.facts().nested);
+    git(
+        &w.tree,
+        &["update-index", "--assume-unchanged", "example/objects/item"],
+    );
+    assert!(w.facts().nested);
+}
+
+#[test]
+fn unknown_entry_types_cannot_hide_an_untracked_store_or_a_bare_repository() {
+    let w = World::new();
+    let _unknown = checkpoint_fs::dt_unknown_test::force_unknown_entries();
+    let root = commit_fixture(&w, "tracked example");
+    assert_eq!(w.facts().tracked_stores, 1);
+    let copy = w.tree.join("untracked");
+    fs::rename(root, &copy).unwrap();
+    assert_eq!(w.facts().nested_path.as_deref(), Some("untracked"));
+    fs::remove_file(copy.join("store.json")).unwrap();
+    fs::write(copy.join("HEAD"), "ref: refs/heads/main").unwrap();
+    fs::create_dir(copy.join("refs")).unwrap();
+    assert_eq!(w.facts().nested_path.as_deref(), Some("untracked"));
+}
+
+#[test]
+fn a_real_store_name_or_a_second_store_inside_a_fixture_stays_protected() {
+    let w = World::new();
+    commit_fixture(&w, "example");
+    commit_fixture(&w, "example/sub");
+    assert_eq!(w.facts().nested_path.as_deref(), Some("example/sub"));
+    commit_fixture(&w, ".checkpoints");
+    assert_eq!(w.facts().nested_path.as_deref(), Some("."));
+}
+
 #[test]
 fn hard_links_sparse_files_and_symlinks_do_not_inflate_output() {
     let w = World::new();

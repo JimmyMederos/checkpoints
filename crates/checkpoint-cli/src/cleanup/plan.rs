@@ -4,6 +4,7 @@ use super::*;
 use checkpoint_format::{canonical_bytes, sha256_hex, RecordId};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::StoreReader;
+use checkpoint_workspace::activity;
 use std::fs;
 
 mod scan;
@@ -250,11 +251,23 @@ impl Row {
         }
     }
 
+    /// An owner may want to review these together. No files are excluded,
+    /// and the checked-out commit is already in the main checkout's history.
+    pub fn merged_handoff(&self) -> bool {
+        self.verdict() == "handoff_required"
+            && self.assessment() == "likely_finished"
+            && self.facts.as_ref().is_some_and(|f| {
+                f.merged == Some(true) && f.unpushed == Some(0) && f.excluded.is_empty()
+            })
+            && !self.signals.pulls.iter().any(|(_, state)| state == "OPEN")
+    }
+
     /// Only the owner can release a workspace. A clean-looking diff, age or
     /// remote branch never substitutes for that decision.
     pub fn recommended(&self) -> bool {
         self.verdict() == "candidate"
             && self.output_bytes() > 0
+            && self.facts.as_ref().is_some_and(|f| f.tracked_stores == 0)
             && self.assessment() == "likely_finished"
             && !self.signals.pulls.iter().any(|(_, state)| state == "OPEN")
     }
@@ -440,20 +453,7 @@ impl Row {
                     .then_some(activity.unreadable_processes.len());
             }
             self.include(judged.reasons);
-        } else if opts.sudo_scan && !self.unknown() && !facts.nested {
-            let (activity, reasons) = stale::activity_checks(registry, tree, opts.idle, true, now);
-            self.held = activity.holders.len();
-            self.unreadable = activity
-                .process_scan
-                .then_some(activity.unreadable_processes.len());
-            self.include(reasons);
         } else {
-            if self.held > 0 {
-                self.block("stale/in-use", "processes still hold the tree");
-            }
-            if self.unreadable != Some(0) && !opts.sudo_scan {
-                self.problem("stale/process-unreadable", "process inspection incomplete");
-            }
             match self.idle {
                 None => self.problem(
                     "cleanup/clock",
@@ -471,8 +471,36 @@ impl Row {
                 "a session is recorded. Inspect with ckpt ws list",
             );
         }
+        self.facts = Some(facts);
+    }
+
+    // Run privileged checks serially, only for processes the shared preview
+    // could not inspect. The executor still gathers new evidence under lock.
+    fn finish(&mut self, repo: &Repo, pending: &activity::Activity, opts: Options) {
+        if self.facts.is_none() {
+            return;
+        }
+        if self.ownership != "managed" {
+            // A positive blocker needs no privileged follow-up. Still report
+            // the number of unresolved processes in the evidence.
+            let skip = opts.sudo_scan && (self.held > 0 || !self.reasons.is_empty());
+            if opts.sudo_scan && !skip && self.unreadable.is_some_and(|n| n > 0) {
+                let mut retry = pending.clone();
+                if let Err(why) = activity::rescan_with_sudo(Path::new(&self.path), &mut retry) {
+                    self.problem("stale/sudo-scan-failed", why);
+                }
+                self.held += retry.holders.len();
+                self.unreadable = Some(retry.unreadable_processes.len());
+            }
+            if self.held > 0 {
+                self.block("stale/in-use", "processes still hold the tree");
+            }
+            if !skip && self.unreadable != Some(0) {
+                self.problem("stale/process-unreadable", "process inspection incomplete");
+            }
+        }
         if self.reasons.is_empty() {
-            self.selection = self.id(repo, &facts, opts);
+            self.selection = self.facts.as_ref().and_then(|f| self.id(repo, f, opts));
             if self.selection.is_none() {
                 self.problem(
                     "cleanup/identity",
@@ -482,7 +510,6 @@ impl Row {
                 self.block("cleanup/handoff-required", "requires handoff by the owner");
             }
         }
-        self.facts = Some(facts);
     }
 
     fn include(&mut self, reasons: Vec<stale::Reason>) {

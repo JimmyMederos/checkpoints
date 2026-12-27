@@ -1,7 +1,6 @@
 //! Discovery order is stable regardless of which inventory finishes first.
 use super::*;
 use checkpoint_fs::ntfs::same_path;
-use checkpoint_workspace::activity;
 use std::collections::HashMap;
 
 fn measure(
@@ -58,11 +57,10 @@ impl Plan {
             .iter()
             .flat_map(|repo| repo.listed.iter())
             .filter_map(|at| at.path.as_deref());
-        let (counts, unreadable) = if opts.sudo_scan || history {
-            (HashMap::new(), None)
-        } else {
-            activity::inventory_holders(listed_paths)
-        };
+        let (counts, pending) = activity::inventory_processes(listed_paths);
+        let unreadable = pending
+            .process_scan
+            .then_some(pending.unreadable_processes.len());
         let mut directories = HashMap::<(u64, u64), usize>::new();
         for (n, repo) in plan.projects.iter().enumerate() {
             let registry = Registry::open(repo.project.dir.join(DEFAULT_STORE_DIR));
@@ -95,7 +93,7 @@ impl Plan {
             };
             // Only independent, external worktrees share a batch. Managed
             // workspace checks and privileged process checks stay serial.
-            let width = if !opts.sudo_scan && repo.records.is_empty() && repo.listed.len() >= 8 {
+            let width = if repo.records.is_empty() && repo.listed.len() >= 8 {
                 std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
             } else {
                 1
@@ -123,6 +121,7 @@ impl Plan {
                             directories.insert(key, plan.rows.len());
                         }
                     }
+                    row.finish(repo, &pending, opts);
                     plan.rows.push(row);
                 }
                 completed += batch.len();

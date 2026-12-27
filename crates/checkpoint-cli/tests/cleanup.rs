@@ -195,8 +195,12 @@ fn an_open_worktree_is_never_selectable() {
         .spawn()
         .unwrap();
     let row = w.only();
+    let retried = w.run(&["cleanup", "--idle", "0s", "--sudo-scan"], &[0, 3]);
     let _ = child.kill();
     child.wait().unwrap();
+    let held = &array(&retried, "worktrees")[0];
+    assert!(get(held, &["selection"]).is_null());
+    assert!(reason(held, "stale/in-use") || reason(held, "stale/process-unreadable"));
     assert!(get(&row, &["selection"]).is_null(), "{row:?}");
     assert!(
         reason(&row, "stale/in-use") || reason(&row, "stale/process-unreadable"),
@@ -523,6 +527,100 @@ fn output_only_binds_the_mode_and_leaves_the_tree_and_git_in_place() {
         "cleanup/no-output"
     ));
     w.pristine();
+}
+
+#[test]
+fn cleanup_obeys_the_existing_holder_scan_opt_in_only_when_scanning() {
+    let w = World::new();
+    git(&w.main, &["worktree", "remove", w.tree.to_str().unwrap()]);
+    let run = |args: &[&str], setting: &str, exit| {
+        let out = Command::new(BIN)
+            .current_dir(&w.main)
+            .env("HOME", &*w.base)
+            .env("XDG_STATE_HOME", w.base.join("state"))
+            .env("CKPT_SUDO_SCAN", setting)
+            .arg("cleanup")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        checkpoint_format::parse_json_bytes(&out.stdout).unwrap()
+    };
+    for (args, setting, on) in [
+        (&["plan"][..], "0", false),
+        (&["plan"][..], "1", true),
+        (&["plan", "--sudo-scan"][..], "invalid", true),
+    ] {
+        assert_eq!(get(&run(args, setting, 0), &["sudo_scan"]), &on.into());
+    }
+    assert_eq!(text(&run(&["plan"], "invalid", 2), &["code"]), "cli/usage");
+    run(&["history"], "invalid", 0);
+    w.pristine();
+}
+
+#[test]
+fn moving_the_main_checkout_invalidates_a_merged_handoff() {
+    let w = World::new();
+    git(&w.tree, &["commit", "--allow-empty", "-qm", "topic"]);
+    git(
+        &w.tree,
+        &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    git(&w.main, &["merge", "--ff-only", "topic"]);
+    let first = w.only();
+    if reason(&first, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    assert_eq!(get(&first, &["merged_handoff"]), &true.into());
+    git(&w.main, &["checkout", "-q", "--detach", "HEAD^"]);
+    assert_eq!(get(&w.only(), &["merged_handoff"]), &false.into());
+    let result = w.run(&argv(&first, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&result, &["code"]), "cleanup/changed");
+    w.pristine();
+}
+
+#[test]
+fn a_tracked_fixture_requires_handoff_and_is_part_of_the_verified_rescue() {
+    let w = World::new();
+    let root = w.tree.join("demo");
+    for name in ["objects", "heads", "records"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("one"), "contents").unwrap();
+    }
+    fs::write(root.join("store.json"), "{}").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "a sample store"]);
+    git(
+        &w.tree,
+        &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    let first = w.only();
+    assert_eq!(int(&first, &["evidence", "tracked_stores"]), 1);
+    assert_eq!(int(&first, &["evidence", "rescue_files"]), 6);
+    assert!(!reason(&first, "cleanup/nested"));
+    if reason(&first, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    assert_eq!(text(&first, &["verdict"]), "handoff_required");
+    let late = root.join("objects/.env");
+    fs::write(&late, "keep").unwrap();
+    let changed = w.run(&argv(&first, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&changed, &["code"]), "cleanup/changed");
+    assert_eq!(fs::read(&late).unwrap(), b"keep");
+    assert!(reason(&w.only(), "cleanup/nested"));
+    w.pristine();
+    fs::remove_file(late).unwrap();
+    let actions = w.run(&argv(&w.only(), "apply_argv")[1..], &[0]);
+    let done = &array(&actions, "actions")[0];
+    assert_eq!(text(done, &["result"]), "quarantined");
+    assert!(int(done, &["receipt", "objects_verified"]) > 0);
+    assert!(!w.tree.exists());
+    w.run(&argv(done, "move_back_argv")[1..], &[0]);
+    assert_eq!(fs::read(root.join("objects/one")).unwrap(), b"contents");
+    assert_eq!(fs::read(root.join("store.json")).unwrap(), b"{}");
 }
 
 #[test]

@@ -321,15 +321,30 @@ fn process_dirs(activity: &mut Activity) -> Vec<(u32, PathBuf)> {
 pub fn inventory_holders<'a>(
     trees: impl Iterator<Item = &'a Path>,
 ) -> (std::collections::HashMap<&'a Path, usize>, Option<usize>) {
+    let (counts, pending) = inventory_processes(trees);
+    (
+        counts,
+        pending
+            .process_scan
+            .then_some(pending.unreadable_processes.len()),
+    )
+}
+
+/// Keep the unanswered pids so a preview can ask the read-only helper about
+/// just those processes for each tree. A fresh per-tree scan guards apply.
+#[cfg(target_os = "linux")]
+pub fn inventory_processes<'a>(
+    trees: impl Iterator<Item = &'a Path>,
+) -> (std::collections::HashMap<&'a Path, usize>, Activity) {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
     let mut counts: std::collections::HashMap<_, usize> = trees.map(|p| (p, 0)).collect();
-    if counts.is_empty() {
-        return (counts, Some(0));
-    }
     let mut activity = Activity::default();
-    let mut unreadable = 0;
-    for (_, dir) in process_dirs(&mut activity) {
+    if counts.is_empty() {
+        activity.process_scan = true;
+        return (counts, activity);
+    }
+    for (pid, dir) in process_dirs(&mut activity) {
         let mut found = std::collections::HashSet::new();
         let result = checkpoint_holder_scan::inspect_process(&dir, |path| {
             for path in std::iter::once(path).chain(path.strip_suffix(b" (deleted)")) {
@@ -350,10 +365,10 @@ pub fn inventory_holders<'a>(
             }
         }
         if result == checkpoint_holder_scan::Judgement::Unreadable {
-            unreadable += 1;
+            activity.unreadable_processes.push((pid, command_of(&dir)));
         }
     }
-    (counts, activity.process_scan.then_some(unreadable))
+    (counts, activity)
 }
 
 #[cfg(target_os = "linux")]

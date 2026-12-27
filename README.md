@@ -48,7 +48,9 @@ In `ckpt cleanup -i`, type a row number to see its full path, working
 changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or
 `q` to quit. Nothing starts selected. Stop writers before you confirm.
 You can also use the `cleanup apply` commands from a plain preview.
-Use `suggest` to mark released worktrees with output and no work to review.
+Type `merged` to see clean worktrees whose commits are already in the main
+checkout’s history. In that view, `s page` marks just the visible merged
+handoffs for review. Use `suggest` for released worktrees with output.
 Only the selected worktrees enter quarantine. In output-only mode they
 stay in place, with no backup or quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes

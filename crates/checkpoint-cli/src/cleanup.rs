@@ -90,7 +90,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     })?;
     let opts = Options {
         idle,
-        sudo_scan,
+        sudo_scan: action != "history" && crate::ws_sudo_scan::sudo_scan_requested(sudo_scan)?,
         handoff,
         output_only,
     };

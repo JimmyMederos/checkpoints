@@ -4,7 +4,7 @@
 use super::{stamp, Facts, Project};
 use crate::git;
 use checkpoint_format::Sha256;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -14,8 +14,24 @@ const MOST: u64 = 32 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Names {
-    pub tracked: HashSet<String>,
+    pub tracked: BTreeSet<String>,
+    pub head: String,
     pub untracked: HashSet<String>,
+}
+
+impl Names {
+    // Check the index as well as the directory. Removing a whole sentinel
+    // directory from a tracked layout must not turn off verification.
+    pub fn tracks_store(&self, prefix: &str) -> bool {
+        self.tracked.contains(&format!("{prefix}store.json"))
+            && ["heads", "records", "objects"].iter().all(|dir| {
+                let start = format!("{prefix}{dir}/");
+                self.tracked
+                    .range(start.clone()..)
+                    .next()
+                    .is_some_and(|p| p.starts_with(&start))
+            })
+    }
 }
 
 fn query(
@@ -53,7 +69,7 @@ fn query(
     Ok(out)
 }
 
-fn run(tree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn run(tree: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = query(tree, &[], None, args)?;
     if out.code != 0 {
         return Err(format!("git {} could not inspect this worktree", args[0]));
@@ -249,5 +265,12 @@ pub(super) fn read(
         )?;
         facts.upstream_gone = tracking == b"[gone]\n";
     }
+    // In particular, moving the main checkout away from a previously
+    // merged commit must invalidate a handoff selected on that evidence.
+    digest.update([
+        u8::from(facts.merged == Some(true)),
+        u8::from(facts.upstream_gone),
+    ]);
+    names.head = head;
     Ok(names)
 }

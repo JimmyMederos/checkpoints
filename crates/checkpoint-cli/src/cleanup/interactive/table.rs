@@ -16,6 +16,11 @@ impl Screen<'_> {
                 });
                 "space"
             }
+            "merged" => {
+                self.order
+                    .sort_unstable_by_key(|&i| (!rows[i].merged_handoff(), i));
+                "merged"
+            }
             "idle" => {
                 self.order
                     .sort_unstable_by_key(|&i| (Reverse(rows[i].idle), i));
@@ -53,13 +58,41 @@ impl Screen<'_> {
             bytes(total.allocated as f64),
             bytes(total.output as f64)
         )?;
+        let count = |verdict| {
+            self.plan
+                .rows
+                .iter()
+                .filter(|r| r.verdict() == verdict)
+                .count()
+        };
         writeln!(
             out,
-            "Ready output {}   Handoff required {}   Minimum idle {}",
-            bytes(total.eligible as f64),
-            bytes(total.handoff as f64),
+            "{} released   {} need handoff   Minimum idle {}",
+            count("candidate"),
+            count("handoff_required"),
             age(opts.idle)
         )?;
+        if !self.output_only && total.later > 0 {
+            writeln!(
+                out,
+                "All selectable trees   {} to save   Up to {} after separate purge",
+                bytes(total.rescue as f64),
+                bytes(total.later as f64)
+            )?;
+        }
+        let merged = self.plan.rows.iter().filter(|r| r.merged_handoff()).count();
+        if merged > 0 {
+            writeln!(
+                out,
+                "merged   Show {merged} clean handoffs in the main checkout's history first"
+            )?;
+            if self.sort == "merged" {
+                writeln!(
+                    out,
+                    "s page   Mark only visible Merged rows for owner review"
+                )?;
+            }
+        }
         if self.output_only {
             writeln!(
                 out,
@@ -220,6 +253,7 @@ fn decision(row: &Row) -> (&'static str, &'static str) {
     let edits = row.assessment() == "review_work";
     match row.verdict() {
         "candidate" => ("32", if edits { "Ready + work" } else { "Ready" }),
+        "handoff_required" if row.merged_handoff() => ("33", "Merged · handoff"),
         "handoff_required" => ("33", if edits { "Handoff + work" } else { "Handoff" }),
         "cannot_tell" => ("33", "Unknown"),
         "in_progress" => ("36", "History"),

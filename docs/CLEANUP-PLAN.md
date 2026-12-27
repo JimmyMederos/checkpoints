@@ -81,6 +81,8 @@ files a rescue would keep. A question mark means no measurement is available.
 | --- | --- |
 | A row number | Show the full path, branch or commit, Git evidence, exclusions and reasons. |
 | `space`, `idle`, `ready` | Show largest allocation first, longest idle first or return to the original order. Numbers stay with their worktrees. |
+| `merged` | Bring clean worktrees needing handoff to the top if their commits are in the main checkout's history. Leave all marks unchanged. |
+| `s page` | In the `merged` order, add only the visible rows labeled **Merged · handoff** to the selection. Nothing on other pages changes. |
 | `n`, `p` | Next or previous page. Enter alone returns to the list. |
 | `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
 | `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |
@@ -130,11 +132,32 @@ hosting service is involved. These signals can be stale, and a squash merge
 can hide ancestry. None grants permission to remove anything. With no
 remote-tracking refs, local commits block this workflow.
 
+For a first pass over many worktrees, type `merged` in the terminal.
+The corresponding JSON field is `merged_handoff`. These trees have no
+reported edits, untracked or ignored files, excluded paths, unpushed
+commits or known open pull request. A change to the ancestry result
+invalidates the selection. Confirm each owner's handoff even if every
+commit is merged.
+
+A nested Git repository or `.checkpoints` directory always blocks cleanup.
+Some repositories include sample stores as test data. For other store-shaped
+directories, the scan checks every directory and regular file against the
+inspected commit, including raw file contents and the Git executable bit.
+A verified match counts as project data in the rescue and appears in
+`evidence.tracked_stores`. An extra file, missing entry, link, exclusion
+or incomplete check keeps the tree blocked. The scan reads at most 8 MiB
+of file contents per worktree for this check. Trees with these layouts
+are omitted from `suggest`.
+
 The idle threshold defaults to 24 hours. Use a whole number with `s`, `m`,
 `h` or `d`. On hosts that hide processes from the current account, the
 preview still shows sizes and Git evidence, exits 3 and withholds affected
 selections. The optional [holder helper](CLI.md#installing-the-holder-scan-helper)
-can inspect those processes when explicitly requested with `--sudo-scan`.
+can inspect those processes with `--sudo-scan` or the standing opt-in
+`CKPT_SUDO_SCAN=1`. The preview checks processes once across external
+worktrees and asks the helper only about unresolved processes on trees
+still eligible. Apply checks again under lock. History and portable
+inventory never need the helper.
 
 ### Which bytes count
 

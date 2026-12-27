@@ -2,6 +2,7 @@
 //! Estimates and change detection only. A rescue still needs its own verification.
 
 mod evidence;
+mod fixture;
 #[cfg(test)]
 mod tests;
 
@@ -48,6 +49,8 @@ pub struct Facts {
     pub in_progress: Option<String>,
     pub nested: bool,
     pub nested_path: Option<String>,
+    /// Store layouts fully accounted for as versioned, non-excluded data.
+    pub tracked_stores: u64,
     /// An ancestor of the current HEAD of the main worktree.
     pub merged: Option<bool>,
     /// Commits absent from local remote-tracking refs. If there are no
@@ -124,6 +127,7 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
         facts,
         rules,
         names,
+        fixtures: fixture::Fixtures::new(tree),
         digest,
         uid: checkpoint_fs::account::effective_uid().ok_or("unknown account")?,
         hard_links: HashSet::new(),
@@ -136,7 +140,7 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
     if marker.is_none_or(|m| changed(&root_meta) > changed(&m) + Duration::from_secs(2)) {
         scan.facts.newest_change = Some(changed(&root_meta));
     }
-    scan.walk(&root, tree, "", 0, None)?;
+    scan.walk(&root, tree, "", 0, None, None)?;
     for byte in scan.digest.finalize() {
         use std::fmt::Write;
         let _ = write!(scan.facts.fingerprint, "{byte:02x}");
@@ -224,7 +228,8 @@ impl Rules {
     }
 }
 
-struct Scan {
+struct Scan<'a> {
+    fixtures: fixture::Fixtures<'a>,
     facts: Facts,
     rules: Rules,
     names: evidence::Names,
@@ -250,7 +255,18 @@ fn stamp(digest: &mut Sha256, path: &str, meta: &Metadata) {
     digest.update(meta.mtime_nsec().to_le_bytes());
 }
 
-impl Scan {
+impl Scan<'_> {
+    fn nested(&mut self, prefix: &str) {
+        self.facts.nested = true;
+        self.facts.nested_path.get_or_insert_with(|| {
+            if prefix.is_empty() {
+                ".".into()
+            } else {
+                prefix.trim_end_matches('/').to_owned()
+            }
+        });
+    }
+
     fn unknown(&mut self, why: &str) {
         if self.facts.unknown.len() < 5 && !self.facts.unknown.iter().any(|v| v == why) {
             self.facts.unknown.push(why.to_owned());
@@ -264,17 +280,35 @@ impl Scan {
         prefix: &str,
         depth: usize,
         exclude: Option<usize>,
+        fixture: Option<&str>,
     ) -> Result<(), String> {
         if depth > self.budget.max_depth {
             return Err("worktree depth exceeds the walk budget".into());
         }
         dir.assert_path_binding(path).map_err(|e| e.message)?;
+        let before = self.budget.max_entries;
         let mut entries = dir.root_entries().map_err(|e| e.message)?;
         self.budget.max_entries = self
             .budget
             .max_entries
             .checked_sub(entries.len() as u64)
             .ok_or("worktree size exceeds the walk budget")?;
+        // Some filesystems supply no entry type. Resolve the names used by
+        // the two layout checks through the held directory without following.
+        for entry in &mut entries {
+            if entry.kind != checkpoint_fs::EntryKind::Unknown {
+                continue;
+            }
+            if let Some(name @ ("store.json" | "heads" | "records" | "objects" | "HEAD" | "refs")) =
+                entry.name.to_str()
+            {
+                entry.kind = dir
+                    .metadata(name)
+                    .map_err(|e| e.message)?
+                    .ok_or("directory changed during inspection")?
+                    .kind;
+            }
+        }
         let listing = || {
             entries
                 .iter()
@@ -284,20 +318,33 @@ impl Scan {
             (is_metadata_name(name) && !(depth == 0 && matches!(name, ".git" | MARKER_FILE)))
                 || name.eq_ignore_ascii_case(".checkpoints")
         }) || observe::looks_like_bare_repo(listing())
-            || observe::looks_like_store(listing())
         {
-            self.facts.nested = true;
-            self.facts.nested_path.get_or_insert_with(|| {
-                if prefix.is_empty() {
-                    ".".to_owned()
-                } else {
-                    prefix.trim_end_matches('/').to_owned()
-                }
-            });
+            self.nested(prefix);
             if depth > 0 {
                 return Ok(());
             }
         }
+        let store = observe::looks_like_store(listing());
+        let tracked = self.names.tracks_store(prefix);
+        let expected = if store
+            && tracked
+            && depth > 0
+            && exclude.is_none()
+            && fixture.is_none()
+            && !self.facts.staged
+            && self.facts.unknown.is_empty()
+        {
+            self.fixtures.count(&self.names.head, prefix)
+        } else {
+            None
+        };
+        if (store || tracked) && expected.is_none() {
+            self.nested(prefix);
+            if depth > 0 {
+                return Ok(());
+            }
+        }
+        let fixture = expected.map(|_| prefix).or(fixture);
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
             let name = entry.name.to_str().ok_or("non-UTF-8 path in worktree")?;
@@ -342,13 +389,36 @@ impl Scan {
             if self.facts.excluded.len() > 16_384 {
                 return Err("too many exclusions to report".into());
             }
+            if let Some(root) = fixture {
+                if excluded.is_some()
+                    || (!meta.is_dir() && !self.names.tracked.contains(&rel))
+                    || !self.fixtures.matches(dir, name, &rel, &meta)
+                {
+                    self.nested(root);
+                    return Ok(());
+                }
+            }
             if meta.is_dir() {
                 let child = dir.open_child_root_no_xdev(name).map_err(|e| e.message)?;
-                self.walk(&child, &full, &format!("{rel}/"), depth + 1, excluded)?;
+                self.walk(
+                    &child,
+                    &full,
+                    &format!("{rel}/"),
+                    depth + 1,
+                    excluded,
+                    fixture,
+                )?;
             } else if meta.is_file() || meta.is_symlink() {
                 self.file(&meta, &rel, excluded);
             } else {
                 self.unknown("the tree contains special files that a rescue would skip");
+            }
+        }
+        if let Some(count) = expected {
+            if before - self.budget.max_entries != count {
+                self.nested(prefix);
+            } else if !self.facts.nested {
+                self.facts.tracked_stores += 1;
             }
         }
         dir.assert_path_binding(path).map_err(|e| e.message)

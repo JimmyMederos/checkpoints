@@ -181,10 +181,16 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
         ("in_progress", number(pending as u64)),
     ]);
     let mut title = format!(
-        "Worktree cleanup  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} allocated  ·  {} detected output\nReleased {} ({})  ·  Needs handoff {} ({})  ·  Keep {}  ·  Unknown {}  ·  In progress {}",
+        "Worktree cleanup  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} allocated  ·  {} detected output\nReleased {} ({} output)  ·  Needs handoff {} ({} output)  ·  Keep {}  ·  Unknown {}  ·  In progress {}",
         checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.allocated as f64),
         bytes(totals.output as f64),ready,bytes(totals.eligible as f64),handoff,
         bytes(totals.handoff as f64),keep,unknown,pending);
+    let merged = plan.rows.iter().filter(|r| r.merged_handoff()).count();
+    if merged > 0 {
+        title.push_str(&format!(
+            "\n{merged} clean handoffs with commits in the main checkout's history. Type merged in -i to review them first."
+        ));
+    }
     if totals.custom > 0 {
         title.push_str(&format!(
             "\n{} in custom exclusions. Review separately. Always kept by cleanup.",
@@ -335,6 +341,7 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
     } else {
         doc.set("idle_seconds", number(opts.idle.as_secs()));
         doc.set("output_only", opts.output_only.into());
+        doc.set("sudo_scan", opts.sudo_scan.into());
         doc.set(
             "recommended_count",
             number(plan.rows.iter().filter(|r| r.recommended()).count() as u64),
@@ -398,6 +405,7 @@ fn describe(
     o.set("verdict", state.into());
     o.set("assessment", row.assessment().into());
     o.set("recommended", row.recommended().into());
+    o.set("merged_handoff", row.merged_handoff().into());
     o.set("ownership", row.ownership.into());
     o.set("released", row.released.map_or(Value::Null, Value::from));
     o.set("selection", text(&row.selection));
@@ -454,6 +462,7 @@ fn describe(
             ("staged", f.staged.into()),
             ("operation", text(&f.in_progress)),
             ("nested", f.nested.into()),
+            ("tracked_stores", number(f.tracked_stores)),
             ("nested_path", text(&f.nested_path)),
             (
                 "merged_into_main_checkout",
@@ -552,6 +561,12 @@ pub(super) fn details(row: &Row, lines: &mut Vec<String>, output_only: bool) {
             format!("  ·  {}", signals.join(", "))
         }
     ));
+    if f.tracked_stores > 0 {
+        lines.push(format!(
+            "    Store layouts matching Git and included as project files  ·  {}",
+            f.tracked_stores
+        ));
+    }
     for ex in &f.excluded {
         lines.push(format!(
             "    Excluded {:?}  {}  ({})",

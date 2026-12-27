@@ -54,6 +54,8 @@ A merged branch or an idle directory is only evidence for review.
 
 Use -i at a terminal to inspect, sort and select numbered rows. Review
 the full paths and exclusions before confirming. Nothing starts selected.
+Use merged to show clean handoffs in the main checkout's history first.
+In that order, s page marks only the visible merged handoffs for review.
 Use suggest to mark released rows with output and no work to review.
 Use h for recovery commands, h <text> to search, r to refresh and q to quit.
 
@@ -94,7 +96,7 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--sudo-scan",
-            "use the installed holder helper for unreadable processes",
+            "use the installed holder helper for unreadable processes (or CKPT_SUDO_SCAN=1)",
         ),
         ("--root <project>", "limit apply to this project"),
         (

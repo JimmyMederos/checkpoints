@@ -3285,10 +3285,11 @@ an installed helper by rebuilding and reinstalling it with the commands printed 
 
 `CKPT_SUDO_SCAN=1` in the environment is a standing opt-in to `--sudo-scan`
 for the verbs that scan for holders (`ws new --recycle`, `--recycle-from`,
-`--continue` of an interrupted recycle, and `ws reclaim --stale`), on Linux
-only. Unset, empty or `0` leaves it off; any other value is refused by those
-verbs (`cli/usage`, exit 2) and ignored by every other verb (`--abandon`, a
-plain `ws new`, `ws reclaim <workspace>`). `--sudo-scan` on the command line
+`--continue` of an interrupted recycle, `ws reclaim --stale` and
+`cleanup` preview, interactive review and apply) on Linux. Unset, empty
+or `0` leaves it off. These verbs refuse other values (`cli/usage`, exit 2).
+Other operations including `cleanup history`, `cleanup inventory`, `--abandon`,
+plain `ws new` and `ws reclaim <workspace>` ignore the setting. `--sudo-scan` on the command line
 wins over the variable, even over a value that would be refused. sudo is never run
 without the flag or this variable, and with either it is only ever
 `sudo -n` (no password prompt) of the trusted helper. Set it once

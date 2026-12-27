@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Linux cleanup recognizes fully tracked sample stores after comparing every
+  entry with Git. The preview honors `CKPT_SUDO_SCAN=1` and shares one
+  process scan across external worktrees. In `ckpt cleanup -i`, type
+  `merged` to review clean handoffs first and `s page` to mark visible
+  merged handoffs. Confirmation and recovery rules are unchanged.
+
 ## 0.1.2
 
 - Measure linked worktrees on all three platforms with `ckpt cleanup inventory .`.

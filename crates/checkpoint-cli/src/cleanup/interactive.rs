@@ -152,9 +152,19 @@ impl<'a> Screen<'a> {
                     writeln!(out, "No more pages in that direction.")?;
                     continue;
                 }
-                "space" | "idle" | "ready" => {
+                "space" | "idle" | "ready" | "merged" => {
                     self.sort_by(&line);
                     self.page = 0;
+                }
+                "s page" if self.sort == "merged" => {
+                    self.selected.extend(
+                        self.order
+                            .iter()
+                            .copied()
+                            .skip(self.page * PAGE)
+                            .take(PAGE)
+                            .filter(|&i| self.plan.rows[i].merged_handoff()),
+                    );
                 }
                 "suggest" => {
                     if !self.selected.is_empty() {
