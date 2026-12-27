@@ -10,6 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 
+pub(super) mod allocation;
 pub(super) mod automatic;
 mod catalog;
 mod inspect;
@@ -34,26 +35,40 @@ fn usage() -> CliError {
     )
 }
 
-fn add(project: &str, parent: &str) -> Result<bool, CliError> {
-    Catalog::edit(|state| {
-        let new = Root::locate(project, parent)?;
-        for r in &state.roots {
-            if r == &new {
-                return Ok(false);
-            }
-            if r.identity == new.identity
-                || path_within(Path::new(&r.path), Path::new(&new.path))
-                || path_within(Path::new(&new.path), Path::new(&r.path))
-            {
-                return Err(error(
-                    "builds/overlap",
-                    format!("already covered by or overlaps {:?}", r.path),
-                ));
-            }
+fn add_in(
+    state: &mut Catalog,
+    mut new: Root,
+    allocate: Option<bool>,
+) -> Result<(bool, bool), CliError> {
+    if allocate == Some(true)
+        && state.roots.iter().any(|r| {
+            r.allocate
+                && same_path(Path::new(&r.project), Path::new(&new.project))
+                && !same_path(Path::new(&r.path), Path::new(&new.path))
+        })
+    {
+        return Err(error("builds/default", "another parent allocates for this project. Disable it with builds add --no-allocate first"));
+    }
+    for r in &mut state.roots {
+        if r.same_location(&new) {
+            let old = r.allocate;
+            r.allocate = allocate.unwrap_or(old);
+            return Ok((old != r.allocate, r.allocate));
         }
-        state.roots.push(new);
-        Ok(true)
-    })
+        if r.identity == new.identity
+            || path_within(Path::new(&r.path), Path::new(&new.path))
+            || path_within(Path::new(&new.path), Path::new(&r.path))
+        {
+            return Err(error(
+                "builds/overlap",
+                format!("already covered by or overlaps {:?}", r.path),
+            ));
+        }
+    }
+    new.allocate = allocate.unwrap_or(false);
+    let enabled = new.allocate;
+    state.roots.push(new);
+    Ok((true, enabled))
 }
 
 fn remove(parent: &str) -> Result<bool, CliError> {
@@ -108,6 +123,16 @@ fn validate_checkout(r: &Root, checkout: &str) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+fn empty(child: &PlatformRootedDir) -> Result<bool, CliError> {
+    Ok(child
+        .walk_list(
+            &child.walk_root()?,
+            "",
+            checkpoint_fs::ByteBudget::custom("empty build directory", 1),
+        )
+        .is_ok_and(|entries| entries.is_empty()))
 }
 
 pub(super) fn claim_in(
@@ -179,17 +204,18 @@ pub(super) fn claim_in(
             !c.review_only
                 && c.identity == identity
                 && c.checkout_id == checkout_id
+                && same_path(Path::new(&c.checkout), Path::new(&checkout))
                 && c.released.is_some()
                 && verified == Some(&c.id)
         })
-        && !child
-            .walk_list(
-                &child.walk_root()?,
-                "",
-                checkpoint_fs::ByteBudget::custom("empty build directory", 1),
-            )
-            .is_ok_and(|entries| entries.is_empty());
+        && !empty(&child)?;
     child.assert_path_binding(target)?;
+    if review_only && matches!(source, "allocated" | "reused") {
+        return Err(error(
+            "builds/changed",
+            "allocated target changed before reservation",
+        ));
+    }
     let claim = Claim {
         source: source.into(),
         review_only,
@@ -307,6 +333,14 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
         .split_first()
         .map_or(("list", &[][..]), |(c, a)| (c.as_str(), a));
     let has_child = !parsed.rest.is_empty();
+    let allocate = match (
+        parsed.flag_bool("allocate"),
+        parsed.flag_bool("no-allocate"),
+    ) {
+        (false, false) => None,
+        (on, off) if on != off && cmd == "add" => Some(on),
+        _ => return Err(usage()),
+    };
     if matches!(cmd, "plan" | "apply") && !has_child && (cmd == "apply") == parsed.flag_bool("yes")
     {
         return reclaim::run(parsed, out, cmd, args);
@@ -331,7 +365,16 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                 state.roots.len()
             ));
             for r in &state.roots {
-                lines.push(format!("  {:?}  for {:?}", r.path, r.project));
+                lines.push(format!(
+                    "  {:?}  for {:?}{}",
+                    r.path,
+                    r.project,
+                    if r.allocate {
+                        "  (automatic targets)"
+                    } else {
+                        ""
+                    }
+                ));
             }
             for c in &state.claims {
                 lines.push(format!(
@@ -349,10 +392,13 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
             }
         }
         ("add", [project, parent]) => {
-            let changed = add(project, parent)?;
+            let (changed, enabled) =
+                Catalog::edit(|state| add_in(state, Root::locate(project, parent)?, allocate))?;
             doc.set("changed", changed.into());
+            doc.set("allocate", enabled.into());
             lines.push(format!(
-                "Registered {parent:?} for {project:?}. Inspect with ckpt builds scan."
+                "Registered {parent:?} for {project:?}. Automatic targets {}. Inspect with ckpt builds scan.",
+                if enabled { "on" } else { "off" }
             ));
         }
         ("remove", [parent]) => {

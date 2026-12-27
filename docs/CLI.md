@@ -1682,6 +1682,11 @@ claims. All forms accept `--json`.
   goes to stderr. Run and start both accept `--agent` and `--target`,
   recognize approved Cargo environment paths, and report `target_source`.
   `--register` persists the project even if the command fails to launch.
+  On either command, `--allocate` overrides the Cargo environment and
+  selects an isolated target from the configured parent or private cache.
+  `target_source` reports `allocated` or `reused`. With no flag, a configured
+  parent applies only when there is no assigned target. `--no-allocate`
+  skips the default for one job.
 - `agent start [--register] --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
   returns `session.session_id`, `env`, Git evidence, `status_argv` and
   `finish_argv`. These argument arrays use the running executable's path
@@ -1698,6 +1703,9 @@ accepts `--json` and returns schema 1 with an `action`.
 
 - `builds add <project> <parent>` and `builds remove <parent>` report
   `changed`. Use the registered main checkout and a real external parent.
+  On add, `--allocate` designates a default parent for the project.
+  `--no-allocate` turns off the default without forgetting the parent.
+  Both add and list report `allocate`.
 - `builds list` reads `roots` and the last `claims` from private
   `$XDG_STATE_HOME/ckpt/builds.json`. The default base is
   `~/.local/state`. Records include local paths and agent labels.

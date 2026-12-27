@@ -126,7 +126,7 @@ pub(super) const BUILDS: Verb = Verb {
     group: Group::Workspaces,
     summary: "inspect external Cargo output and coordinate agents (Linux)",
     usage: &[
-        "ckpt builds add <project> <parent>",
+        "ckpt builds add <project> <parent> [--allocate | --no-allocate]",
         "ckpt builds remove <parent>",
         "ckpt builds [list]",
         "ckpt builds scan [--idle <age>] [--sudo-scan]",
@@ -156,6 +156,8 @@ Use ckpt cleanup recover to recover copies in a new directory.",
             "minimum inactivity for scan, plan and apply, default 24h",
         ),
         ("--sudo-scan", "retry with the installed holder helper"),
+        ("--allocate", "use this parent for automatic agent targets"),
+        ("--no-allocate", "stop allocating here and keep discovery"),
         ("--yes", "authorize this exact build archive plan"),
     ],
     exit: "3 for incomplete inspection. Run returns the child exit code.",
@@ -176,6 +178,7 @@ pub(super) const AGENT: Verb = Verb {
         "ckpt agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]",
         "ckpt agent start [--register] --task <text> [<checkout>]",
         "               [--agent <name>] [--target <dir>] (also run)",
+        "               [--allocate | --no-allocate] (also run)",
         "ckpt agent status [<id>]",
         "ckpt agent list",
         "ckpt agent finish [<id>]",
@@ -186,11 +189,15 @@ descendant remains or ownership is uncertain. Check agent list after
 interruption. Start and finish are for separate runner hooks.
 
 Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
-approved build parents. Use ckpt builds add to approve one. To finish
-manually supply the session ID or CKPT_AGENT_SESSION. Terminal finish
+approved build parents. Use builds add --allocate to set a default.
+An explicit --allocate overrides Cargo variables and uses the project
+default or a private cache. Only released, managed targets are reused.
+Supply the session ID or CKPT_AGENT_SESSION to finish. Terminal finish
 can confirm the current checkout. Sessions never expire or delete files.",
     flags: &[
         ("--register", "remember this Git project before starting"),
+        ("--allocate", "assign a private Cargo target for this job"),
+        ("--no-allocate", "skip automatic allocation for this job"),
         ("--task <text>", "describe the work in private state"),
         ("--agent <name>", "label the owner"),
         ("--target <dir>", "claim an external Cargo target too"),
@@ -201,7 +208,7 @@ can confirm the current checkout. Sessions never expire or delete files.",
     ],
     exit: "Run returns the child exit code, or 128 plus its signal. Check release_pending.",
     examples: &[
-        "ckpt agent run --register -- cargo test",
+        "ckpt agent run --register --allocate -- cargo test",
         "ckpt agent start --task 'Fix parser' --json",
         "ckpt agent list",
         "ckpt agent finish <id>",

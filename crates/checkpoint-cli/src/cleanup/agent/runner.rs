@@ -95,6 +95,8 @@ impl Started {
                 state.claims.remove(i);
                 if let Some(c) = self.previous_claim.take() {
                     state.claims.push(c);
+                } else if claim.source == "allocated" {
+                    builds::allocation::undo_empty(state, claim);
                 }
             }
             Ok(())

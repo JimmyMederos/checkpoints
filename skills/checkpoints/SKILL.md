@@ -28,11 +28,13 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
    session or pass this job's environment into an unrelated checkout.
 2. Otherwise run `ckpt agent start --task 'short non-sensitive summary' --json`
    before editing. Include `--register` if the user authorized project
-   setup. An existing Cargo target directly under an approved parent is
-   reserved automatically from `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`.
-   Check `session.target` before relying on that reservation. Use
-   `--target /absolute/path` for an explicitly assigned directory.
-   Never claim old output just to make it eligible for cleanup.
+   setup. Keep any assigned Cargo environment. An approved target or
+   project default is picked up automatically. When asked to allocate a
+   private Cargo target, include `--allocate` at start. This overrides
+   inherited Cargo paths for the job. Use `--target /absolute/path` for
+   an explicit assignment instead. Check `session.target`, then use the
+   returned `CARGO_TARGET_DIR` across shell calls. Never share it with
+   another checkout or claim old output to make it eligible for cleanup.
    Keep `session.session_id` with this job. Pass the returned `env` to
    child processes, including Cargo. Run returned argv arrays as separate
    arguments, never as shell text. If a session already exists, resume

@@ -24,13 +24,16 @@ does not back up `.git`.
 
 ## Give it to your agent
 
-With Linux 0.1.3-rc.3 or later, extract the archive somewhere your agent can access. From a
+On Linux, extract the archive somewhere your agent can access. From a
 trusted checkout, launch your usual agent through the downloaded binary.
 For example, to run Codex, use
 
 ```sh
 /path/to/ckpt agent run --register -- codex
 ```
+
+For a Rust project, add `--allocate` before `--` to get a private Cargo
+target without choosing a directory. Available in 0.1.3-rc.4 and later.
 
 This remembers the project and reserves the checkout before Codex starts.
 The runner finishes the session when the job exits. If background work
@@ -85,26 +88,29 @@ A [session](docs/AGENT-SESSIONS.md) protects the checkout from cleanup.
 Finishing ends that protection. It leaves the files and Git history alone.
 See the [agent instructions](skills/checkpoints/SKILL.md) for automation.
 
-**For agents building outside Git**, the 0.1.3 release candidate can
-track Cargo output across sessions. From a registered main checkout,
-approve a parent once. Agents can then claim a directory for a command.
+**For concurrent Cargo builds**, run this in each trusted checkout.
 
 ```sh
-mkdir -p ~/builds/app/ui
-ckpt builds add . ~/builds/app
-CARGO_TARGET_DIR=~/builds/app/ui ckpt agent run --agent ui-42 -- cargo test
-ckpt builds scan --json
+ckpt agent run --register --allocate -- cargo test
 ```
 
-The runner automatically reserves the existing directory from the Cargo
-environment. Pre-existing output without a known owner stays available
-for inspection only. Upgrade all agents and timers on the account
-[together](docs/AGENT-BUILDS.md#upgrading-the-account-catalog). The
-[agent guide](docs/AGENT-BUILDS.md) covers explicit claim and release
-hooks, interrupted jobs and review. Once a claimed target has been released
-and idle for a day, `ckpt builds plan ~/builds/app/ui` can preview a
-[verified archive of eligible executables](docs/BUILD-RECLAIM.md). Unclaimed
-output stays put.
+Each job gets its own external target. The next run in that checkout
+can reuse compiled output. Other checkouts get empty directories.
+To put builds on a specific drive, set a default once from the registered
+main checkout. After that, ordinary agent runs allocate automatically.
+
+```sh
+mkdir -p ~/builds/app
+ckpt builds add . ~/builds/app --allocate
+ckpt agent run -- codex
+ckpt builds scan
+```
+
+Existing discovery registrations stay read-only unless you opt in.
+[Upgrade agents and timers together](docs/AGENT-BUILDS.md#upgrading-the-account-catalog).
+See [build allocation](docs/AGENT-BUILDS.md) for overrides and reuse
+rules. After release and a day of inactivity, `ckpt builds plan <target>`
+can preview a [verified archive](docs/BUILD-RECLAIM.md).
 
 **For a headless Linux box**, register the projects once, then run these
 commands from any directory. The following features require the current

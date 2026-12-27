@@ -1,6 +1,8 @@
 //! Real Cargo environment variables, isolated registrations, no live targets.
 #![cfg(target_os = "linux")]
 
+#[path = "agent_targets/allocation.rs"]
+mod allocation;
 #[path = "cli/ws_sandbox.rs"]
 mod ws_sandbox;
 
@@ -51,6 +53,7 @@ impl World {
         cmd.current_dir(&self.main)
             .env("HOME", &*self.base)
             .env("XDG_STATE_HOME", self.base.join("state"))
+            .env("XDG_CACHE_HOME", self.base.join("cache home"))
             .env_remove("CKPT_AGENT_SESSION")
             .env_remove("CKPT_SUDO_SCAN")
             .env_remove(TARGET)

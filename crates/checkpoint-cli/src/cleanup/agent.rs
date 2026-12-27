@@ -33,6 +33,10 @@ pub(super) struct Session {
 }
 
 impl Session {
+    pub(super) fn managed(&self) -> bool {
+        matches!(self.source.as_str(), "allocated" | "reused")
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.finished_at.is_none()
     }
@@ -142,7 +146,11 @@ pub(super) fn decode(doc: &JsonObject, claims: &[builds::Claim]) -> Option<Vec<S
             (source.as_str(), target.is_some()),
             ("none" | "unregistered", false)
                 | (
-                    "explicit" | "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR",
+                    "explicit"
+                        | "CARGO_TARGET_DIR"
+                        | "CARGO_BUILD_TARGET_DIR"
+                        | "allocated"
+                        | "reused",
                     true
                 )
         ) {
@@ -163,10 +171,10 @@ pub(super) fn decode(doc: &JsonObject, claims: &[builds::Claim]) -> Option<Vec<S
             started_at: field("started_at")?,
             finished_at: optional("finished_at")?,
         };
-        if !s
-            .id
-            .strip_prefix("agent-")
-            .is_some_and(|token| token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        if (s.managed() && doc.get("schema")?.as_int()? != 4)
+            || !s.id.strip_prefix("agent-").is_some_and(|token| {
+                token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
+            })
             || !ids.insert(s.id.clone())
             || !paths.insert(s.checkout.clone())
             || !Path::new(&s.checkout).is_absolute()
@@ -305,7 +313,8 @@ fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Start
     let main = project(tree)?;
     // Keep Git status (potentially slow) outside the account-wide lock.
     let facts = inspect(tree);
-    let verified = if parsed.flag("target").is_none() {
+    let mut allocation = builds::allocation::Plan::prepare(parsed, &main, tree, &identity)?;
+    let verified = if allocation.is_none() && parsed.flag("target").is_none() {
         builds::automatic::verified_release(&cwd, &identity)
     } else {
         None
@@ -315,7 +324,7 @@ fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Start
     std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let id = format!("agent-{:032x}", u128::from_le_bytes(nonce));
     let lease = wrapped.then(|| runner::Lease::new(&id)).transpose()?;
-    Catalog::edit(|state| {
+    let result = Catalog::edit(|state| {
         if state.sessions.iter().any(|s| {
             s.is_active() && (s.identity == identity || same_path(Path::new(&s.checkout), tree))
         }) {
@@ -327,25 +336,30 @@ fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Start
         if project(tree)? != main {
             return Err(checkout_error());
         }
-        let detected = match parsed.flag("target") {
-            Some(target) => builds::automatic::Detection {
-                target: Some(target.to_owned()),
-                status: "explicit",
-            },
-            None => builds::automatic::detect(state, &cwd)?,
-        };
-        let (claim, previous_claim) = if let Some(target) = detected.target {
-            let (c, old) = builds::claim_in(
-                state,
-                &checkout,
-                &target,
-                agent,
-                detected.status,
-                verified.as_deref(),
-            )?;
-            (Some(c), old)
+        let (source, claim, previous_claim) = if let Some(plan) = &mut allocation {
+            let (c, old) = plan.claim(state, &main, &checkout, agent)?;
+            (c.source.clone(), Some(c), old)
         } else {
-            (None, None)
+            let detected = match parsed.flag("target") {
+                Some(target) => builds::automatic::Detection {
+                    target: Some(target.to_owned()),
+                    status: "explicit",
+                },
+                None => builds::automatic::detect(state, &cwd)?,
+            };
+            if let Some(target) = detected.target {
+                let (c, old) = builds::claim_in(
+                    state,
+                    &checkout,
+                    &target,
+                    agent,
+                    detected.status,
+                    verified.as_deref(),
+                )?;
+                (c.source.clone(), Some(c), old)
+            } else {
+                (detected.status.to_owned(), None, None)
+            }
         };
         held.assert_path_binding(tree)?;
         if claim
@@ -357,7 +371,7 @@ fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Start
         let s = Session {
             id,
             runner: wrapped,
-            source: detected.status.into(),
+            source,
             checkout: checkout.clone(),
             project: main,
             identity,
@@ -386,7 +400,13 @@ fn start(parsed: &ParsedArgs, path: Option<&str>, wrapped: bool) -> Result<Start
             lease,
             facts,
         })
-    })
+    });
+    if result.is_ok() {
+        if let Some(plan) = &mut allocation {
+            plan.commit();
+        }
+    }
+    result
 }
 
 pub(crate) fn needs_prompt(p: &ParsedArgs) -> bool {
@@ -598,10 +618,15 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
     if wrapped == parsed.rest.is_empty()
         || parsed.rest.first().is_some_and(String::is_empty)
         || args.len() > 1
+        || (parsed.flag_bool("allocate")
+            && (parsed.flag_bool("no-allocate") || parsed.flag("target").is_some()))
         || parsed.flags.iter().any(|(k, _)| {
             k != "json"
                 && (!matches!(cmd.as_str(), "start" | "run")
-                    || !matches!(k.as_str(), "task" | "target" | "agent" | "register"))
+                    || !matches!(
+                        k.as_str(),
+                        "task" | "target" | "agent" | "register" | "allocate" | "no-allocate"
+                    ))
         })
     {
         return Err(usage());

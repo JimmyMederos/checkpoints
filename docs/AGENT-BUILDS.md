@@ -5,7 +5,68 @@ A build can occupy more space than its entire Git project. If agents set
 can inspect builds that predate Checkpoints. No agent hook is required
 for discovery. The commands below are in the 0.1.3 release candidate.
 
-## Set up once as the owner
+## Get an isolated target without choosing a path
+
+From each trusted Git checkout, run your usual foreground command.
+
+```sh
+ckpt agent run --register --allocate -- cargo test
+```
+
+The runner exports an absolute `CARGO_TARGET_DIR`. Use the same prefix
+with your agent executable to cover all its builds. For separate hooks,
+`ckpt agent start --register --allocate --task 'Fix parser' --json` returns
+the path in `env.CARGO_TARGET_DIR`. Export that value for the entire job.
+Do not override it with Cargo flags, configuration or a separate build
+directory if you want all output in the reservation.
+
+With `--allocate`, the project default wins. Otherwise Checkpoints creates
+a private project directory in `$XDG_CACHE_HOME` or `~/.cache` and registers
+it for discovery. This choice applies to this job. It does not turn on
+allocation for future jobs. Existing discovery registrations stay unchanged.
+
+### Set a default drive once
+
+From the registered main checkout, designate one existing directory
+outside Git. Keep using the same Linux account and state directory.
+
+```sh
+mkdir -p ~/builds/app
+ckpt builds add . ~/builds/app --allocate
+ckpt agent run -- cargo test
+ckpt builds list
+```
+
+Both `agent run` and `agent start` now allocate in that parent when no
+target is assigned. Existing Cargo environment paths and `--target` take
+precedence. Use `--no-allocate` to skip the default for a job. An explicit
+`--allocate` on the job overrides inherited paths and conflicts with
+`--target`. Check `session.target` and `target_source` in JSON receipts.
+
+To stop allocating there, use `ckpt builds add . ~/builds/app --no-allocate`.
+This keeps registration, claims and files. Plain `builds add` preserves
+an existing setting. Disable the old default before choosing another.
+
+### When a target can be reused
+
+- `allocated` means a new private directory. `reused` means a new claim
+  on a previously allocated directory. An old claim ID has no authority
+  over the new one. Only targets allocated by Checkpoints qualify.
+- Compiled output stays with the same checkout path and directory
+  identity. Cargo can otherwise treat a different tree's sources with
+  older timestamps as already built. Empty released targets can pass
+  between linked worktrees of the same project.
+- The allocator prefers recent releases for this checkout, with a warm
+  build ahead of an empty directory. It inspects up to eight candidates,
+  skipping active claims, observable holders, busy Cargo locks, changed
+  identities, writes since release and unexpected layouts. If it cannot
+  reuse one, it creates a fresh directory and leaves the old one alone.
+- Only participating jobs coordinate reservations. Process visibility
+  can be incomplete. Keep unrelated writers out of these targets. Use
+  trusted code and the normal Cargo precautions for source timestamps
+  within one checkout. Allocation does not archive, prune or erase builds.
+
+## Set up discovery only
 
 Use a dedicated parent outside Git. Each parent belongs to one registered
 main checkout. Use the same Linux account and XDG state directory for
@@ -157,11 +218,11 @@ well. Run `ckpt cleanup scan` to refresh both.
 
 ### Upgrading the account catalog
 
-Upgrade every agent and timer on the account to 0.1.3-rc.3 or later
-before using the runner or automatic claims. This build
-reads schemas 1 and 2. Wrapped sessions and automatic claims write schema
-3 so older writers refuse to erase their protections. A parent registration
-alone stays compatible. Legacy releases have no saved checkout identity and cannot
+Upgrade every agent and timer on the account to 0.1.3-rc.4 or later
+before enabling allocation. This build reads catalog schemas 1 through 4.
+Allocation settings and managed claims use schema 4. Older writers
+refuse the new file. A discovery registration by itself keeps the old
+format. Legacy releases have no saved checkout identity and cannot
 authorize archival. Active legacy claims protect all worktrees of the associated project
 because a moved checkout cannot be traced. Reconcile those claims and
 release them only when the writers stop. For future work start a new claim before

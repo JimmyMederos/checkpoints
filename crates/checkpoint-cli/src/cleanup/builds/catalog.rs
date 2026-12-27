@@ -1,5 +1,5 @@
-//! One atomic private record per account. Never store anything in a target,
-//! its parent or the project. Lock the same directory as projects add/remove.
+//! Coordination records live only in private account state. Lock the same
+//! directory as projects add/remove. Managed targets contain only build output.
 use super::*;
 use checkpoint_format::{canonical_bytes, parse_json_bytes, sha256_hex};
 use checkpoint_fs::{ByteBudget, PublishOptions};
@@ -17,12 +17,12 @@ pub(in crate::cleanup) struct Catalog {
     pub claims: Vec<Claim>,
 }
 
-#[derive(PartialEq, Eq)]
 pub(in crate::cleanup) struct Root {
     pub path: String,
     pub identity: String,
     pub project: String,
     pub project_id: String,
+    pub allocate: bool,
 }
 
 #[derive(Clone)]
@@ -83,12 +83,22 @@ impl Root {
             path,
             project,
             project_id,
+            allocate: false,
         })
+    }
+
+    // Allocation is a user preference, separate from the identities that
+    // bind a registered parent to its project.
+    pub fn same_location(&self, other: &Self) -> bool {
+        self.identity == other.identity
+            && self.project_id == other.project_id
+            && same_path(Path::new(&self.path), Path::new(&other.path))
+            && same_path(Path::new(&self.project), Path::new(&other.project))
     }
 
     pub fn open(&self) -> Result<PlatformRootedDir, CliError> {
         let dir = PlatformRootedDir::open(Path::new(&self.path))?;
-        if Self::locate(&self.project, &self.path)? != *self {
+        if !self.same_location(&Self::locate(&self.project, &self.path)?) {
             return Err(error(
                 "builds/changed",
                 "registered project or build parent changed",
@@ -104,6 +114,7 @@ impl Root {
             ("identity", self.identity.as_str().into()),
             ("project", self.project.as_str().into()),
             ("project_id", self.project_id.as_str().into()),
+            ("allocate", self.allocate.into()),
         ])
         .into()
     }
@@ -127,6 +138,10 @@ impl Owner {
 }
 
 impl Claim {
+    pub fn managed(&self) -> bool {
+        matches!(self.source.as_str(), "allocated" | "reused")
+    }
+
     pub fn released_at(&self) -> Value {
         self.released.map_or(Value::Null, |ns| {
             stamp(UNIX_EPOCH + Duration::from_nanos(ns)).into()
@@ -161,7 +176,7 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
     if doc.remove("checksum")?.as_str()? != sha256_hex(&canonical_bytes(&doc.clone().into()).ok()?)
         || !matches!(
             (doc.get("schema")?.as_int()?, doc.get("sessions")),
-            (1, None) | (2 | 3, Some(_))
+            (1, None) | (2..=4, Some(_))
         )
     {
         return None;
@@ -175,6 +190,7 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
     };
+    let mut defaults = BTreeSet::new();
     for row in doc.get("roots")?.as_array()? {
         let r = row.as_object()?;
         let path = field(r, "path")?;
@@ -185,7 +201,12 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
         {
             return None;
         }
+        let allocate = schema == 4 && r.get("allocate")?.as_bool()?;
+        if allocate && !defaults.insert(project.clone()) {
+            return None;
+        }
         state.roots.push(Root {
+            allocate,
             path,
             project,
             identity: field(r, "identity")?,
@@ -204,15 +225,15 @@ fn decode(bytes: &[u8]) -> Option<Catalog> {
             Value::Null => None,
             v => Some(v.as_str()?.parse().ok()?),
         };
-        let (source, review_only) = if schema == 3 {
+        let (source, review_only) = if schema >= 3 {
             let source = field(c, "target_source")?;
             let review = c.get("review_only")?.as_bool()?;
-            if !matches!(
-                source.as_str(),
-                "explicit" | "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR"
-            ) || (review && source == "explicit")
-            {
-                return None;
+            match source.as_str() {
+                "explicit" if !review => {}
+                "CARGO_TARGET_DIR" | "CARGO_BUILD_TARGET_DIR" => {}
+                "allocated" | "reused"
+                    if schema == 4 && !review && field(c, "checkout_id").is_some() => {}
+                _ => return None,
             }
             (source, review)
         } else {
@@ -277,7 +298,20 @@ impl Catalog {
             // output into a handoff when editing an unrelated project.
             let guarded = self.sessions.iter().any(|s| s.runner)
                 || self.claims.iter().any(|c| c.source != "explicit");
-            doc.set("schema", if guarded { 3.into() } else { 2.into() });
+            let allocation = self.roots.iter().any(|r| r.allocate)
+                || self.claims.iter().any(|c| c.managed())
+                || self.sessions.iter().any(|s| s.managed());
+            doc.set(
+                "schema",
+                if allocation {
+                    4
+                } else if guarded {
+                    3
+                } else {
+                    2
+                }
+                .into(),
+            );
             doc.set(
                 "sessions",
                 Value::Array(self.sessions.iter().map(|s| s.value()).collect()),
@@ -380,7 +414,9 @@ impl Catalog {
         let old = state.ownership()?.1;
         let result = change(&mut state)?;
         // A start/release/remove cycle must never resurrect a preview ID.
-        if old != state.ownership()?.1 {
+        if old != state.ownership()?.1
+            || (state.generation == 0 && state.roots.iter().any(|r| r.allocate))
+        {
             state.generation = state
                 .generation
                 .checked_add(1)

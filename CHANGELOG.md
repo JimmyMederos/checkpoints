@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3-rc.4
+
+- On Linux, `ckpt agent run --register --allocate -- <command>` assigns
+  a private Cargo target. Both run and start can reuse eligible builds
+  in the same checkout. Concurrent worktrees get separate targets.
+- `ckpt builds add <project> <parent> --allocate` enables automatic
+  targets for a project. Use `--no-allocate` to turn them off. Upgrade
+  all agents and timers before using allocation, which writes schema 4.
+
 ## 0.1.3-rc.3
 
 - On Linux, `ckpt agent run --register -- <command>` manages a session

@@ -38,6 +38,10 @@ for all jobs and timers sharing the [account catalog](AGENT-BUILDS.md#upgrading-
 /path/to/ckpt agent run --task 'Test parser' -- cargo test --locked
 ```
 
+For an isolated external Cargo target add `--allocate` before `--`.
+This works with both `run` and `start`. See [build allocation](AGENT-BUILDS.md)
+for default drives, environment precedence and reuse limits.
+
 Replace everything after `--` with the command and arguments you normally
 run. The command inherits the terminal and working directory. If you
 give a checkout or subdirectory before `--`, the command starts there.
