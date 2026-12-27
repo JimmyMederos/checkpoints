@@ -37,6 +37,22 @@ ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
+**For a headless Linux box**, register the projects once, then run these
+commands from any directory. The following features require the current
+source build.
+
+```sh
+ckpt cleanup scan                    # save a ranked report now
+ckpt cleanup --auto                  # optional low-priority systemd scans
+ckpt cleanup status                  # read the last report, even over SSH
+ckpt cleanup off                     # stop scheduled scans
+```
+
+The timer only gathers information. The report separates detected output,
+archive input and space that could become available after quarantine and
+purge. It contains no permissions to remove files. Read about
+[background scans and the separate opt-in quarantine policy](docs/CLEANUP-PLAN.md#headless-linux).
+
 On Windows and macOS, run `ckpt cleanup inventory .` to see linked
 worktrees and logical file sizes. Only Linux offers cleanup decisions.
 
@@ -59,7 +75,7 @@ immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
 For custom-excluded Cargo binaries, `--archive-output` verifies private
 gzip copies before removing individual originals. Use `ckpt cleanup history`
-to find the archives.
+to find the archives and a `ckpt cleanup recover` command for each one.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
 
 Try [the disposable demo](scripts/demo-cleanup.sh) on Linux with

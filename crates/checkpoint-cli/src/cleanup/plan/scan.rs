@@ -78,10 +78,27 @@ impl Plan {
         paths: &[String],
         opts: Options,
         history: bool,
+        progress: impl FnMut(usize, usize) -> std::io::Result<()>,
+    ) -> Result<Self, CliError> {
+        Self::scan_roots(
+            crate::projects::roots(paths)?,
+            opts,
+            history,
+            None,
+            progress,
+        )
+    }
+
+    pub(in crate::cleanup) fn scan_roots(
+        roots: Vec<crate::projects::Root>,
+        opts: Options,
+        history: bool,
+        mut refresh: Option<&mut report::Refresh>,
         mut progress: impl FnMut(usize, usize) -> std::io::Result<()>,
     ) -> Result<Self, CliError> {
+        let advisory = refresh.is_some();
         let mut plan = Self::default();
-        for (path, project) in crate::projects::roots(paths)? {
+        for (path, project) in roots {
             match project {
                 Ok(project) => plan.projects.push(Repo::discover(project, history)),
                 Err(why) => plan.unavailable.push((path, why)),
@@ -121,7 +138,7 @@ impl Plan {
                             row.problem("cleanup/ambiguous", "several records claim this path");
                         }
                     }
-                    row.inspect(repo, &registry, at, tree, opts);
+                    row.inspect(repo, &registry, at, tree, opts, advisory);
                 } else {
                     row.problem(
                         "cleanup/path",
@@ -133,7 +150,8 @@ impl Plan {
             // Only independent, external worktrees share a batch. Managed
             // workspace checks and privileged process checks stay serial.
             let width = if repo.listed.len() >= 8 {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(if advisory { 3 } else { 8 }))
             } else {
                 1
             };
@@ -163,13 +181,41 @@ impl Plan {
                             directories.insert(key, plan.rows.len());
                         }
                     }
-                    row.finish(repo, &pending, opts);
+                    let mut mode = opts;
+                    if advisory && row.archive_bytes() > 0 {
+                        mode.archive_output = true;
+                    }
+                    row.finish(repo, &pending, mode);
                     plan.rows.push(row);
                 }
                 progress(completed, total)?;
                 Ok(())
             };
-            let mut rest = repo.listed.as_slice();
+            // Only a scheduled report can skip expensive measurements. No
+            // cached row ever enters a Plan, even an advisory one.
+            let missing;
+            let mut rest = if let Some(cache) = refresh.as_deref_mut() {
+                cache.begin_project(&repo.project);
+                missing = repo
+                    .listed
+                    .iter()
+                    .filter(|at| {
+                        let Some(tree) = at.path.as_deref() else {
+                            return true;
+                        };
+                        !repo.errors.is_empty()
+                            || repo.records.iter().any(|r| claims(r, tree))
+                            || counts.get(tree) != Some(&0)
+                            || unreadable.is_none()
+                            || (!opts.sudo_scan && unreadable != Some(0))
+                            || !cache.reuse(&repo.project, at, tree)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                missing.as_slice()
+            } else {
+                repo.listed.as_slice()
+            };
             let mut previous = Vec::new();
             while !rest.is_empty() {
                 let len = batch_len(rest, width, |tree| {

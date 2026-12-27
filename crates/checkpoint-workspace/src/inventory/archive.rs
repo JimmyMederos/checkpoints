@@ -20,23 +20,35 @@ pub struct Binary {
     inode: u64,
 }
 
+/// A schema-1 output path, length and permission bits. Recovery must not
+/// accept a broader set of names or modes than the archive writer.
+pub fn valid_output(rel: &str, size: u64, mode: u32) -> bool {
+    let Some((profile, name)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    matches!(profile, "target/debug" | "target/release")
+        && name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && mode <= 0o777
+        && mode & 0o102 == 0o100
+        && (1 << 20..=MAX).contains(&size)
+}
+
 pub(super) fn candidate(
     dir: &PlatformRootedDir,
     name: &str,
     rel: &str,
     meta: &Metadata,
 ) -> Option<Binary> {
-    let (profile, _) = rel.rsplit_once('/')?;
-    if !matches!(profile, "target/debug" | "target/release")
-        || !name.as_bytes().first()?.is_ascii_alphanumeric()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        || name.len() > 128
+    if !valid_output(rel, meta.len(), meta.mode() & 0o7777)
         || !meta.is_file()
         || meta.nlink() != 1
-        || meta.mode() & 0o7102 != 0o100
-        || !(1 << 20..=MAX).contains(&meta.len())
         // Linkers leave small holes. Savings are compared to real disk
         // allocation, never the apparent length, even for sparse binaries.
         || meta.blocks() * 512 < 1 << 20
@@ -49,12 +61,7 @@ pub(super) fn candidate(
         .ok()??
         .read_exact(&mut header)
         .ok()?;
-    if &header[..4] != b"\x7fELF"
-        || !matches!(header[4], 1 | 2)
-        || header[5..7] != [1, 1]
-        || !matches!(&header[16..18], [2 | 3, 0])
-        || header[18..20] == [0, 0]
-    {
+    if !executable(&header) {
         return None;
     }
     Some(Binary {
@@ -65,6 +72,28 @@ pub(super) fn candidate(
         device: meta.dev(),
         inode: meta.ino(),
     })
+}
+
+fn executable(header: &[u8]) -> bool {
+    header.len() >= 20
+        && &header[..4] == b"\x7fELF"
+        && matches!(header[4], 1 | 2)
+        && header[5..7] == [1, 1]
+        && matches!(&header[16..18], [2 | 3, 0])
+        && header[18..20] != [0, 0]
+}
+
+/// Only the bytes read from a named archive member reach gzip. Never use
+/// the archived argv or any filenames embedded in the gzip stream.
+pub fn unpack(packed: Vec<u8>, size: u64, hash: &str) -> Result<Vec<u8>, CheckpointError> {
+    if !(1 << 20..=MAX).contains(&size) || packed.len() as u64 > size {
+        return Err(stop("invalid size for archived output"));
+    }
+    let bytes = gzip(packed, true, size)?;
+    if bytes.len() as u64 != size || !executable(&bytes) || sha256_hex(&bytes) != hash {
+        return Err(stop("archived executable did not match its receipt"));
+    }
+    Ok(bytes)
 }
 
 pub(super) fn classify(tree: &Path, facts: &mut Facts) -> Result<(), String> {
@@ -157,7 +186,7 @@ impl Binary {
         let compressed = sha256_hex(&packed);
         drop(packed);
         let saved = read(dest, &name, self.size)?;
-        let restored = gzip(saved, true, self.size)?;
+        unpack(saved, self.size, &hash)?;
         let allocated = dest
             .open_regular_file(&name)?
             .ok_or_else(|| stop("archive missing"))?
@@ -165,7 +194,7 @@ impl Binary {
             .map_err(|e| stop(e.to_string()))?
             .blocks()
             * 512;
-        if sha256_hex(&restored) != hash || allocated + 65536 >= self.allocated {
+        if allocated + 65536 >= self.allocated {
             return Err(stop("archive did not verify or save space"));
         }
         Ok(Copy {

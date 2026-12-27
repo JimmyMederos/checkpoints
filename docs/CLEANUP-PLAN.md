@@ -8,6 +8,114 @@ ckpt cleanup .                    # read-only preview of one repository
 ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
+## Headless Linux
+
+Register the main repositories once. Run these commands as the account
+that owns the worktrees. A scan needs no terminal or running service.
+
+```sh
+ckpt projects add ~/src/api ~/src/web
+ckpt cleanup scan                  # refresh now, using a 24-hour idle window
+ckpt cleanup status                # read the last report from anywhere
+ckpt cleanup status --json         # include every row
+ckpt cleanup --auto                # optional read-only timer
+ckpt cleanup scan --fresh          # inspect every tree again
+ckpt cleanup off                   # stop the timer and keep the report
+```
+
+**Only registered projects participate.** An empty list never falls back to
+the current directory. Changing registrations invalidates the previous
+report. The next scan uses Git's current list of linked worktrees, including
+trees created by other tools. Scan writes one private report under
+`$XDG_STATE_HOME/ckpt/cleanup.json` (default `~/.local/state/ckpt`).
+Keep this directory outside your repositories. The report contains local
+paths, branches, commits, counts and reasons. It contains no file contents,
+selection IDs or apply commands. A successful refresh replaces it atomically.
+The report size limit is 16 MiB.
+
+### Reading the report
+
+Status reads local state and the timer files without opening a repository,
+calling Git or waiting for systemd. The timestamp is the last completed
+refresh. An installed timer can be inactive. Check the age and use
+`systemctl --user status ckpt-cleanup.timer ckpt-cleanup.service` to diagnose
+missed scans. Exit 3 means some evidence was unavailable or the report is
+stale. A refresh older than 75 minutes, an observation at least two hours
+old or a clock that moved behind the report makes it stale.
+
+The top ten options are ranked by input size. Each worktree contributes
+to at most one group. Use `--json` for the complete list.
+
+| Option | What the size counts | Live review |
+| --- | --- | --- |
+| Output | Detected build output that would be deleted without a backup | `ckpt cleanup -i --output-only` |
+| Archive | Original blocks before compression, including space the archive will need | `ckpt cleanup -i --archive-output` |
+| Quarantine | Allocation of a likely finished tree before rescue costs, available only after a separate purge | `ckpt cleanup -i` |
+
+Other rows need individual review or have blockers. Activity, local edits,
+unpushed work and handoff counts can overlap. An owner must still confirm
+each handoff. Confirm that writers have stopped and inspect exclusions.
+Always use a new live plan to act. For scripts, use `ckpt cleanup plan --json`
+with the appropriate mode, scope and idle threshold. **Cached information
+never authorizes a change.**
+
+### What a refresh checks
+
+Each scan rediscovers registered projects and Git worktrees and checks
+visible processes. It uses up to three workers for independent worktrees.
+To avoid repeated Git queries and content checks, it can reuse an external
+worktree observation for up to two hours after its original inspection.
+Reuse requires a previous handoff verdict, the same scan options, matching
+Git refs, checkout and branch, and no known holder or registration change.
+It checks change times throughout the worktree and its Git administration,
+including ignored paths. Managed, active, blocked and unknown trees get
+a new inspection. Reused rows keep their original `observed_at` time.
+These checks are hints. A hidden process, a clock change or an edit during
+the scan can leave a report out of date. Run `ckpt cleanup scan --fresh`
+to bypass reuse. Ordinary preview, apply and policy never use this cache.
+
+The optional `ckpt-cleanup.timer` runs under user systemd, first about one
+minute after activation and again 30 minutes after each completion. Its
+service runs `ckpt cleanup scan --json` at nice 19 with idle I/O scheduling,
+a 50% CPU quota (half of one CPU) and a one-hour timeout. Resource controls
+depend on the host. Scans require a running user manager. On a machine
+where it stops after logout, check your account's lingering setting.
+The installer records the executable, Git location, state directory and
+optional holder-helper permission from `--sudo-scan` or `CKPT_SUDO_SCAN=1`.
+Run `--auto` again to update them. A scan already in progress can finish
+after `off`. This timer makes no backups, quarantines or deletions.
+
+### Optional quarantine policy
+
+For one registered project, first preview the rule.
+
+```sh
+ckpt cleanup policy ~/src/api --idle 7d --json
+```
+
+The path must name the registered main checkout directly. The idle age
+is mandatory and at least 24 hours. Both the last change and the recorded
+release must be that old. A release can come from `ckpt ws release` or
+the recorded completion of `ckpt ws run`. A guessed end to a session,
+an idle external tree or a merged pull request never authorizes the policy.
+
+Only clean, merged, managed worktrees with a recorded release, no session,
+no excluded files, no local changes and no unpushed commits qualify.
+Merge and push evidence comes from the main checkout's current HEAD and
+local remote-tracking refs. Keep them current. There is no network lookup.
+Any incomplete inspection blocks the whole project.
+
+To authorize the rule for a single run, add `--yes`. An owner who wants a
+schedule can put that exact command in their scheduler with absolute paths.
+Each invocation chooses current matches independently, so a later run can
+include different trees. Do this only when your agents respect releases.
+The rule rechecks registration, activity and the working files under the
+cleanup guards. It creates a verified rescue and moves qualifying worktrees
+to quarantine. It never approves a handoff, removes output or starts a purge.
+A failure on a later tree leaves earlier results in place. Use
+`ckpt cleanup history ~/src/api` to find the move-back commands.
+Existing, separately scheduled stale sweeps can still purge due quarantines.
+
 ## Measure from a desktop client
 
 On Linux, Windows and macOS, `ckpt cleanup inventory . --json` lists the
@@ -72,7 +180,21 @@ and checkpoint store in place.
 
 ### Recover an archived file
 
-`ckpt cleanup history .` shows the project's archive directory under
+Use the recovery command from the apply receipt or `ckpt cleanup history .`
+to publish verified copies under a new, private directory.
+
+```sh
+ckpt cleanup recover /absolute/path/to/archive ./ckpt-recovered
+```
+
+Specify the individual folder containing `manifest.json`. Choose an absent
+destination under an existing trusted parent. Use paths without symlinks
+or `..` components. Recovery checks hashes and sizes, restores the recorded
+permission bits and publishes the full directory without replacing an
+existing path. It keeps the archive and needs no Git checkout. History checks
+receipts only. Incomplete receipts are reported with exit 3.
+
+For manual recovery, `ckpt cleanup history .` shows the archive directory under
 `$XDG_STATE_HOME/ckpt`, defaulting to `~/.local/state/ckpt`. Each run
 creates a private folder for each selected tree. Open its `manifest.json`
 to check the original worktree, paths, SHA-256 hashes and Unix modes.

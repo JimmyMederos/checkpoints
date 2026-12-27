@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Linux [headless cleanup](docs/CLEANUP-PLAN.md#headless-linux) adds a
+  read-only user timer, incremental scans of registered projects and an
+  offline ranked report with `ckpt cleanup status`. A separate opt-in
+  policy can quarantine clean, merged worktrees with an old recorded
+  release. Use `ckpt cleanup recover` to verify and restore archived
+  Cargo executables into a fresh directory.
+
 - Linux cleanup scans independent linked worktrees in bounded parallel batches
   even when the repository also has managed workspaces. Process checks stay
   serial. Use `ckpt cleanup --archive-output` to preview a separate workflow

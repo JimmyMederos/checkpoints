@@ -231,6 +231,10 @@ impl Known {
         known
     }
 
+    pub(super) fn has_ignored_roots(&self) -> bool {
+        !self.ignored.is_empty()
+    }
+
     /// The same accounting, limited to the ignored roots: what a stale
     /// reclaim frees when it quarantines a tree (docs/HAZARDS.md, Agent-box
     /// reclaim, step 4). The walk enters only directories on the way to an

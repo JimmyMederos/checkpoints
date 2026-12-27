@@ -1675,6 +1675,32 @@ handoff and recovery. They use the default store under each main checkout.
 `--store` does not apply to these commands. All noninteractive forms accept
 `--json`.
 
+[Headless inventory](CLEANUP-PLAN.md#headless-linux) is separate from a live
+preview. All these commands support `--json`.
+
+- `cleanup scan [--fresh] [--idle <age>] [--sudo-scan]` refreshes the
+  registered projects' private report. `cleanup status` reads it offline.
+  Both report schema 1, `inspected_at`, `finished_at`, `age_seconds`,
+  `timer_installed`, `incomplete`, `stale`, `inspected`, `reused`, `projects`,
+  `worktrees` and `totals`. Exit 3 includes usable partial or stale data.
+  Exit 1 with `cleanup/no-report` calls for an initial or replacement scan.
+  Rows include `observed_at`, `reused`, `recommendation` (output, archive,
+  quarantine, review or keep), `input_bytes`, `verdict` and reason codes.
+  Never treat a saved recommendation as a selection ID.
+- `cleanup --auto [--sudo-scan]` enables the read-only scan timer.
+  `cleanup off` removes it. Both return `timer` and unit `files`.
+- `cleanup policy <project> --idle <age>` previews a
+  [recorded-release rule](CLEANUP-PLAN.md#optional-quarantine-policy).
+  It requires at least 24 hours and accepts `--sudo-scan`. Inspect `matches`
+  and `incomplete`. With `--yes`, a nonempty eligible set returns the
+  ordinary apply document with `policy: true`. An incomplete project
+  returns 3 without applying anything.
+- `cleanup recover <archive-dir> <new-directory>` recovers verified
+  executables. It returns `archive`, `worktree`, `destination`, `files`
+  and `original_bytes`. History lists available receipts in each project's
+  `archives`. A complete receipt includes `recovery_argv`. Verification of
+  gzip members happens during recovery.
+
 `ckpt cleanup -i [<dir>...]` (also `--interactive`) is a
 [terminal reviewer](CLEANUP-PLAN.md#review-worktrees-in-the-terminal).
 It accepts `--idle`, `--sudo-scan` and either `--output-only` or `--archive-output`. Combining it with a subcommand,

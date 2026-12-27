@@ -76,8 +76,8 @@ use facts::{cleanup_for, git_record_for, iso_after};
 pub(crate) use facts::{manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 use phase::{changed_under_run, resumes_own_intent, still_at};
 pub use stale::{
-    finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine, undisclosed_streams,
-    MovedBack,
+    finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine, quarantine_clean,
+    undisclosed_streams, MovedBack,
 };
 
 /// How many times a rescue is repeated for a tree that keeps changing under
@@ -225,10 +225,8 @@ struct Run<'a> {
     bytes_verified: u64,
     wrote_checkpoint: bool,
     delta_rescues: u32,
-    /// The identity of the tree's root directory, witnessed through a handle.
     identity: Option<HandleIdentity>,
-    /// The `.ckptignore` this run rescues, verifies and measures under:
-    /// resolved once, when the run begins.
+    /// Resolved once for rescue, verification and measurement.
     policy: Option<ResolvedPolicy>,
     /// The owner's `--keep-branch`, for the history check after the move.
     keep_branch: bool,
@@ -238,6 +236,7 @@ struct Run<'a> {
     purging: bool,
     /// Nobody reads what this run says (a stale run's `finish`).
     unattended: bool,
+    clean_only: bool,
 }
 
 /// How a stale reclaim runs (docs/HAZARDS.md, Agent-box reclaim).
@@ -339,6 +338,7 @@ impl<'a> Run<'a> {
             stale: None,
             purging: false,
             unattended: false,
+            clean_only: false,
         }
     }
 

@@ -12,7 +12,7 @@ pub(super) fn number(n: u64) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
-fn command(o: &mut JsonObject, lines: &mut Vec<String>, key: &str, args: &[&str]) {
+pub(super) fn command(o: &mut JsonObject, lines: &mut Vec<String>, key: &str, args: &[&str]) {
     if !args
         .iter()
         .any(|s| s.chars().any(crate::render::is_hidden_or_control))
@@ -225,20 +225,18 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
     (counts, title)
 }
 
-pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<String>) {
+pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<String>, bool) {
+    let mut incomplete = plan.incomplete();
     let mut lines = Vec::new();
     let mut projects = Vec::new();
     for repo in &plan.projects {
         let dir = &repo.project.dir;
         let archive_dir = archive::directory(&repo.project)
-            .filter(|p| opts.archive_output || (history && p.is_dir()))
+            .filter(|p| if history {
+                !matches!(std::fs::symlink_metadata(p), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+            } else {opts.archive_output})
             .map(|p| p.to_string_lossy().into_owned());
-        if let Some(folder) = &archive_dir {
-            lines.push(format!(
-                "  Output archives for {dir:?}  ·  {folder:?}  ·  see each manifest.json"
-            ));
-        }
-        projects.push(Value::Object(JsonObject::from([
+        let mut project = JsonObject::from([
             ("project", dir.to_string_lossy().as_ref().into()),
             ("store_exists", repo.store_exists.into()),
             ("archive_directory", text(&archive_dir)),
@@ -246,7 +244,28 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
                 "errors",
                 Value::Array(repo.errors.iter().cloned().map(Value::from).collect()),
             ),
-        ])));
+        ]);
+        if let Some(folder) = &archive_dir {
+            lines.push(format!("  Output archives for {dir:?}  ·  {folder:?}"));
+            if history {
+                match recover::history(Path::new(folder), plan.history_find.as_deref(), &mut lines)
+                {
+                    Ok((rows, partial)) => {
+                        incomplete |= partial;
+                        project.set("archives", rows);
+                    }
+                    Err(_) => {
+                        incomplete = true;
+                        project.set("archives", Value::Null);
+                        lines.push(
+                            "  Could not list output archives. Inspect the directory directly."
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
+        projects.push(Value::Object(project));
         for why in &repo.errors {
             lines.push(format!("Check {dir:?}  {why:?}"));
         }
@@ -350,7 +369,7 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
         ("schema", Value::Int(1)),
         ("action", if history { "history" } else { "plan" }.into()),
         ("inspected_at", stamp(SystemTime::now()).into()),
-        ("incomplete", plan.incomplete().into()),
+        ("incomplete", incomplete.into()),
         ("projects", Value::Array(projects)),
         (
             if history { "receipts" } else { "worktrees" },
@@ -418,7 +437,7 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
             lines.push("\nPreview only. Estimates exclude hard links and do not deduct new saves. Stop writers and review excluded output before applying.".into());
         }
     }
-    (Value::Object(doc), lines)
+    (Value::Object(doc), lines, incomplete)
 }
 
 fn describe(

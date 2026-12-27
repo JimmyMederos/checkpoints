@@ -18,7 +18,7 @@ use crate::emit::emit;
 use crate::store::CliError;
 
 const DIR: &str = "ckpt";
-const FILE: &str = "projects.json";
+pub(crate) const FILE: &str = "projects.json";
 const SCHEMA: i64 = 1;
 
 fn fail(code: &'static str, message: impl Into<String>) -> CliError {
@@ -194,7 +194,7 @@ fn save(root: &PlatformRootedDir, entries: &[Entry]) -> Result<(), CliError> {
     Ok(())
 }
 
-type Root = (String, Result<Project, String>);
+pub(crate) type Root = (String, Result<Project, String>);
 
 fn registered(entries: Vec<Entry>) -> Vec<Root> {
     entries
@@ -204,6 +204,33 @@ fn registered(entries: Vec<Entry>) -> Vec<Root> {
             (e.path, result)
         })
         .collect()
+}
+
+/// Scope a policy to one exact, currently registered main directory. Do
+/// not open unrelated repositories on another disk to validate this one.
+pub(crate) fn registered_project(path: &Path) -> Result<Project, CliError> {
+    read()?.into_iter()
+        .find(|e| same_path(Path::new(&e.path),path))
+        .and_then(|e| e.current().ok())
+        .ok_or_else(|| fail("cleanup/not-registered", format!("use a current registered main checkout. Confirm {path:?} with ckpt projects list")))
+}
+
+/// Status compares this private catalog without opening any repository.
+pub(crate) fn catalog_key(root: &PlatformRootedDir) -> Result<String, CliError> {
+    let bytes = root
+        .read_file_bounded(FILE, ByteBudget::STORE_CONFIG)?
+        .ok_or_else(|| {
+            fail(
+                "cleanup/no-projects",
+                "first register a project with ckpt projects add <path>",
+            )
+        })?;
+    Ok(checkpoint_format::sha256_hex(&bytes))
+}
+
+/// Scheduled work must never fall back to the current directory.
+pub(crate) fn registered_roots() -> Result<Vec<Root>, CliError> {
+    Ok(registered(read()?))
 }
 
 /// Explicit paths bypass the catalog entirely. Unavailable projects stay
@@ -311,7 +338,7 @@ pub(crate) fn cmd_projects(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resu
         .map_or(("list", &[][..]), |(word, rest)| (word.as_str(), rest));
     let paths = [paths, &parsed.rest].concat();
     let entries = match action {
-        "list" if paths.is_empty() => registered(read()?),
+        "list" if paths.is_empty() => registered_roots()?,
         "add" | "remove" if !paths.is_empty() && !paths.iter().any(String::is_empty) => {
             edit(action == "add", &paths)?
         }

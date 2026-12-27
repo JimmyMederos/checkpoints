@@ -46,7 +46,7 @@ pub(super) fn run(
                 writeln!(out, "Rechecking the selection...")?;
                 out.flush()?;
                 let fresh = scan(paths, opts, out)?.with_context(parsed)?;
-                return execute(parsed, out, &fresh, &ids, opts);
+                return execute(parsed, out, &fresh, &ids, opts, Approval::Selection);
             }
         }
     }

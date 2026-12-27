@@ -40,35 +40,34 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
         "                 [--output-only | --archive-output] (also plan/apply)",
+        "ckpt cleanup --auto [--sudo-scan] [--json]",
+        "ckpt cleanup off | status [--json]",
+        "ckpt cleanup scan [--fresh] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup policy <project> --idle <age> [--sudo-scan] [--yes] [--json]",
+        "ckpt cleanup recover <archive-dir> <new-directory> [--json]",
         "ckpt cleanup history [<project>...] [--find <text>] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
     about: "Inventory measures logical bytes on Linux, Windows and macOS. It cannot
-authorize cleanup. The other modes are Linux only.
+authorize cleanup. Other modes are Linux only. Plan and history write nothing.
+Without paths, plan inspects registered projects or the current repository.
+The main checkout is excluded. Stop writers and review exclusions first.
+Use -i to inspect, select and confirm. Nothing starts selected. Use merged
+for clean handoffs, suggest for released output, h for history, q to quit.
 
-Without paths, inspect registered projects or the current repository if
-the list is empty. Plan and history write nothing. The main checkout
-is excluded. Estimates count allocated blocks of single-link files.
-A merged branch or an idle directory is only evidence for review.
+Scan saves ranked estimates for registered projects. Status reads the last
+report. --auto schedules read-only scans with user systemd. Off stops them.
+Policy previews quarantine of clean, merged, released managed worktrees
+with no exclusions. It requires at least 24h idle. Only --yes executes it.
 
-Use -i at a terminal to inspect, sort and select numbered rows. Review
-the full paths and exclusions before confirming. Nothing starts selected.
-Use merged to show clean handoffs in the main checkout's history first.
-In that order, s page marks only the visible merged handoffs for review.
-Use suggest to mark released rows with output and no work to review.
-Use h for recovery commands, h <text> to search, r to refresh and q to quit.
-
-Both output modes keep the worktree. Use the same mode to plan and apply.
---output-only deletes detected output without rescue. --archive-output
-verifies gzip copies of eligible custom-excluded Cargo binaries first.
-
-Stop writers and review exclusions first. Apply checks the selected IDs
-again. If needed it creates a private store and saves the project once.
-It saves and verifies working files, quarantines the tree and removes
-excluded output. Remaining files stay for at least 24 hours, until a
-separate purge. Concurrent writes can still race the last check.",
+Apply checks IDs again. Quarantine saves working files before moving the
+tree. Excluded output is lost immediately. Purge is separate after 24h.
+Both output modes keep the tree. --output-only deletes detected output.
+--archive-output verifies gzip copies first. Recover writes fresh copies.",
     flags: &[
+        ("--auto", "schedule inventory only, every 30 minutes"),
+        ("--fresh", "inspect every tree during scan"),
         (
             "-i, --interactive",
             "review and confirm selections in the terminal",
@@ -109,10 +108,10 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--yes",
-            "required with apply to authorize the exact selected trees",
+            "authorize apply or run the specified quarantine policy",
         ),
     ],
-    exit: "1 for a refused selection, 3 for incomplete inspection.",
+    exit: "1 for a refused selection, 3 for incomplete inspection or stale status.",
     examples: &[
         "ckpt cleanup .",
         "ckpt cleanup -i",

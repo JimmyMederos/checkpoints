@@ -707,6 +707,15 @@ fn archive_requires_fresh_handoff_then_gzip_recovers_every_byte() {
     assert!(!file.exists());
     assert!(w.tree.join("tracked").exists() && w.tree.join(".git").is_file());
     let history = w.run(&["cleanup", "history"], &[0]);
+    let archives = array(&array(&history, "projects")[0], "archives");
+    assert_eq!(archives.len(), 1);
+    assert_eq!(
+        argv(&archives[0], "recovery_argv"),
+        argv(action, "recovery_argv")
+    );
+    let recovered = w.run(&argv(action, "recovery_argv")[1..], &[0]);
+    assert_eq!(int(&recovered, &["files"]), 1);
+    assert!(fs::read(w.main.join("ckpt-recovered/target/debug/demo")).unwrap() == original);
     assert_eq!(
         Path::new(text(
             &array(&history, "projects")[0],
@@ -885,3 +894,6 @@ fn session_and_hosting_evidence_restrict_but_never_authorize_cleanup() {
     w.run(&["cleanup", "--context", file], &[2]);
     w.pristine();
 }
+
+#[path = "cleanup/report.rs"]
+mod report;

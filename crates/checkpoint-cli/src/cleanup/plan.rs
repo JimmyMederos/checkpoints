@@ -19,6 +19,7 @@ pub(super) struct Repo {
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub history_find: Option<String>,
     pub context: Option<context::Source>,
     pub projects: Vec<Repo>,
     pub unavailable: Vec<(String, String)>,
@@ -110,6 +111,7 @@ impl Plan {
     /// receipt matches. A missing store must never look like empty history.
     pub fn filter_history(&mut self, query: &str) {
         let query = query.trim().to_lowercase();
+        self.history_find = Some(query.clone());
         self.rows.retain(|r| {
             r.unknown()
                 || [
@@ -326,6 +328,7 @@ impl Row {
         at: &protect::Listed,
         tree: &Path,
         opts: Options,
+        report: bool,
     ) {
         if !repo.errors.is_empty() {
             self.problem("cleanup/store", "resolve the project errors before cleanup");
@@ -371,13 +374,14 @@ impl Row {
         if at.head.is_none() {
             self.problem("cleanup/no-head", "no Git commit was reported");
         }
-        let facts = match inventory::inspect_mode(&repo.project, tree, opts.archive_output) {
-            Ok(f) => f,
-            Err(why) => {
-                self.problem("cleanup/inspection", why);
-                return;
-            }
-        };
+        let facts =
+            match inventory::inspect_mode(&repo.project, tree, opts.archive_output || report) {
+                Ok(f) => f,
+                Err(why) => {
+                    self.problem("cleanup/inspection", why);
+                    return;
+                }
+            };
         for why in &facts.unknown {
             self.problem("cleanup/incomplete", why.clone());
         }

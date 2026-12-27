@@ -4,6 +4,8 @@
 pub mod archive;
 mod evidence;
 mod fixture;
+mod reuse;
+pub use reuse::{quiet_since, reference_key};
 #[cfg(test)]
 mod tests;
 

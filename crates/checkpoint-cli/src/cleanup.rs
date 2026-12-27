@@ -5,7 +5,11 @@ mod archive;
 mod context;
 mod interactive;
 mod plan;
+mod policy;
+mod recover;
+mod report;
 mod space;
+mod timer;
 mod view;
 
 use std::collections::BTreeSet;
@@ -46,6 +50,77 @@ struct Options {
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let mut paths = parsed.positional.as_slice();
+    let allowed = |flags: &[&str]| {
+        if !parsed.rest.is_empty()
+            || parsed
+                .flags
+                .iter()
+                .any(|(key, _)| key != "json" && !flags.contains(&key.as_str()))
+        {
+            return Err(error(
+                "cli/usage",
+                "unexpected options for this cleanup command. See ckpt cleanup --help",
+            ));
+        }
+        Ok(())
+    };
+    if parsed.flag_bool("fresh") && !paths.first().is_some_and(|command| command == "scan") {
+        return Err(error(
+            "cli/usage",
+            "use --fresh only with ckpt cleanup scan",
+        ));
+    }
+    if parsed.flag_bool("auto") {
+        allowed(&["auto", "sudo-scan"])?;
+        if !paths.is_empty() {
+            return Err(error(
+                "cli/usage",
+                "use ckpt cleanup --auto for registered projects",
+            ));
+        }
+        if crate::projects::registered_roots()?.is_empty() {
+            return Err(error(
+                "cleanup/no-projects",
+                "first register a project with ckpt projects add <path>",
+            ));
+        }
+        return timer::configure(parsed, stdout, true);
+    }
+    if let Some((cmd, args)) = paths.split_first() {
+        match cmd.as_str() {
+            "scan" | "status" => {
+                let scan = cmd == "scan";
+                allowed(if scan {
+                    &["fresh", "idle", "sudo-scan"]
+                } else {
+                    &[]
+                })?;
+                if !args.is_empty() {
+                    return Err(error(
+                        "cli/usage",
+                        "scan and status use registered projects only",
+                    ));
+                }
+                return report::run(parsed, stdout, scan);
+            }
+            "off" => {
+                allowed(&[])?;
+                if !args.is_empty() {
+                    return Err(error("cli/usage", "use ckpt cleanup off"));
+                }
+                return timer::configure(parsed, stdout, false);
+            }
+            "policy" => {
+                allowed(&["yes", "idle", "sudo-scan"])?;
+                return policy::run(parsed, stdout, args);
+            }
+            "recover" => {
+                allowed(&[])?;
+                return recover::run(parsed, stdout, args);
+            }
+            _ => {}
+        }
+    }
     let interactive = parsed.flag_bool("interactive");
     if let Some(picks) = parsed.flag("pick") {
         if !interactive || !picks.split(',').all(valid_selection) {
@@ -120,16 +195,16 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         }
         let roots = root.into_iter().map(str::to_owned).collect::<Vec<_>>();
         let plan = Plan::scan(&roots, opts, false)?.with_context(parsed)?;
-        return execute(parsed, stdout, &plan, paths, opts);
+        return execute(parsed, stdout, &plan, paths, opts, Approval::Selection);
     }
     let history = action == "history";
     let mut plan = Plan::scan(paths, opts, history)?.with_context(parsed)?;
     if let Some(query) = find {
         plan.filter_history(query);
     }
-    let (doc, lines) = view::report(&plan, opts, history);
+    let (doc, lines, incomplete) = view::report(&plan, opts, history);
     emit(parsed, &doc, &lines, stdout)?;
-    Ok(if plan.incomplete() { 3 } else { 0 })
+    Ok(if incomplete { 3 } else { 0 })
 }
 
 fn valid_selection(id: &str) -> bool {
@@ -154,15 +229,23 @@ enum Outcome {
     Quarantine(Box<checkpoint_workspace::reclaim::ReclaimReport>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Selection,
+    Policy,
+}
+
 fn execute(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
     plan: &Plan,
     ids: &[String],
     opts: Options,
+    approval: Approval,
 ) -> Result<i32, CliError> {
     // Validate the whole selection before the first write, including handoff
     // permission. Each tree is still checked again when its turn comes.
+    let by_policy = approval == Approval::Policy;
     let mut selected = Vec::new();
     for id in ids {
         let row = &plan.rows[selection_index(plan, id)?];
@@ -200,6 +283,9 @@ fn execute(
         let project = &plan.projects[row.project].project;
         let tree = Path::new(&row.path);
         let recheck = || {
+            if by_policy {
+                crate::projects::registered_project(&project.dir)?;
+            }
             let facts =
                 inventory::inspect(project, tree).map_err(|why| error("cleanup/changed", why))?;
             if !facts.unknown.is_empty()
@@ -208,6 +294,7 @@ fn execute(
                 || facts.nested
                 || facts.untracked_excluded > 0
                 || facts.unpushed != Some(0)
+                || (by_policy && !policy::clean(&facts))
                 || row
                     .facts
                     .as_ref()
@@ -229,9 +316,9 @@ fn execute(
                 project,
                 tree,
                 row.record.as_ref(),
-                opts.idle,
-                opts.sudo_scan,
+                opts,
                 opts.handoff && row.handoff(),
+                by_policy,
                 recheck,
             )
             .map(Box::new)
@@ -251,7 +338,7 @@ fn execute(
                     "Archived {} executables from {:?} in {:?}. Worktree kept.",
                     receipt.files, row.path, receipt.path
                 ));
-                lines.push("    Recover copies inside the archive with gzip -dkr target. See manifest.json for the original paths, hashes and modes.".into());
+                recover::recovery_command(&mut entry, &mut lines, &receipt.path);
                 entry.set("result", "output_archived".into());
                 entry.set("archive", receipt.doc);
             }
@@ -320,6 +407,7 @@ fn execute(
     let doc = JsonObject::from([
         ("schema", Value::Int(1)),
         ("action", "apply".into()),
+        ("policy", by_policy.into()),
         ("output_only", opts.output_only.into()),
         ("archive_output", opts.archive_output.into()),
         ("filesystems", volumes.finish(&mut lines)),

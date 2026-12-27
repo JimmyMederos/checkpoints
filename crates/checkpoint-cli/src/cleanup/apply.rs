@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_workspace::policy::{self, PolicySource};
@@ -171,11 +171,14 @@ pub(super) fn quarantine(
     project: &Project,
     tree: &Path,
     expected: Option<&Record>,
-    idle: Duration,
-    sudo_scan: bool,
+    opts: super::Options,
     handoff: bool,
+    clean_only: bool,
     recheck: impl Fn() -> Result<Option<String>, CliError>,
 ) -> Result<ReclaimReport, CliError> {
+    let super::Options {
+        idle, sudo_scan, ..
+    } = opts;
     let store = project.dir.join(DEFAULT_STORE_DIR);
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
@@ -327,7 +330,12 @@ pub(super) fn quarantine(
         sudo_scan,
     };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
-    Ok(reclaim::quarantine(&registry, &ident, plan, &stale)?)
+    let start = if clean_only {
+        reclaim::quarantine_clean
+    } else {
+        reclaim::quarantine
+    };
+    Ok(start(&registry, &ident, plan, &stale)?)
 }
 
 #[cfg(test)]
@@ -448,7 +456,13 @@ mod tests {
             &project,
             &tree,
             Some(&record),
-            Duration::ZERO,
+            super::super::Options {
+                idle: std::time::Duration::ZERO,
+                sudo_scan: false,
+                handoff: false,
+                output_only: false,
+                archive_output: false,
+            },
             false,
             false,
             || {
