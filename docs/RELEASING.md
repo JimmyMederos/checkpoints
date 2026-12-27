@@ -12,17 +12,18 @@ back after the job. No service or prior checkpoint should be necessary.
 
 Run the check on a **trusted native Linux archive** with its `SHA256SUMS`
 beside it. Use `--sums FILE` for a separate checksum file. It needs Python
-3.10+, Git, Cargo with rustc and a linker, and Bubblewrap with unprivileged
-namespaces. These are test dependencies only.
+3.10+, Git, Cargo with rustc and a linker, GNU readelf and Bubblewrap
+with unprivileged namespaces. These are test dependencies only.
 
 ```sh
 python3 scripts/check-linux-candidate.py "/path/to/ckpt-$(uname -m)-unknown-linux-gnu.tar.gz"
 ```
 
 The release workflow runs this check on both Linux architectures before
-upload. It checks the digest and bundled guide, then runs the packaged
-CLI offline with a disposable home, private process list and read-only
-host filesystem. A pass requires all of the following.
+upload. It checks the digest, bundled guide and glibc 2.34 compatibility
+of all three executables. It runs the packaged CLI offline with a disposable
+home, private process list and read-only host filesystem. A pass requires
+all of the following.
 
 - Preview an unregistered project without creating a store or registering
   it. Protect staged and unstaged edits and a live agent's worktree and build.

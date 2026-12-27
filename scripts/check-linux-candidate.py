@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess as sp
 import sys
@@ -32,14 +33,23 @@ def unpack(archive, sums, root):
     matches = [line.split()[0] for line in sums.read_text().splitlines()
                if line.split()[1:] == [archive.name]]
     require(matches == [sha], f"missing, ambiguous or incorrect SHA256 for {archive.name}")
+    binaries = ("ckpt", "checkpoint-recover", "ckpt-holder-scan")
     with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as package:
-        for item in ("ckpt", "SKILL.md", "skills/checkpoints/SKILL.md"):
+        for item in (*binaries, "SKILL.md", "skills/checkpoints/SKILL.md"):
             member = package.getmember(f"{name}/{item}")
             require(member.isfile(), f"expected a regular file for {item}")
             dest = root / item
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(package.extractfile(member).read())
             dest.chmod(member.mode & 0o777)
+    # A newer build host can silently raise the floor advertised by install.sh,
+    # even with weak imports. Check the actual ELF version requirements.
+    for binary in binaries:
+        info = run(root, "readelf", "--version-info", root / binary).stdout
+        versions = [tuple(map(int, v.split("."))) for v in re.findall(r"Name: GLIBC_([0-9.]+)", info)]
+        require(versions, f"missing glibc requirements for {binary}")
+        newest = max(versions)
+        require(newest <= (2, 34), f"{binary} needs glibc {'.'.join(map(str, newest))}, expected at most 2.34")
     return sha
 
 
