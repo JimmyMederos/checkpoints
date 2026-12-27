@@ -580,6 +580,7 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
         examples: &["ckpt redo"],
     },
     cleanup::PROJECTS,
+    cleanup::BUILDS,
     cleanup::CLEANUP,
     protect::PROTECT,
     Verb {
@@ -852,7 +853,6 @@ pub(crate) fn overview() -> String {
     let mut out = String::from(
         "ckpt - save points for whole project directories
 Usage: ckpt <command> [options]       ckpt help <command> for one command
-
 ",
     );
     for group in Group::ALL {

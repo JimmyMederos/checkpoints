@@ -51,6 +51,13 @@ pub(super) struct Row {
 }
 
 impl Repo {
+    pub(super) fn history_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| registry::is_history(&r.state))
+            .count()
+    }
+
     pub(super) fn discover(project: Project, history: bool) -> Self {
         let mut errors = Vec::new();
         let mut records = Vec::new();

@@ -120,6 +120,7 @@ const MACOS_VERBS: &[&str] = &[
 /// Why macOS refuses a verb, for the verbs whose reason is known; a verb
 /// not named here gets the general reason.
 const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
+    ("builds", "external builds need the Linux inventory"),
     ("projects", "project registration needs the Linux inventory"),
     ("cleanup", "on-demand cleanup needs the Linux inventory"),
     ("take", MACOS_WRITES_TREES),
@@ -296,7 +297,7 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
 
 /// Windows: the workspace verbs that delete or replace trees.
 fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
-    if matches!(parsed.command.as_str(), "projects" | "cleanup") {
+    if matches!(parsed.command.as_str(), "projects" | "cleanup" | "builds") {
         return Err(refusal(
             UNSUPPORTED_ON_PLATFORM,
             format!("`ckpt {}` is not supported on Windows yet", parsed.command),
@@ -390,6 +391,7 @@ mod tests {
             &["ws"][..],
             &["protect"],
             &["projects"],
+            &["builds"],
             &["cleanup"],
             &["ws", "setup-holder-scan"],
             &["ws", "no-such-verb"],

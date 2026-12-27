@@ -42,7 +42,7 @@ struct Entry {
     identity: String,
 }
 
-fn identity(dir: &Path) -> Result<String, String> {
+pub(crate) fn identity(dir: &Path) -> Result<String, String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("{dir:?}: {e}"))?;
     if !meta.is_dir() {
         return Err(format!("{dir:?} is no longer a directory"));

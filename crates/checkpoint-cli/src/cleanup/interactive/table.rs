@@ -217,7 +217,7 @@ impl Screen<'_> {
         }
         writeln!(
             out,
-            "s 1,2 toggle   x clear   a review   h history   r rescan   Enter list   q quit"
+            "s 1,2 toggle  x clear  a review  b builds  h history  r rescan  Enter list  q quit"
         )
     }
 

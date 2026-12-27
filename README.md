@@ -37,6 +37,21 @@ ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
+**For agents building outside Git**, the 0.1.3 release candidate can
+track Cargo output across sessions. From a registered main checkout,
+approve a parent once. Agents can then claim a directory for a command.
+
+```sh
+mkdir -p ~/builds/app/ui
+ckpt builds add . ~/builds/app
+ckpt builds run . ~/builds/app/ui ui-42 -- cargo test
+ckpt builds scan --json
+```
+
+Existing Cargo directories are discovered without hooks. The
+[agent guide](docs/AGENT-BUILDS.md) covers explicit claim and release
+hooks, interrupted jobs and review. External output is inspection only.
+
 **For a headless Linux box**, register the projects once, then run these
 commands from any directory. The following features require the current
 source build.

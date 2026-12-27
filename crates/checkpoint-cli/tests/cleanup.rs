@@ -897,3 +897,6 @@ fn session_and_hosting_evidence_restrict_but_never_authorize_cleanup() {
 
 #[path = "cleanup/report.rs"]
 mod report;
+
+#[path = "cleanup/builds.rs"]
+mod builds;

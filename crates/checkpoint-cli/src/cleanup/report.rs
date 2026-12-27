@@ -112,7 +112,9 @@ pub(super) fn run(parsed: &ParsedArgs, out: &mut impl Write, scan: bool) -> Resu
             "choose an XDG_STATE_HOME outside registered projects and worktrees",
         ));
     }
-    let report = refresh.finish(&plan, started, opts);
+    let mut report = refresh.finish(&plan, started, opts);
+    builds::snapshot(&mut report, opts)?;
+    report.set("finished_at", stamp(SystemTime::now()).into());
     let mut saved = report.clone();
     saved.set("catalog", catalog.as_str().into());
     let digest = sha256_hex(&canonical_bytes(&saved.clone().into())?);
@@ -143,6 +145,7 @@ fn render(
 ) -> Result<i32, CliError> {
     use crate::emit::bytes;
     use checkpoint_workspace::activity::age;
+    builds::validate_snapshot(&mut doc)?;
     let rows = doc
         .get("worktrees")
         .and_then(Value::as_array)
@@ -209,7 +212,7 @@ fn render(
         lines.push("STALE  ·  run ckpt cleanup scan --fresh before relying on estimates.".into());
     }
     if incomplete {
-        lines.push("INCOMPLETE  ·  unresolved worktrees are excluded from recommendations.".into());
+        lines.push("INCOMPLETE  ·  unresolved entries are excluded from recommendations.".into());
     }
     for project in projects {
         let p = project.as_object().ok_or_else(missing)?;
@@ -277,6 +280,10 @@ fn render(
     for group in groups.chunks(3) {
         lines.push(group.join("  ·  "));
     }
+    if let Some(section) = doc.get("builds").and_then(Value::as_object) {
+        lines.push(String::new());
+        builds::dashboard(section, &mut lines, false);
+    }
     let ranked = items.iter().filter(|r| count(r, "input_bytes") > 0).count();
     if ranked > 0 {
         lines.push(format!(
@@ -306,7 +313,18 @@ fn render(
             field(r, "path")
         ));
     }
-    lines.push("\nReview live with ckpt cleanup -i. To keep the worktree, add".into());
+    let sum = |key: &str| {
+        projects.iter().try_fold(0i64, |n, p| {
+            n.checked_add(p.as_object()?.get(key)?.as_int()?)
+        })
+    };
+    match (sum("history_records"), sum("archive_receipts")) {
+        (Some(records), Some(archives)) => {
+            lines.push(format!("\nRecovery  ·  {records} history records  ·  {archives} archive receipts  ·  ckpt cleanup history"));
+        }
+        _ => lines.push("\nRecovery counts unavailable. Inspect with ckpt cleanup history.".into()),
+    }
+    lines.push("Review live with ckpt cleanup -i. To keep the worktree, add".into());
     lines.push("--archive-output for a verified copy or --output-only for deletion.".into());
     doc.set("action", action.into());
     doc.set(

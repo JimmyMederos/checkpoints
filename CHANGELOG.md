@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.3-rc.1
+
+- Linux agents can [reserve external Cargo build directories](docs/AGENT-BUILDS.md)
+  with `ckpt builds claim` and `release`, or wrap a command with
+  `ckpt builds run`. Approved parents are scanned for older output too.
+  The CLI and JSON reports show activity, ownership and disk usage.
+  External builds have no automatic removal path.
+
 - Linux [headless cleanup](docs/CLEANUP-PLAN.md#headless-linux) adds a
   read-only user timer, incremental scans of registered projects and an
   offline ranked report with `ckpt cleanup status`. A separate opt-in

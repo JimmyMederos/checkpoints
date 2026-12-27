@@ -33,6 +33,14 @@ paths, branches, commits, counts and reasons. It contains no file contents,
 selection IDs or apply commands. A successful refresh replaces it atomically.
 The report size limit is 16 MiB.
 
+### External Cargo builds
+
+For builds outside Git, [approve a build parent](AGENT-BUILDS.md).
+`cleanup scan` then refreshes that inventory too. `cleanup status` shows
+the largest external targets separately from worktree estimates. Type
+`b` during interactive review to inspect all registered build parents
+and `h` for recovery history. External targets cannot be selected.
+
 ### Reading the report
 
 Status reads local state and the timer files without opening a repository,

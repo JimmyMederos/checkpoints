@@ -3,7 +3,7 @@ use super::{workspace, Group, Verb, COMMON_FLAGS};
 
 pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
     match verb.name {
-        "cleanup" | "projects" => &[],
+        "cleanup" | "projects" | "builds" => &[],
         name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
         _ => &COMMON_FLAGS,
     }
@@ -54,7 +54,7 @@ authorize cleanup. Other modes are Linux only. Plan and history write nothing.
 Without paths, plan inspects registered projects or the current repository.
 The main checkout is excluded. Stop writers and review exclusions first.
 Use -i to inspect, select and confirm. Nothing starts selected. Use merged
-for clean handoffs, suggest for released output, h for history, q to quit.
+for handoffs, suggest for output, b for builds, h for history, q to quit.
 
 Scan saves ranked estimates for registered projects. Status reads the last
 report. --auto schedules read-only scans with user systemd. Off stops them.
@@ -117,5 +117,50 @@ Both output modes keep the tree. --output-only deletes detected output.
         "ckpt cleanup -i",
         "ckpt cleanup plan --json",
         "ckpt cleanup history",
+    ],
+};
+
+pub(super) const BUILDS: Verb = Verb {
+    name: "builds",
+    group: Group::Workspaces,
+    summary: "inspect external Cargo output and coordinate agents (Linux)",
+    usage: &[
+        "ckpt builds add <project> <parent>",
+        "ckpt builds remove <parent>",
+        "ckpt builds [list]",
+        "ckpt builds scan [--idle <age>] [--sudo-scan]",
+        "ckpt builds claim <checkout> <target> <agent>",
+        "ckpt builds release <claim-id>",
+        "ckpt builds run <checkout> <target> <agent> -- <command> [args...]",
+    ],
+    about: "Register the Git project with ckpt projects add first. Approve a parent
+outside Git. Scan inspects its direct Cargo target directories, including
+unclaimed ones. List reads the private records without scanning.
+
+Use an existing target directory. Claim reserves it until release. Run
+sets CARGO_TARGET_DIR, runs the command in the checkout, then releases
+on exit. If interrupted, check list and release only after writers stop.
+These commands never delete output. Use cleanup status after cleanup scan
+to see worktrees and builds together.",
+    flags: &[
+        (
+            "--json",
+            "structured results (put before --, child output goes to stderr)",
+        ),
+        (
+            "--idle <age>",
+            "scan only, minimum inactivity for review, default 24h",
+        ),
+        (
+            "--sudo-scan",
+            "scan only, retry with the installed holder helper",
+        ),
+    ],
+    exit: "3 for incomplete inspection. Run returns the child exit code.",
+    examples: &[
+        "ckpt builds add . ~/builds",
+        "ckpt builds scan --json",
+        "ckpt builds run . ~/builds/ui agent-7 -- cargo check",
+        "ckpt builds list --json",
     ],
 };

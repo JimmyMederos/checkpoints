@@ -291,6 +291,8 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
         #[cfg(target_os = "linux")]
+        "builds" => cleanup::builds::run(parsed, stdout),
+        #[cfg(target_os = "linux")]
         "projects" => projects::cmd_projects(parsed, stdout),
         "cleanup" if cleanup_inventory::requested(parsed) => cleanup_inventory::run(parsed, stdout),
         #[cfg(target_os = "linux")]

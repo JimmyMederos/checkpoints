@@ -1,0 +1,311 @@
+//! External Cargo output is advisory only. Claims coordinate cooperating
+//! clients, and never turn a directory into a worktree or an apply target.
+use super::*;
+use crate::projects;
+use checkpoint_fs::ntfs::{path_within, real_path, same_path};
+use checkpoint_fs::PlatformRootedDir;
+use std::fs;
+use std::io::Read;
+use std::os::fd::AsFd;
+use std::os::unix::process::ExitStatusExt;
+use std::process::Command;
+
+mod catalog;
+mod inspect;
+mod measure;
+use catalog::{identity, real, Catalog, Claim, Root};
+pub(super) use inspect::{dashboard, snapshot, validate_snapshot};
+
+pub(super) fn live(opts: Options) -> Result<JsonObject, CliError> {
+    inspect::scan(&Catalog::read()?, opts.idle, opts.sudo_scan)
+}
+
+fn usage() -> CliError {
+    error(
+        "cli/usage",
+        "see ckpt builds --help for paths, commands and scan options",
+    )
+}
+
+fn add(project: &str, parent: &str) -> Result<bool, CliError> {
+    Catalog::edit(|state| {
+        let new = Root::locate(project, parent)?;
+        for r in &state.roots {
+            if r == &new {
+                return Ok(false);
+            }
+            if r.identity == new.identity
+                || path_within(Path::new(&r.path), Path::new(&new.path))
+                || path_within(Path::new(&new.path), Path::new(&r.path))
+            {
+                return Err(error(
+                    "builds/overlap",
+                    format!("already covered by or overlaps {:?}", r.path),
+                ));
+            }
+        }
+        state.roots.push(new);
+        Ok(true)
+    })
+}
+
+fn remove(parent: &str) -> Result<bool, CliError> {
+    let path = std::path::absolute(parent)?;
+    Catalog::edit(|state| {
+        let within = |c: &Claim| Path::new(&c.path).parent() == Some(path.as_path());
+        if state
+            .claims
+            .iter()
+            .any(|c| within(c) && c.released.is_none())
+        {
+            return Err(error(
+                "builds/claimed",
+                "release outstanding claims before removing this parent",
+            ));
+        }
+        let old = state.roots.len();
+        state
+            .roots
+            .retain(|r| !same_path(Path::new(&r.path), &path));
+        state.claims.retain(|c| !within(c));
+        Ok(state.roots.len() != old)
+    })
+}
+
+fn claim(checkout: &str, target: &str, agent: &str) -> Result<Claim, CliError> {
+    if agent.trim().is_empty()
+        || agent.len() > 128
+        || agent.chars().any(crate::render::is_hidden_or_control)
+    {
+        return Err(error(
+            "builds/agent",
+            "give the agent a short printable name",
+        ));
+    }
+    let checkout = real(checkout)?;
+    let path = real(target)?;
+    Catalog::edit(|state| {
+        let r = state.parent(&path).ok_or_else(|| {
+            error(
+                "builds/unregistered",
+                "add the target's immediate parent with ckpt builds add",
+            )
+        })?;
+        let dir = r.open()?;
+        let tree = Path::new(&checkout);
+        let repo = projects::registered_project(Path::new(&r.project))?;
+        if protect::top(tree).as_deref() != Some(tree)
+            || !protect::repository(tree)?.is_some_and(|(common, _)| common == repo.common)
+            || (tree != repo.dir
+                && !protect::worktrees(&repo)?
+                    .iter()
+                    .any(|w| w.path.as_deref() == Some(tree) && w.prunable.is_none()))
+        {
+            return Err(error(
+                "builds/checkout",
+                "name the registered main checkout or one of its linked worktrees",
+            ));
+        }
+        let target = Path::new(&path);
+        let name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(usage)?;
+        let child = dir.open_child_root_no_xdev(name)?;
+        if protect::repository(target)?.is_some()
+            || projects::state_dir().is_some_and(|d| d.starts_with(target))
+            || child.metadata(".checkpoints")?.is_some()
+        {
+            return Err(error(
+                "builds/target",
+                "choose an external build directory outside repositories and state",
+            ));
+        }
+        let identity = identity(&path)?;
+        child.assert_path_binding(target)?;
+        if state.claims.iter().any(|c| {
+            c.released.is_none()
+                && (same_path(Path::new(&c.path), Path::new(&path)) || c.identity == identity)
+        }) {
+            return Err(error(
+                "builds/claimed",
+                "an agent already holds this target. Check ckpt builds list",
+            ));
+        }
+        let mut nonce = [0; 16];
+        // waits: the Linux-only build coordinator reads a kernel nonce.
+        fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let claim = Claim {
+            path,
+            identity,
+            checkout,
+            agent: agent.to_owned(),
+            id: format!("build-{:032x}", u128::from_le_bytes(nonce)),
+            started: stamp(SystemTime::now()),
+            released: None,
+        };
+        state
+            .claims
+            .retain(|c| !same_path(Path::new(&c.path), Path::new(&claim.path)));
+        state.claims.push(claim.clone());
+        Ok(claim)
+    })
+}
+
+fn release(id: &str) -> Result<Claim, CliError> {
+    Catalog::edit(|state| {
+        let record = state
+            .claims
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| {
+                error(
+                    "builds/unknown-claim",
+                    "claim no longer current. Check ckpt builds list",
+                )
+            })?;
+        // Preserve the original time on a retry. Release is always about this
+        // particular claim, even if its mount went away or its path was reused.
+        if record.released.is_none() {
+            record.released = Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|t| t.as_nanos().try_into().ok())
+                    .ok_or_else(|| {
+                        error(
+                            "builds/clock",
+                            "invalid release time, check the system clock",
+                        )
+                    })?,
+            );
+        }
+        Ok(record.clone())
+    })
+}
+
+fn launch(parsed: &ParsedArgs, c: &Claim) -> Result<i32, CliError> {
+    let (program, args) = parsed.rest.split_first().ok_or_else(usage)?;
+    if real(&c.path).is_err() || identity(&c.path)? != c.identity {
+        return Err(error(
+            "builds/changed",
+            format!("target changed before launch. Inspect claim {}", c.id),
+        ));
+    }
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .current_dir(&c.checkout)
+        .env("CARGO_TARGET_DIR", &c.path);
+    if parsed.flag_bool("json") {
+        command.stdout(std::io::stderr().as_fd().try_clone_to_owned()?);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        error(
+            "builds/spawn",
+            format!(
+                "could not start command ({e}). Check the target and release {} when done",
+                c.id
+            ),
+        )
+    })?;
+    let status = child.wait().map_err(|e| {
+        error(
+            "builds/wait",
+            format!(
+                "could not confirm exit ({e}). Claim {} remains active",
+                c.id
+            ),
+        )
+    })?;
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError> {
+    let (cmd, args) = parsed
+        .positional
+        .split_first()
+        .map_or(("list", &[][..]), |(c, a)| (c.as_str(), a));
+    let has_child = !parsed.rest.is_empty();
+    if (cmd != "scan" && (parsed.flag("idle").is_some() || parsed.flag_bool("sudo-scan")))
+        || (cmd == "run") != has_child
+    {
+        return Err(usage());
+    }
+    let mut exit = 0;
+    let mut lines = Vec::new();
+    let mut doc = JsonObject::from([("schema", 1.into())]);
+    match (cmd, args) {
+        ("list", []) => {
+            let state = Catalog::read()?;
+            doc = state.doc();
+            lines.push(format!("{} registered build parents", state.roots.len()));
+            for r in &state.roots {
+                lines.push(format!("  {:?}  for {:?}", r.path, r.project));
+            }
+            for c in &state.claims {
+                lines.push(format!(
+                    "  {}  {:?}  {:?}  {}  {:?}",
+                    if c.released.is_some() {
+                        "released"
+                    } else {
+                        "claimed"
+                    },
+                    c.agent,
+                    c.path,
+                    c.id,
+                    c.checkout
+                ));
+            }
+        }
+        ("add", [project, parent]) => {
+            let changed = add(project, parent)?;
+            doc.set("changed", changed.into());
+            lines.push(format!(
+                "Registered {parent:?} for {project:?}. Inspect with ckpt builds scan."
+            ));
+        }
+        ("remove", [parent]) => {
+            let changed = remove(parent)?;
+            doc.set("changed", changed.into());
+            lines.push(format!(
+                "Forgot build registration for {parent:?}. No files removed."
+            ));
+        }
+        ("scan", []) => {
+            let idle = stale::parse_age(parsed.flag("idle").unwrap_or("24h")).ok_or_else(usage)?;
+            let sudo = crate::ws_sudo_scan::sudo_scan_requested(parsed.flag_bool("sudo-scan"))?;
+            doc = inspect::scan(&Catalog::read()?, idle, sudo)?;
+            if inspect::incomplete(&doc) {
+                exit = 3
+            }
+            dashboard(&doc, &mut lines, true);
+        }
+        ("claim" | "run", [checkout, target, agent]) => {
+            let mut c = claim(checkout, target, agent)?;
+            if cmd == "run" {
+                exit = launch(parsed, &c)?;
+                c = release(&c.id)?;
+                doc.set("exit_code", i64::from(exit).into());
+                lines.push(format!("Released {} after child exit {exit}", c.id));
+            } else {
+                lines.push(format!(
+                    "Claimed {:?} for {:?}. Finish with ckpt builds release {}",
+                    c.path, c.agent, c.id
+                ));
+            }
+            doc.set("claim", c.value());
+        }
+        ("release", [id]) => {
+            let c = release(id)?;
+            doc.set("claim", c.value());
+            lines.push(format!("Released {}. No files removed.", c.id));
+        }
+        _ => return Err(usage()),
+    }
+    doc.set("action", cmd.into());
+    emit(parsed, &doc.into(), &lines, out)?;
+    Ok(exit)
+}

@@ -84,8 +84,30 @@ impl Refresh {
             ])));
         }
         for repo in &plan.projects {
+            let archives = archive::directory(&repo.project).and_then(|folder| {
+                if !folder.try_exists().ok()? {
+                    return Some(0);
+                }
+                let (items, partial) = recover::history(&folder, None, &mut Vec::new()).ok()?;
+                if partial {
+                    return None;
+                }
+                Some(items.as_array()?.len() as u64)
+            });
             projects.push(Value::from(JsonObject::from([
                 ("path", repo.project.dir.to_string_lossy().as_ref().into()),
+                (
+                    "history_records",
+                    if repo.errors.is_empty() {
+                        view::number(repo.history_count() as u64)
+                    } else {
+                        Value::Null
+                    },
+                ),
+                (
+                    "archive_receipts",
+                    archives.map_or(Value::Null, view::number),
+                ),
                 (
                     "errors",
                     Value::Array(repo.errors.iter().cloned().map(Value::from).collect()),

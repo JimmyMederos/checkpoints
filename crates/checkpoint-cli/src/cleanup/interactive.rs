@@ -138,6 +138,18 @@ impl<'a> Screen<'a> {
             match line.as_str() {
                 "q" | "quit" => return Ok(Next::Quit),
                 "r" => return Ok(Next::Refresh),
+                "b" => {
+                    writeln!(out, "Scanning registered external builds (review only)...")?;
+                    out.flush()?;
+                    let section = builds::live(opts)?;
+                    let mut lines = Vec::new();
+                    builds::dashboard(&section, &mut lines, true);
+                    for line in lines {
+                        writeln!(out, "{line}")?;
+                    }
+                    writeln!(out, "Press Enter for the worktree list.")?;
+                    continue;
+                }
                 cmd if cmd == "h" || cmd.starts_with("h ") => {
                     let mut history = Plan::scan(paths, opts, true)?;
                     if let Some(query) = cmd.strip_prefix("h ") {

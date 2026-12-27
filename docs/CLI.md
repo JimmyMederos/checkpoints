@@ -1668,6 +1668,27 @@ per line. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 
+## Coordinating external Cargo builds on Linux
+
+See [agent setup and the verdict table](AGENT-BUILDS.md). Each command
+accepts `--json` and returns schema 1 with an `action`.
+
+- `builds add <project> <parent>` and `builds remove <parent>` report
+  `changed`. Use the registered main checkout and a real external parent.
+- `builds list` reads `roots` and the last `claims` from private
+  `$XDG_STATE_HOME/ckpt/builds.json`. The default base is
+  `~/.local/state`. Records include local paths and agent labels.
+- `builds claim <checkout> <target> <agent>` returns `claim.claim_id`.
+  `builds release <claim-id>` returns the updated claim.
+  `builds run <checkout> <target> <agent> -- <command> [args...]` handles
+  both steps. Pass `--json` before `--` to reserve stdout for the JSON
+  receipt. Inspect `exit_code` for the child's result.
+- `builds scan [--idle <age>] [--sudo-scan]` reports `targets`, `errors`,
+  `incomplete`, `groups`, `allocated_bytes` and `review_bytes`. Rows give
+  project, path, agent, checkout, timestamps, Cargo evidence, process
+  evidence, sizes, verdict and reason. Exit 3 indicates partial results.
+  Registration changes during inspection invalidate the observations.
+
 ## Project registration and cleanup on Linux
 
 [The cleanup guide](CLEANUP-PLAN.md) covers the commands, estimates,
@@ -1687,6 +1708,10 @@ preview. All these commands support `--json`.
   Rows include `observed_at`, `reused`, `recommendation` (output, archive,
   quarantine, review or keep), `input_bytes`, `verdict` and reason codes.
   Never treat a saved recommendation as a selection ID.
+  When build parents are registered, `builds` holds a separate external
+  inventory with no selection IDs. A changed registration or claim can
+  leave this section stale while worktree observations remain available.
+  Project rows include history and archive receipt counts where known.
 - `cleanup --auto [--sudo-scan]` enables the read-only scan timer.
   `cleanup off` removes it. Both return `timer` and unit `files`.
 - `cleanup policy <project> --idle <age>` previews a

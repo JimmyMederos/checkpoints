@@ -2,6 +2,7 @@
 //! seen. A plan is disposable. Confirmation always observes the trees again.
 mod apply;
 mod archive;
+pub(crate) mod builds;
 mod context;
 mod interactive;
 mod plan;
@@ -202,7 +203,21 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     if let Some(query) = find {
         plan.filter_history(query);
     }
-    let (doc, lines, incomplete) = view::report(&plan, opts, history);
+    let (mut doc, mut lines, mut incomplete) = view::report(&plan, opts, history);
+    // Only the unscoped preview covers all account registrations. IDs,
+    // apply, history and policy remain strictly worktree operations.
+    if !history && paths.is_empty() && !output_only && !archive_output {
+        if let Value::Object(ref mut report) = doc {
+            builds::snapshot(report, opts)?;
+            builds::validate_snapshot(report)?;
+            if let Some(section) = report.get("builds").and_then(Value::as_object) {
+                let mut top = Vec::new();
+                builds::dashboard(section, &mut top, false);
+                lines.splice(0..0, top);
+                incomplete |= section.get("incomplete") == Some(&Value::Bool(true));
+            }
+        }
+    }
     emit(parsed, &doc, &lines, stdout)?;
     Ok(if incomplete { 3 } else { 0 })
 }
