@@ -22,6 +22,42 @@ tool. You can preview a cleanup, reclaim a finished workspace and bring
 it back later. Git keeps the commits, branches and staging area. Checkpoints
 does not back up `.git`.
 
+## Give it to your agent
+
+The agent runner requires a Linux 0.1.3 candidate (rc.3 or later).
+The published 0.1.2 supports cleanup previews without the runner.
+
+Extract the Linux archive somewhere your agent can access. From a
+trusted checkout, launch your usual agent through the downloaded binary.
+For example, to run Codex, use
+
+```sh
+/path/to/ckpt agent run --register -- codex
+```
+
+For a Rust project, add `--allocate` before `--` to get a private Cargo
+target without choosing a directory (rc.4 or later). Use rc.5 or later
+to also catch known cross-checkout reuse of an assigned target.
+
+This remembers the project and reserves the checkout before Codex starts.
+The runner finishes the session when the job exits. If background work
+survives or the runner is interrupted, check `ckpt agent list` before
+releasing anything. No agent configuration or service is required.
+
+Already inside an agent? Send one line with the actual path and your task.
+
+> Use Checkpoints for this repo. Follow `/path/to/checkpoints/SKILL.md` before editing.
+
+Already installed the command? Tell your agent to run `ckpt agent` and
+follow the instructions it prints. Both routes use the
+[same guide](skills/checkpoints/SKILL.md).
+
+The agent registers this project once and holds a session while it works.
+The session protects the checkout from Checkpoints cleanup. It makes no
+backup and grants no permission to delete files. For subsequent tasks,
+keep the line in your agent's project instructions or repeat it in the
+task. [How sessions work](docs/AGENT-SESSIONS.md)
+
 ## Find space without setting up backups
 
 Linux, experimental. Run `ckpt` in a Git
@@ -30,11 +66,71 @@ repository, even if every worktree was created by another tool.
 ```sh
 ckpt cleanup .                       # inspect this project once
 ckpt projects add ~/src/api ~/src/web
-ckpt cleanup                         # discover their current worktrees
+ckpt cleanup                         # one screen with review options and risks
+ckpt cleanup plan                    # inspect each worktree and its exclusions
 ckpt cleanup -i                      # sort, inspect and select at a terminal
 ckpt cleanup -i --output-only        # keep worktrees, remove detected output
+ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
+
+Try the overview on a disposable project with
+`CKPT_BIN=ckpt scripts/demo-cleanup.sh --overview`. This works over SSH
+without a terminal. The fixture checks that the preview leaves a staged
+draft, a later edit, an ignored setting and a handoff note intact.
+
+**For an agent working in an existing checkout**, start a session in that
+checkout. Keep the returned ID until the last writer stops.
+
+```sh
+ckpt agent start --agent ui-42 --task "Fix keyboard navigation" --json
+ckpt agent status
+ckpt agent finish "$session_id"       # use session.session_id from start
+```
+
+A [session](docs/AGENT-SESSIONS.md) protects the checkout from cleanup.
+Finishing ends that protection. It leaves the files and Git history alone.
+See the [agent instructions](skills/checkpoints/SKILL.md) for automation.
+
+**For concurrent Cargo builds**, run this in each trusted checkout.
+
+```sh
+ckpt agent run --register --allocate -- cargo test
+```
+
+Each job gets its own external target. The next run in that checkout
+can reuse compiled output. Other checkouts get empty directories.
+To put builds on a specific drive, set a default once from the registered
+main checkout. After that, ordinary agent runs allocate automatically.
+
+```sh
+mkdir -p ~/builds/app
+ckpt builds add . ~/builds/app --allocate
+ckpt agent run -- codex
+ckpt builds scan
+```
+
+Existing discovery registrations stay read-only unless you opt in.
+[Upgrade agents and timers together](docs/AGENT-BUILDS.md#upgrading-the-account-catalog).
+See [build allocation](docs/AGENT-BUILDS.md) for overrides and reuse
+rules. After release and a day of inactivity, `ckpt builds plan <target>`
+can preview a [verified archive](docs/BUILD-RECLAIM.md).
+
+**For a headless Linux box**, register the projects once, then run these
+commands from any directory. The following features require the current
+source build.
+
+```sh
+ckpt cleanup scan                    # save a ranked report now
+ckpt cleanup --auto                  # optional low-priority systemd scans
+ckpt cleanup status                  # read the last report, even over SSH
+ckpt cleanup off                     # stop scheduled scans
+```
+
+The timer only gathers information. The report separates detected output,
+archive input and space that could become available after quarantine and
+purge. It contains no permissions to remove files. Read about
+[background scans and the separate opt-in quarantine policy](docs/CLEANUP-PLAN.md#headless-linux).
 
 On Windows and macOS, run `ckpt cleanup inventory .` to see linked
 worktrees and logical file sizes. Only Linux offers cleanup decisions.
@@ -47,13 +143,18 @@ main checkout out of cleanup.
 In `ckpt cleanup -i`, type a row number to see its full path, working
 changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or
 `q` to quit. Nothing starts selected. Stop writers before you confirm.
-You can also use the `cleanup apply` commands from a plain preview.
-Use `suggest` to mark released worktrees with output and no work to review.
+You can also review the `cleanup apply` commands in `ckpt cleanup plan`.
+Type `merged` to see clean worktrees whose commits are already in the main
+checkout’s history. In that view, `s page` marks just the visible merged
+handoffs for review. Use `suggest` for released worktrees with output.
 Only the selected worktrees enter quarantine. In output-only mode they
 stay in place, with no backup or quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes
 immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
+For custom-excluded Cargo binaries, `--archive-output` verifies private
+gzip copies before removing individual originals. Use `ckpt cleanup history`
+to find the archives and a `ckpt cleanup recover` command for each one.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).
 
 Try [the disposable demo](scripts/demo-cleanup.sh) on Linux with

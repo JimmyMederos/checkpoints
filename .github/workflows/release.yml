@@ -2,9 +2,8 @@
 # `ckpt-holder-scan`) for each platform, smoke-test each one on the runner
 # that built it, and publish them with the installers and a SHA256SUMS file.
 #
-# A `v*` tag publishes a GitHub release (docs/RELEASING.md). A pull request
-# that touches this workflow or the installers, and a manual run, build and
-# smoke-test everything but publish nothing.
+# A `v*` tag publishes a GitHub release (docs/RELEASING.md). Manual runs
+# and pull requests matching the paths below only build and test.
 #
 # Hosted runners only. Actions are pinned by commit, like ci.yml.
 name: release
@@ -15,6 +14,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - scripts/check-linux-candidate.py
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/test-install-rollback.ps1
@@ -127,7 +127,13 @@ jobs:
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage"
           cp "target/$TARGET/dist/ckpt$exe" "target/$TARGET/dist/checkpoint-recover$exe" "$stage/"
-          if [ "$RUNNER_OS" = Linux ]; then cp "target/$TARGET/dist/ckpt-holder-scan" "$stage/"; fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            mkdir -p "$stage/docs" "$stage/skills/checkpoints"
+            cp "target/$TARGET/dist/ckpt-holder-scan" skills/checkpoints/SKILL.md "$stage/"
+            cp skills/checkpoints/SKILL.md "$stage/skills/checkpoints/"
+            cp docs/{AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,CLI}.md "$stage/docs/"
+            "$stage/ckpt" agent | cmp - "$stage/SKILL.md"
+          fi
           cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
           cd "$RUNNER_TEMP"
           if [ "${{ matrix.archive }}" = zip ]; then
@@ -143,6 +149,15 @@ jobs:
           if command -v sha256sum > /dev/null; then sha256sum "$file" > "$name.sha256sums"; else shasum -a 256 "$file" > "$name.sha256sums"; fi
           echo "file=$RUNNER_TEMP/$file" >> "$GITHUB_OUTPUT"
           echo "sums=$RUNNER_TEMP/$name.sha256sums" >> "$GITHUB_OUTPUT"
+      - name: Linux archive acceptance
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          python3 scripts/check-linux-candidate.py "${{ steps.package.outputs.file }}" --sums "${{ steps.package.outputs.sums }}"
       - name: Installer test (unpublished archive)
         if: runner.os != 'Windows'
         shell: bash

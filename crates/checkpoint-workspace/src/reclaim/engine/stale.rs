@@ -136,6 +136,15 @@ impl Run<'_> {
                 "ws/stale-changed",
             ));
         }
+        // A custom rule may match an output directory created after the
+        // initial plan. Only the final walk decides what could be removed.
+        if self.clean_only && settled.known.has_ignored_roots() {
+            return Err(self.undo_rename_as(
+                &trash,
+                "excluded output appeared while the tree was moving into quarantine",
+                "ws/stale-changed",
+            ));
+        }
         // Step 3: look again, now that no new process can open the tree by
         // its old path. (Its change time is not looked at: the move itself
         // changed it.)
@@ -312,6 +321,34 @@ pub fn quarantine(
     plan: Plan,
     stale: &StaleOptions,
 ) -> Result<ReclaimReport, CheckpointError> {
+    start(registry, ident, plan, stale, false)
+}
+
+/// Start a new quarantine without any permission to free ignored output.
+pub fn quarantine_clean(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    plan: Plan,
+    stale: &StaleOptions,
+) -> Result<ReclaimReport, CheckpointError> {
+    if !matches!(&plan, Plan::Fresh(p) if !p.resumed_in_place && p.status.as_ref().is_some_and(|s| s.classification.ignored_roots.is_empty()))
+    {
+        return Err(refusal(
+            "ws/stale-changed",
+            "expected a fresh worktree with no excluded output",
+            JsonObject::new(),
+        ));
+    }
+    start(registry, ident, plan, stale, true)
+}
+
+fn start(
+    registry: &Registry,
+    ident: &StoreIdentity,
+    plan: Plan,
+    stale: &StaleOptions,
+    clean_only: bool,
+) -> Result<ReclaimReport, CheckpointError> {
     match plan {
         Plan::Fresh(plan) => {
             if let Some(blocker) = plan.blockers.first() {
@@ -327,6 +364,7 @@ pub fn quarantine(
             registry.gate(&[&plan.record.workspace_id])?;
             let mut run = Run::new(registry, ident, &plan.record, &plan.op);
             run.stale = Some(stale.clone());
+            run.clean_only = clean_only;
             run.fresh(&plan)
         }
         Plan::Resume(resume)

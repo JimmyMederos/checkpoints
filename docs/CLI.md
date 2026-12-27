@@ -1668,6 +1668,63 @@ per line. A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 
+## Agent sessions on Linux
+
+[Agent sessions](AGENT-SESSIONS.md) use the same private state as build
+claims. All forms accept `--json`.
+
+- `agent` prints the bundled instructions without reading the project
+  or account. With `--json`, the fields are `schema`, `action`,
+  `executable` and `instructions`.
+- `agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]`
+  wraps one foreground job. Use `--json` before `--` for a receipt with
+  `exit_code`, `release_pending` and `pending_reason`. Child output then
+  goes to stderr. Run and start both accept `--agent` and `--target`,
+  recognize approved Cargo environment paths, and report `target_source`.
+  `--register` persists the project even if the command fails to launch.
+  On either command, `--allocate` overrides the Cargo environment and
+  selects an isolated target from the configured parent or private cache.
+  `target_source` reports `allocated` or `reused`. With no flag, a configured
+  parent applies only when there is no assigned target. `--no-allocate`
+  skips the default for one job.
+- `agent start [--register] --task <text> [--agent <name>] [--target <dir>] [<checkout>]`
+  returns `session.session_id`, `env`, Git evidence, `status_argv` and
+  `finish_argv`. These argument arrays use the running executable's path
+  when available, so they work without a PATH change.
+- `agent status [<id>]` inspects one session. `agent list` lists sessions.
+- `agent finish [<id>]` ends this session and its optional build claim.
+  Automation must pass the ID or set `CKPT_AGENT_SESSION`. A terminal
+  can confirm the current session. Finish does not release a workspace.
+
+## Coordinating external Cargo builds on Linux
+
+See [agent setup and the verdict table](AGENT-BUILDS.md). Each command
+accepts `--json` and returns schema 1 with an `action`.
+
+- `builds add <project> <parent>` and `builds remove <parent>` report
+  `changed`. Use the registered main checkout and a real external parent.
+  On add, `--allocate` designates a default parent for the project.
+  `--no-allocate` turns off the default without forgetting the parent.
+  Both add and list report `allocate`.
+- `builds list` reads `roots` and the last `claims` from private
+  `$XDG_STATE_HOME/ckpt/builds.json`. The default base is
+  `~/.local/state`. Records include local paths and agent labels.
+- `builds claim <checkout> <target> <agent>` returns `claim.claim_id`.
+  `builds release <claim-id>` returns the updated claim.
+  `builds run <checkout> <target> <agent> -- <command> [args...]` handles
+  both steps. Pass `--json` before `--` to reserve stdout for the JSON
+  receipt. Inspect `exit_code` for the child's result and
+  `release_pending` for a claim that still needs review.
+- `builds scan [--idle <age>] [--sudo-scan]` reports `targets`, `errors`,
+  `incomplete`, `groups`, `allocated_bytes` and `review_bytes`. Rows give
+  project, path, agent, checkout, timestamps, Cargo evidence, process
+  evidence, sizes, verdict and reason. Exit 3 indicates partial results.
+  Registration changes during inspection invalidate the observations.
+- `builds plan <target> [--idle <age>] [--sudo-scan]` checks a released
+  target and returns a build-specific `selection` and `apply_argv`.
+  `builds apply <target> <id> --yes` rechecks with the same options and
+  archives eligible files. See [recovery and limits](BUILD-RECLAIM.md).
+
 ## Project registration and cleanup on Linux
 
 [The cleanup guide](CLEANUP-PLAN.md) covers the commands, estimates,
@@ -1675,9 +1732,39 @@ handoff and recovery. They use the default store under each main checkout.
 `--store` does not apply to these commands. All noninteractive forms accept
 `--json`.
 
+[Headless inventory](CLEANUP-PLAN.md#headless-linux) is separate from a live
+preview. All these commands support `--json`.
+
+- `cleanup scan [--fresh] [--idle <age>] [--sudo-scan]` refreshes the
+  registered projects' private report. `cleanup status` reads it offline.
+  Both report schema 1, `inspected_at`, `finished_at`, `age_seconds`,
+  `timer_installed`, `incomplete`, `stale`, `inspected`, `reused`, `projects`,
+  `worktrees` and `totals`. Exit 3 includes usable partial or stale data.
+  Exit 1 with `cleanup/no-report` calls for an initial or replacement scan.
+  Rows include `observed_at`, `reused`, `recommendation` (output, archive,
+  quarantine, review or keep), `input_bytes`, `verdict` and reason codes.
+  Never treat a saved recommendation as a selection ID.
+  When build parents are registered, `builds` holds a separate external
+  inventory with no selection IDs. A changed registration or claim can
+  leave this section stale while worktree observations remain available.
+  Project rows include history and archive receipt counts where known.
+- `cleanup --auto [--sudo-scan]` enables the read-only scan timer.
+  `cleanup off` removes it. Both return `timer` and unit `files`.
+- `cleanup policy <project> --idle <age>` previews a
+  [recorded-release rule](CLEANUP-PLAN.md#optional-quarantine-policy).
+  It requires at least 24 hours and accepts `--sudo-scan`. Inspect `matches`
+  and `incomplete`. With `--yes`, a nonempty eligible set returns the
+  ordinary apply document with `policy: true`. An incomplete project
+  returns 3 without applying anything.
+- `cleanup recover <archive-dir> <new-directory>` recovers verified
+  executables. It returns `archive`, `worktree`, `destination`, `files`
+  and `original_bytes`. History lists available receipts in each project's
+  `archives`. A complete receipt includes `recovery_argv`. Verification of
+  gzip members happens during recovery.
+
 `ckpt cleanup -i [<dir>...]` (also `--interactive`) is a
 [terminal reviewer](CLEANUP-PLAN.md#review-worktrees-in-the-terminal).
-It accepts `--idle`, `--output-only` and `--sudo-scan`. Combining it with a subcommand,
+It accepts `--idle`, `--sudo-scan` and either `--output-only` or `--archive-output`. Combining it with a subcommand,
 `--json`, `--root`, `--handoff` or `--yes` is a usage error, as is redirecting
 standard input or output. Quitting an incomplete preview returns 3.
 After confirmation the usual apply results and exit codes apply.
@@ -1690,6 +1777,19 @@ and `custom_excluded_bytes` separate from detected output. Blockers can
 overlap. Apply returns `filesystems` with measured `available_before`,
 `available_after` and signed `change_bytes` (null for unknown). Concurrent
 activity affects these readings. Output-only success is `output_removed`.
+
+Use `--archive-output` on both preview and apply to [archive excluded
+Cargo executables](CLEANUP-PLAN.md#archive-excluded-cargo-executables).
+Check `archive_output`, `evidence.archive_files` and
+`evidence.archive_input_bytes`. The total `selectable_archive_input_bytes`
+counts allocated input blocks before compression. The project field
+`archive_directory` names the private archive root in this mode and in
+history when it exists. Successful actions return `output_archived` and
+an `archive` object matching the stored manifest. Each file includes
+`source`, `gzip`, `sha256`, `mode`, sizes and `unpack_argv` for recovering
+a copy in the private folder. The original worktree is never the unpack
+destination. The archive location is bound to the selection. Use the
+same state directory when reviewing, applying and looking up archives.
 
 On Linux an optional `--context <absolute-file>` for plan, interactive
 review and apply supplies [session and pull request observations](CLEANUP-PLAN.md#agent-and-pull-request-context)
@@ -1717,7 +1817,7 @@ use `--root` for each group. Present partial results even on a nonzero exit.
   A stale or ambiguous selection refuses the batch with `cleanup/changed`
   before any write. A missing handoff gives `cleanup/handoff-required`.
   Once execution starts, inspect `actions` even on failure. A successful
-  row has `result` equal to `quarantined`, a verification receipt and
+  quarantine row has `result` equal to `quarantined`, a verification receipt and
   recovery arguments. A stopped row includes a code and message.
 - `cleanup history [<dir>...]` reads the registry. Its `receipts` may
   include `move_back_argv`, `restore_preview_argv` and `recovery_argv`.
@@ -3285,10 +3385,11 @@ an installed helper by rebuilding and reinstalling it with the commands printed 
 
 `CKPT_SUDO_SCAN=1` in the environment is a standing opt-in to `--sudo-scan`
 for the verbs that scan for holders (`ws new --recycle`, `--recycle-from`,
-`--continue` of an interrupted recycle, and `ws reclaim --stale`), on Linux
-only. Unset, empty or `0` leaves it off; any other value is refused by those
-verbs (`cli/usage`, exit 2) and ignored by every other verb (`--abandon`, a
-plain `ws new`, `ws reclaim <workspace>`). `--sudo-scan` on the command line
+`--continue` of an interrupted recycle, `ws reclaim --stale` and
+`cleanup` preview, interactive review and apply) on Linux. Unset, empty
+or `0` leaves it off. These verbs refuse other values (`cli/usage`, exit 2).
+Other operations including `cleanup history`, `cleanup inventory`, `--abandon`,
+plain `ws new` and `ws reclaim <workspace>` ignore the setting. `--sudo-scan` on the command line
 wins over the variable, even over a value that would be refused. sudo is never run
 without the flag or this variable, and with either it is only ever
 `sudo -n` (no password prompt) of the trusted helper. Set it once

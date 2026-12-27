@@ -4,6 +4,7 @@ use super::*;
 use checkpoint_format::{canonical_bytes, sha256_hex, RecordId};
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_history::StoreReader;
+use checkpoint_workspace::activity;
 use std::fs;
 
 mod scan;
@@ -18,6 +19,8 @@ pub(super) struct Repo {
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub ownership_key: String,
+    pub history_find: Option<String>,
     pub context: Option<context::Source>,
     pub projects: Vec<Repo>,
     pub unavailable: Vec<(String, String)>,
@@ -49,6 +52,13 @@ pub(super) struct Row {
 }
 
 impl Repo {
+    pub(super) fn history_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| registry::is_history(&r.state))
+            .count()
+    }
+
     pub(super) fn discover(project: Project, history: bool) -> Self {
         let mut errors = Vec::new();
         let mut records = Vec::new();
@@ -98,7 +108,32 @@ impl Repo {
     }
 }
 
+fn ownership_changed() -> CliError {
+    error(
+        "cleanup/changed",
+        "build or agent ownership changed. Review a new cleanup plan",
+    )
+}
+
 impl Plan {
+    // Don't publish a preview assembled across different ownership states.
+    pub fn check_ownership_key(&self) -> Result<(), CliError> {
+        if builds::ownership()?.1 != self.ownership_key {
+            return Err(ownership_changed());
+        }
+        Ok(())
+    }
+
+    // Called with the checkout locked. Claim and session writers take the
+    // same lock before publishing ownership. A release alone is no handoff.
+    pub fn recheck_ownership(&self, tree: &Path) -> Result<(), CliError> {
+        let (active, key) = builds::ownership()?;
+        if key != self.ownership_key || active.iter().any(|owner| owner.matches(tree)) {
+            return Err(ownership_changed());
+        }
+        Ok(())
+    }
+
     pub fn incomplete(&self) -> bool {
         !self.unavailable.is_empty()
             || self.projects.iter().any(|p| !p.errors.is_empty())
@@ -109,6 +144,7 @@ impl Plan {
     /// receipt matches. A missing store must never look like empty history.
     pub fn filter_history(&mut self, query: &str) {
         let query = query.trim().to_lowercase();
+        self.history_find = Some(query.clone());
         self.rows.retain(|r| {
             r.unknown()
                 || [
@@ -178,6 +214,10 @@ impl Row {
         });
     }
 
+    fn claimed(&self) -> bool {
+        self.reasons.iter().any(|r| r.code == "cleanup/claimed")
+    }
+
     pub fn unknown(&self) -> bool {
         self.reasons.iter().any(|r| r.unknown)
     }
@@ -186,6 +226,11 @@ impl Row {
     }
     pub fn output_bytes(&self) -> u64 {
         self.facts.as_ref().map_or(0, |f| f.output_bytes)
+    }
+    pub fn archive_bytes(&self) -> u64 {
+        self.facts
+            .as_ref()
+            .map_or(0, |f| f.binaries.iter().map(|b| b.allocated).sum())
     }
     pub fn allocated(&self) -> u64 {
         self.facts.as_ref().map_or(0, |f| f.allocated_bytes)
@@ -221,6 +266,9 @@ impl Row {
 
     // Suggestions rank evidence. They never decide which trees may be selected.
     pub fn assessment(&self) -> &'static str {
+        if self.claimed() {
+            return "active";
+        }
         let Some(f) = &self.facts else {
             return "unavailable";
         };
@@ -250,11 +298,23 @@ impl Row {
         }
     }
 
+    /// An owner may want to review these together. No files are excluded,
+    /// and the checked-out commit is already in the main checkout's history.
+    pub fn merged_handoff(&self) -> bool {
+        self.verdict() == "handoff_required"
+            && self.assessment() == "likely_finished"
+            && self.facts.as_ref().is_some_and(|f| {
+                f.merged == Some(true) && f.unpushed == Some(0) && f.excluded.is_empty()
+            })
+            && !self.signals.pulls.iter().any(|(_, state)| state == "OPEN")
+    }
+
     /// Only the owner can release a workspace. A clean-looking diff, age or
     /// remote branch never substitutes for that decision.
     pub fn recommended(&self) -> bool {
         self.verdict() == "candidate"
             && self.output_bytes() > 0
+            && self.facts.as_ref().is_some_and(|f| f.tracked_stores == 0)
             && self.assessment() == "likely_finished"
             && !self.signals.pulls.iter().any(|(_, state)| state == "OPEN")
     }
@@ -308,6 +368,7 @@ impl Row {
         at: &protect::Listed,
         tree: &Path,
         opts: Options,
+        report: bool,
     ) {
         if !repo.errors.is_empty() {
             self.problem("cleanup/store", "resolve the project errors before cleanup");
@@ -353,13 +414,14 @@ impl Row {
         if at.head.is_none() {
             self.problem("cleanup/no-head", "no Git commit was reported");
         }
-        let facts = match inventory::inspect(&repo.project, tree) {
-            Ok(f) => f,
-            Err(why) => {
-                self.problem("cleanup/inspection", why);
-                return;
-            }
-        };
+        let facts =
+            match inventory::inspect_mode(&repo.project, tree, opts.archive_output || report) {
+                Ok(f) => f,
+                Err(why) => {
+                    self.problem("cleanup/inspection", why);
+                    return;
+                }
+            };
         for why in &facts.unknown {
             self.problem("cleanup/incomplete", why.clone());
         }
@@ -371,6 +433,12 @@ impl Row {
         }
         if facts.untracked_excluded > 0 {
             self.block("ws/untracked-ignored", "an exclusion covers untracked files that Git does not ignore. Review the excluded directory first");
+        }
+        if opts.archive_output && facts.binaries.is_empty() {
+            self.block(
+                "cleanup/no-archive",
+                "no eligible custom-excluded Cargo executables",
+            );
         }
         if opts.output_only && facts.output_bytes == 0 {
             self.block("cleanup/no-output", "no measured build output to remove");
@@ -390,7 +458,7 @@ impl Row {
                 ),
             );
         }
-        if facts.custom && !facts.excluded.is_empty() {
+        if facts.custom && !facts.excluded.is_empty() && facts.binaries.is_empty() {
             self.block(
                 "cleanup/exclusions",
                 "custom rules exclude files. Review them before using workspace tools",
@@ -426,7 +494,7 @@ impl Row {
         if let Some(r) = self
             .record
             .as_ref()
-            .filter(|_| !self.unknown() && !facts.nested && marked)
+            .filter(|_| !self.unknown() && !self.claimed() && !facts.nested && marked)
         {
             let judged = stale::judge(registry, r, opts.idle, true, opts.sudo_scan, now);
             if judged.ended_session.is_some() {
@@ -440,20 +508,7 @@ impl Row {
                     .then_some(activity.unreadable_processes.len());
             }
             self.include(judged.reasons);
-        } else if opts.sudo_scan && !self.unknown() && !facts.nested {
-            let (activity, reasons) = stale::activity_checks(registry, tree, opts.idle, true, now);
-            self.held = activity.holders.len();
-            self.unreadable = activity
-                .process_scan
-                .then_some(activity.unreadable_processes.len());
-            self.include(reasons);
         } else {
-            if self.held > 0 {
-                self.block("stale/in-use", "processes still hold the tree");
-            }
-            if self.unreadable != Some(0) && !opts.sudo_scan {
-                self.problem("stale/process-unreadable", "process inspection incomplete");
-            }
             match self.idle {
                 None => self.problem(
                     "cleanup/clock",
@@ -471,8 +526,45 @@ impl Row {
                 "a session is recorded. Inspect with ckpt ws list",
             );
         }
+        self.facts = Some(facts);
+    }
+
+    // Run privileged checks serially, only for processes the shared preview
+    // could not inspect. The executor still gathers new evidence under lock.
+    fn finish(
+        &mut self,
+        repo: &Repo,
+        pending: &activity::Activity,
+        opts: Options,
+        ownership_key: &str,
+    ) {
+        if self.facts.is_none() || self.claimed() {
+            return;
+        }
+        if self.ownership != "managed" {
+            // A positive blocker needs no privileged follow-up. Still report
+            // the number of unresolved processes in the evidence.
+            let skip = opts.sudo_scan && (self.held > 0 || !self.reasons.is_empty());
+            if opts.sudo_scan && !skip && self.unreadable.is_some_and(|n| n > 0) {
+                let mut retry = pending.clone();
+                if let Err(why) = activity::rescan_with_sudo(Path::new(&self.path), &mut retry) {
+                    self.problem("stale/sudo-scan-failed", why);
+                }
+                self.held += retry.holders.len();
+                self.unreadable = Some(retry.unreadable_processes.len());
+            }
+            if self.held > 0 {
+                self.block("stale/in-use", "processes still hold the tree");
+            }
+            if !skip && self.unreadable != Some(0) {
+                self.problem("stale/process-unreadable", "process inspection incomplete");
+            }
+        }
         if self.reasons.is_empty() {
-            self.selection = self.id(repo, &facts, opts);
+            self.selection = self
+                .facts
+                .as_ref()
+                .and_then(|f| self.id(repo, f, opts, ownership_key));
             if self.selection.is_none() {
                 self.problem(
                     "cleanup/identity",
@@ -482,7 +574,6 @@ impl Row {
                 self.block("cleanup/handoff-required", "requires handoff by the owner");
             }
         }
-        self.facts = Some(facts);
     }
 
     fn include(&mut self, reasons: Vec<stale::Reason>) {
@@ -507,17 +598,28 @@ impl Row {
         }
     }
 
-    fn id(&self, repo: &Repo, facts: &inventory::Facts, opts: Options) -> Option<String> {
+    fn id(
+        &self,
+        repo: &Repo,
+        facts: &inventory::Facts,
+        opts: Options,
+        ownership_key: &str,
+    ) -> Option<String> {
         let record = self.record.as_ref().map_or(Value::Null, Record::to_json);
         let payload = Value::Array(vec![
             Value::from(repo.project.common.to_string_lossy().as_ref()),
             Value::from(self.path.as_str()),
             Value::from(facts.fingerprint.as_str()),
             Value::from(self.ownership),
+            Value::from(ownership_key),
             Value::from(self.released.unwrap_or_default()),
             Value::from(opts.idle.as_secs().to_string()),
             Value::Bool(opts.sudo_scan),
-            Value::Bool(opts.output_only),
+            if opts.archive_output {
+                Value::from(archive::directory(&repo.project)?.to_str()?)
+            } else {
+                Value::Bool(opts.output_only)
+            },
             record,
         ]);
         let hash = sha256_hex(&canonical_bytes(&payload).ok()?);

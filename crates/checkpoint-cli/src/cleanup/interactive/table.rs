@@ -16,6 +16,11 @@ impl Screen<'_> {
                 });
                 "space"
             }
+            "merged" => {
+                self.order
+                    .sort_unstable_by_key(|&i| (!rows[i].merged_handoff(), i));
+                "merged"
+            }
             "idle" => {
                 self.order
                     .sort_unstable_by_key(|&i| (Reverse(rows[i].idle), i));
@@ -42,34 +47,77 @@ impl Screen<'_> {
         for row in &self.plan.rows {
             if let Some(f) = &row.facts {
                 total.add(row, f);
-                peak = peak.max(f.output_bytes);
+                peak = peak.max(if self.archive_output {
+                    row.archive_bytes()
+                } else {
+                    f.output_bytes
+                });
             }
         }
         writeln!(
             out,
-            "\n{}   {} measured   {} on disk   {} detected output",
+            "\n{}   {} measured   {} on disk   {} {}",
             self.style("1", "WORKTREE CLEANUP"),
             total.measured,
             bytes(total.allocated as f64),
-            bytes(total.output as f64)
+            bytes(if self.archive_output {
+                total.custom
+            } else {
+                total.output
+            } as f64),
+            if self.archive_output {
+                "custom exclusions"
+            } else {
+                "detected output"
+            }
         )?;
+        let count = |verdict| {
+            self.plan
+                .rows
+                .iter()
+                .filter(|r| r.verdict() == verdict)
+                .count()
+        };
         writeln!(
             out,
-            "Ready output {}   Handoff required {}   Minimum idle {}",
-            bytes(total.eligible as f64),
-            bytes(total.handoff as f64),
+            "{} released   {} need handoff   Minimum idle {}",
+            count("candidate"),
+            count("handoff_required"),
             age(opts.idle)
         )?;
-        if self.output_only {
+        if !self.output_only && total.later > 0 {
+            writeln!(
+                out,
+                "All selectable trees   {} to save   Up to {} after separate purge",
+                bytes(total.rescue as f64),
+                bytes(total.later as f64)
+            )?;
+        }
+        let merged = self.plan.rows.iter().filter(|r| r.merged_handoff()).count();
+        if merged > 0 {
+            writeln!(
+                out,
+                "merged   Show {merged} clean handoffs in the main checkout's history first"
+            )?;
+            if self.sort == "merged" {
+                writeln!(
+                    out,
+                    "s page   Mark only visible Merged rows for owner review"
+                )?;
+            }
+        }
+        if self.archive_output {
+            writeln!(out, "ARCHIVE   {} eligible before compression. Verify gzip copies, then remove originals.", bytes(total.archive as f64))?;
+        } else if self.output_only {
             writeln!(
                 out,
                 "OUTPUT ONLY   Keep each worktree. No rescue or quarantine."
             )?;
         }
-        if total.custom != 0 {
+        if !self.archive_output && total.custom != 0 {
             writeln!(
                 out,
-                "{} in custom exclusions kept for manual review.",
+                "{} in custom exclusions kept. Try --archive-output for Cargo binaries.",
                 bytes(total.custom as f64)
             )?;
         }
@@ -117,11 +165,15 @@ impl Screen<'_> {
                 };
                 let (size, output, bar) = match &row.facts {
                     Some(f) => {
-                        let n = (u128::from(f.output_bytes) * 6).div_ceil(u128::from(peak.max(1)))
-                            as usize;
+                        let output = if self.archive_output {
+                            row.archive_bytes()
+                        } else {
+                            f.output_bytes
+                        };
+                        let n = (u128::from(output) * 6).div_ceil(u128::from(peak.max(1))) as usize;
                         (
                             bytes(f.allocated_bytes as f64),
-                            bytes(f.output_bytes as f64),
+                            bytes(output as f64),
                             format!("{}{}", "█".repeat(n), "·".repeat(6 - n)),
                         )
                     }
@@ -165,7 +217,7 @@ impl Screen<'_> {
         }
         writeln!(
             out,
-            "s 1,2 toggle   x clear   a review   h history   r rescan   Enter list   q quit"
+            "s 1,2 toggle  x clear  a review  b builds  h history  r rescan  Enter list  q quit"
         )
     }
 
@@ -197,6 +249,14 @@ impl Screen<'_> {
                 totals.add(row, f);
             }
         }
+        if self.archive_output {
+            return writeln!(
+                out,
+                "\n{} selected  ·  {} before compression  ·  keep worktrees",
+                self.selected.len(),
+                bytes(totals.archive as f64)
+            );
+        }
         if self.output_only {
             return writeln!(
                 out,
@@ -220,6 +280,7 @@ fn decision(row: &Row) -> (&'static str, &'static str) {
     let edits = row.assessment() == "review_work";
     match row.verdict() {
         "candidate" => ("32", if edits { "Ready + work" } else { "Ready" }),
+        "handoff_required" if row.merged_handoff() => ("33", "Merged · handoff"),
         "handoff_required" => ("33", if edits { "Handoff + work" } else { "Handoff" }),
         "cannot_tell" => ("33", "Unknown"),
         "in_progress" => ("36", "History"),

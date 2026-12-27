@@ -25,7 +25,8 @@ pub(super) fn run(
         out.flush()?;
         let plan = scan(paths, opts, out)?.with_context(parsed)?;
         let mut screen = Screen::new(&plan, color);
-        screen.output_only = opts.output_only;
+        screen.output_only = opts.output_only || opts.archive_output;
+        screen.archive_output = opts.archive_output;
         if let Some(ids) = picks.take() {
             screen.preselect(ids)?;
             writeln!(
@@ -45,7 +46,7 @@ pub(super) fn run(
                 writeln!(out, "Rechecking the selection...")?;
                 out.flush()?;
                 let fresh = scan(paths, opts, out)?.with_context(parsed)?;
-                return execute(parsed, out, &fresh, &ids, opts);
+                return execute(parsed, out, &fresh, &ids, opts, Approval::Selection);
             }
         }
     }
@@ -89,6 +90,7 @@ struct Screen<'a> {
     selected: BTreeSet<usize>,
     color: bool,
     output_only: bool,
+    archive_output: bool,
 }
 
 impl<'a> Screen<'a> {
@@ -101,6 +103,7 @@ impl<'a> Screen<'a> {
             selected: BTreeSet::new(),
             color,
             output_only: false,
+            archive_output: false,
         }
     }
 
@@ -135,6 +138,18 @@ impl<'a> Screen<'a> {
             match line.as_str() {
                 "q" | "quit" => return Ok(Next::Quit),
                 "r" => return Ok(Next::Refresh),
+                "b" => {
+                    writeln!(out, "Scanning registered external builds (review only)...")?;
+                    out.flush()?;
+                    let section = builds::live(opts)?;
+                    let mut lines = Vec::new();
+                    builds::dashboard(&section, &mut lines, true);
+                    for line in lines {
+                        writeln!(out, "{line}")?;
+                    }
+                    writeln!(out, "Press Enter for the worktree list.")?;
+                    continue;
+                }
                 cmd if cmd == "h" || cmd.starts_with("h ") => {
                     let mut history = Plan::scan(paths, opts, true)?;
                     if let Some(query) = cmd.strip_prefix("h ") {
@@ -152,9 +167,19 @@ impl<'a> Screen<'a> {
                     writeln!(out, "No more pages in that direction.")?;
                     continue;
                 }
-                "space" | "idle" | "ready" => {
+                "space" | "idle" | "ready" | "merged" => {
                     self.sort_by(&line);
                     self.page = 0;
+                }
+                "s page" if self.sort == "merged" => {
+                    self.selected.extend(
+                        self.order
+                            .iter()
+                            .copied()
+                            .skip(self.page * PAGE)
+                            .take(PAGE)
+                            .filter(|&i| self.plan.rows[i].merged_handoff()),
+                    );
                 }
                 "suggest" => {
                     if !self.selected.is_empty() {
@@ -274,6 +299,11 @@ impl<'a> Screen<'a> {
             }
             writeln!(out, "    [{}] {}", why.code, why.message.escape_debug())?;
         }
+        if self.archive_output && row.selection.is_some() {
+            if let Some(base) = archive::directory(&repo.project) {
+                writeln!(out, "    Private archive  ·  {base:?}")?;
+            }
+        }
         if !self.output_only && !repo.store_exists && row.selection.is_some() {
             writeln!(
                 out,
@@ -299,21 +329,25 @@ impl<'a> Screen<'a> {
             self.details(i, out)?;
         }
         self.selection_totals(out)?;
-        if self.output_only {
-            writeln!(
-                out,
-                "Stop all writers first. Worktrees stay in place. No rescue or quarantine."
-            )?;
+        if self.archive_output {
+            writeln!(out, "Stop all writers first. Verify private gzip copies, then remove only the listed executables. Worktrees stay in place.")?;
         } else {
+            if self.output_only {
+                writeln!(
+                    out,
+                    "Stop all writers first. Worktrees stay in place. No rescue or quarantine."
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "Stop all writers first. Quarantine saves and verifies the included files."
+                )?;
+            }
             writeln!(
                 out,
-                "Stop all writers first. Quarantine saves and verifies the included files."
+                "Excluded output is DELETED IMMEDIATELY without a rescue."
             )?;
         }
-        writeln!(
-            out,
-            "Excluded output is DELETED IMMEDIATELY without a rescue."
-        )?;
         if !self.output_only {
             writeln!(
                 out,
@@ -342,7 +376,9 @@ impl<'a> Screen<'a> {
             match ask(
                 input,
                 out,
-                if self.output_only {
+                if self.archive_output {
+                    "Type yes to archive the listed files and remove originals or press Enter to cancel > "
+                } else if self.output_only {
                     "Type yes to delete the listed output in place or press Enter to cancel > "
                 } else {
                     "Type yes to quarantine these exact trees or press Enter to cancel > "

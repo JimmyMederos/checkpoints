@@ -129,21 +129,24 @@ fn a_worktree_is_saved_now_and_then_whatever_its_change_times_say() {
 /// A change just before a look can be followed by one that looks the same.
 #[test]
 fn a_look_so_soon_after_a_change_is_not_relied_on() {
-    let is_settled = |ago: Duration, whole: bool| {
-        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-        let secs = Duration::from_secs(since.unwrap().as_secs());
-        let part = Duration::from_millis(if whole { 0 } else { 500 });
-        let at = SystemTime::UNIX_EPOCH + secs + part;
+    let is_settled = |part: Duration, age: Duration| {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(123) + part;
         let look = Activity {
             newest_change: Some((at, "a".to_string())),
             ..Activity::default()
         };
-        settled(&look, at + ago)
+        settled(&look, at + age)
     };
-    assert!(!is_settled(Duration::from_millis(5), false));
-    assert!(is_settled(Duration::from_millis(50), false));
-    assert!(!is_settled(Duration::from_millis(1500), true));
-    assert!(is_settled(Duration::from_millis(2500), true));
+    let ns = Duration::from_nanos(1);
+    let short = Duration::from_millis(20);
+    let long = Duration::from_secs(2);
+    assert!(!is_settled(Duration::ZERO, long));
+    assert!(is_settled(Duration::ZERO, long + ns));
+    // A fractional ctime in the first millisecond is still subsecond.
+    for part in [ns, Duration::from_micros(999), Duration::from_millis(500)] {
+        assert!(!is_settled(part, short));
+        assert!(is_settled(part, short + ns), "fraction: {part:?}");
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {

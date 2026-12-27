@@ -670,8 +670,16 @@ fn settled(look: &Activity, now: SystemTime) -> bool {
     };
     // Linux has a new change time every 10 ms or sooner. A disk that writes down
     // no part of a second has one every 2 seconds, or sooner.
-    let whole = ms(*at) % 1000 == 0;
-    let tick = Duration::from_millis(if whole { 2000 } else { 20 });
+    // Use the full ctime. Truncating to milliseconds would give every
+    // change in the first millisecond of a second the longer wait.
+    let Ok(stamp) = at.duration_since(SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let tick = if stamp.subsec_nanos() == 0 {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_millis(20)
+    };
     let age = now.duration_since(*at);
     look.unreadable == 0 && look.other_mounts == 0 && age.is_ok_and(|age| age > tick)
 }

@@ -195,8 +195,12 @@ fn an_open_worktree_is_never_selectable() {
         .spawn()
         .unwrap();
     let row = w.only();
+    let retried = w.run(&["cleanup", "--idle", "0s", "--sudo-scan"], &[0, 3]);
     let _ = child.kill();
     child.wait().unwrap();
+    let held = &array(&retried, "worktrees")[0];
+    assert!(get(held, &["selection"]).is_null());
+    assert!(reason(held, "stale/in-use") || reason(held, "stale/process-unreadable"));
     assert!(get(&row, &["selection"]).is_null(), "{row:?}");
     assert!(
         reason(&row, "stale/in-use") || reason(&row, "stale/process-unreadable"),
@@ -526,6 +530,296 @@ fn output_only_binds_the_mode_and_leaves_the_tree_and_git_in_place() {
 }
 
 #[test]
+fn cleanup_obeys_the_existing_holder_scan_opt_in_only_when_scanning() {
+    let w = World::new();
+    git(&w.main, &["worktree", "remove", w.tree.to_str().unwrap()]);
+    let run = |args: &[&str], setting: &str, exit| {
+        let out = Command::new(BIN)
+            .current_dir(&w.main)
+            .env("HOME", &*w.base)
+            .env("XDG_STATE_HOME", w.base.join("state"))
+            .env("CKPT_SUDO_SCAN", setting)
+            .arg("cleanup")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit), "{out:?}");
+        checkpoint_format::parse_json_bytes(&out.stdout).unwrap()
+    };
+    for (args, setting, on) in [
+        (&["plan"][..], "0", false),
+        (&["plan"][..], "1", true),
+        (&["plan", "--sudo-scan"][..], "invalid", true),
+    ] {
+        assert_eq!(get(&run(args, setting, 0), &["sudo_scan"]), &on.into());
+    }
+    assert_eq!(text(&run(&["plan"], "invalid", 2), &["code"]), "cli/usage");
+    run(&["history"], "invalid", 0);
+    w.pristine();
+}
+
+fn cargo_output(w: &World) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(w.tree.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(w.tree.join(".ckptignore"), "target/\n").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "custom cargo exclusion"]);
+    git(
+        &w.tree,
+        &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    let path = w.tree.join("target/debug/demo");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut bytes = vec![7; 2 << 20];
+    bytes[..20].copy_from_slice(b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\x3e\0");
+    fs::write(&path, bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Ordinary linker padding must not count as reclaimable blocks.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(3 << 20)
+        .unwrap();
+    path
+}
+
+fn archive_plan(w: &World) -> Value {
+    w.run(&["cleanup", "--archive-output", "--idle", "0s"], &[0, 3])
+}
+
+#[test]
+fn archive_is_separate_from_trim_and_never_accepts_a_mixed_directory() {
+    use std::os::unix::fs::symlink;
+    let w = World::new();
+    let file = cargo_output(&w);
+    let reject = || {
+        let plan = archive_plan(&w);
+        let row = &array(&plan, "worktrees")[0];
+        assert!(reason(row, "cleanup/no-archive"));
+        assert!(get(row, &["selection"]).is_null());
+    };
+    assert!(reason(&w.only(), "cleanup/exclusions"));
+    let trim = w.run(&["cleanup", "--output-only", "--idle", "0s"], &[0, 3]);
+    assert!(get(&array(&trim, "worktrees")[0], &["selection"]).is_null());
+    w.run(&["cleanup", "--archive-output", "--output-only"], &[2]);
+    let note = w.tree.join("target/.env");
+    fs::write(&note, "private").unwrap();
+    reject();
+    fs::remove_file(note).unwrap();
+    fs::hard_link(&file, w.base.join("copy")).unwrap();
+    reject();
+    fs::remove_file(w.base.join("copy")).unwrap();
+    fs::rename(&file, w.base.join("moved")).unwrap();
+    symlink(w.base.join("moved"), &file).unwrap();
+    reject();
+    fs::remove_file(&file).unwrap();
+    fs::rename(w.base.join("moved"), &file).unwrap();
+    fs::write(w.tree.join(".gitignore"), "").unwrap();
+    reject();
+    fs::write(w.tree.join(".gitignore"), "target/\n").unwrap();
+    git(&w.tree, &["add", "-f", "target/debug/demo"]);
+    reject();
+    w.pristine();
+}
+
+#[test]
+fn archive_requires_fresh_handoff_then_gzip_recovers_every_byte() {
+    use std::os::unix::fs::MetadataExt;
+    let w = World::new();
+    let file = cargo_output(&w);
+    let before = snapshot(&w.base);
+    let doc = archive_plan(&w);
+    assert_eq!(snapshot(&w.base), before);
+    let row = &array(&doc, "worktrees")[0];
+    assert_eq!(
+        argv(get(row, &["evidence"]), "archive_files"),
+        ["target/debug/demo"]
+    );
+    assert_eq!(get(row, &["recommended"]), &false.into());
+    assert_eq!(
+        int(row, &["evidence", "archive_input_bytes"]) as u64,
+        fs::metadata(&file).unwrap().blocks() * 512
+    );
+    if reason(row, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    assert_eq!(text(row, &["verdict"]), "handoff_required");
+    let args = argv(row, "apply_argv");
+    assert!(args.contains(&"--archive-output"));
+    for flag in ["--handoff", "--archive-output"] {
+        let bad: Vec<_> = args[1..].iter().copied().filter(|s| *s != flag).collect();
+        w.run(&bad, &[1]);
+        assert!(file.exists());
+    }
+    let note = w.tree.join("target/debug/note");
+    fs::write(&note, "late").unwrap();
+    assert_eq!(text(&w.run(&args[1..], &[1]), &["code"]), "cleanup/changed");
+    assert!(file.exists());
+    fs::remove_file(note).unwrap();
+    let original = fs::read(&file).unwrap();
+    let fresh = archive_plan(&w);
+    let state = w.base.join("state");
+    std::os::unix::fs::symlink(&w.tree, &state).unwrap();
+    let refused = w.run(
+        &argv(&array(&fresh, "worktrees")[0], "apply_argv")[1..],
+        &[1],
+    );
+    assert_eq!(
+        text(&array(&refused, "actions")[0], &["code"]),
+        "cleanup/archive"
+    );
+    assert!(!w.tree.join("ckpt").exists() && file.exists());
+    fs::remove_file(state).unwrap();
+    let applied = w.run(
+        &argv(&array(&fresh, "worktrees")[0], "apply_argv")[1..],
+        &[0],
+    );
+    let action = &array(&applied, "actions")[0];
+    assert_eq!(text(action, &["result"]), "output_archived");
+    let receipt = get(action, &["archive"]);
+    let dir = Path::new(text(receipt, &["directory"]));
+    let entry = &array(receipt, "files")[0];
+    assert_eq!(text(entry, &["source"]), "target/debug/demo");
+    assert_eq!(text(entry, &["mode"]), "0755");
+    assert_eq!(
+        text(entry, &["sha256"]),
+        checkpoint_format::sha256_hex(&original)
+    );
+    assert_eq!(
+        fs::read(dir.join("manifest.json")).unwrap(),
+        checkpoint_format::canonical_bytes(receipt).unwrap()
+    );
+    assert_eq!(fs::metadata(dir).unwrap().mode() & 0o077, 0);
+    let gz = dir.join(text(entry, &["gzip"]));
+    assert_eq!(
+        argv(entry, "unpack_argv"),
+        ["gzip", "-dk", "--", gz.to_str().unwrap()]
+    );
+    let recovered = Command::new("/usr/bin/gzip")
+        .arg("-dc")
+        .arg(gz)
+        .output()
+        .unwrap();
+    assert!(recovered.status.success() && recovered.stdout == original);
+    assert!(!file.exists());
+    assert!(w.tree.join("tracked").exists() && w.tree.join(".git").is_file());
+    let history = w.run(&["cleanup", "history"], &[0]);
+    let archives = array(&array(&history, "projects")[0], "archives");
+    assert_eq!(archives.len(), 1);
+    assert_eq!(
+        argv(&archives[0], "recovery_argv"),
+        argv(action, "recovery_argv")
+    );
+    let recovered = w.run(&argv(action, "recovery_argv")[1..], &[0]);
+    assert_eq!(int(&recovered, &["files"]), 1);
+    assert!(fs::read(w.main.join("ckpt-recovered/target/debug/demo")).unwrap() == original);
+    assert_eq!(
+        Path::new(text(
+            &array(&history, "projects")[0],
+            &["archive_directory"]
+        )),
+        dir.parent().unwrap()
+    );
+    w.pristine();
+}
+
+#[test]
+fn a_second_binary_that_would_not_save_space_keeps_both_originals() {
+    let w = World::new();
+    let good = cargo_output(&w);
+    let other = good.with_file_name("uncompressible");
+    fs::copy(&good, &other).unwrap();
+    let mut bytes = fs::read(&other).unwrap();
+    let mut seed = 123456789u32;
+    for chunk in bytes[20..].as_chunks_mut::<4>().0 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        chunk.copy_from_slice(&seed.to_le_bytes());
+    }
+    fs::write(&other, &bytes).unwrap();
+    let plan = archive_plan(&w);
+    let row = &array(&plan, "worktrees")[0];
+    if reason(row, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    let stopped = w.run(&argv(row, "apply_argv")[1..], &[1]);
+    let action = &array(&stopped, "actions")[0];
+    assert_eq!(text(action, &["code"]), "cleanup/archive");
+    assert!(text(action, &["message"]).contains("compression"));
+    assert!(good.exists() && fs::read(&other).unwrap() == bytes);
+    w.pristine();
+}
+
+#[test]
+fn moving_the_main_checkout_invalidates_a_merged_handoff() {
+    let w = World::new();
+    git(&w.tree, &["commit", "--allow-empty", "-qm", "topic"]);
+    git(
+        &w.tree,
+        &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    git(&w.main, &["merge", "--ff-only", "topic"]);
+    let first = w.only();
+    if reason(&first, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    assert_eq!(get(&first, &["merged_handoff"]), &true.into());
+    git(&w.main, &["checkout", "-q", "--detach", "HEAD^"]);
+    assert_eq!(get(&w.only(), &["merged_handoff"]), &false.into());
+    let result = w.run(&argv(&first, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&result, &["code"]), "cleanup/changed");
+    w.pristine();
+}
+
+#[test]
+fn a_tracked_fixture_requires_handoff_and_is_part_of_the_verified_rescue() {
+    let w = World::new();
+    let root = w.tree.join("demo");
+    for name in ["objects", "heads", "records"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("one"), "contents").unwrap();
+    }
+    fs::write(root.join("store.json"), "{}").unwrap();
+    git(&w.tree, &["add", "."]);
+    git(&w.tree, &["commit", "-qm", "a sample store"]);
+    git(
+        &w.tree,
+        &["update-ref", "refs/remotes/origin/topic", "HEAD"],
+    );
+    let first = w.only();
+    assert_eq!(int(&first, &["evidence", "tracked_stores"]), 1);
+    assert_eq!(int(&first, &["evidence", "rescue_files"]), 6);
+    assert!(!reason(&first, "cleanup/nested"));
+    if reason(&first, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    assert_eq!(text(&first, &["verdict"]), "handoff_required");
+    let late = root.join("objects/.env");
+    fs::write(&late, "keep").unwrap();
+    let changed = w.run(&argv(&first, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&changed, &["code"]), "cleanup/changed");
+    assert_eq!(fs::read(&late).unwrap(), b"keep");
+    assert!(reason(&w.only(), "cleanup/nested"));
+    w.pristine();
+    fs::remove_file(late).unwrap();
+    let actions = w.run(&argv(&w.only(), "apply_argv")[1..], &[0]);
+    let done = &array(&actions, "actions")[0];
+    assert_eq!(text(done, &["result"]), "quarantined");
+    assert!(int(done, &["receipt", "objects_verified"]) > 0);
+    assert!(!w.tree.exists());
+    w.run(&argv(done, "move_back_argv")[1..], &[0]);
+    assert_eq!(fs::read(root.join("objects/one")).unwrap(), b"contents");
+    assert_eq!(fs::read(root.join("store.json")).unwrap(), b"{}");
+}
+
+#[test]
 fn distinguish_manual_exclusions_nested_stores_and_automatic_output() {
     let w = World::new();
     w.drafts();
@@ -600,3 +894,12 @@ fn session_and_hosting_evidence_restrict_but_never_authorize_cleanup() {
     w.run(&["cleanup", "--context", file], &[2]);
     w.pristine();
 }
+
+#[path = "cleanup/report.rs"]
+mod report;
+
+#[path = "cleanup/builds.rs"]
+mod builds;
+
+#[path = "cleanup/discovery.rs"]
+mod discovery;

@@ -65,7 +65,7 @@ pub use advice::{
 };
 pub use engine::{
     execute, finish_purge, move_back, no_wait_left, purge, purge_not_begun, quarantine,
-    undisclosed_streams, MovedBack, ReclaimReport, StaleOptions,
+    quarantine_clean, undisclosed_streams, MovedBack, ReclaimReport, StaleOptions,
 };
 pub(crate) use engine::{identity_text, manifest_totals, totals_of, SPLIT_RESCUE_NOTE};
 #[cfg(windows)]

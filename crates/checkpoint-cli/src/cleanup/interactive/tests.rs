@@ -7,6 +7,7 @@ fn options() -> Options {
         sudo_scan: false,
         handoff: false,
         output_only: false,
+        archive_output: false,
     }
 }
 
@@ -64,6 +65,8 @@ fn fixture() -> Plan {
         })
         .collect();
     Plan {
+        ownership_key: String::new(),
+        history_find: None,
         context: None,
         projects: vec![plan::Repo::discover(project, true)],
         rows,
@@ -193,17 +196,18 @@ fn suggestions_require_release_output_and_no_work_and_never_override_explicit_ma
     let mut plan = fixture();
     plan.rows[3].facts.as_mut().unwrap().ignored = 1;
     plan.rows[4].facts.as_mut().unwrap().output_bytes = 0;
+    plan.rows[5].facts.as_mut().unwrap().tracked_stores = 1;
     let (next, log) = session(&plan, "suggest\na\nyes\n");
     assert_eq!(
         next,
         Next::Apply {
-            ids: [0, 5, 6, 7, 8, 9, 10, 11]
+            ids: [0, 6, 7, 8, 9, 10, 11]
                 .map(|i| format!("tree-{i:024x}"))
                 .to_vec(),
             handoff: false
         }
     );
-    assert!(log.contains("REVIEW  ·  8 selected"));
+    assert!(log.contains("REVIEW  ·  7 selected"));
     let (next, _) = session(&plan, "s 4\nsuggest\na\nyes\n");
     assert_eq!(
         next,
@@ -213,6 +217,66 @@ fn suggestions_require_release_output_and_no_work_and_never_override_explicit_ma
         }
     );
     assert_eq!(session(&plan, "suggest\na\n\nq\n").0, Next::Quit);
+}
+
+#[test]
+fn merged_only_marks_clean_visible_handoffs_on_request() {
+    let mut plan = fixture();
+    for r in &mut plan.rows {
+        r.ownership = "external";
+        r.released = None;
+        let f = r.facts.as_mut().unwrap();
+        f.merged = Some(true);
+        f.untracked = 0;
+        f.output_bytes = 0;
+        f.excluded.clear();
+    }
+    // Row 3 is blocked. The first page ends at row 11.
+    assert_eq!(session(&plan, "merged\na\nhandoff\nyes\nq\n").0, Next::Quit);
+    let (next, log) = session(&plan, "merged\ns page\ns page\na\nhandoff\nyes\n");
+    assert!(log.contains("11 clean handoffs"));
+    assert!(log.contains("after separate purge"));
+    assert_eq!(
+        next,
+        Next::Apply {
+            ids: (0..11)
+                .filter(|&i| i != 2)
+                .map(|i| format!("tree-{i:024x}"))
+                .collect(),
+            handoff: true
+        }
+    );
+    let last = session(&plan, "merged\nn\ns page\na\nhandoff\nyes\n").0;
+    assert_eq!(
+        last,
+        Next::Apply {
+            ids: vec![format!("tree-{:024x}", 11)],
+            handoff: true
+        }
+    );
+    plan.rows[0].facts.as_mut().unwrap().merged = Some(false);
+    plan.rows[1].facts.as_mut().unwrap().ignored = 1;
+    plan.rows[3].signals.pulls.push((7, "OPEN".into()));
+    plan.rows[4]
+        .facts
+        .as_mut()
+        .unwrap()
+        .excluded
+        .push(Default::default());
+    plan.rows[5].facts.as_mut().unwrap().modified = 1;
+    let (next, log) = session(&plan, "merged\ns page\na\nhandoff\nyes\n");
+    assert!(log.contains("6 clean handoffs"));
+    assert_eq!(
+        next,
+        Next::Apply {
+            ids: (6..12).map(|i| format!("tree-{i:024x}")).collect(),
+            handoff: true
+        }
+    );
+    assert_eq!(
+        session(&plan, "merged\ns page\na\nyes\nyes\nq\n").0,
+        Next::Quit
+    );
 }
 
 #[test]

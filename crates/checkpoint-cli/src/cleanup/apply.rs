@@ -4,7 +4,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use checkpoint_fs::PlatformRootedDir;
 use checkpoint_workspace::policy::{self, PolicySource};
@@ -109,27 +109,30 @@ fn prepare_store(
     Ok((opened, held))
 }
 
-// Serialize both cleanup modes even for an unregistered tree that has
-// no store yet. The guard creates no files inside the checkout.
-fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
-    // waits: only the Linux cleanup commands take this directory lock.
+// Claim and session writers take this lock before the account lock. Both
+// cleanup modes take it before the final ownership check, even without a store.
+pub(crate) fn lock_tree(tree: &Path) -> Result<fs::File, CliError> {
+    // waits: Linux-only directory lock, always nonblocking.
     let lock = fs::File::open(tree)?;
     lock.try_lock()
-        .map_err(|_| error("ws/busy", "cannot lock this worktree for cleanup"))?;
+        .map_err(|_| error("ws/busy", "cannot lock this worktree"))?;
     Ok(lock)
 }
 
 /// In-place output removal never creates a store, adopts a tree, changes
 /// release state or takes a quarantine lock on the Git registration.
-pub(super) fn trim(
+pub(super) fn in_place(
     project: &Project,
     tree: &Path,
     row: &super::Row,
     opts: super::Options,
-) -> Result<reclaim::delete::Removed, CliError> {
+    plan: &super::Plan,
+) -> Result<super::Outcome, CliError> {
     let registry = Registry::open(project.dir.join(DEFAULT_STORE_DIR));
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
+    held.assert_path_binding(tree)?;
+    plan.recheck_ownership(tree)?;
     let _guard = row
         .record
         .as_ref()
@@ -157,26 +160,32 @@ pub(super) fn trim(
         clear(&activity_checks(&registry, tree, opts.idle, opts.sudo_scan, now).1)?;
     }
     let before = row.facts.as_ref().ok_or_else(changed)?;
-    Ok(checkpoint_workspace::inventory::trim_output(
-        project,
-        tree,
-        &held,
-        &before.fingerprint,
-    )?)
+    if opts.archive_output {
+        let id = row.selection.as_deref().ok_or_else(changed)?;
+        return super::archive::run(project, tree, &held, id, before, opts)
+            .map(super::Outcome::Archive);
+    }
+    Ok(super::Outcome::Trim(
+        checkpoint_workspace::inventory::trim_output(project, tree, &held, &before.fingerprint)?,
+    ))
 }
 
 pub(super) fn quarantine(
     project: &Project,
     tree: &Path,
     expected: Option<&Record>,
-    idle: Duration,
-    sudo_scan: bool,
+    opts: super::Options,
     handoff: bool,
+    clean_only: bool,
     recheck: impl Fn() -> Result<Option<String>, CliError>,
 ) -> Result<ReclaimReport, CliError> {
+    let super::Options {
+        idle, sudo_scan, ..
+    } = opts;
     let store = project.dir.join(DEFAULT_STORE_DIR);
     let held = PlatformRootedDir::open(tree)?;
     let _tree_guard = lock_tree(tree)?;
+    held.assert_path_binding(tree)?;
     recheck()?;
     let registry = Registry::open(&store);
     let marked = identity(&registry, project, tree, expected)?;
@@ -325,7 +334,12 @@ pub(super) fn quarantine(
         sudo_scan,
     };
     let ident = reclaim::identity_from(opened.config.project_id(), opened.config.root_id());
-    Ok(reclaim::quarantine(&registry, &ident, plan, &stale)?)
+    let start = if clean_only {
+        reclaim::quarantine_clean
+    } else {
+        reclaim::quarantine
+    };
+    Ok(start(&registry, &ident, plan, &stale)?)
 }
 
 #[cfg(test)]
@@ -446,7 +460,13 @@ mod tests {
             &project,
             &tree,
             Some(&record),
-            Duration::ZERO,
+            super::super::Options {
+                idle: std::time::Duration::ZERO,
+                sudo_scan: false,
+                handoff: false,
+                output_only: false,
+                archive_output: false,
+            },
             false,
             false,
             || {

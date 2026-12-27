@@ -1,10 +1,19 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
+pub(crate) mod agent;
 mod apply;
+pub(crate) use apply::lock_tree;
+mod archive;
+pub(crate) mod builds;
 mod context;
 mod interactive;
 mod plan;
+mod policy;
+mod recover;
+mod report;
+mod review;
 mod space;
+mod timer;
 mod view;
 
 use std::collections::BTreeSet;
@@ -40,10 +49,82 @@ struct Options {
     sudo_scan: bool,
     handoff: bool,
     output_only: bool,
+    archive_output: bool,
 }
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
     let mut paths = parsed.positional.as_slice();
+    let allowed = |flags: &[&str]| {
+        if !parsed.rest.is_empty()
+            || parsed
+                .flags
+                .iter()
+                .any(|(key, _)| key != "json" && !flags.contains(&key.as_str()))
+        {
+            return Err(error(
+                "cli/usage",
+                "unexpected options for this cleanup command. See ckpt cleanup --help",
+            ));
+        }
+        Ok(())
+    };
+    if parsed.flag_bool("fresh") && !paths.first().is_some_and(|command| command == "scan") {
+        return Err(error(
+            "cli/usage",
+            "use --fresh only with ckpt cleanup scan",
+        ));
+    }
+    if parsed.flag_bool("auto") {
+        allowed(&["auto", "sudo-scan"])?;
+        if !paths.is_empty() {
+            return Err(error(
+                "cli/usage",
+                "use ckpt cleanup --auto for registered projects",
+            ));
+        }
+        if crate::projects::registered_roots()?.is_empty() {
+            return Err(error(
+                "cleanup/no-projects",
+                "first register a project with ckpt projects add <path>",
+            ));
+        }
+        return timer::configure(parsed, stdout, true);
+    }
+    if let Some((cmd, args)) = paths.split_first() {
+        match cmd.as_str() {
+            "scan" | "status" => {
+                let scan = cmd == "scan";
+                allowed(if scan {
+                    &["fresh", "idle", "sudo-scan"]
+                } else {
+                    &[]
+                })?;
+                if !args.is_empty() {
+                    return Err(error(
+                        "cli/usage",
+                        "scan and status use registered projects only",
+                    ));
+                }
+                return report::run(parsed, stdout, scan);
+            }
+            "off" => {
+                allowed(&[])?;
+                if !args.is_empty() {
+                    return Err(error("cli/usage", "use ckpt cleanup off"));
+                }
+                return timer::configure(parsed, stdout, false);
+            }
+            "policy" => {
+                allowed(&["yes", "idle", "sudo-scan"])?;
+                return policy::run(parsed, stdout, args);
+            }
+            "recover" => {
+                allowed(&[])?;
+                return recover::run(parsed, stdout, args);
+            }
+            _ => {}
+        }
+    }
     let interactive = parsed.flag_bool("interactive");
     if let Some(picks) = parsed.flag("pick") {
         if !interactive || !picks.split(',').all(valid_selection) {
@@ -71,6 +152,13 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         return Err(error("cli/usage", "use cleanup history --find <text>"));
     }
     let output_only = parsed.flag_bool("output-only");
+    let archive_output = parsed.flag_bool("archive-output");
+    if output_only && archive_output {
+        return Err(error(
+            "cli/usage",
+            "choose either --output-only or --archive-output",
+        ));
+    }
     let yes = parsed.flag_bool("yes");
     let handoff = parsed.flag_bool("handoff");
     let root = parsed.flag("root");
@@ -78,7 +166,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     let idle = parsed.flag("idle");
     if !parsed.rest.is_empty()
         || (action != "apply" && (yes || handoff || root.is_some()))
-        || (action == "history" && (sudo_scan || idle.is_some() || output_only))
+        || (action == "history" && (sudo_scan || idle.is_some() || output_only || archive_output))
     {
         return Err(error("cli/usage", "use cleanup [plan] [projects...], cleanup history [projects...] or cleanup apply <id>... --yes"));
     }
@@ -90,9 +178,10 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     })?;
     let opts = Options {
         idle,
-        sudo_scan,
+        sudo_scan: action != "history" && crate::ws_sudo_scan::sudo_scan_requested(sudo_scan)?,
         handoff,
         output_only,
+        archive_output,
     };
     if interactive {
         return interactive::run(parsed, paths, opts, &mut std::io::stdin().lock(), stdout);
@@ -110,16 +199,45 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         }
         let roots = root.into_iter().map(str::to_owned).collect::<Vec<_>>();
         let plan = Plan::scan(&roots, opts, false)?.with_context(parsed)?;
-        return execute(parsed, stdout, &plan, paths, opts);
+        return execute(parsed, stdout, &plan, paths, opts, Approval::Selection);
     }
     let history = action == "history";
     let mut plan = Plan::scan(paths, opts, history)?.with_context(parsed)?;
     if let Some(query) = find {
         plan.filter_history(query);
     }
-    let (doc, lines) = view::report(&plan, opts, history);
+    let (mut doc, mut lines, mut incomplete) = view::report(&plan, opts, history);
+    if !history && !paths.is_empty() && !output_only && !archive_output {
+        if let Value::Object(report) = &mut doc {
+            review::enrich(report, &plan);
+            lines.extend(review::summarize(report));
+        }
+    }
+    // Only the unscoped preview covers all account registrations. IDs,
+    // apply, history and policy remain strictly worktree operations.
+    if !history && paths.is_empty() && !output_only && !archive_output {
+        if let Value::Object(ref mut report) = doc {
+            builds::snapshot(report, opts)?;
+            report.set("ownership_key", plan.ownership_key.as_str().into());
+            review::enrich(report, &plan);
+            builds::validate_snapshot(report)?;
+            plan.check_ownership_key()?;
+            let summary = review::summarize(report);
+            if let Some(section) = report.get("builds").and_then(Value::as_object) {
+                let mut top = Vec::new();
+                builds::dashboard(section, &mut top, false);
+                lines.splice(0..0, top);
+                incomplete |= section.get("incomplete") == Some(&Value::Bool(true));
+            }
+            if parsed.positional.is_empty() {
+                lines = review::screen(report, summary);
+            } else {
+                lines.extend(summary);
+            }
+        }
+    }
     emit(parsed, &doc, &lines, stdout)?;
-    Ok(if plan.incomplete() { 3 } else { 0 })
+    Ok(if incomplete { 3 } else { 0 })
 }
 
 fn valid_selection(id: &str) -> bool {
@@ -140,7 +258,14 @@ fn selection_index(plan: &Plan, id: &str) -> Result<usize, CliError> {
 
 enum Outcome {
     Trim(checkpoint_workspace::reclaim::delete::Removed),
+    Archive(archive::Receipt),
     Quarantine(Box<checkpoint_workspace::reclaim::ReclaimReport>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Approval {
+    Selection,
+    Policy,
 }
 
 fn execute(
@@ -149,9 +274,11 @@ fn execute(
     plan: &Plan,
     ids: &[String],
     opts: Options,
+    approval: Approval,
 ) -> Result<i32, CliError> {
     // Validate the whole selection before the first write, including handoff
     // permission. Each tree is still checked again when its turn comes.
+    let by_policy = approval == Approval::Policy;
     let mut selected = Vec::new();
     for id in ids {
         let row = &plan.rows[selection_index(plan, id)?];
@@ -170,7 +297,13 @@ fn execute(
         if let Some(parent) = Path::new(&row.path).parent() {
             volumes.observe(parent);
         }
-        if !opts.output_only {
+        if opts.archive_output {
+            if let Some(dir) = crate::projects::state_dir() {
+                if let Some(ancestor) = dir.ancestors().find(|p| p.is_dir()) {
+                    volumes.observe(ancestor);
+                }
+            }
+        } else if !opts.output_only {
             let root = &plan.projects[row.project].project.dir;
             volumes.observe(root);
             volumes.observe(&root.join(DEFAULT_STORE_DIR));
@@ -183,6 +316,10 @@ fn execute(
         let project = &plan.projects[row.project].project;
         let tree = Path::new(&row.path);
         let recheck = || {
+            plan.recheck_ownership(tree)?;
+            if by_policy {
+                crate::projects::registered_project(&project.dir)?;
+            }
             let facts =
                 inventory::inspect(project, tree).map_err(|why| error("cleanup/changed", why))?;
             if !facts.unknown.is_empty()
@@ -191,6 +328,7 @@ fn execute(
                 || facts.nested
                 || facts.untracked_excluded > 0
                 || facts.unpushed != Some(0)
+                || (by_policy && !policy::clean(&facts))
                 || row
                     .facts
                     .as_ref()
@@ -205,16 +343,16 @@ fn execute(
         };
         let result = if let Some(Err(err)) = plan.context.as_ref().map(context::Source::unchanged) {
             Err(err)
-        } else if opts.output_only {
-            apply::trim(project, tree, row, opts).map(Outcome::Trim)
+        } else if opts.output_only || opts.archive_output {
+            apply::in_place(project, tree, row, opts, plan)
         } else {
             apply::quarantine(
                 project,
                 tree,
                 row.record.as_ref(),
-                opts.idle,
-                opts.sudo_scan,
+                opts,
                 opts.handoff && row.handoff(),
+                by_policy,
                 recheck,
             )
             .map(Box::new)
@@ -229,6 +367,15 @@ fn execute(
             ),
         ]);
         match result {
+            Ok(Outcome::Archive(receipt)) => {
+                lines.push(format!(
+                    "Archived {} executables from {:?} in {:?}. Worktree kept.",
+                    receipt.files, row.path, receipt.path
+                ));
+                recover::recovery_command(&mut entry, &mut lines, &receipt.path);
+                entry.set("result", "output_archived".into());
+                entry.set("archive", receipt.doc);
+            }
             Ok(Outcome::Trim(removed)) => {
                 entry.set("result", "output_removed".into());
                 entry.set("removed_files", view::number(removed.files));
@@ -278,7 +425,12 @@ fn execute(
         }
         actions.push(Value::Object(entry));
     }
-    if failed && opts.output_only {
+    if failed && opts.archive_output {
+        lines.push(
+            "Some files may already be archived. Check cleanup history and the original paths."
+                .into(),
+        );
+    } else if failed && opts.output_only {
         lines
             .push("Some output may already be removed. Inspect the tree and preview again.".into());
     } else if failed {
@@ -289,7 +441,9 @@ fn execute(
     let doc = JsonObject::from([
         ("schema", Value::Int(1)),
         ("action", "apply".into()),
+        ("policy", by_policy.into()),
         ("output_only", opts.output_only.into()),
+        ("archive_output", opts.archive_output.into()),
         ("filesystems", volumes.finish(&mut lines)),
         ("actions", Value::Array(actions)),
     ]);

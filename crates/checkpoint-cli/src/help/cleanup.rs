@@ -3,7 +3,7 @@ use super::{workspace, Group, Verb, COMMON_FLAGS};
 
 pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
     match verb.name {
-        "cleanup" | "projects" => &[],
+        "cleanup" | "projects" | "builds" | "agent" => &[],
         name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
         _ => &COMMON_FLAGS,
     }
@@ -39,34 +39,36 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup inventory <project> [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
-        "                 [--output-only] (also for plan and apply)",
+        "                 [--output-only | --archive-output] (also plan/apply)",
+        "ckpt cleanup --auto [--sudo-scan] [--json]",
+        "ckpt cleanup off | status [--json]",
+        "ckpt cleanup scan [--fresh] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup policy <project> --idle <age> [--sudo-scan] [--yes] [--json]",
+        "ckpt cleanup recover <archive-dir> <new-directory> [--json]",
         "ckpt cleanup history [<project>...] [--find <text>] [--json]",
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
     about: "Inventory measures logical bytes on Linux, Windows and macOS. It cannot
-authorize cleanup. The other modes are Linux only.
+authorize cleanup. Other modes are Linux only. Plan and history write nothing.
+Without paths, cleanup summarizes registered projects or the current repo.
+Use cleanup plan for the full evidence and the commands for each tree.
+The main checkout is excluded. Stop writers and review exclusions first.
+Use -i to inspect, select and confirm. Nothing starts selected. Use merged
+for handoffs, suggest for output, b for builds, h for history, q to quit.
 
-Without paths, inspect registered projects or the current repository if
-the list is empty. Plan and history write nothing. The main checkout
-is excluded. Estimates count allocated blocks of single-link files.
-A merged branch or an idle directory is only evidence for review.
+Scan saves ranked estimates for registered projects. Status reads the last
+report. --auto schedules read-only scans with user systemd. Off stops them.
+Policy previews quarantine of clean, merged, released managed worktrees
+with no exclusions. It requires at least 24h idle. Only --yes executes it.
 
-Use -i at a terminal to inspect, sort and select numbered rows. Review
-the full paths and exclusions before confirming. Nothing starts selected.
-Use suggest to mark released rows with output and no work to review.
-Use h for recovery commands, h <text> to search, r to refresh and q to quit.
-
-With --output-only, only the listed detected output is removed, without
-a rescue. The workspace stays in place. Use the flag on both plan and
-apply. Custom exclusions stay blocked.
-
-Stop writers and review exclusions first. Apply checks the selected IDs
-again. If needed it creates a private store and saves the project once.
-It saves and verifies working files, quarantines the tree and removes
-excluded output. Remaining files stay for at least 24 hours, until a
-separate purge. Concurrent writes can still race the last check.",
+Apply checks IDs again. Quarantine saves working files before moving the
+tree. Excluded output is lost immediately. Purge is separate after 24h.
+Both output modes keep the tree. --output-only deletes detected output.
+--archive-output verifies gzip copies first. Recover writes fresh copies.",
     flags: &[
+        ("--auto", "schedule inventory only, every 30 minutes"),
+        ("--fresh", "inspect every tree during scan"),
         (
             "-i, --interactive",
             "review and confirm selections in the terminal",
@@ -76,16 +78,20 @@ separate purge. Concurrent writes can still race the last check.",
             "remove only detected output and leave the tree in place",
         ),
         (
+            "--archive-output",
+            "archive eligible Cargo binaries in private state",
+        ),
+        (
             "--pick <ids>",
-            "preselect comma-separated preview IDs in -i, still requires confirmation",
+            "mark comma-separated preview IDs for review in -i",
         ),
         (
             "--find <text>",
-            "search history for a path, branch, commit, workspace or save",
+            "find a path, branch, commit, workspace or save",
         ),
         (
             "--context <file>",
-            "optional session and GitHub report, absolute path, one project",
+            "session and GitHub report, absolute path, one project",
         ),
         ("--json", "machine-readable report with recovery commands"),
         (
@@ -94,23 +100,117 @@ separate purge. Concurrent writes can still race the last check.",
         ),
         (
             "--sudo-scan",
-            "use the installed holder helper for unreadable processes",
+            "retry via the installed helper (or CKPT_SUDO_SCAN=1)",
         ),
         ("--root <project>", "limit apply to this project"),
         (
             "--handoff",
-            "confirm ownership and completion of selected unreleased or external trees",
+            "confirm you control the trees and all work is done",
         ),
         (
             "--yes",
-            "required with apply to authorize the exact selected trees",
+            "authorize apply or run the specified quarantine policy",
         ),
     ],
-    exit: "1 for a refused selection, 3 for incomplete inspection.",
+    exit: "1 for a refused selection, 3 for incomplete inspection or stale status.",
     examples: &[
         "ckpt cleanup .",
         "ckpt cleanup -i",
         "ckpt cleanup plan --json",
         "ckpt cleanup history",
+    ],
+};
+
+pub(super) const BUILDS: Verb = Verb {
+    name: "builds",
+    group: Group::Workspaces,
+    summary: "inspect external Cargo output and coordinate agents (Linux)",
+    usage: &[
+        "ckpt builds add <project> <parent> [--allocate | --no-allocate]",
+        "ckpt builds remove <parent>",
+        "ckpt builds [list]",
+        "ckpt builds scan [--idle <age>] [--sudo-scan]",
+        "ckpt builds claim <checkout> <target> <agent>",
+        "ckpt builds release <claim-id>",
+        "ckpt builds plan <target> [--idle <age>] [--sudo-scan]",
+        "ckpt builds apply <target> <id> --yes [--idle <age>] [--sudo-scan]",
+        "ckpt builds run <checkout> <target> <agent> -- <command> [args...]",
+    ],
+    about: "Register the Git project with ckpt projects add first. Approve a parent
+outside Git. Scan inspects its direct Cargo target directories, including
+unclaimed ones. List reads the private records without scanning.
+
+Use an existing target directory. Claim reserves it until release. Run
+sets CARGO_TARGET_DIR and releases after a normal exit with no remaining
+descendants. Check list after interruption. Stop writers before release.
+Plan checks a released target for eligible Cargo binaries. Apply requires
+a fresh ID and --yes. It verifies an archive before removing those files.
+Use ckpt cleanup recover to recover copies in a new directory.",
+    flags: &[
+        (
+            "--json",
+            "structured results (put before --, child output goes to stderr)",
+        ),
+        (
+            "--idle <age>",
+            "minimum inactivity for scan, plan and apply, default 24h",
+        ),
+        ("--sudo-scan", "retry with the installed holder helper"),
+        ("--allocate", "use this parent for automatic agent targets"),
+        ("--no-allocate", "stop allocating here and keep discovery"),
+        ("--yes", "authorize this exact build archive plan"),
+    ],
+    exit: "3 for incomplete inspection. Run returns the child exit code.",
+    examples: &[
+        "ckpt builds add . ~/builds",
+        "ckpt builds scan --json",
+        "ckpt builds run . ~/builds/ui agent-7 -- cargo check",
+        "ckpt builds list --json",
+    ],
+};
+
+pub(super) const AGENT: Verb = Verb {
+    name: "agent",
+    group: Group::Workspaces,
+    summary: "reserve a checkout and optional Cargo target (Linux)",
+    usage: &[
+        "ckpt agent [--json]",
+        "ckpt agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]",
+        "ckpt agent start [--register] --task <text> [<checkout>]",
+        "               [--agent <name>] [--target <dir>] (also run)",
+        "               [--allocate | --no-allocate] (also run)",
+        "ckpt agent status [<id>]",
+        "ckpt agent list",
+        "ckpt agent finish [<id>]",
+    ],
+    about: "Run ckpt agent to read the bundled instructions. Run wraps a command
+in a session. It finishes on normal exit, including nonzero, unless a
+descendant remains or ownership is uncertain. Check agent list after
+interruption. Start and finish are for separate runner hooks.
+
+Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
+approved build parents. Use builds add --allocate to set a default.
+An explicit --allocate overrides Cargo variables and uses the project
+default or a private cache. Only released, managed targets are reused.
+Supply the session ID or CKPT_AGENT_SESSION to finish. Terminal finish
+can confirm the current checkout. Sessions never expire or delete files.",
+    flags: &[
+        ("--register", "remember this Git project before starting"),
+        ("--allocate", "assign a private Cargo target for this job"),
+        ("--no-allocate", "skip automatic allocation for this job"),
+        ("--task <text>", "describe the work in private state"),
+        ("--agent <name>", "label the owner"),
+        ("--target <dir>", "claim an external Cargo target too"),
+        (
+            "--json",
+            "session details. Put before -- to send child output to stderr",
+        ),
+    ],
+    exit: "Run returns the child exit code, or 128 plus its signal. Check release_pending.",
+    examples: &[
+        "ckpt agent run --register --allocate -- cargo test",
+        "ckpt agent start --task 'Fix parser' --json",
+        "ckpt agent list",
+        "ckpt agent finish <id>",
     ],
 };

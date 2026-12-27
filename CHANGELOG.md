@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.1.3-rc.5
+
+- Linux build reservations refuse to pass nonempty targets with a known
+  claim to a different checkout, including through Cargo environment
+  variables and explicit paths. This prevents running another worktree's
+  stale test binary. Choose `ckpt agent run --allocate` or an empty target.
+- Linux release archives now have an offline acceptance check for agent
+  coordination, cleanup and recovery.
+
+## 0.1.3-rc.4
+
+- On Linux, `ckpt agent run --register --allocate -- <command>` assigns
+  a private Cargo target. Both run and start can reuse eligible builds
+  in the same checkout. Concurrent worktrees get separate targets.
+- `ckpt builds add <project> <parent> --allocate` enables automatic
+  targets for a project. Use `--no-allocate` to turn them off. Upgrade
+  all agents and timers before using allocation, which writes schema 4.
+
+## 0.1.3-rc.3
+
+- On Linux, `ckpt agent run --register -- <command>` manages a session
+  around a foreground job. Start and run recognize existing Cargo targets
+  under approved parents. Previously unowned output stays review-only.
+  Upgrade all agents and timers together before using the new catalog.
+- `ckpt builds run` keeps its claim after a signal, a change of checkout
+  or target identity, or a background process surviving the command.
+
+- Linux archives put `SKILL.md` next to the executable. `ckpt agent`
+  prints the same instructions. Agent session responses include commands
+  that work directly from the extracted folder without installing it.
+
+## 0.1.3-rc.2
+
+- Linux [agent sessions](docs/AGENT-SESSIONS.md) and build claims
+  protect active checkouts from cleanup. Ownership changes invalidate
+  earlier approvals. Upgrade all agents together before using sessions.
+- `ckpt cleanup` now summarizes the largest review options, signs of
+  unfinished work and possible squash merges. `ckpt cleanup plan`
+  retains full detail. Matching committed files never release a tree.
+- [External Cargo archives](docs/BUILD-RECLAIM.md) add explicit plan and
+  apply commands for released, idle targets. Recovery uses the existing
+  history and fresh-directory restore workflow.
+
+## 0.1.3-rc.1
+
+- Linux agents can [reserve external Cargo build directories](docs/AGENT-BUILDS.md)
+  with `ckpt builds claim` and `release`, or wrap a command with
+  `ckpt builds run`. Approved parents are scanned for older output too.
+  The CLI and JSON reports show activity, ownership and disk usage.
+  External builds have no automatic removal path.
+
+- Linux [headless cleanup](docs/CLEANUP-PLAN.md#headless-linux) adds a
+  read-only user timer, incremental scans of registered projects and an
+  offline ranked report with `ckpt cleanup status`. A separate opt-in
+  policy can quarantine clean, merged worktrees with an old recorded
+  release. Use `ckpt cleanup recover` to verify and restore archived
+  Cargo executables into a fresh directory.
+
+- Linux cleanup scans independent linked worktrees in bounded parallel batches
+  even when the repository also has managed workspaces. Process checks stay
+  serial. Use `ckpt cleanup --archive-output` to preview a separate workflow
+  for [verified gzip copies of excluded Cargo executables](docs/CLEANUP-PLAN.md#archive-excluded-cargo-executables).
+
+- Linux cleanup recognizes fully tracked sample stores after comparing every
+  entry with Git. The preview honors `CKPT_SUDO_SCAN=1` and shares one
+  process scan across external worktrees. In `ckpt cleanup -i`, type
+  `merged` to review clean handoffs first and `s page` to mark visible
+  merged handoffs. Confirmation and recovery rules are unchanged.
+
 ## 0.1.2
 
 - Measure linked worktrees on all three platforms with `ckpt cleanup inventory .`.

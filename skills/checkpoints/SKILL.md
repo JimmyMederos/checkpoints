@@ -1,0 +1,57 @@
+---
+name: checkpoints
+description: Use Checkpoints (ckpt) on Linux when the user or project requests it for a Git checkout, agent task, Cargo build, handoff, or cleanup review.
+---
+
+# Checkpoints
+
+Run commands in the assigned checkout, even when the tool lives elsewhere.
+Use the trusted `ckpt` binary the user pointed to, the one beside this
+file in the downloaded package, or the installed command. Keep using that
+same executable by absolute path across shell calls. A trusted wrapper
+also provides its path in `CKPT_AGENT_BIN`. Keep the user's
+account and XDG state directory. No global installation or repo edits
+are needed for setup.
+
+**For setup only**, run `ckpt projects add . --json` when asked to use
+Checkpoints for this repository. This works from a linked worktree and
+is safe to repeat. It remembers the project in private account state.
+Stop here if there is no coding task. For a read-only cleanup review,
+use `ckpt cleanup plan . --json` without registering or starting a session.
+
+## Work on a coding task in a trusted checkout
+
+1. If `CKPT_AGENT_SESSION` is set, run `ckpt agent status --json`. Check
+   that the session is active and belongs to this job and checkout.
+   Stop and report any mismatch. Reuse the session and its Cargo target.
+   With `runner_active`, leave finish to the runner. Never launch a second
+   session or pass this job's environment into an unrelated checkout.
+2. Otherwise run `ckpt agent start --task 'short non-sensitive summary' --json`
+   before editing. Include `--register` if the user authorized project
+   setup. Keep any assigned Cargo environment. An approved target or
+   project default is picked up automatically. When asked to allocate a
+   private Cargo target, include `--allocate` at start. This overrides
+   inherited Cargo paths for the job. Use `--target /absolute/path` for
+   an explicit assignment instead. Check `session.target`, then use the
+   returned `CARGO_TARGET_DIR` across shell calls. Never share it with
+   another checkout or claim old output to make it eligible for cleanup.
+   Keep `session.session_id` with this job. Pass the returned `env` to
+   child processes, including Cargo. Run returned argv arrays as separate
+   arguments, never as shell text. If a session already exists, resume
+   only with this job's known ID and a matching active checkout. Never
+   take over another job or finish it to clear a conflict.
+3. Before handoff, run `status_argv` or `ckpt agent status ID --json`.
+   Run `review_argv` to see staged, unstaged, untracked and ignored
+   paths. The `git.hidden` count covers tracked paths Git was told to
+   skip. Ignored files such as `.env` can exist even when it is zero.
+   Check local commits and Git operations. Report outstanding work,
+   missing evidence and test results without exposing file contents.
+4. Only finish a session you started manually. Once this job and all
+   writers have stopped, run `finish_argv` or `ckpt agent finish ID --json`
+   with the exact saved ID. Leave wrapped jobs to the runner. On interruption
+   or uncertain ownership, leave the session active and report its ID.
+   Sessions survive restarts.
+
+Finish ends the session and any attached build claim. It does not save
+files or release the workspace. Cleanup, removal and scheduled actions
+require separate authorization. Never infer consent from a preview.

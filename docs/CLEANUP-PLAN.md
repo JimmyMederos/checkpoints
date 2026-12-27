@@ -8,6 +8,149 @@ ckpt cleanup .                    # read-only preview of one repository
 ckpt cleanup ~/src/api ~/src/web  # one-off preview of two
 ```
 
+## Start with one screen
+
+Use `ckpt cleanup` for the live overview across registered projects. With
+none registered it uses the current Git project. The overview shows the
+largest review options and separates worktrees from external targets.
+Use `ckpt cleanup plan` to see the full evidence and commands. An explicit
+project path still gives a detailed preview. Neither command writes a report.
+
+The JSON field `review` counts overlapping signals. For example, a checkout
+can contain local edits and share a committed tree with another checkout.
+For each repository, a bounded Git query compares its linked heads with
+the last 2,048 first-parent commits of the main checkout. Where available,
+`worktrees[].snapshot` gives the committed tree ID, number of peers and a
+matching mainline commit. `possible_squash` means identical committed files
+with different commits and no confirmed ancestor relationship. It cannot
+confirm a particular merge. Changes after a squash can also obscure a match.
+Missing evidence stays absent. No comparison ever changes eligibility.
+
+An active [session](AGENT-SESSIONS.md) or build claim blocks selection,
+including in the policy and output modes. New records follow a checkout
+by directory identity if it moves. A 24-hour reminder means check with
+the owner. No timeout grants permission. Changing ownership anywhere
+on the account invalidates old plans. When offline status detects a change
+it withholds affected rows and reports incomplete data. Refresh before
+relying on totals. Session task text and IDs stay out of the report.
+
+## Headless Linux
+
+Register the main repositories once. Run these commands as the account
+that owns the worktrees. A scan needs no terminal or running service.
+
+```sh
+ckpt projects add ~/src/api ~/src/web
+ckpt cleanup scan                  # refresh now, using a 24-hour idle window
+ckpt cleanup status                # read the last report from anywhere
+ckpt cleanup status --json         # include every row
+ckpt cleanup --auto                # optional read-only timer
+ckpt cleanup scan --fresh          # inspect every tree again
+ckpt cleanup off                   # stop the timer and keep the report
+```
+
+**Only registered projects participate.** An empty list never falls back to
+the current directory. Changing registrations invalidates the previous
+report. The next scan uses Git's current list of linked worktrees, including
+trees created by other tools. Scan writes one private report under
+`$XDG_STATE_HOME/ckpt/cleanup.json` (default `~/.local/state/ckpt`).
+Keep this directory outside your repositories. The report contains local
+paths, branches, commits, counts and reasons. It contains no file contents,
+selection IDs or apply commands. A successful refresh replaces it atomically.
+The report size limit is 16 MiB.
+
+### External Cargo builds
+
+For builds outside Git, [approve a build parent](AGENT-BUILDS.md).
+`cleanup scan` then refreshes that inventory too. `cleanup status` shows
+the largest external targets separately from worktree estimates. Type
+`b` during interactive review to inspect all registered build parents
+and `h` for recovery history. External targets have their own
+[archive plan](BUILD-RECLAIM.md) and cannot be selected as worktrees.
+
+### Reading the report
+
+Status reads local state and the timer files without opening a repository,
+calling Git or waiting for systemd. The timestamp is the last completed
+refresh. An installed timer can be inactive. Check the age and use
+`systemctl --user status ckpt-cleanup.timer ckpt-cleanup.service` to diagnose
+missed scans. Exit 3 means some evidence was unavailable or the report is
+stale. A refresh older than 75 minutes, an observation at least two hours
+old or a clock that moved behind the report makes it stale.
+
+The top ten options are ranked by input size. Each worktree contributes
+to at most one group. Use `--json` for the complete list.
+
+| Option | What the size counts | Live review |
+| --- | --- | --- |
+| Output | Detected build output that would be deleted without a backup | `ckpt cleanup -i --output-only` |
+| Archive | Original blocks before compression, including space the archive will need | `ckpt cleanup -i --archive-output` |
+| Quarantine | Allocation of a likely finished tree before rescue costs, available only after a separate purge | `ckpt cleanup -i` |
+
+Other rows need individual review or have blockers. Activity, local edits,
+unpushed work and handoff counts can overlap. An owner must still confirm
+each handoff. Confirm that writers have stopped and inspect exclusions.
+Always use a new live plan to act. For scripts, use `ckpt cleanup plan --json`
+with the appropriate mode, scope and idle threshold. **Cached information
+never authorizes a change.**
+
+### What a refresh checks
+
+Each scan rediscovers registered projects and Git worktrees and checks
+visible processes. It uses up to three workers for independent worktrees.
+To avoid repeated Git queries and content checks, it can reuse an external
+worktree observation for up to two hours after its original inspection.
+Reuse requires a previous handoff verdict, the same scan options, matching
+Git refs, checkout and branch, and no known holder or registration change.
+It checks change times throughout the worktree and its Git administration,
+including ignored paths. Managed, active, blocked and unknown trees get
+a new inspection. Reused rows keep their original `observed_at` time.
+These checks are hints. A hidden process, a clock change or an edit during
+the scan can leave a report out of date. Run `ckpt cleanup scan --fresh`
+to bypass reuse. Ordinary preview, apply and policy never use this cache.
+
+The optional `ckpt-cleanup.timer` runs under user systemd, first about one
+minute after activation and again 30 minutes after each completion. Its
+service runs `ckpt cleanup scan --json` at nice 19 with idle I/O scheduling,
+a 50% CPU quota (half of one CPU) and a one-hour timeout. Resource controls
+depend on the host. Scans require a running user manager. On a machine
+where it stops after logout, check your account's lingering setting.
+The installer records the executable, Git location, state directory and
+optional holder-helper permission from `--sudo-scan` or `CKPT_SUDO_SCAN=1`.
+Run `--auto` again to update them. A scan already in progress can finish
+after `off`. This timer makes no backups, quarantines or deletions.
+
+### Optional quarantine policy
+
+For one registered project, first preview the rule.
+
+```sh
+ckpt cleanup policy ~/src/api --idle 7d --json
+```
+
+The path must name the registered main checkout directly. The idle age
+is mandatory and at least 24 hours. Both the last change and the recorded
+release must be that old. A release can come from `ckpt ws release` or
+the recorded completion of `ckpt ws run`. A guessed end to a session,
+an idle external tree or a merged pull request never authorizes the policy.
+
+Only clean, merged, managed worktrees with a recorded release, no session,
+no excluded files, no local changes and no unpushed commits qualify.
+Merge and push evidence comes from the main checkout's current HEAD and
+local remote-tracking refs. Keep them current. There is no network lookup.
+Any incomplete inspection blocks the whole project.
+
+To authorize the rule for a single run, add `--yes`. An owner who wants a
+schedule can put that exact command in their scheduler with absolute paths.
+Each invocation chooses current matches independently, so a later run can
+include different trees. Do this only when your agents respect releases.
+The rule rechecks registration, activity and the working files under the
+cleanup guards. It creates a verified rescue and moves qualifying worktrees
+to quarantine. It never approves a handoff, removes output or starts a purge.
+A failure on a later tree leaves earlier results in place. Use
+`ckpt cleanup history ~/src/api` to find the move-back commands.
+Existing, separately scheduled stale sweeps can still purge due quarantines.
+
 ## Measure from a desktop client
 
 On Linux, Windows and macOS, `ckpt cleanup inventory . --json` lists the
@@ -40,6 +183,74 @@ Use the same flag on plan and apply. The ID binds the mode as well as the
 tree. The usual activity, Git, ownership and exclusion checks still apply.
 Only detected roots with measurable output qualify. A custom exclusion
 never grants permission. The summary separates its size from detected output.
+
+## Archive excluded Cargo executables
+
+```sh
+ckpt cleanup --archive-output .       # read-only preview
+ckpt cleanup -i --archive-output .    # select and review exact files
+```
+
+This Linux mode is for worktrees where a custom `.ckptignore` excludes
+`target/` and little remains of a Cargo build. A custom rule alone never
+authorizes deletion. The scan requires a tracked, regular `Cargo.toml`,
+one excluded root named `target` and a positive Git ignore check for every
+file. It accepts up to 32 single-link ELF executables directly under
+`target/debug` or `target/release`. Each must occupy at least 1 MiB and
+have a logical length of at most 192 MiB. Other files, links, protected
+metadata, a staged change or uncertain evidence block selection. Review
+the names. A file in a build directory may be irreplaceable.
+
+The preview reports **input allocation**. Actual savings depend on the
+contents and filesystem. Apply requires `/usr/bin/gzip`, spare space and
+the same project and activity checks as other modes. Stop writers before
+confirming. Checkpoints saves all listed files for one tree in a fresh
+private directory. It reads back each compressed file, decompresses it
+and compares the SHA-256 of the restored bytes to the original. If a copy
+fails verification or leaves less than 64 KiB of headroom, no original
+in that tree is removed. After syncing the manifest, the executor checks
+the tree and processes again and verifies the original and its archive
+at each removal. It leaves the worktree, Git registration, directories
+and checkpoint store in place.
+
+### Recover an archived file
+
+Use the recovery command from the apply receipt or `ckpt cleanup history .`
+to publish verified copies under a new, private directory.
+
+```sh
+ckpt cleanup recover /absolute/path/to/archive ./ckpt-recovered
+```
+
+Specify the individual folder containing `manifest.json`. Choose an absent
+destination under an existing trusted parent. Use paths without symlinks
+or `..` components. Recovery checks hashes and sizes, restores the recorded
+permission bits and publishes the full directory without replacing an
+existing path. It keeps the archive and needs no Git checkout. History checks
+receipts only. Incomplete receipts are reported with exit 3.
+
+For manual recovery, `ckpt cleanup history .` shows the archive directory under
+`$XDG_STATE_HOME/ckpt`, defaulting to `~/.local/state/ckpt`. Each run
+creates a private folder for each selected tree. Open its `manifest.json`
+to check the original worktree, paths, SHA-256 hashes and Unix modes.
+From that folder, recover copies with standard gzip.
+
+```sh
+gzip -dkr target                      # keep the .gz files
+sha256sum target/debug/example        # compare with the manifest
+```
+
+The copies stay in the archive folder. Check the hash, then copy the
+file back to an absent destination and restore the recorded mode if
+needed. File contents and permission bits are recorded. Timestamps,
+owners, ACLs and extended attributes are outside this format. Only run
+executables you trust.
+
+Archives have no automatic expiry. Keep them until you have verified that
+the files can be replaced. A failure or interruption can leave partial
+archives, and some originals may already have moved if removal had begun.
+Check both locations. A retry uses a fresh directory and never overwrites
+a previous archive.
 
 ## Register once
 
@@ -81,6 +292,8 @@ files a rescue would keep. A question mark means no measurement is available.
 | --- | --- |
 | A row number | Show the full path, branch or commit, Git evidence, exclusions and reasons. |
 | `space`, `idle`, `ready` | Show largest allocation first, longest idle first or return to the original order. Numbers stay with their worktrees. |
+| `merged` | Bring clean worktrees needing handoff to the top if their commits are in the main checkout's history. Leave all marks unchanged. |
+| `s page` | In the `merged` order, add only the visible rows labeled **Merged · handoff** to the selection. Nothing on other pages changes. |
 | `n`, `p` | Next or previous page. Enter alone returns to the list. |
 | `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
 | `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |
@@ -130,11 +343,32 @@ hosting service is involved. These signals can be stale, and a squash merge
 can hide ancestry. None grants permission to remove anything. With no
 remote-tracking refs, local commits block this workflow.
 
+For a first pass over many worktrees, type `merged` in the terminal.
+The corresponding JSON field is `merged_handoff`. These trees have no
+reported edits, untracked or ignored files, excluded paths, unpushed
+commits or known open pull request. A change to the ancestry result
+invalidates the selection. Confirm each owner's handoff even if every
+commit is merged.
+
+A nested Git repository or `.checkpoints` directory always blocks cleanup.
+Some repositories include sample stores as test data. For other store-shaped
+directories, the scan checks every directory and regular file against the
+inspected commit, including raw file contents and the Git executable bit.
+A verified match counts as project data in the rescue and appears in
+`evidence.tracked_stores`. An extra file, missing entry, link, exclusion
+or incomplete check keeps the tree blocked. The scan reads at most 8 MiB
+of file contents per worktree for this check. Trees with these layouts
+are omitted from `suggest`.
+
 The idle threshold defaults to 24 hours. Use a whole number with `s`, `m`,
 `h` or `d`. On hosts that hide processes from the current account, the
 preview still shows sizes and Git evidence, exits 3 and withholds affected
 selections. The optional [holder helper](CLI.md#installing-the-holder-scan-helper)
-can inspect those processes when explicitly requested with `--sudo-scan`.
+can inspect those processes with `--sudo-scan` or the standing opt-in
+`CKPT_SUDO_SCAN=1`. The preview checks processes once across external
+worktrees and asks the helper only about unresolved processes on trees
+still eligible. Apply checks again under lock. History and portable
+inventory never need the helper.
 
 ### Which bytes count
 
@@ -148,7 +382,7 @@ can inspect those processes when explicitly requested with `--sudo-scan`.
   the rescue.
 - **To save** counts logical bytes selected for the rescue, including
   untracked files and Git-ignored files outside excluded output. Custom
-  `.ckptignore` exclusions block this cleanup workflow. The preview reads
+  `.ckptignore` exclusions block quarantine and output-only removal. The preview reads
   saved checkpoint records without verifying every saved object.
 - **After purge** estimates the remaining allocated bytes for selectable
   trees. JSON also breaks totals down by filesystem device. These are gross

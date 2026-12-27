@@ -72,7 +72,7 @@ fn put(path: &Path, text: &str) -> Result<(), String> {
 }
 
 /// Where the user's own units are.
-fn units() -> Option<PathBuf> {
+pub(crate) fn units() -> Option<PathBuf> {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
     let config = var("XDG_CONFIG_HOME").filter(|dir| dir.is_absolute());
     let config = config.or_else(|| Some(var("HOME")?.join(".config")))?;
@@ -80,7 +80,7 @@ fn units() -> Option<PathBuf> {
 }
 
 /// The files named `name` in the folders of `PATH`.
-fn on_path(name: &'static str) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn on_path(name: &'static str) -> impl Iterator<Item = PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs: Vec<_> = std::env::split_paths(&path).collect();
     let files = dirs.into_iter().map(move |dir| dir.join(name));
@@ -89,7 +89,7 @@ fn on_path(name: &'static str) -> impl Iterator<Item = PathBuf> {
 
 /// This ckpt: by its name in `PATH` where that leads to it, for the file it leads to
 /// can have another name after an update.
-fn this_ckpt() -> Result<PathBuf, CliError> {
+pub(crate) fn this_ckpt() -> Result<PathBuf, CliError> {
     let own = std::env::current_exe().and_then(|own| real_path(&own));
     let own = own.map_err(|err| cannot_name("this ckpt", &format!("cannot be found: {err}")))?;
     let mut named = on_path("ckpt");
@@ -105,7 +105,7 @@ fn cannot_name(what: &str, why: &str) -> CliError {
 }
 
 /// `path` as a setting has it: `%` is systemd's own there.
-fn setting(path: &Path) -> Result<String, CliError> {
+pub(crate) fn setting(path: &Path) -> Result<String, CliError> {
     let text = path.to_str().filter(|text| {
         !text.contains(char::is_control) && !text.ends_with(['\\', ' ']) && path.is_absolute()
     });
@@ -117,11 +117,11 @@ fn setting(path: &Path) -> Result<String, CliError> {
 }
 
 /// A [`setting`] in the quotes that a list of words needs.
-fn quoted(setting: &str) -> String {
+pub(crate) fn quoted(setting: &str) -> String {
     format!("\"{}\"", setting.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn systemd(args: &[&str]) -> Result<String, String> {
+pub(crate) fn systemd(args: &[&str]) -> Result<String, String> {
     let out = systemctl(&[&["--user"], args].concat())?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let failed = String::from_utf8_lossy(&out.stderr);

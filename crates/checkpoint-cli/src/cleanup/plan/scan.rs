@@ -1,25 +1,41 @@
 //! Discovery order is stable regardless of which inventory finishes first.
 use super::*;
 use checkpoint_fs::ntfs::same_path;
-use checkpoint_workspace::activity;
 use std::collections::HashMap;
+
+// Limit parallel work to a consecutive run of unregistered trees. A
+// workspace elsewhere in the same repository must not serialize this run.
+fn batch_len(list: &[protect::Listed], width: usize, registered: impl Fn(&Path) -> bool) -> usize {
+    list.iter()
+        .take(width)
+        .take_while(|at| at.path.as_deref().is_some_and(|tree| !registered(tree)))
+        .count()
+        .max(1)
+}
 
 fn measure(
     batch: &[protect::Listed],
     examine: &(impl Fn(&protect::Listed) -> Row + Sync),
-) -> Vec<Row> {
-    let Some((first, rest)) = batch.split_first() else {
-        return Vec::new();
-    };
+    finish_previous: impl FnOnce() -> Result<(), CliError>,
+) -> Result<Vec<Row>, CliError> {
+    // A singleton may be registered and need its own privileged check.
+    // Finish the previous checks before examining it.
+    if let [one] = batch {
+        finish_previous()?;
+        return Ok(vec![examine(one)]);
+    }
     std::thread::scope(|scope| {
-        let pending: Vec<_> = rest
+        let pending: Vec<_> = batch
             .iter()
             .map(|at| {
                 let job = std::thread::Builder::new().spawn_scoped(scope, move || examine(at));
                 (at, job)
             })
             .collect();
-        let mut rows = vec![examine(first)];
+        // Overlap only read-only Git and file measurements with the
+        // preceding batch's serial process checks. Keep discovery order.
+        finish_previous()?;
+        let mut rows = Vec::with_capacity(batch.len());
         for (at, job) in pending {
             rows.push(match job {
                 Ok(thread) => thread
@@ -28,8 +44,29 @@ fn measure(
                 Err(_) => examine(at),
             });
         }
-        rows
+        Ok(rows)
     })
+}
+
+#[test]
+fn an_unrelated_registration_does_not_serialize_external_trees() {
+    let listed = (0..16)
+        .map(|n| protect::Listed {
+            path: (n != 11).then(|| format!("/trees/{n}").into()),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let registered = |path: &Path| path == Path::new("/trees/9");
+    let mut rest = listed.as_slice();
+    let mut lengths = Vec::new();
+    while !rest.is_empty() {
+        let n = batch_len(rest, 8, registered);
+        lengths.push(n);
+        rest = &rest[n..];
+    }
+    assert_eq!(lengths, [8, 1, 1, 1, 1, 4]);
+    assert_eq!(batch_len(&listed, 1, registered), 1);
+    assert_eq!(batch_len(&listed[9..], 8, |_| false), 2);
 }
 
 impl Plan {
@@ -41,10 +78,54 @@ impl Plan {
         paths: &[String],
         opts: Options,
         history: bool,
+        progress: impl FnMut(usize, usize) -> std::io::Result<()>,
+    ) -> Result<Self, CliError> {
+        Self::scan_roots(
+            crate::projects::roots(paths)?,
+            opts,
+            history,
+            None,
+            progress,
+        )
+    }
+
+    pub(in crate::cleanup) fn scan_roots(
+        roots: Vec<crate::projects::Root>,
+        opts: Options,
+        history: bool,
+        mut refresh: Option<&mut report::Refresh>,
         mut progress: impl FnMut(usize, usize) -> std::io::Result<()>,
     ) -> Result<Self, CliError> {
-        let mut plan = Self::default();
-        for (path, project) in crate::projects::roots(paths)? {
+        let advisory = refresh.is_some();
+        let (active, ownership_key) = if history {
+            Default::default()
+        } else {
+            builds::ownership()?
+        };
+        if let Some(cache) = refresh.as_deref_mut() {
+            cache.check_ownership(&ownership_key);
+        }
+        // A worktree can move while it is claimed. Check both the original
+        // name and directory identity, with at most one stat per lookup.
+        let paths = active
+            .iter()
+            .map(|o| Path::new(&o.checkout))
+            .collect::<BTreeSet<_>>();
+        let identities = active
+            .iter()
+            .filter_map(|o| o.identity.as_deref())
+            .collect::<BTreeSet<_>>();
+        let held_tree = |tree: &Path| {
+            paths.contains(tree)
+                || (!identities.is_empty()
+                    && crate::projects::identity(tree)
+                        .is_ok_and(|id| identities.contains(id.as_str())))
+        };
+        let mut plan = Self {
+            ownership_key,
+            ..Self::default()
+        };
+        for (path, project) in roots {
             match project {
                 Ok(project) => plan.projects.push(Repo::discover(project, history)),
                 Err(why) => plan.unavailable.push((path, why)),
@@ -58,15 +139,22 @@ impl Plan {
             .iter()
             .flat_map(|repo| repo.listed.iter())
             .filter_map(|at| at.path.as_deref());
-        let (counts, unreadable) = if opts.sudo_scan || history {
-            (HashMap::new(), None)
-        } else {
-            activity::inventory_holders(listed_paths)
-        };
+        let (counts, pending) = activity::inventory_processes(listed_paths);
+        let unreadable = pending
+            .process_scan
+            .then_some(pending.unreadable_processes.len());
         let mut directories = HashMap::<(u64, u64), usize>::new();
         for (n, repo) in plan.projects.iter().enumerate() {
+            let legacy = active
+                .iter()
+                .filter_map(|o| o.legacy_project.as_deref())
+                .any(|p| same_path(Path::new(p), &repo.project.dir));
+            let claimed = |tree: &Path| legacy || held_tree(tree);
             let registry = Registry::open(repo.project.dir.join(DEFAULT_STORE_DIR));
             let mut seen = BTreeSet::new();
+            let claims = |r: &Record, tree: &Path| {
+                !registry::is_history(&r.state) && same_path(Path::new(&r.path), tree)
+            };
             let examine = |at: &protect::Listed| {
                 let mut row = Row::new(n, at.shown.clone(), None);
                 row.head.clone_from(&at.head);
@@ -75,16 +163,20 @@ impl Plan {
                     row.path = tree.to_string_lossy().into_owned();
                     row.held = counts.get(tree).copied().unwrap_or_default();
                     row.unreadable = unreadable;
-                    let mut records = repo.records.iter().filter(|r| {
-                        !registry::is_history(&r.state) && same_path(Path::new(&r.path), tree)
-                    });
+                    let mut records = repo.records.iter().filter(|r| claims(r, tree));
                     if let Some(r) = records.next() {
                         row.record = Some(r.clone());
                         if records.next().is_some() {
                             row.problem("cleanup/ambiguous", "several records claim this path");
                         }
                     }
-                    row.inspect(repo, &registry, at, tree, opts);
+                    if claimed(tree) {
+                        row.block(
+                            "cleanup/claimed",
+                            "an active build claim or agent session owns this checkout",
+                        );
+                    }
+                    row.inspect(repo, &registry, at, tree, opts, advisory);
                 } else {
                     row.problem(
                         "cleanup/path",
@@ -95,13 +187,17 @@ impl Plan {
             };
             // Only independent, external worktrees share a batch. Managed
             // workspace checks and privileged process checks stay serial.
-            let width = if !opts.sudo_scan && repo.records.is_empty() && repo.listed.len() >= 8 {
-                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            let width = if repo.listed.len() >= 8 {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get().min(if advisory { 3 } else { 8 }))
             } else {
                 1
             };
-            for batch in repo.listed.chunks(width) {
-                let rows = measure(batch, &examine);
+            let mut finish = |rows: Vec<Row>| -> Result<(), CliError> {
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                completed += rows.len();
                 for mut row in rows {
                     if let Some(r) = &row.record {
                         seen.insert(r.workspace_id.clone());
@@ -123,11 +219,52 @@ impl Plan {
                             directories.insert(key, plan.rows.len());
                         }
                     }
+                    let mut mode = opts;
+                    if advisory && row.archive_bytes() > 0 {
+                        mode.archive_output = true;
+                    }
+                    row.finish(repo, &pending, mode, &plan.ownership_key);
                     plan.rows.push(row);
                 }
-                completed += batch.len();
                 progress(completed, total)?;
+                Ok(())
+            };
+            // Only a scheduled report can skip expensive measurements. No
+            // cached row ever enters a Plan, even an advisory one.
+            let missing;
+            let mut rest = if let Some(cache) = refresh.as_deref_mut() {
+                cache.begin_project(&repo.project);
+                missing = repo
+                    .listed
+                    .iter()
+                    .filter(|at| {
+                        let Some(tree) = at.path.as_deref() else {
+                            return true;
+                        };
+                        !repo.errors.is_empty()
+                            || repo.records.iter().any(|r| claims(r, tree))
+                            || counts.get(tree) != Some(&0)
+                            || unreadable.is_none()
+                            || (!opts.sudo_scan && unreadable != Some(0))
+                            || claimed(tree)
+                            || !cache.reuse(&repo.project, at, tree)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                missing.as_slice()
+            } else {
+                repo.listed.as_slice()
+            };
+            let mut previous = Vec::new();
+            while !rest.is_empty() {
+                let len = batch_len(rest, width, |tree| {
+                    repo.records.iter().any(|r| claims(r, tree))
+                });
+                let (batch, next) = rest.split_at(len);
+                rest = next;
+                previous = measure(batch, &examine, || finish(previous))?;
             }
+            finish(previous)?;
             for r in &repo.records {
                 if seen.contains(&r.workspace_id) {
                     continue;
@@ -163,6 +300,7 @@ impl Plan {
         if history {
             plan.rows.sort_by(|a, b| b.saved_at().cmp(a.saved_at()));
         } else {
+            plan.check_ownership_key()?;
             plan.rows.sort_by_key(|r| {
                 (
                     r.priority(),
