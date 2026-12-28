@@ -110,7 +110,7 @@ fn report_lines(report: &SizeReport, root: &std::path::Path) -> Vec<String> {
             )
         }));
         lines.push(format!(
-            "Add the ones you do not want checkpointed to {} yourself.",
+            "Only add paths to {} if you can recreate all their files. Its rules replace automatic detection and can exclude tracked source.",
             report.ignore_file
         ));
     } else if report.total_files.get() > 0.0 {

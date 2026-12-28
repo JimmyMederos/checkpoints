@@ -80,7 +80,7 @@ fn public_surface_and_ordinary_accounting_are_exact() {
     // Size alone suggests nothing: only the build-output directory is a
     // candidate, with the reason it is one.
     assert_eq!(report.suggestions.len(), 1);
-    assert_eq!(report.suggestions[0].pattern, "target/");
+    assert_eq!(report.suggestions[0].pattern, "/target/");
     assert_eq!(report.suggestions[0].bytes.get(), 7.0);
     assert_eq!(report.suggestions[0].files.get(), 1.0);
     assert_eq!(

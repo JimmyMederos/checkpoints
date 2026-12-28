@@ -440,6 +440,30 @@ fn an_unreadable_project_policy_is_cannot_tell_never_an_empty_policy() {
 }
 
 #[test]
+fn utf16_rules_block_status_and_reclaim_even_without_a_byte_order_mark() {
+    let w = World::new("policy-encoding");
+    let tree = w.bare_tree("encoded");
+    w.sb.adopt(&tree);
+    let rules: Vec<u8> = "target/\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(w.policy_file(), rules).unwrap();
+    let out = w.status(&tree);
+    assert_eq!(out.code, 3, "{}{}", out.stdout, out.stderr);
+    let doc = json(&out);
+    assert_eq!(text(&doc, &["verdict"]), "cannot_tell");
+    let reason = text(&doc, &["policy", "note"]);
+    assert!(
+        reason.contains("UTF-8") && reason.contains(".ckptignore"),
+        "{reason}"
+    );
+    let reclaimed = w.sb.ckpt(&["ws", "reclaim", "encoded", "--yes", "--json"]);
+    assert_ne!(reclaimed.code, 0, "{}", reclaimed.stdout);
+    assert!(tree.join("target/debug/big.bin").exists());
+}
+
+#[test]
 fn no_policy_anywhere_warns_when_the_tree_holds_toolchain_output() {
     let sb = Sandbox::new("policy-warn");
     let tree = sb.ws_dir().join("theta");

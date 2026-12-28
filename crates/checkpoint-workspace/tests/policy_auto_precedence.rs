@@ -1,8 +1,6 @@
-//! Build output is detected only when it is KNOWN that no `.ckptignore`
-//! applies. Any doubt about a `.ckptignore` (one that cannot be read, or a
-//! project root that cannot be confirmed and so might hold one, an empty one
-//! that opts out of detection included) gives no policy at all: everything
-//! is saved, nothing is freed unsaved (docs/HAZARDS.md H202).
+//! Build output is detected only when no .ckptignore applies. An unknown
+//! project root disables detection. An applicable file that cannot be
+//! read or decoded blocks the operation (docs/HAZARDS.md H202).
 
 use std::path::Path;
 use std::process::Command;
@@ -213,28 +211,23 @@ fn an_unreadable_project_ckptignore_is_refused_never_detected_past() {
     assert_eq!(got.unwrap_err().code, "ws/policy-unreadable");
 }
 
-/// A `.ckptignore` whose bytes are not UTF-8 is still a `.ckptignore`: it
-/// applies (read lossily), and nothing is detected.
 #[test]
-fn a_ckptignore_that_is_not_utf8_still_turns_detection_off() {
+fn an_invalid_policy_never_falls_back_to_the_next_source() {
     let (_dir, base) = layout("non-utf8");
     let tree = base.join("tree");
     let project = base.join("project");
     let store = project.join(".checkpoints");
     checkpoint_store::init_store(&store, "demo", "demo", now).unwrap();
-    std::fs::write(project.join(".ckptignore"), b"\xff\xfe notes-\x80/\n").unwrap();
     save_project(&store, &project, None);
-    let policy = resolve(&tree, &store).unwrap();
-    assert_eq!(policy.source, PolicySource::Project, "{policy:?}");
-    assert!(policy.roots.is_empty());
-    assert!(!policy
-        .ignore
-        .patterns()
-        .iter()
-        .any(|p| p.contains("target")));
 
-    std::fs::write(tree.join(".ckptignore"), b"\xc3\x28\n").unwrap();
-    let policy = resolve(&tree, &store).unwrap();
-    assert_eq!(policy.source, PolicySource::Tree, "{policy:?}");
-    assert!(policy.roots.is_empty());
+    for path in [project.join(".ckptignore"), tree.join(".ckptignore")] {
+        for bytes in [b"\xff\xfea\0\n\0".as_slice(), b"a\0\n\0", b"\xc3\x28\n"] {
+            std::fs::write(&path, bytes).unwrap();
+            let err = resolve(&tree, &store).unwrap_err();
+            assert_eq!(err.code, "ws/policy-unreadable");
+            assert!(err.message.contains("UTF-8"), "{err:?}");
+            assert!(err.message.contains(&path.display().to_string()), "{err:?}");
+        }
+        std::fs::write(&path, "notes/\n").unwrap();
+    }
 }

@@ -279,10 +279,12 @@ ckpt verify                  # INTACT / DAMAGED / CANNOT TELL
 ckpt prove                   # rehearses a full restore into scratch
 ```
 
-`ckpt init` also writes a starter `.ckptignore` when it recognises the project
-type (a `Cargo.toml` or a `package.json`, for example) and there is none yet.
-In a Git repository it adds the store to the local `info/exclude`, so Git leaves
-it alone; `git clean -fdx`, with the `x`, still deletes it.
+`ckpt init` suggests possible build directories. It leaves `.ckptignore` alone.
+Review old rules before relying on a save. For example, `build/` can also
+exclude tracked source in `src/build/`. Use `/build/` to name just the
+top-level path. Without a policy file, Checkpoints looks for Git-ignored
+output with build tool markers. In a Git repository, setup adds the store
+to the local `info/exclude`. **`git clean -fdx` still deletes that store.**
 
 Recover into a fresh directory without touching the working tree:
 

@@ -17,7 +17,7 @@
 //! - [`saved`]: whether the store's current head already holds the project
 //!   data, by reading and comparing its content.
 //! - [`status`]: the three together, and the stable `--json` document.
-//! - [`starter`]: the `.ckptignore` that `ckpt init` offers a new project.
+//! - [`starter`]: the optional ignore rules that `ckpt init` offers a new project.
 //! - [`restore`]: `ws restore`, the way back from a reclaim: the rescue is
 //!   verified, staged beside the target, compared with the checkpoint
 //!   exactly and renamed into place without replacing anything.
@@ -72,7 +72,6 @@ pub use classify::{
 pub use git::{GitFacts, Vcs};
 pub use policy::{PolicySource, ResolvedPolicy};
 pub use saved::{Saved, Unsaved};
-pub use starter::{write_starter, Starter};
 pub use status::{workspace_status, workspace_status_against, WorkspaceStatus, STATUS_SCHEMA};
 pub use status_identity::{
     says_workspace, tree_marker, workspace_store, worktree_around, TreeMarker,

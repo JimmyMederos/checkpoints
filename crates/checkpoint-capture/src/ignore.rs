@@ -162,28 +162,35 @@ pub fn parse_ignore(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Read the ignore file at a rooted authority, or an empty set when absent
-/// ENOENT is a real absence
-/// ([`IgnoreSet::none`]); every OTHER error propagates typed rather than
-/// silently restoring an empty ignore set. The read runs under an explicit
-/// 1 MiB budget (`fs/budget-exceeded` on breach); a megabyte of ignore
-/// file is pathological. Invalid UTF-8 decodes lossily, with replacement
-/// characters.
+/// Only an absent file means there are no explicit rules.
 pub fn read_ignore<D: DirHandle>(root: &RootedDir<D>) -> Result<IgnoreSet, CheckpointError> {
-    match read_ignore_bytes(root)? {
+    match read_ignore_text(root)? {
         None => Ok(IgnoreSet::none()),
-        Some(bytes) => Ok(IgnoreSet::from_text(&String::from_utf8_lossy(&bytes))),
+        Some(text) => Ok(IgnoreSet::from_text(&text)),
     }
 }
 
-/// The raw bytes of the ignore file at a rooted authority (`None` when
-/// absent), under the same 1 MiB budget as [`read_ignore`]. For a caller that
-/// also needs the file's hash and so must not read it twice.
-pub fn read_ignore_bytes<D: DirHandle>(
+/// Read once for both matching and hashing. Never replace invalid bytes
+/// with a different pattern. NUL cannot occur in a path, and is common in
+/// UTF-16 files without a byte order mark that happen to be valid UTF-8.
+pub fn read_ignore_text<D: DirHandle>(
     root: &RootedDir<D>,
-) -> Result<Option<Vec<u8>>, CheckpointError> {
+) -> Result<Option<String>, CheckpointError> {
     const IGNORE_BUDGET: ByteBudget = ByteBudget::custom("files-ignore", 1024 * 1024);
-    root.read_file_bounded(IGNORE_FILE, IGNORE_BUDGET)
+    let Some(bytes) = root.read_file_bounded(IGNORE_FILE, IGNORE_BUDGET)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.contains('\0'))
+        .map(Some)
+        .ok_or_else(|| {
+            checkpoint_format::error::refusal(
+                "files/ignore-encoding",
+                ".ckptignore must be UTF-8 text without NUL bytes",
+                checkpoint_format::JsonObject::new(),
+            )
+        })
 }
 
 /// Does a repo-relative POSIX path match one ignore pattern? See the module docs for

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Reject invalid UTF-8 and embedded NULs in `.ckptignore`, including
+  inherited rules, before they can silently include private files.
+- `init` and `protect` leave exclusion rules to the user. Setup no longer
+  writes a starter policy. Review existing rules, especially unanchored
+  names such as `build/` that can exclude tracked source at any depth.
+  The optional `init --json` field `suggested_ignore` describes proposed rules.
+
 ## 0.1.3-rc.5
 
 - Linux build reservations refuse to pass nonempty targets with a known

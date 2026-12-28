@@ -63,6 +63,22 @@ impl World {
 }
 
 #[test]
+fn unreadable_policy_blocks_output_detection_even_before_the_first_save() {
+    let w = World::new();
+    let output = w.output();
+    for path in [w.project.dir.join(IGNORE_FILE), w.tree.join(IGNORE_FILE)] {
+        fs::write(&path, b"\xff\xfet\0").unwrap();
+        let err = inspect(&w.project, &w.tree).unwrap_err();
+        assert!(
+            err.contains(&path.display().to_string()) && err.contains("UTF-8"),
+            "{err}"
+        );
+        assert!(output.exists());
+        fs::write(&path, "").unwrap();
+    }
+}
+
+#[test]
 fn inspect_a_tree_without_a_store_and_keep_both_ignored_and_untracked_notes() {
     let w = World::new();
     let output = w.output();

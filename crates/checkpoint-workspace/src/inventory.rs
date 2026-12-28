@@ -20,7 +20,7 @@ use crate::observe::{self, is_metadata_name};
 use crate::policy;
 use crate::protect::Project;
 use crate::registry::{worktree, MARKER_FILE};
-use checkpoint_capture::ignore::{is_ignored, read_ignore_bytes};
+use checkpoint_capture::ignore::{is_ignored, read_ignore_text};
 use checkpoint_capture::walk::WalkBudgets;
 use checkpoint_capture::{IgnoreSet, IGNORE_FILE};
 use checkpoint_format::{sha256_hex, Sha256};
@@ -218,11 +218,13 @@ impl Rules {
     fn read(project: &Project, tree: &Path) -> Result<Self, String> {
         for (path, source) in [(tree, "tree"), (project.dir.as_path(), "project")] {
             let dir = PlatformRootedDir::open(path).map_err(|e| e.message)?;
-            if let Some(bytes) = read_ignore_bytes(&dir).map_err(|e| e.message)? {
+            if let Some(text) = read_ignore_text(&dir)
+                .map_err(|e| format!("{}: {}", path.join(IGNORE_FILE).display(), e.message))?
+            {
                 return Ok(Self {
-                    ignore: IgnoreSet::from_text(&String::from_utf8_lossy(&bytes)),
+                    ignore: IgnoreSet::from_text(&text),
                     custom: Some(source),
-                    hash: Some(sha256_hex(&bytes)),
+                    hash: Some(sha256_hex(text.as_bytes())),
                     roots: Vec::new(),
                 });
             }

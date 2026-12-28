@@ -136,7 +136,11 @@ fn size_report_suggests_only_build_output_and_says_why() {
         })
         .collect();
     let patterns: Vec<&str> = suggested.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(patterns, vec!["target/", "node_modules/"], "{suggested:?}");
+    assert_eq!(
+        patterns,
+        vec!["/target/", "/node_modules/"],
+        "{suggested:?}"
+    );
     for (pattern, reason) in &suggested {
         assert!(reason.len() > 15, "{pattern}: {reason}");
         assert!(
@@ -173,10 +177,10 @@ fn size_report_suggests_only_build_output_and_says_why() {
     assert!(!suggestions.is_empty(), "{}", text.stdout);
     let block = suggestions.join("\n");
     assert!(
-        block.contains("target/") && block.contains("Cargo"),
+        block.contains("/target/") && block.contains("Cargo"),
         "{block}"
     );
-    assert!(block.contains("node_modules/"), "{block}");
+    assert!(block.contains("/node_modules/"), "{block}");
     assert!(
         !block.contains("src/") && !block.contains("docs/") && !block.contains("data/"),
         "{block}"

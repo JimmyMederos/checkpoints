@@ -20,7 +20,8 @@ that only your account can open if there is none, saves the project if it was
 never saved, and does one run.
 A run asks Git for its linked worktrees, registers each new one as `ckpt ws
 adopt` does, follows one that was moved, and saves each in which something
-changed, files that Git ignores (.env) included, but no build output. One that
+changed, including files Git ignores (.env). It skips what .ckptignore names
+or else detected build output. Setup never writes .ckptignore. One that
 Git removed is marked `removed`, with the `ckpt materialize` command that
 brings its files back. A worktree whose folder is not there but that Git still
 has is not. What cannot be saved is NOT PROTECTED, with the reason, and stops
