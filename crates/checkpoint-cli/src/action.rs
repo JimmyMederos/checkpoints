@@ -45,7 +45,8 @@ fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliError> {
                     .components()
                     .any(|c| c == std::path::Component::ParentDir) =>
         {
-            absolute
+            // Match the key used by a live root, including completion with a trailing slash.
+            absolute.components().collect()
         }
         _ => {
             return Err(fail(

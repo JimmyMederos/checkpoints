@@ -59,7 +59,7 @@ fn recover_untracked_work_after_git_clean_then_removal_of_the_whole_project() {
     );
     assert!(!world.0.join("first/.git").exists());
     fs::remove_dir_all(&root).unwrap();
-    let history = success(&world, &root, &["history"]);
+    let history = success(&world, &root.join(""), &["history"]);
     let rows = get(&history, &["actions"]).as_array().unwrap();
     assert_eq!(text(&rows[0], &["id"]), id);
     assert_ne!(action(&world, &root, &recover("after", "app")).code, 0);

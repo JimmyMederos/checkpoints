@@ -130,7 +130,7 @@ fn preview_is_read_only_and_private_names_are_absent_from_both_images() {
     let s = Sandbox::bare("action-private");
     let root = s.project();
     fs::create_dir(root.join("sub")).unwrap();
-    fs::write(root.join(".ckptignore"), "/private\n").unwrap();
+    fs::write(root.join(".ckptignore"), "\u{feff}/private\n").unwrap();
     for name in ["sub/.env.local", "sub/key.pem", "private", ".env", ".npmrc"] {
         fs::write(root.join(name), "DUMMY-PRIVATE-CONTENT").unwrap();
     }
