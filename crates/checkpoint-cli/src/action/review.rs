@@ -24,6 +24,8 @@ pub(super) fn reverse(
     let mut review = action::reverse(&vault.store, root, before, after, &paths, None)?;
     if let Some(target) = row.target() {
         for item in &mut review.rows {
+            // real-path: compare exact, validated Linux manifest keys. An alias
+            // must never expand the set a tool call can undo.
             if item.path != target {
                 item.state = "outside";
             }
