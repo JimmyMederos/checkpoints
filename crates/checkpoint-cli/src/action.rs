@@ -119,8 +119,13 @@ pub(crate) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             Ok(()) => 0,
             Err(e) => {
                 let reason = e.checkpoint().map_or("I/O error", |err| err.code);
+                let advice = if reason == "action/receipt-missing" {
+                    "First setup may still be running. Check action history after setup finishes. If the receipt is still missing, preserve the entire history folder."
+                } else {
+                    "Check action history and preview before continuing."
+                };
                 crate::emit::diagnostic(format_args!(
-                    "ckpt: action hook failed ({reason}). Check action history and preview before continuing."
+                    "ckpt: action hook failed ({reason}). {advice}"
                 ));
                 2
             }

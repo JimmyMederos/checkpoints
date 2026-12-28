@@ -225,7 +225,7 @@ impl Vault {
         // Never initialize over a lost or interrupted receipt.
         if !fresh && dir.metadata(FILE)?.is_none() {
             return Err(fail(
-                "action/damaged",
+                "action/receipt-missing",
                 format!(
                     "Missing {FILE} in {path:?}. Retry after any first setup finishes. If it is still missing, stop action writers and preserve this entire folder. \
                      If the first setup was interrupted, move the folder aside intact and retry. \
@@ -543,7 +543,7 @@ mod tests {
         let (held, _) = directory(&root, &state, &path, true).unwrap();
         let error = Vault::open_at(&root, true, &state).err().unwrap();
         let error = error.checkpoint().unwrap();
-        assert_eq!(error.code, "action/damaged");
+        assert_eq!(error.code, "action/receipt-missing");
         assert!(error.message.contains(path.to_str().unwrap()));
         assert!(error.message.contains("move the folder aside intact"));
         held.assert_path_binding(&path).unwrap();
@@ -568,10 +568,17 @@ mod tests {
         fs::write(&file, &damaged).unwrap();
         assert!(v.write(JsonObject::new()).is_err());
         drop(v);
-        assert!(open().is_err());
+        assert_eq!(
+            open().err().unwrap().checkpoint().unwrap().code,
+            "action/damaged"
+        );
         assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
         fs::rename(&file, &link).unwrap();
-        assert!(open().is_err());
+        assert_eq!(
+            open().err().unwrap().checkpoint().unwrap().code,
+            "action/receipt-missing"
+        );
+        assert!(!file.exists());
         symlink(&link, &file).unwrap();
         assert!(open().is_err());
         fs::remove_file(&file).unwrap();
@@ -621,7 +628,7 @@ mod tests {
             let err = Vault::open_at(&root, create, &state).err().unwrap();
             // A contender checked for the receipt before attempting the
             // directory lock, even if the creator hadn't locked it yet.
-            assert_eq!(err.checkpoint().unwrap().code, "action/damaged");
+            assert_eq!(err.checkpoint().unwrap().code, "action/receipt-missing");
         }
     }
 
