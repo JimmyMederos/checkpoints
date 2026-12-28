@@ -182,3 +182,30 @@ To give a compatible agent the workflow, copy the
 skills directory. For Codex, the default destination is
 `~/.codex/skills/checkpoints/SKILL.md`. When copying just the skill, put
 `ckpt` on PATH or tell the agent the executable's absolute path.
+
+## Pass a job to the next agent
+
+Run `ckpt agent handoff ID --json` with the ID from start or run. You can
+also execute the response's `handoff_argv` directly. The summary works while
+the job is running and after it finishes, until its session record is
+superseded or evicted. Save the summary if you need a longer-lived receipt.
+
+- Check `checkout_current` first. When the original identity or registration
+  cannot be confirmed, Git and workspace observations are withheld.
+- `session.state` describes the job. `build_claim` describes its particular
+  reservation and can be `held`, `released`, `none` or `unavailable`.
+  A newer job may already use the same target. Never reuse it from this
+  report. Let the next session request its own reservation.
+- `workspace.ownership` distinguishes primary, external, protected and
+  managed checkouts. `released_at` records a separate workspace release.
+  Handoff is read-only and session finish never releases a workspace.
+- An [explicit action capture](ACTIONS.md) started with the job's
+  `CKPT_AGENT_SESSION` in the same active checkout stores a digest of the
+  session ID. `actions.linked` counts these receipts and `actions.recent`
+  shows up to 25, latest first. This excludes unrelated and unrecorded
+  edits. A pending action may have only a before image. The summary omits
+  task text. Treat all receipt data as private.
+- Exit 3 means incomplete evidence. A busy or damaged action history has
+  `actions: null`. Use `history_argv` to inspect history and
+  [find](FIND.md) to locate previous versions. Only a fresh cleanup plan
+  can tell you which worktrees are selectable.

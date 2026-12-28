@@ -13,7 +13,7 @@ pub(super) struct Repo {
     pub project: Project,
     pub store_exists: bool,
     pub errors: Vec<String>,
-    records: Vec<Record>,
+    pub(super) records: Vec<Record>,
     pub(super) listed: Vec<protect::Listed>,
 }
 

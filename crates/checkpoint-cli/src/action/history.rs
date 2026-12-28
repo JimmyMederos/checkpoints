@@ -211,6 +211,35 @@ pub(super) struct History {
 }
 
 impl History {
+    pub(super) fn for_session(&self, session: &str) -> JsonObject {
+        let key = checkpoint_format::sha256_hex(session.as_bytes());
+        let mut rows = Vec::new();
+        let mut total = 0u64;
+        for action in self
+            .actions
+            .iter()
+            .rev()
+            .filter(|a| a.doc.get("session_key").and_then(Value::as_str) == Some(key.as_str()))
+        {
+            total += 1;
+            if rows.len() < 25 {
+                rows.push(
+                    JsonObject::from([
+                        ("id", action.id.as_str().into()),
+                        ("state", action.state().into()),
+                        ("before", action.before.as_str().into()),
+                        ("after", action.after().map_or(Value::Null, Value::from)),
+                    ])
+                    .into(),
+                );
+            }
+        }
+        JsonObject::from([
+            ("linked", Value::Int(total as i64)),
+            ("recent", Value::Array(rows)),
+        ])
+    }
+
     pub fn read(vault: &Vault, root: &Path) -> Result<Self, CliError> {
         let actions = match vault.read()? {
             None => Vec::new(),
@@ -316,8 +345,10 @@ impl History {
             .transpose()?;
         let id = random_id()?;
         let (before, policy) = capture::save(vault, root, None)?;
+        let session = crate::cleanup::agent::capture_session(root);
         let row = Action::decode(JsonObject::from([
             ("id", id.into()),
+            ("session_key", session.map_or(Value::Null, Value::from)),
             ("hook", hook.map_or(Value::Null, Value::from)),
             ("target", target.map_or(Value::Null, Value::from)),
             ("state", "pending".into()),

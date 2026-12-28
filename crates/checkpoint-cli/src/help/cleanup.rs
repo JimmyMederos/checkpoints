@@ -209,13 +209,15 @@ pub(super) const AGENT: Verb = Verb {
         "               [--agent <name>] [--target <dir>] (also run)",
         "               [--allocate | --no-allocate] (also run)",
         "ckpt agent status [<id>]",
+        "ckpt agent handoff [<id>] [--json]",
         "ckpt agent list",
         "ckpt agent finish [<id>]",
     ],
     about: "Run ckpt agent to read the bundled instructions. Run wraps a command
 in a session. It finishes on normal exit, including nonzero, unless a
 descendant remains or ownership is uncertain. Check agent list after
-interruption. Start and finish are for separate runner hooks.
+interruption. Start and finish are for separate runner hooks. Handoff is
+a read-only summary of checkout ownership, build claim and linked actions.
 
 Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
 approved build parents. Use builds add --allocate to set a default.

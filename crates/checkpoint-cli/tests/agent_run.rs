@@ -388,3 +388,55 @@ fn replaced_target_blocks_automatic_release_even_after_success() {
     assert!(get(&rows(&builds, "claims")[0], &["released_at"]).is_null());
     w.reconcile(text(&doc, &["session", "session_id"]));
 }
+
+#[test]
+fn runner_handoff_connects_only_explicit_captures_for_this_checkout() {
+    let w = Job::new();
+    let target = w.target();
+    let script = r#"
+        set -eu
+        "$CKPT_AGENT_BIN" action run -- sh -c 'echo changed > file'
+        "$CKPT_AGENT_BIN" action run --root "$1" -- true
+        "$CKPT_AGENT_BIN" agent handoff --json > "$2"
+    "#;
+    let inside = w.base.join("inside");
+    let result = w.json(
+        &[
+            "agent",
+            "run",
+            "--task",
+            "private task",
+            "--target",
+            s(&target),
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+            s(&w.main),
+            s(&inside),
+        ],
+        0,
+    );
+    let before = parse_json_bytes(&fs::read(inside).unwrap()).unwrap();
+    assert_eq!(text(&before, &["build_claim"]), "held");
+    assert_eq!(text(&before, &["workspace", "ownership"]), "external");
+    assert_eq!(text(&before, &["session", "state"]), "active");
+    assert_eq!(int(&before, &["actions", "linked"]), 1);
+    assert!(!format!("{before:?}").contains("private task"));
+    let id = text(&result, &["session", "session_id"]);
+    let argv = rows(&result, "handoff_argv")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(argv[1..], ["agent", "handoff", id, "--json"]);
+    let after = w.json(&["agent", "handoff", id], 0);
+    assert_eq!(text(&after, &["session", "state"]), "finished");
+    assert_eq!(text(&after, &["build_claim"]), "released");
+    assert!(get(&after, &["workspace", "released_at"]).is_null());
+    assert_eq!(get(&after, &["actions"]), get(&before, &["actions"]));
+    let other = w.json(&["action", "history", "--root", s(&w.main)], 0);
+    assert!(get(&rows(&other, "actions")[0], &["session_key"]).is_null());
+    assert_eq!(fs::read(w.tree.join("file")).unwrap(), b"changed\n");
+    assert!(!w.main.join(".checkpoints").exists());
+}

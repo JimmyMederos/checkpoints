@@ -61,6 +61,19 @@ pub(crate) fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliErr
 
 pub(crate) use vault::saved_roots;
 
+pub(crate) fn for_session(root: &Path, session: &str) -> Result<JsonObject, CliError> {
+    let vault = match Vault::open(root, false) {
+        Err(e) if e.checkpoint().is_some_and(|e| e.code == "action/missing") => {
+            return Ok(JsonObject::from([
+                ("linked", 0.into()),
+                ("recent", Value::Array(Vec::new())),
+            ]))
+        }
+        other => other?,
+    };
+    Ok(History::read(&vault, root)?.for_session(session))
+}
+
 // Never create a lock file, vault or project during search. Keep the
 // existing vault lock and its directory authority through the visit.
 pub(crate) fn visit_saves(
