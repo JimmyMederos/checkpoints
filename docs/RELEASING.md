@@ -35,6 +35,10 @@ all of the following.
   the tree back with the last edit, ignored settings and branch intact.
 - Archive a real executable, measure fewer allocated blocks for the gzip
   copy, then recover to a new directory and compare SHA-256 with the original.
+- Include the action recovery and validation guides. In a linked checkout,
+  reject a stale undo, recover an unstaged draft separately and verify that
+  excluded files stay out of the copy. Undo and redo must preserve the Git
+  index and an independent edit.
 
 Exit zero and a JSON receipt identify the tested archive, build and payload
 savings. The figure excludes metadata and is not a free-space guarantee.

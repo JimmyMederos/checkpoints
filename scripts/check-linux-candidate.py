@@ -35,9 +35,10 @@ def unpack(archive, sums, root):
     require(matches == [sha], f"missing, ambiguous or incorrect SHA256 for {archive.name}")
     binaries = ("ckpt", "checkpoint-recover", "ckpt-holder-scan")
     with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as package:
-        for item in (*binaries, "SKILL.md", "skills/checkpoints/SKILL.md"):
+        for item in (*binaries, "SKILL.md", "skills/checkpoints/SKILL.md",
+                     "docs/ACTIONS.md", "docs/ACTION-VALIDATION.md"):
             member = package.getmember(f"{name}/{item}")
-            require(member.isfile(), f"expected a regular file for {item}")
+            require(member.isfile() and member.size > 0, f"expected a nonempty regular file for {item}")
             dest = root / item
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(package.extractfile(member).read())
@@ -87,6 +88,50 @@ def fixture(root):
     (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
     (target / "output").write_bytes(b"x" * (8 << 20))
     return main, draft, spare
+
+
+def check_actions(root, main, draft, cli):
+    """Exercise the packaged command from a linked checkout with a staged draft."""
+    def action(*args, refusal=None):
+        return cli("action", *args, cwd=draft, refusal=refusal)
+
+    (main / ".ckptignore").write_bytes(b"\xef\xbb\xbf/private-note\n")
+    (draft / "private-note").write_text("excluded by the main checkout")
+    (draft / ".env").write_text("excluded by action capture")
+    tracked = draft / "tracked"
+    index = Path(run(draft, "git", "rev-parse", "--path-format=absolute", "--git-path", "index").stdout.strip())
+    staged = digest(index)
+    preview = action("preview")
+    require(preview["source"] == "primary" and not preview["blocked"]
+            and "tracked" in preview["included"]
+            and not {"private-note", ".env"}.intersection(preview["included"]), preview)
+
+    receipt = action("run", "--", "sh", "-ec", "printf replacement > tracked")
+    require(receipt["state"] == "complete" and tracked.read_text() == "replacement", receipt)
+    key = receipt["id"]
+    later = draft / "later.py"
+    later.write_text("independent work")
+    review = action("undo", key, "--", "tracked")
+    require(review["selection"] and not review["applied"], review)
+    tracked.write_text("newer draft")
+    action("undo", key, "--pick", review["selection"], "--yes", "--", "tracked", refusal="action/changed")
+    require(tracked.read_text() == "newer draft", "stale undo approval changed a newer draft")
+
+    recovered = root / "recovered draft"
+    action("recover", key, "before", "--into", recovered)
+    require((recovered / "tracked").read_text() == "later edit"
+            and not any((recovered / p).exists() for p in ("private-note", ".env", ".git", "later.py"))
+            and tracked.read_text() == "newer draft", "separate recovery changed the live tree or coverage")
+
+    # Put back the captured bytes before previewing a fresh, exact selection.
+    tracked.write_text("replacement")
+    for direction, expected in (("undo", "later edit"), ("redo", "replacement")):
+        review = action(direction, key, "--", "tracked")
+        require(review["selection"] and not review["applied"], review)
+        result = action(direction, key, "--pick", review["selection"], "--yes", "--", "tracked")
+        require(result["applied"] and tracked.read_text() == expected
+                and later.read_text() == "independent work" and digest(index) == staged,
+                f"{direction} failed to preserve the draft, later work or Git index")
 
 
 def check(root, archive, sums):
@@ -198,10 +243,12 @@ def check(root, archive, sums):
     require(not hashes and (draft / "tracked").read_text() == "later edit"
             and run(draft, "git", "show", ":tracked").stdout == "index version"
             and "from_b" in (draft / "src/lib.rs").read_text(), "unfinished work changed")
+    check_actions(root, main, draft, cli)
     print(json.dumps({
         **version,
         "archive_sha256": sha,
         "result": "pass",
+        "action_recovery": "pass",
         "cargo_failure_exit": failed.returncode,
         "distinct_targets": len({target, active, other}),
         "recovered_executables": len(output["files"]),
