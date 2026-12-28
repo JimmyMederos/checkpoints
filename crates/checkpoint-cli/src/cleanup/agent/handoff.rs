@@ -13,14 +13,14 @@ fn current(s: &Session) -> bool {
 pub(crate) fn capture_session(root: &Path) -> Option<String> {
     let id = std::env::var(ENV).ok()?;
     let s = lookup(Some(&id)).ok()?;
-    (s.is_active() && root == Path::new(&s.checkout) && current(&s))
+    (s.is_active() && same_path(root, Path::new(&s.checkout)) && current(&s))
         .then(|| checkpoint_format::sha256_hex(id.as_bytes()))
 }
 
 fn workspace(s: &Session) -> Option<JsonObject> {
     let tree = Path::new(&s.checkout);
     let project = projects::registered_project(Path::new(&s.project)).ok()?;
-    let (kind, record) = if project.dir == tree {
+    let (kind, record) = if same_path(&project.dir, tree) {
         ("primary", None)
     } else {
         let repo = plan::Repo::discover(project, true);
@@ -71,7 +71,9 @@ fn reservation(s: &Session, catalog: &Catalog) -> &'static str {
     let Some(claim) = catalog.claims.iter().find(|c| {
         &c.id == id
             && c.checkout_id.as_ref() == Some(&s.identity)
-            && Some(&c.path) == s.target.as_ref()
+            && s.target
+                .as_deref()
+                .is_some_and(|path| same_path(Path::new(&c.path), Path::new(path)))
     }) else {
         return "unavailable";
     };
