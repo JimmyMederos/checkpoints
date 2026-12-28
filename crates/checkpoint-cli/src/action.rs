@@ -132,7 +132,11 @@ pub(crate) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
     }
     let creating = matches!(op, "run" | "start");
     if creating {
-        capture::check_root(&root)?;
+        if let Some(path) = p.flag("path") {
+            capture::check_target(&root, &root.join(path))?;
+        } else {
+            capture::check_root(&root)?;
+        }
     }
     let vault = Vault::open(&root, creating)?;
     let mut log = History::read(&vault, &root)?;

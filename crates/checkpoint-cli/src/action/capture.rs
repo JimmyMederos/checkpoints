@@ -86,7 +86,10 @@ fn policy(root: &Path) -> Result<(IgnoreSet, String, &'static str), CliError> {
         if linked {
             let main = common
                 .parent()
-                .filter(|_| common.ends_with(".git"))
+                .filter(|dir| {
+                    common.ends_with(".git")
+                        && checkpoint_workspace::protect::top(dir).as_deref() == Some(*dir)
+                })
                 .ok_or_else(unknown)?;
             ignore = read_ignore(&PlatformRootedDir::open(main)?)?;
             source = "primary";

@@ -56,6 +56,9 @@ pub(super) fn run(p: &ParsedArgs) -> Result<(), CliError> {
     if !Path::new(path).is_absolute() {
         return Err(usage());
     }
+    if pre {
+        capture::check_target(&root, Path::new(path))?;
+    }
     let vault = Vault::open(&root, pre)?;
     let mut log = History::read(&vault, &root)?;
     if pre {

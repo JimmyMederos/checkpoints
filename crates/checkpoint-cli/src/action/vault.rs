@@ -70,6 +70,18 @@ fn witness(path: &Path) -> Result<String, CliError> {
     projects::identity(path).map_err(|_| changed())
 }
 
+// Linux device numbers may change on remount. Require both the inode
+// and the birth time to match before accepting a different device number
+// in a *saved* store identity. Live witnesses always compare in full.
+fn same_store(recorded: &str, current: &str) -> bool {
+    if recorded == current {
+        return true;
+    }
+    matches!((recorded.split_once(':'), current.split_once(':')),
+        (Some((dev, old)), Some((_, new)))
+            if dev.parse::<u64>().is_ok() && old.contains(':') && old == new)
+}
+
 // Compare the locations *inside* their filesystems too. A bind of a child
 // directory onto the state path can hide the project from a walk of "..".
 // Resolve the yet-to-be-created suffix through the last existing parent.
@@ -124,7 +136,20 @@ fn directory(
             if path_within(state, &at) {
                 disjoint(root, &dir, &at, state)?;
             }
-            let next = dir.create_private_child_root(name)?;
+            let next = match dir.create_private_child_root(name) {
+                Ok(next) => next,
+                Err(e) if e.code == "EEXIST" => {
+                    // Another creator won mkdir. Apply the same no-link
+                    // and mount restrictions as for any existing child.
+                    fresh = false;
+                    if path_within(&child, state) {
+                        dir.open_child_root_no_xdev(name)?
+                    } else {
+                        dir.open_child_root(name)?
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
             sync(&dir)?;
             dir = next;
         } else if path_within(&child, state) {
@@ -194,6 +219,20 @@ impl Vault {
         let key = sha256_hex(root.as_os_str().as_encoded_bytes());
         let path = state.join("actions").join(&key);
         let (dir, fresh) = directory(root, state, &path, create)?;
+        // Only the successful mkdir may lock an uninitialized directory.
+        // Otherwise a concurrent reader could take the lock first, force
+        // the creator to exit busy, and strand an empty directory forever.
+        // Never initialize over a lost or interrupted receipt.
+        if !fresh && dir.metadata(FILE)?.is_none() {
+            return Err(fail(
+                "action/damaged",
+                format!(
+                    "Missing {FILE} in {path:?}. Retry after any first setup finishes. If it is still missing, stop action writers and preserve this entire folder. \
+                     If the first setup was interrupted, move the folder aside intact and retry. \
+                     For existing history, restore its matching {FILE} from backup."
+                ),
+            ));
+        }
         let lock = open_directory_nofollow(&path)?.ok_or_else(damaged)?;
         let meta = lock.metadata()?;
         if meta.dev() != dir.identity().device || u128::from(meta.ino()) != dir.identity().inode {
@@ -222,18 +261,6 @@ impl Vault {
             held.assert_path_binding(&store)?;
             (id, String::new())
         } else {
-            // An interrupted first start and the loss of a real history
-            // look alike. Never bootstrap over either one.
-            if dir.metadata(FILE)?.is_none() {
-                return Err(fail(
-                    "action/damaged",
-                    format!(
-                        "Missing {FILE} in {path:?}. Stop action writers and preserve this entire folder. \
-                         If the first setup was interrupted, move the folder aside intact and retry. \
-                         For existing history, restore its matching {FILE} from backup."
-                    ),
-                ));
-            }
             let bytes = receipt(&dir)?;
             let doc = parse_json_bytes(&bytes).map_err(|_| damaged())?;
             let id = doc
@@ -303,12 +330,12 @@ impl Vault {
         Ok(())
     }
 
-    fn encode(&self, data: JsonValue) -> Result<Vec<u8>, CliError> {
+    fn encode(&self, data: JsonValue, store_id: &str) -> Result<Vec<u8>, CliError> {
         let mut doc = JsonObject::from([
             ("schema", 1.into()),
             ("project", self.root.to_str().unwrap().into()),
             ("source_id", self.source_id.as_str().into()),
-            ("store_id", self.store_id.as_str().into()),
+            ("store_id", store_id.into()),
             ("data", data),
         ]);
         let checksum = sha256_hex(&canonical_bytes(&doc.clone().into())?);
@@ -326,14 +353,18 @@ impl Vault {
         if *self.digest.borrow() != sha256_hex(&bytes) {
             return Err(damaged());
         }
-        let data = parse_json_bytes(&bytes)
+        let mut envelope = parse_json_bytes(&bytes)
             .ok()
             .and_then(JsonValue::into_object)
-            .and_then(|mut doc| doc.remove("data"))
+            .ok_or_else(damaged)?;
+        let data = envelope.remove("data").ok_or_else(damaged)?;
+        let saved = envelope
+            .get("store_id")
+            .and_then(JsonValue::as_str)
             .ok_or_else(damaged)?;
         // Check the full envelope, including unknown fields, the version,
         // this project path, the identity of its store, and the checksum.
-        if self.encode(data.clone())? != bytes {
+        if !same_store(saved, &self.store_id) || self.encode(data.clone(), saved)? != bytes {
             return Err(damaged());
         }
         match data {
@@ -349,7 +380,7 @@ impl Vault {
     }
 
     fn publish(&self, data: JsonValue) -> Result<(), CliError> {
-        let bytes = self.encode(data)?;
+        let bytes = self.encode(data, &self.store_id)?;
         let old = self.digest.borrow();
         let outcome = self
             .dir
@@ -552,6 +583,46 @@ mod tests {
             .set_len(MAX.bytes + 1)
             .unwrap();
         assert!(open().is_err());
+    }
+
+    #[test]
+    fn a_changed_device_number_requires_a_matching_inode_and_birth_time() {
+        assert!(same_store("1:2:3", "4:2:3"));
+        for other in ["4:2", "4:5:3", "4:2:6"] {
+            assert!(!same_store("1:2:3", other));
+        }
+        assert!(!same_store("1:2", "4:2"));
+        let (_tmp, root, state) = setup();
+        let v = Vault::open_at(&root, true, &state).unwrap();
+        let (_, suffix) = v.store_id.split_once(':').unwrap();
+        if !suffix.contains(':') {
+            return;
+        }
+        let saved = format!("0:{suffix}");
+        let bytes = v.encode(sample().into(), &saved).unwrap();
+        let file = v.store.parent().unwrap().join(FILE);
+        drop(v);
+        fs::write(&file, &bytes).unwrap();
+        let reopened = Vault::open_at(&root, false, &state).unwrap();
+        assert_eq!(reopened.read().unwrap(), Some(sample()));
+        assert_eq!(fs::read(file).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_reader_cannot_lock_an_uninitialized_vault_ahead_of_its_creator() {
+        let (_tmp, root, state) = setup();
+        let key = sha256_hex(root.as_os_str().as_encoded_bytes());
+        let path = state.join("actions").join(key);
+        let (_dir, fresh) = directory(&root, &state, &path, true).unwrap();
+        assert!(fresh);
+        let lock = open_directory_nofollow(&path).unwrap().unwrap();
+        lock.try_lock().unwrap();
+        for create in [false, true] {
+            let err = Vault::open_at(&root, create, &state).err().unwrap();
+            // A contender checked for the receipt before attempting the
+            // directory lock, even if the creator hadn't locked it yet.
+            assert_eq!(err.checkpoint().unwrap().code, "action/damaged");
+        }
     }
 
     #[test]

@@ -219,6 +219,8 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
     hook("PreToolUse", "session1", "id1", ".env", 2);
     hook("PreToolUse", "session1", "id1", "../escape", 2);
     hook("PreToolUse", "session1", "id1", ".git/config", 2);
+    refuses(&s, &["start", "--path", ".env"]);
+    assert!(!s.0.join("state").exists());
     hook("PreToolUse", "session1", "id1", "app.rs", 0);
     hook("PreToolUse", "session1", "id2", "second", 2);
     hook("PostToolUse", "session1", "id2", "app.rs", 2);

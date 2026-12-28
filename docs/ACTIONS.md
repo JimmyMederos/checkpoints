@@ -71,6 +71,9 @@ explicit exclusions and preview again.
   Keep state outside projects and Git repositories, on a durable filesystem.
   The stored directory identity prevents a replacement project at the same
   path from applying old reviews. Avoid symlinks and `..` in project paths.
+  If Linux renumbers the store's device, history and separate recovery
+  still work when the inode and directory birth time match. In-place
+  reversal still requires the original project identity.
   A process with your privileges can still destroy history. Keep backups
   on separate storage.
 - Blobs are shared within a project. There is no automatic purge. Monitor
