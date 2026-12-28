@@ -60,8 +60,8 @@ pub fn parse_json(text: &str) -> Result<JsonValue, CheckpointError> {
     parse_with_number_policy(text, NumberPolicy::CanonicalInteger)
 }
 
-/// Parse compact, noncanonical JSON used only by GC receipts and API
-/// measurement payloads.
+/// Parse noncanonical JSON for GC receipts, API measurement payloads
+/// and incoming tool events.
 ///
 /// The grammar, depth bound, duplicate-key law, Unicode handling and error
 /// offsets are exactly [`parse_json`]'s. Only number admission differs:

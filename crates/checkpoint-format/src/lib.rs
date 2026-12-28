@@ -19,8 +19,8 @@
 //!   refuses `canonical/unsafe-integer` rather than keeping full precision.
 //! - **Canonical entities have no float, no undefined.** [`parse_json`]
 //!   remains integer-only. [`ApiNumber`] is a finite leaf admitted only by
-//!   machine API output and [`parse_plain_json`] for noncanonical GC receipt
-//!   rows; every canonical entity encoder still refuses it.
+//!   machine API output and [`parse_plain_json`] for noncanonical input
+//!   such as GC receipts and tool events. Canonical encoders refuse it.
 //!   `canonical/non-integer` is raised by the parser instead of the
 //!   canonicalizer (same code, message, and detail, at the same point in the
 //!   read pipeline); `canonical/undefined` and

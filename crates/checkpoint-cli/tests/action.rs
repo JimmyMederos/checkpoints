@@ -266,8 +266,9 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Extra host metadata is ordinary JSON, separate from the receipt.
         let payload = format!(
-            r#"{{"session_id":"{session}","hook_event_name":"{event}","tool_name":"Write","tool_use_id":"{id}","tool_input":{{"file_path":"{}/{file}","content":"sensitive-input"}}}}"#,
+            r#"{{"session_id":"{session}","hook_event_name":"{event}","tool_name":"Write","tool_use_id":"{id}","tool_input":{{"file_path":"{}/{file}","content":"sensitive-input"}},"metadata":{{"elapsed_ms":2.75}}}}"#,
             root.display()
         );
         child
@@ -289,6 +290,7 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
     hook("PreToolUse", "session1", "id2", "second", 2);
     hook("PostToolUse", "session1", "id2", "app.rs", 2);
     hook("PostToolUse", "session2", "id1", "app.rs", 2);
+    hook("PostToolUse", "session1", "id1", "other.rs", 2);
     fs::write(root.join("app.rs"), "new").unwrap();
     hook("PostToolUse", "session1", "id1", "app.rs", 0);
     hook("PostToolUse", "session1", "id1", "app.rs", 2);
@@ -297,7 +299,12 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
     let actions = list(&s);
     assert_eq!(actions.len(), 2);
     assert!(actions.iter().all(|a| text(a, &["state"]) == "complete"));
-    assert!(!run(&s, &["history"]).stdout.contains("sensitive-input"));
+    let history = run(&s, &["history"]).stdout;
+    assert!(!history.contains("sensitive-input") && !history.contains("elapsed_ms"));
+    let out = command(&s).arg("history").output().unwrap();
+    let lines = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && !lines.contains("sensitive-input"));
+    assert_eq!(lines.matches(r#""Write"  target "app.rs""#).count(), 2);
 }
 
 #[test]
@@ -331,6 +338,10 @@ fn edits_outside_a_declared_tool_path_are_visible_but_cannot_be_applied() {
     let token = select(&s, "undo", id, &["a"]);
     success(&s, &["undo", id, "--pick", &token, "--yes", "--", "a"]);
     assert_eq!(fs::read(s.project().join("b")).unwrap(), b"person");
+    let out = command(&s).arg("history").output().unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains(r#"target "a"  undone 1"#));
 }
 
 #[test]

@@ -117,7 +117,14 @@ impl Action {
             .get("exit_code")
             .and_then(Value::as_int)
             .map_or(String::new(), |n| format!(" exit {n}"));
-        format!("{start}  {}  {}{exit}{task}", self.id, self.state())
+        let mut line = format!("{start}  {}  {}{exit}{task}", self.id, self.state());
+        if let Some(path) = self.target() {
+            line.push_str(&format!("  target {path:?}"));
+        }
+        if !self.undone.is_empty() {
+            line.push_str(&format!("  undone {}", self.undone.len()));
+        }
+        line
     }
     // Reserve the revision and all path names durably before the executor
     // can touch the tree. This receipt is larger than either outcome.

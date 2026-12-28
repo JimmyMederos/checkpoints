@@ -153,7 +153,10 @@ the compiled CLI. A live agent pilot is still needed.
 `action history --json` returns `root`, `store` and `actions` in creation
 order. Each row includes `id`, `state`, `started`, `ended`, `task`, checkpoint
 IDs `before` and `after`, a policy digest, `target`, `revision` and `undone`.
-Human history shows the newest rows first. Use full action IDs.
+Human history shows the newest rows first. Look for the declared target
+beside an Edit or Write and the count of paths currently undone. The
+target identifies the requested file. The diff can include other edits
+from the same interval. Use full action IDs.
 
 - `action diff ID [-- PATHS...]` compares the two saves with the normal diff
   format and display budget. It can print private file contents.

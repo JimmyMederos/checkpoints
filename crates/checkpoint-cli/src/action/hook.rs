@@ -1,7 +1,7 @@
 //! Opt-in Claude Code command hook. Never emit a permission decision, store
 //! tool input, or infer which pending capture a missing post event belongs to.
 use super::*;
-use checkpoint_format::{hash_canonical, parse_json_bytes};
+use checkpoint_format::{hash_canonical, parse_plain_json};
 use std::io::Read;
 
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -23,7 +23,10 @@ pub(super) fn run(p: &ParsedArgs) -> Result<(), CliError> {
     if input.len() as u64 > LIMIT {
         return Err(usage());
     }
-    let event = parse_json_bytes(&input)?.into_object().ok_or_else(usage)?;
+    // Host metadata can contain fractional numbers. Only the validated
+    // strings below participate in the canonical pairing digest.
+    let input = std::str::from_utf8(&input).map_err(|_| usage())?;
+    let event = parse_plain_json(input)?.into_object().ok_or_else(usage)?;
     let string = |k| {
         event
             .get(k)
