@@ -86,6 +86,7 @@ struct Screen<'a> {
     plan: &'a Plan,
     order: Vec<usize>,
     sort: &'static str,
+    hints: Vec<(u64, String)>,
     page: usize,
     selected: BTreeSet<usize>,
     color: bool,
@@ -99,6 +100,7 @@ impl<'a> Screen<'a> {
             plan,
             order: (0..plan.rows.len()).collect(),
             sort: "ready",
+            hints: Vec::new(),
             page: 0,
             selected: BTreeSet::new(),
             color,
@@ -166,6 +168,16 @@ impl<'a> Screen<'a> {
                 "n" | "p" => {
                     writeln!(out, "No more pages in that direction.")?;
                     continue;
+                }
+                "triage" => {
+                    if self.hints.is_empty() {
+                        self.hints = review::order(self.plan, opts);
+                    }
+                    if self.hints.len() == self.order.len() {
+                        self.order.sort_by_key(|&i| self.hints[i].0);
+                        self.sort = "triage";
+                        self.page = 0;
+                    }
                 }
                 "space" | "idle" | "ready" | "merged" => {
                     self.sort_by(&line);

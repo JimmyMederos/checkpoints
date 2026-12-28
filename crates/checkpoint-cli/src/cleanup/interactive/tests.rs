@@ -299,3 +299,13 @@ fn desktop_picks_are_all_or_nothing_and_still_need_review() {
     plan.rows[1].selection = Some(first.clone());
     assert!(Screen::new(&plan, false).preselect(&first).is_err());
 }
+
+#[test]
+fn triage_orders_evidence_without_selecting_anything() {
+    let (next, log) = session(&fixture(), "triage\ns page\na\nyes\nyes\nq\n");
+    assert_eq!(next, Next::Quit);
+    assert!(
+        log.contains("Order [triage]") && log.contains("review excluded output"),
+        "{log}"
+    );
+}

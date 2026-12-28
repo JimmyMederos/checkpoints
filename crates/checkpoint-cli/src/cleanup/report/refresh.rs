@@ -72,6 +72,7 @@ impl Refresh {
             || row.get("branch") != Some(&view::text(&at.branch))
             || field(&row, "ownership") != "external"
             || field(&row, "verdict") != "handoff_required"
+            || row.get("storage").and_then(Value::as_array).is_none()
             || !since.elapsed().is_ok_and(|age| age < MAX_REUSE)
             || !inventory::quiet_since(project, tree, since)
         {
@@ -145,6 +146,11 @@ impl Refresh {
                 ("ownership", row.ownership.into()),
                 ("verdict", row.verdict().into()),
                 ("assessment", row.assessment().into()),
+                (
+                    "has_exclusions",
+                    facts.is_some_and(|f| !f.excluded.is_empty()).into(),
+                ),
+                ("storage", facts.map_or(Value::Null, view::storage)),
                 (
                     "merged_into_main_checkout",
                     facts

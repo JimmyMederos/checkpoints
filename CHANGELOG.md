@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Linux cleanup adds `triage` in the terminal reviewer, local default-branch
+  evidence, and storage estimates across toolchains. These hints grant
+  no permission to exclude, trim or remove files.
+
 - Experimental Linux `ckpt action` saves working files around trusted commands
   and paired agent calls. Review changes, recover to a new directory or
   preview selective undo and redo. History is local, outside the project and

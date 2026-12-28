@@ -46,8 +46,24 @@ pub(super) fn enrich(doc: &mut JsonObject, plan: &Plan) {
             let Some((tree, other, main)) = snapshots.get(head) else {
                 continue;
             };
+            let default = snapshots.default_branch(head);
+            let branch = default.as_ref().map_or(Value::Null, |d| {
+                JsonObject::from([
+                    ("name", d.name.into()),
+                    ("tip", d.tip.into()),
+                    ("ancestor_observed", d.ancestor.into()),
+                    (
+                        "matching_commit",
+                        d.matching_commit.map_or(Value::Null, Value::from),
+                    ),
+                ])
+                .into()
+            });
             let possible = main.is_some_and(|commit| commit != head)
                 && evidence(row).get("merged_into_main_checkout") == Some(&Value::Bool(false));
+            let possible = possible
+                || default
+                    .is_some_and(|d| !d.ancestor && d.matching_commit.is_some_and(|c| c != head));
             row.set(
                 "snapshot",
                 JsonObject::from([
@@ -58,12 +74,138 @@ pub(super) fn enrich(doc: &mut JsonObject, plan: &Plan) {
                         main.map_or(Value::Null, Value::from),
                     ),
                     ("possible_squash", possible.into()),
+                    ("default_branch", branch),
                 ])
                 .into(),
             );
         }
     }
     doc.set("worktrees", Value::Array(trees));
+}
+
+fn matched_default(snapshot: &JsonObject) -> Option<&str> {
+    let d = snapshot.get("default_branch")?.as_object()?;
+    (d.get("ancestor_observed") == Some(&true.into()) || !field(d, "matching_commit").is_empty())
+        .then(|| field(d, "name"))
+}
+
+fn triage(row: &JsonObject) -> (&'static str, &'static str) {
+    let facts = evidence(row);
+    let assessment = field(row, "assessment");
+    let verdict = field(row, "verdict");
+    if verdict == "in_progress" {
+        return ("resume", "unfinished cleanup");
+    }
+    if assessment == "active" {
+        return ("active", "recent activity or ownership");
+    }
+    if facts.get("local_changes") == Some(&true.into())
+        || facts.get("staged") == Some(&true.into())
+        || ["modified", "untracked", "ignored"]
+            .iter()
+            .any(|key| count(facts, key) > 0)
+    {
+        return ("preserve", "local changes");
+    }
+    if count(facts, "unpushed") > 0 {
+        return ("preserve", "unpushed commits");
+    }
+    if verdict == "cannot_tell" || assessment == "unavailable" {
+        return ("unknown", "incomplete inspection");
+    }
+    if assessment == "review_work" {
+        return ("preserve", "nested work or exclusions");
+    }
+    if rows(row, "pull_requests").any(|pr| field(pr, "state") == "OPEN") {
+        return ("active", "open pull request");
+    }
+    if !matches!(verdict, "candidate" | "handoff_required") {
+        return ("keep", "blocked");
+    }
+    if facts.get("unpushed").and_then(Value::as_int) != Some(0) {
+        return ("unknown", "remote history unavailable");
+    }
+    if facts.get("has_exclusions") == Some(&true.into()) || rows(facts, "excluded").next().is_some()
+    {
+        return ("inspect", "review excluded output");
+    }
+    if facts.get("merged_into_main_checkout") == Some(&true.into()) {
+        return ("matched", "in primary history");
+    }
+    if let Some(snapshot) = row.get("snapshot").and_then(Value::as_object) {
+        if matched_default(snapshot).is_some() {
+            return ("matched", "in local default history or same tree");
+        }
+        if !field(snapshot, "matching_main_commit").is_empty() {
+            return ("matched", "same tree in primary history");
+        }
+        if count(snapshot, "other_worktrees") > 0 {
+            return ("inspect", "shared tree only");
+        }
+    }
+    ("inspect", "no integration evidence")
+}
+
+// Keep the original order and selection IDs. The review rank is advisory,
+// including for externally created checkouts with no rescue yet.
+fn proposal(doc: &mut JsonObject, review: &mut JsonObject, lines: &mut Vec<String>) {
+    let Some(Value::Array(mut worktrees)) = doc.remove("worktrees") else {
+        return;
+    };
+    let mut groups = BTreeMap::new();
+    let mut ranked = Vec::new();
+    for value in &mut worktrees {
+        let Value::Object(row) = value else {
+            continue;
+        };
+        let (group, why) = triage(row);
+        let n = count(row, "allocated_bytes").max(count(evidence(row), "allocated_bytes"));
+        let totals = groups.entry(group).or_insert((0u64, 0u64));
+        totals.0 += 1;
+        totals.1 = totals.1.saturating_add(n);
+        let order = match group {
+            "resume" => 0,
+            "matched" => 1,
+            "inspect" => 2,
+            "preserve" => 3,
+            "unknown" => 4,
+            "keep" => 5,
+            _ => 6,
+        };
+        ranked.push((
+            (order, std::cmp::Reverse(n), field(row, "path").to_owned()),
+            group,
+            why,
+            row,
+        ));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    for (i, ((_, _, path), group, why, row)) in ranked.into_iter().enumerate() {
+        if i < 3 && matches!(group, "resume" | "matched" | "inspect" | "preserve") {
+            lines.push(format!(
+                "  Review #{}  ·  {group}  ·  {why}  ·  {path:?}",
+                i + 1
+            ));
+        }
+        row.set(
+            "triage",
+            JsonObject::from([
+                ("group", group.into()),
+                ("reason", why.into()),
+                ("rank", number(i as u64 + 1)),
+            ])
+            .into(),
+        );
+    }
+    let mut summary = JsonObject::new();
+    for (group, (n, size)) in groups {
+        summary.set(
+            group,
+            JsonObject::from([("worktrees", number(n)), ("allocated_bytes", number(size))]).into(),
+        );
+    }
+    review.set("groups", summary.into());
+    doc.set("worktrees", Value::Array(worktrees));
 }
 
 fn long_running(start: &str) -> bool {
@@ -89,9 +231,14 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
     let mut operations = 0;
     let mut example = None;
     let mut matching = 0;
+    let mut defaults = BTreeMap::new();
+    let mut storage = BTreeMap::new();
     for row in rows(doc, "worktrees") {
         if let Some(snapshot) = row.get("snapshot").and_then(Value::as_object) {
             matching += 1;
+            if let Some(name) = matched_default(snapshot) {
+                *defaults.entry(name).or_insert(0u64) += 1;
+            }
             same += u64::from(count(snapshot, "other_worktrees") > 0);
             if snapshot.get("possible_squash") == Some(&Value::Bool(true)) {
                 squash += 1;
@@ -99,6 +246,12 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
             }
         }
         let facts = evidence(row);
+        for item in rows(facts, "storage") {
+            let size = storage
+                .entry((field(item, "tool"), field(item, "kind")))
+                .or_insert(0u64);
+            *size = size.saturating_add(count(item, "allocated_bytes"));
+        }
         edits += u64::from(
             facts.get("local_changes") == Some(&Value::Bool(true))
                 || facts.get("staged") == Some(&Value::Bool(true))
@@ -131,6 +284,7 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
     }
     for (key, n) in [
         ("snapshot_comparisons", matching),
+        ("default_branch_matches", defaults.values().sum()),
         ("shared_snapshot_worktrees", same),
         ("possible_squashes", squash),
         ("local_changes", edits),
@@ -159,6 +313,47 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
             "Build ownership  ·  Unclaimed {unclaimed}  ·  Missing or unverified checkouts {lost}"
         ));
     }
+    for (branch, n) in defaults.into_iter().take(3) {
+        lines.push(format!(
+            "Local {branch:?}  ·  {n} history or tree matches  ·  remote may have changed"
+        ));
+    }
+    let mut storage = storage.into_iter().collect::<Vec<_>>();
+    storage.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
+    if !storage.is_empty() {
+        let top = storage
+            .iter()
+            .take(4)
+            .map(|((tool, kind), size)| {
+                format!(
+                    "{} {} {}",
+                    tool.escape_debug(),
+                    kind.escape_debug(),
+                    bytes(*size as f64)
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "Tool layouts (allocated, may contain work)  ·  {}",
+            top.join("  ·  ")
+        ));
+    }
+    review.set(
+        "storage",
+        Value::Array(
+            storage
+                .into_iter()
+                .map(|((tool, kind), size)| {
+                    JsonObject::from([
+                        ("tool", tool.into()),
+                        ("kind", kind.into()),
+                        ("allocated_bytes", number(size)),
+                    ])
+                    .into()
+                })
+                .collect(),
+        ),
+    );
     if same + squash > 0 {
         lines.push(format!(
             "Worktrees sharing a committed snapshot {same}  ·  Possible squash merges {squash}"
@@ -170,8 +365,26 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
             "  A matching snapshot says nothing about local edits or permission to remove.".into(),
         );
     }
+    proposal(doc, &mut review, &mut lines);
     doc.set("review", review.into());
     lines
+}
+
+pub(super) fn order(plan: &Plan, opts: Options) -> Vec<(u64, String)> {
+    let (Value::Object(mut doc), _, _) = view::report(plan, opts, false) else {
+        return vec![];
+    };
+    enrich(&mut doc, plan);
+    proposal(&mut doc, &mut JsonObject::new(), &mut Vec::new());
+    rows(&doc, "worktrees")
+        .filter_map(|row| {
+            let item = row.get("triage")?.as_object()?;
+            Some((
+                count(item, "rank"),
+                format!("{}  ·  {}", field(item, "group"), field(item, "reason")),
+            ))
+        })
+        .collect()
 }
 
 pub(super) fn screen(doc: &JsonObject, summary: Vec<String>) -> Vec<String> {

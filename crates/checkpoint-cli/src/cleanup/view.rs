@@ -12,6 +12,22 @@ pub(super) fn number(n: u64) -> Value {
     Value::Int(i64::try_from(n).unwrap_or(i64::MAX))
 }
 
+pub(super) fn storage(f: &inventory::Facts) -> Value {
+    Value::Array(
+        f.storage
+            .iter()
+            .map(|(&(tool, kind), &size)| {
+                JsonObject::from([
+                    ("tool", tool.into()),
+                    ("kind", kind.into()),
+                    ("allocated_bytes", number(size)),
+                ])
+                .into()
+            })
+            .collect(),
+    )
+}
+
 pub(super) fn command(o: &mut JsonObject, lines: &mut Vec<String>, key: &str, args: &[&str]) {
     if !args
         .iter()
@@ -504,6 +520,7 @@ fn describe(
             ("logical_bytes", number(f.logical_bytes)),
             ("shared_bytes_excluded", number(f.shared_bytes)),
             ("output_bytes", number(f.output_bytes)),
+            ("storage", storage(f)),
             ("archive_input_bytes", number(row.archive_bytes())),
             (
                 "archive_files",

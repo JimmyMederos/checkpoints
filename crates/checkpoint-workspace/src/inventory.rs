@@ -6,6 +6,7 @@ pub mod discovery;
 mod evidence;
 mod fixture;
 mod reuse;
+mod storage;
 pub use reuse::{quiet_since, reference_key};
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,9 @@ pub struct Facts {
     pub rescue_bytes: u64,
     /// Allocated bytes in detected output, excluding custom rules.
     pub output_bytes: u64,
+    /// Untracked, singly linked blocks under recognizable tool layouts.
+    /// Independent of whether their contents must be saved.
+    pub storage: std::collections::BTreeMap<storage::Bucket, u64>,
     pub excluded: Vec<Excluded>,
     /// Populated only by the archive preview. Never authority to trim a root.
     pub binaries: Vec<archive::Binary>,
@@ -148,6 +152,7 @@ pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Fac
         digest,
         uid: checkpoint_fs::account::effective_uid().ok_or("unknown account")?,
         hard_links: HashSet::new(),
+        scope: storage::Scope::default(),
         budget: WalkBudgets::default(),
     };
     if root_meta.uid() != scan.uid {
@@ -259,6 +264,7 @@ struct Scan<'a> {
     digest: Sha256,
     uid: u32,
     hard_links: HashSet<u64>,
+    scope: storage::Scope,
     budget: WalkBudgets,
 }
 
@@ -368,6 +374,12 @@ impl Scan<'_> {
             }
         }
         let fixture = expected.map(|_| prefix).or(fixture);
+        self.scope = self.scope.enter(
+            prefix,
+            entries
+                .iter()
+                .filter_map(|e| Some((e.name.to_str()?, e.kind))),
+        );
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
             let name = entry.name.to_str().ok_or("non-UTF-8 path in worktree")?;
@@ -423,6 +435,7 @@ impl Scan<'_> {
             }
             if meta.is_dir() {
                 let child = dir.open_child_root_no_xdev(name).map_err(|e| e.message)?;
+                let parent = self.scope;
                 self.walk(
                     &child,
                     &full,
@@ -431,6 +444,7 @@ impl Scan<'_> {
                     excluded,
                     fixture,
                 )?;
+                self.scope = parent;
             } else if meta.is_file() || meta.is_symlink() {
                 if self.archive && excluded.is_some() && self.facts.binaries.len() < 32 {
                     if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
@@ -470,6 +484,11 @@ impl Scan<'_> {
         self.facts.logical_bytes = self.facts.logical_bytes.saturating_add(bytes);
         self.facts.allocated_bytes += allocated;
         let tracked = self.names.tracked.contains(rel);
+        if !tracked && allocated > 0 {
+            if let Some(bucket) = self.scope.bucket {
+                *self.facts.storage.entry(bucket).or_default() += allocated;
+            }
+        }
         if let Some(index) = excluded {
             if tracked {
                 self.unknown("an exclusion covers tracked files");
