@@ -435,3 +435,12 @@ fn the_exact_line_survives_the_file_and_excludes_its_path() {
     let set = IgnoreSet::from_text(&exact_ignore_line("a:b"));
     assert!(!is_ignored("sub/a:b", &set));
 }
+
+#[test]
+fn a_utf8_signature_cannot_disable_the_first_rule_or_comment() {
+    let ignore = IgnoreSet::from_text("\u{feff}private.txt\r\nsub/\u{feff}file\n");
+    assert!(is_ignored("private.txt", &ignore));
+    assert!(is_ignored("sub/\u{feff}file", &ignore));
+    assert!(!is_ignored("sub/file", &ignore));
+    assert_eq!(parse_ignore("\u{feff}# header\n.env"), vec![".env"]);
+}

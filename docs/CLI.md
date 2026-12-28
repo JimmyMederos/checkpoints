@@ -1537,7 +1537,8 @@ turns it off without excluding anything. A workspace can have its own
 rules as described below. A save ignores rules in subdirectories and
 always skips `.git`, `.jj`, `.sl` and the store itself.
 
-Save the file as UTF-8 text without NUL bytes. A malformed file stops
+Save the file as UTF-8 text without NUL bytes. A leading UTF-8 byte order
+mark is skipped before parsing the first rule. A malformed file stops
 plain capture with `files/ignore-encoding`. An unreadable workspace
 or inherited project file blocks workspace saves and reclaim. Workspace
 status reports `cannot_tell`. A restore refuses an unreadable destination
