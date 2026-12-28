@@ -22,6 +22,27 @@ tool. You can preview a cleanup, reclaim a finished workspace and bring
 it back later. Git keeps the commits, branches and staging area. Checkpoints
 does not back up `.git`.
 
+## Recover a bad command on Linux
+
+**Experimental, build from source.** In a trusted Git checkout or an
+ordinary folder, review which files will be saved before running a command.
+
+```sh
+ckpt action preview --json
+ckpt action run --task refactor -- python3 refactor.py
+ckpt action history
+ckpt action diff ID
+ckpt action recover ID before --into ../before-refactor
+```
+
+Replace `ID` with the action ID from history. This creates a separate copy.
+For an in-place review, try `ckpt action undo ID -- src/parser.py`. The
+preview leaves your work alone. Check the diff for concurrent edits.
+
+Action history lives outside the checkout in private, unencrypted account
+state. Check your exclusions first. [Recovery guide, agent hooks and
+limits](docs/ACTIONS.md).
+
 ## Give it to your agent
 
 The agent runner requires a Linux 0.1.3 candidate (rc.3 or later).

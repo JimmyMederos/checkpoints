@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Experimental Linux `ckpt action` saves working files around trusted commands
+  and paired agent calls. Review changes, recover to a new directory or
+  preview selective undo and redo. History is local, outside the project and
+  unencrypted. Read [the coverage and recovery guide](docs/ACTIONS.md) before use.
 - Reject invalid UTF-8 and embedded NULs in `.ckptignore`, including
   inherited rules, before they can silently include private files.
   Skip a leading UTF-8 byte order mark (BOM). A quarantine started by

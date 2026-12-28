@@ -791,6 +791,45 @@ impl LiveTreeAuthority {
         ))
     }
 
+    /// Exact file observation for an action. A missing leaf is distinct
+    /// from a directory or link, including a second name for the same
+    /// inode: the files lane cannot put a hard link relationship back.
+    #[cfg(target_os = "linux")]
+    pub fn action_file_metadata(
+        &self,
+        rel: &str,
+    ) -> Result<Option<checkpoint_fs::EntryMeta>, CheckpointError> {
+        use std::os::unix::fs::MetadataExt;
+        let refuse = || {
+            checkpoint_format::error::refusal(
+                "action/unsupported",
+                format!("Cannot reverse {rel:?} as a single regular file."),
+                checkpoint_format::JsonObject::new(),
+            )
+        };
+        for (i, _) in rel.match_indices('/') {
+            if self
+                .rooted()
+                .metadata(&format!("{}/.git", &rel[..i]))?
+                .is_some()
+            {
+                return Err(refuse());
+            }
+        }
+        let Some(meta) = self.rooted().metadata(rel)? else {
+            return Ok(None);
+        };
+        if meta.kind != checkpoint_fs::EntryKind::File
+            || !self
+                .rooted()
+                .open_regular_file(rel)?
+                .is_some_and(|file| file.metadata().is_ok_and(|st| st.nlink() == 1))
+        {
+            return Err(refuse());
+        }
+        Ok(Some(meta))
+    }
+
     /// Stream-hash one file through the owned handle.
     pub fn hash_file_observed(&self, rel: &str) -> Result<Option<String>, CheckpointError> {
         use checkpoint_fs::ByteBudget;

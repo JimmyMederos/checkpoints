@@ -9,7 +9,7 @@
 //!   payload rows — NEVER derived from effects, so chmod repair never loses
 //!   its full entry list;
 //! - `delete_paths` are the plan's `Effect::Delete` paths (structurally
-//!   disarmed under any effective scope);
+//!   disarmed in scoped restores except for explicit undo paths);
 //! - `protected_by_boundary`/`inert_by_boundary` are the like-named
 //!   conflicts with the boundary rendered as the pinned string the executor
 //!   and renderer already speak (`checkpoint-store`, `state-lane-floor`, or
@@ -250,6 +250,13 @@ pub(crate) enum RestoreSelection<'a> {
     /// The scope, and the recorded rules of [`RestoreRun::left_out`].
     Explicit(Option<Vec<String>>, &'a [String]),
     Recorded(&'a RestoreRun),
+    /// Reverse only the named files. An action creation has a witnessed
+    /// after-image and explicit consent to remove that exact file.
+    #[cfg(target_os = "linux")]
+    Action {
+        selectors: Vec<String>,
+        created: &'a [String],
+    },
     TakeAbort {
         selectors: Vec<String>,
         effective: Vec<String>,
@@ -300,6 +307,8 @@ pub(crate) fn plan_restore(
     let recorded: &[String] = match &selection {
         RestoreSelection::Recorded(run) | RestoreSelection::TakeAbort { run, .. } => &run.left_out,
         RestoreSelection::Explicit(_, recorded) => recorded,
+        #[cfg(target_os = "linux")]
+        RestoreSelection::Action { .. } => &[],
     };
     policy.current_ignore = IgnoreSet::explicit(None, authority.current_ignore()?)
         .with_patterns(recorded)
@@ -315,8 +324,21 @@ pub(crate) fn plan_restore(
             run.by_hand.clone()
         }
         RestoreSelection::Explicit(..) => None,
+        #[cfg(target_os = "linux")]
+        RestoreSelection::Action { .. } => None,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let undo_created: &[String] = &[];
+    #[cfg(target_os = "linux")]
+    let undo_created: &[String] = match &selection {
+        RestoreSelection::Action { created, .. } => created,
+        _ => &[],
     };
     let (logical_scope, effective_scope, undo_record, abort_run) = match selection {
+        #[cfg(target_os = "linux")]
+        RestoreSelection::Action { selectors, .. } => {
+            (Some(selectors.clone()), Some(selectors), None, None)
+        }
         RestoreSelection::Explicit(scope, _) => {
             let logical = scope.or_else(|| manifest.scope().map(<[String]>::to_vec));
             (logical.clone(), logical, None, None)
@@ -415,7 +437,11 @@ pub(crate) fn plan_restore(
     } else {
         Vec::new()
     };
-    let undo_paths = resolved_undo.iter().map(String::as_str).collect();
+    let undo_paths = resolved_undo
+        .iter()
+        .chain(undo_created)
+        .map(String::as_str)
+        .collect();
     let rp = plan_reconcile_with_scoped_undo(&manifest, &observation, &policy, &undo_paths)?;
     // Before consent, rescue or any change: a restore whose outcome would
     // depend on per-directory or unconfirmed case folding is refused (#136).

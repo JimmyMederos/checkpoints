@@ -23,6 +23,8 @@ use std::sync::OnceLock;
 /// fires it. The verb-owned names (`checkpoint_store::verbs::VERB_CRASH_POINTS`)
 /// are here too: that module's wrapper delegates to [`crash_point`].
 pub const CRASH_POINTS: &[&str] = &[
+    "action:receipt-staged",
+    "action:applied-receipt-pending",
     "save:manifests-written-record-unwritten",
     "save:record-written-head-unmoved",
     // Publication boundary granularity. Fired by the optional PublishOptions

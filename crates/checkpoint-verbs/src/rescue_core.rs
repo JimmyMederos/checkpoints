@@ -151,7 +151,22 @@ impl StoreRescue {
         effective_selectors: Option<&[String]>,
     ) -> Result<(RescueRef, Vec<JsonObject>), CheckpointError> {
         let publisher = Publisher::open(&self.store_root)?;
-        let request = CaptureRequest {
+        let request = self.capture_request(selectors);
+        // One durability batch: every captured blob is durable at its address
+        // before `with_batch` returns, i.e. before the rescue head names them.
+        let outcome = publisher.with_batch(|batch| {
+            authority.capture_rescue_files_with_effective_scope(
+                request,
+                effective_selectors,
+                required,
+                &mut FilesPublishingSink { batch },
+            )
+        })?;
+        self.publish_rescue(publisher, authority, selectors, outcome)
+    }
+
+    pub(crate) fn capture_request(&self, selectors: Option<&[String]>) -> CaptureRequest {
+        CaptureRequest {
             // The walk compares paths by prefix, and `root` arrives canonical
             // (on Windows with a `\?` prefix): the store boundary must be spelled
             // the same way or a store inside the root is not recognised and the
@@ -164,17 +179,19 @@ impl StoreRescue {
             ignore: self.ignore.clone(),
             scope_selectors: selectors.map(<[String]>::to_vec),
             ..CaptureRequest::default()
-        };
-        // One durability batch: every captured blob is durable at its address
-        // before `with_batch` returns, i.e. before the rescue head names them.
-        let outcome = publisher.with_batch(|batch| {
-            authority.capture_rescue_files_with_effective_scope(
-                request,
-                effective_selectors,
-                required,
-                &mut FilesPublishingSink { batch },
-            )
-        })?;
+        }
+    }
+
+    /// Publish a scoped capture whose referenced blobs are already durable.
+    /// Action reversal verifies the live capture against existing objects
+    /// before allowing it to name a rescue head.
+    pub(crate) fn publish_rescue(
+        &self,
+        publisher: Publisher,
+        authority: &LiveTreeAuthority,
+        selectors: Option<&[String]>,
+        outcome: checkpoint_capture::CaptureOutcome,
+    ) -> Result<(RescueRef, Vec<JsonObject>), CheckpointError> {
         authority.revalidate_binding().map_err(|error| {
             fmt_refusal(
                 "restore/root-identity-changed",

@@ -15,6 +15,13 @@ mark it. A build without git, or from a copy inside another repository (a
 source tarball, `cargo vendor`), records none. Setting `CKPT_BUILD_COMMIT` at
 build time overrides both (empty records none).
 
+## Experimental Linux action workflow
+
+[`ckpt action`](ACTIONS.md) records paired working-file saves outside a
+project and provides separate recovery, scoped undo and redo. The guide
+covers the JSON contract, command exit status and optional agent hook.
+These commands have separate storage from ordinary project saves.
+
 ## Exit codes
 
 | Code | Meaning | Examples |
