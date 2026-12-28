@@ -207,7 +207,7 @@ impl Action {
 pub(super) struct History {
     root: String,
     store: String,
-    actions: Vec<Action>,
+    pub(super) actions: Vec<Action>,
 }
 
 impl History {

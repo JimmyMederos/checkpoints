@@ -121,6 +121,7 @@ const MACOS_VERBS: &[&str] = &[
 /// not named here gets the general reason.
 const MACOS_REFUSED_WHY: &[(&str, &str)] = &[
     ("action", "action capture requires Linux"),
+    ("find", "unified recovery search requires Linux"),
     ("agent", "agent sessions need the Linux inventory"),
     ("builds", "external builds need the Linux inventory"),
     ("projects", "project registration needs the Linux inventory"),
@@ -301,7 +302,7 @@ fn refuse_on_macos(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
 fn refuse_on_windows(parsed: &ParsedArgs) -> Result<(), CheckpointError> {
     if matches!(
         parsed.command.as_str(),
-        "projects" | "cleanup" | "builds" | "agent" | "action"
+        "projects" | "cleanup" | "builds" | "agent" | "action" | "find"
     ) {
         return Err(refusal(
             UNSUPPORTED_ON_PLATFORM,

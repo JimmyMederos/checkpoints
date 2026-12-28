@@ -479,7 +479,7 @@ would replace on a new rescue head first. They take no <ref> and no --root.",
         name: "materialize",
         group: Group::Travel,
         summary: "write a checkpoint out as a NEW directory (fast; never overwrites)",
-        usage: &["ckpt materialize <ref> <new-dir> [--no-sync] [--threads <n>]"],
+        usage: &["ckpt materialize <ref> <new-dir> [--exact-id] [--no-sync] [--threads <n>]"],
         about: "\
 Writes the files of a checkpoint into <new-dir>, which must not exist (its
 parent must). Nothing that exists is written, replaced or deleted, and no
@@ -496,6 +496,10 @@ lose or tear files in it). Like a restore, what the checkpoint holds
 inside .git, the store or another protected name is not written, and it
 says so.",
         flags: &[
+            (
+                "--exact-id",
+                "require the full checkpoint ID to resolve to itself",
+            ),
             (
                 "--no-sync",
                 "do not sync the tree to disk (it can be made again from the store)",
@@ -582,6 +586,7 @@ unless you pass --force. `ckpt undo` restores a deleted head.",
     cleanup::BUILDS,
     cleanup::AGENT,
     cleanup::ACTION,
+    cleanup::FIND,
     cleanup::CLEANUP,
     protect::PROTECT,
     Verb {
@@ -852,7 +857,7 @@ fn lookup(name: &str) -> Option<&'static Verb> {
 /// The text of `ckpt --help`: short, grouped by task.
 pub(crate) fn overview() -> String {
     let mut out = String::from(
-        "ckpt - save points for whole project directories
+        "ckpt - save points for whole project directories    ckpt --version
 Usage: ckpt <command> [options]       ckpt help <command> for one command
 ",
     );
@@ -882,8 +887,7 @@ Usage: ckpt <command> [options]       ckpt help <command> for one command
     out.push_str(
         "Preview load, take, restore-files and ws reclaim with --dry-run.
 Use --yes to proceed and keep a rescue head. See `ckpt help options`.
-Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell, 4 store busy.
-`ckpt --version` names the build. Details: docs/CLI.md.",
+Exit codes: 0 ok, 1 refused, 2 usage, 3 cannot tell, 4 store busy.",
     );
     out
 }

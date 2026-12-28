@@ -3,11 +3,40 @@ use super::{workspace, Group, Verb, COMMON_FLAGS};
 
 pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
     match verb.name {
-        "cleanup" | "projects" | "builds" | "agent" | "action" => &[],
+        "cleanup" | "projects" | "builds" | "agent" | "action" | "find" => &[],
         name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
         _ => &COMMON_FLAGS,
     }
 }
+
+pub(super) const FIND: Verb = Verb {
+    name: "find",
+    group: Group::Workspaces,
+    summary: "find saved versions of a file across local recovery sources (Linux)",
+    usage: &["ckpt find <name-or-relative-path> [--root <dir> | --all] [--limit <n>] [--json]"],
+    about: "Match a complete filename or project-relative path, case sensitively.
+Read checkpoint and rescue manifests, action history and output archive
+receipts. No file contents are searched or restored. Check the returned
+command before recovering a whole save to a new directory. Copies are
+unverified until recovery. Use --all to include deleted action roots.",
+    flags: &[
+        (
+            "--root <dir>",
+            "original checkout path, including a missing action root",
+        ),
+        (
+            "--all",
+            "registered projects and all private action histories",
+        ),
+        ("--limit <n>", "show 1 to 200 matches, default 25"),
+        ("--json", "include recovery argument arrays and coverage"),
+    ],
+    exit: "3 for unavailable sources or an incomplete search.",
+    examples: &[
+        "ckpt find parser.rs",
+        "ckpt find src/parser.rs --all --json",
+    ],
+};
 
 pub(super) const PROJECTS: Verb = Verb {
     name: "projects",

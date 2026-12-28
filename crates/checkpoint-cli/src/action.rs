@@ -30,7 +30,7 @@ fn text(path: &Path) -> Result<&str, CliError> {
         .ok_or_else(|| fail("action/path", "Action paths must be UTF-8."))
 }
 
-fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliError> {
+pub(crate) fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliError> {
     let path = p.flag("root").unwrap_or(".");
     if path.is_empty() {
         return Err(usage());
@@ -57,6 +57,40 @@ fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliError> {
     };
     text(&path)?;
     Ok(path)
+}
+
+pub(crate) use vault::saved_roots;
+
+// Never create a lock file, vault or project during search. Keep the
+// existing vault lock and its directory authority through the visit.
+pub(crate) fn visit_saves(
+    root: &Path,
+    mut visit: impl FnMut(&checkpoint_history::StoreReader, &str, &str, &str) -> bool,
+) -> Result<(), CliError> {
+    let vault = match Vault::open(root, false) {
+        Err(e) if e.checkpoint().is_some_and(|e| e.code == "action/missing") => return Ok(()),
+        other => other?,
+    };
+    let log = History::read(&vault, root)?;
+    let reader = vault.reader()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for row in log.actions.iter().rev() {
+        if row.id.len() != 24
+            || !row.id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !seen.insert(&row.id)
+        {
+            return Err(fail("action/receipt", "invalid action identity"));
+        }
+        if let Ok(after) = row.after() {
+            if !visit(&reader, &row.id, "after", after) {
+                break;
+            }
+        }
+        if !visit(&reader, &row.id, "before", &row.before) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn store_args(vault: &Vault, root: &Path, json: bool) -> Result<ParsedArgs, CliError> {
@@ -191,6 +225,7 @@ pub(crate) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
                 ));
             }
             args.command = "materialize".into();
+            args.flags.push(("exact-id".into(), FlagValue::Bare));
             args.positional = vec![exact(id)?, text(&dest)?.to_owned()];
             crate::materialize_verb::cmd_materialize(&args, out)
         }

@@ -122,6 +122,13 @@ fn history_finds_the_new_location_and_recovers_without_the_original_tree() {
     let a = Archive::new();
     mode(&a.base, 0o775);
     git(&a.base, &["init", "-q", "-b", "main"]);
+    // The fixture's private state is inside a Git repository, so action
+    // lookup correctly refuses it. Archive search remains available.
+    let search = a.cli(&["find", "demo"], 3);
+    assert_eq!(int(&search, &["total"]), 2);
+    let first = &get(&search, &["matches"]).as_array().unwrap()[0];
+    assert_eq!(text(first, &["source"]), "archive");
+    assert_eq!(text(first, &["verification"]), "not_checked");
     let find = |q| {
         let history = a.cli(&["cleanup", "history", ".", "--find", q], 0);
         let project = &get(&history, &["projects"]).as_array().unwrap()[0];

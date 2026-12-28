@@ -6,6 +6,7 @@ pub(crate) use apply::lock_tree;
 mod archive;
 pub(crate) mod builds;
 mod context;
+pub(crate) mod find;
 mod interactive;
 mod plan;
 mod policy;
