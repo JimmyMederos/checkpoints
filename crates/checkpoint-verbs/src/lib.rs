@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+pub mod action;
 pub mod consequence_wrap;
 mod history_error;
 pub mod interrupted;
