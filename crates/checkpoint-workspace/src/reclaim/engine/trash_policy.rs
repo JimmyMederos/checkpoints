@@ -53,7 +53,7 @@ impl Run<'_> {
                 .policy_hash
                 .as_deref()
                 .map_or("no policy".to_string(), |h| {
-                    if h.starts_with(policy::AUTO_HASH_PREFIX) {
+                    if h.contains(':') {
                         h.to_string()
                     } else {
                         format!("sha256 {h}")

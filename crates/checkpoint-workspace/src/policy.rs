@@ -80,8 +80,7 @@ pub struct ResolvedPolicy {
     pub source: PolicySource,
     /// The effective file, absolute.
     pub file: Option<PathBuf>,
-    /// sha256 of the effective file's bytes, or of a detected policy's
-    /// patterns (what the registry records).
+    /// The effective policy identity from `file_hash` or [`auto_hash`].
     pub hash: Option<String>,
     /// The detected build output, for [`PolicySource::Auto`]; else empty.
     pub roots: Vec<DetectedRoot>,
@@ -217,7 +216,7 @@ impl ResolvedPolicy {
     /// ```text
     /// { "source": "tree" | "project" | "auto" | "none",
     ///   "file": "<abs path>" | null,
-    ///   "inherited": bool, "hash": "<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
+    ///   "inherited": bool, "hash": "<sha256>" | "bom-sha256:<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
     ///   "roots": [{ "path": "/src/Foo/obj", "kind": "dotnet-obj",
     ///               "fingerprint": "<in words>" }],
     ///   "note": "<why the project file was not used>" | null,
@@ -268,6 +267,18 @@ impl ResolvedPolicy {
     }
 }
 
+/// Older binaries treated a leading BOM as part of the first pattern.
+/// A reclaim begun under that interpretation must stop even when the file
+/// bytes are identical. Keep every other explicit policy's identity stable.
+pub(crate) fn file_hash(text: &str) -> String {
+    let hash = sha256_hex(text.as_bytes());
+    if text.starts_with('\u{feff}') {
+        format!("bom-sha256:{hash}")
+    } else {
+        hash
+    }
+}
+
 fn unreadable(path: &Path, err: &CheckpointError) -> PolicyUnreadable {
     PolicyUnreadable {
         path: path.display().to_string(),
@@ -297,7 +308,7 @@ pub fn resolve_in(
                 ignore: IgnoreSet::from_text(&text),
                 source: PolicySource::Tree,
                 file: Some(own_path),
-                hash: Some(sha256_hex(text.as_bytes())),
+                hash: Some(file_hash(&text)),
                 roots: Vec::new(),
                 note: None,
                 warning: None,
@@ -323,7 +334,7 @@ pub fn resolve_in(
                         ignore: IgnoreSet::from_text(&text),
                         source: PolicySource::Project,
                         file: Some(project_path),
-                        hash: Some(sha256_hex(text.as_bytes())),
+                        hash: Some(file_hash(&text)),
                         roots: Vec::new(),
                         note: None,
                         warning: None,
@@ -392,7 +403,7 @@ pub const AUTO_SOURCE: &str = "auto-detected build output";
 
 /// The hash of a detected policy: `auto-sha256:` and the sha256 of a fixed
 /// header line, then each pattern on a line of its own. The prefix keeps it
-/// apart from every `.ckptignore`'s hash (bare hex): no file, whatever its
+/// apart from every `.ckptignore`'s hash (bare hex or `bom-sha256:`): no file, whatever its
 /// bytes, records the same policy hash as a detection.
 pub fn auto_hash(patterns: &[String]) -> String {
     let mut text = String::from("# ckpt auto-detected build output, v1\n");

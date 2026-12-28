@@ -63,6 +63,19 @@ impl World {
 }
 
 #[test]
+fn bom_policy_identity_agrees_with_reclaim_for_both_sources() {
+    let w = World::new();
+    let text = "\u{feff}private/\n";
+    let want = format!("bom-sha256:{}", sha256_hex(text.as_bytes()));
+    for root in [&w.project.dir, &w.tree] {
+        fs::write(root.join(IGNORE_FILE), text).unwrap();
+        assert_eq!(w.facts().policy_hash.as_deref(), Some(want.as_str()));
+        let resolved = policy::resolve(root, &w.project.dir.join(".checkpoints")).unwrap();
+        assert_eq!(resolved.hash.as_deref(), Some(want.as_str()));
+    }
+}
+
+#[test]
 fn unreadable_policy_blocks_output_detection_even_before_the_first_save() {
     let w = World::new();
     let output = w.output();

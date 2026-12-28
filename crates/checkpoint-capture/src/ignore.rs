@@ -150,11 +150,10 @@ impl IgnoreSet {
     }
 }
 
-/// Skip a single leading UTF-8 byte order mark before parsing. Otherwise
-/// the first private path or comment quietly turns into a different pattern.
-/// Parse an ignore-file body into patterns: lines split on `\r?\n`, each trimmed; blank
-/// lines and `#` comments dropped. No other magic — in particular `!` has no
-/// meaning here.
+/// Parse an ignore file into patterns. Strip one leading UTF-8 byte order
+/// mark so the first private path or comment keeps its meaning. Split on
+/// `\r?\n`, trim each line and drop blank lines and `#` comments. A leading
+/// `!` is literal.
 pub fn parse_ignore(text: &str) -> Vec<String> {
     text.strip_prefix('\u{feff}')
         .unwrap_or(text)
