@@ -1,6 +1,4 @@
-//! `ckpt init` offers a starter `.ckptignore` from the toolchain markers at
-//! the project root: written when absent, never overwritten, silent when
-//! there is nothing to list.
+//! Suggestions based on root markers are never installed as ignore rules.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,89 +52,55 @@ fn init(cwd: &Path, args: &[&str]) -> (i32, String, String) {
 }
 
 #[test]
-fn a_starter_is_written_and_announced_when_the_root_has_none() {
-    let project = Project::new("written");
+fn recognised_tools_only_suggest_anchored_rules() {
+    let project = Project::new("suggest");
     project.touch("Cargo.toml");
     project.touch("package.json");
     let (code, stdout, stderr) = init(&project.0, &["--project", "demo"]);
     assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stdout.contains("initialized checkpoint store at"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("wrote a starter") && stdout.contains("target/ node_modules/"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("delete a line to save that content"),
-        "{stdout}"
-    );
-
-    let body = fs::read_to_string(project.ignore_file()).unwrap();
-    assert!(
-        body.contains("Everything NOT listed here is saved"),
-        "{body}"
-    );
-    assert!(
-        body.contains("\ntarget/\n") && body.contains("\nnode_modules/\n"),
-        "{body}"
-    );
-    // Comments explain; only the two real lines are patterns.
-    let patterns: Vec<&str> = body
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    assert_eq!(patterns, ["target/", "node_modules/"]);
+    for hint in [
+        "No .ckptignore written",
+        "/target/ /node_modules/",
+        "can exclude tracked source",
+    ] {
+        assert!(stdout.contains(hint), "{stdout}");
+    }
+    assert!(!project.ignore_file().exists());
 }
 
 #[test]
-fn the_json_payload_carries_what_was_written() {
+fn json_distinguishes_a_suggestion_from_a_written_policy() {
     let project = Project::new("json");
     project.touch("pyproject.toml");
     let (code, stdout, stderr) = init(&project.0, &["--project", "demo", "--json"]);
     assert_eq!(code, 0, "{stderr}");
     let doc = checkpoint_format::parse_json(&stdout).unwrap();
-    let starter = doc
-        .as_object()
-        .and_then(|o| o.get("starter_ignore"))
-        .and_then(|v| v.as_object())
-        .expect("starter_ignore");
-    let patterns: Vec<&str> = starter
+    let body = doc.as_object().unwrap();
+    assert!(body.get("starter_ignore").is_none());
+    let suggestion = body.get("suggested_ignore").unwrap().as_object().unwrap();
+    let patterns: Vec<&str> = suggestion
         .get("patterns")
         .and_then(|v| v.as_array())
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(patterns, [".venv/", "__pycache__/"]);
+    assert_eq!(patterns, ["/.venv/", "/__pycache__/"]);
+    assert!(!project.ignore_file().exists());
 }
 
 #[test]
-fn an_existing_ckptignore_is_never_overwritten_not_even_on_a_second_init() {
+fn reinitialising_preserves_and_warns_about_existing_rules() {
     let project = Project::new("existing");
     project.touch("Cargo.toml");
-    fs::write(project.ignore_file(), "# mine\nbuild-cache/\n").unwrap();
-    let (code, stdout, stderr) = init(&project.0, &["--project", "demo"]);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(!stdout.contains("wrote a starter"), "{stdout}");
-    assert_eq!(
-        fs::read_to_string(project.ignore_file()).unwrap(),
-        "# mine\nbuild-cache/\n"
-    );
-
-    // A starter the user then edited survives a repeated init too.
-    let again = Project::new("twice");
-    again.touch("Cargo.toml");
-    assert_eq!(init(&again.0, &["--project", "demo"]).0, 0);
-    fs::write(again.ignore_file(), "target/\nextra/\n").unwrap();
-    let (code, stdout, _) = init(&again.0, &["--project", "demo"]);
-    assert_eq!(code, 0);
-    assert!(!stdout.contains("wrote a starter"), "{stdout}");
-    assert_eq!(
-        fs::read_to_string(again.ignore_file()).unwrap(),
-        "target/\nextra/\n"
-    );
+    let rules = "# mine\ntarget/\nextra/\n";
+    fs::write(project.ignore_file(), rules).unwrap();
+    for _ in 0..2 {
+        let (code, stdout, stderr) = init(&project.0, &["--project", "demo"]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("tracked source at any depth"), "{stdout}");
+        assert_eq!(fs::read_to_string(project.ignore_file()).unwrap(), rules);
+    }
 }
 
 #[test]
@@ -146,7 +110,7 @@ fn no_markers_means_no_file() {
     project.touch("go.mod");
     let (code, stdout, stderr) = init(&project.0, &["--project", "demo"]);
     assert_eq!(code, 0, "{stderr}");
-    assert!(!stdout.contains("wrote a starter"), "{stdout}");
+    assert!(!stdout.contains(".ckptignore"), "{stdout}");
     assert!(!project.ignore_file().exists());
 }
 
@@ -169,27 +133,50 @@ fn root_names_the_project_directory_independently_of_the_working_directory() {
         ],
     );
     assert_eq!(code, 0, "{stderr}");
-    assert!(stdout.contains("wrote a starter"), "{stdout}");
-    assert!(project.ignore_file().exists());
-    assert!(
-        !cwd.ignore_file().exists(),
-        "the working directory is not the project root when --root is given"
-    );
-    let body = fs::read_to_string(project.ignore_file()).unwrap();
-    assert!(body.contains("\ntarget/\n"), "{body}");
+    assert!(stdout.contains("pom.xml"), "{stdout}");
+    assert!(!stdout.contains("Cargo.toml"), "{stdout}");
+    assert!(!project.ignore_file().exists());
+    assert!(!cwd.ignore_file().exists());
 }
 
 #[test]
-fn the_starter_is_what_save_then_honours() {
-    let project = Project::new("honoured");
+fn a_plain_save_and_size_report_refuse_malformed_ignore_files_in_json() {
+    let project = Project::new("encoding");
+    project.touch("notes");
+    assert_eq!(init(&project.0, &[]).0, 0);
+    for bytes in [b"\xff\xfen\0".as_slice(), b"n\0o\0", b"notes\n\xff"] {
+        fs::write(project.ignore_file(), bytes).unwrap();
+        for verb in ["save", "size-report"] {
+            let out = Command::new(BIN)
+                .current_dir(&project.0)
+                .args([verb, "--json"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(!out.status.success(), "{verb} {text}");
+            let doc = checkpoint_format::parse_json(&text).unwrap();
+            let err = doc.as_object().unwrap();
+            assert_eq!(
+                err.get("code").and_then(|v| v.as_str()),
+                Some("files/ignore-encoding"),
+                "{verb} {text}"
+            );
+            assert!(
+                text.contains(".ckptignore") && text.contains("UTF-8"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_rules_still_govern_plain_captures() {
+    let project = Project::new("explicit");
     project.touch("Cargo.toml");
-    fs::create_dir_all(project.0.join("target/debug")).unwrap();
-    fs::write(project.0.join("target/debug/app"), "binary").unwrap();
-    fs::create_dir_all(project.0.join("src")).unwrap();
-    fs::write(project.0.join("src/main.rs"), "fn main() {}\n").unwrap();
-    assert_eq!(init(&project.0, &["--project", "demo"]).0, 0);
-    // What a save would capture, by the same walk: the source and the
-    // policy file itself, not the build output the starter listed.
+    fs::create_dir_all(project.0.join("src/target")).unwrap();
+    project.touch("src/target/option.rs");
+    fs::write(project.ignore_file(), "target/\n").unwrap();
+    assert_eq!(init(&project.0, &[]).0, 0);
     let report = Command::new(BIN)
         .current_dir(&project.0)
         .args(["size-report", "--json"])
@@ -197,6 +184,6 @@ fn the_starter_is_what_save_then_honours() {
         .unwrap();
     assert!(report.status.success());
     let text = String::from_utf8_lossy(&report.stdout);
-    // Cargo.toml, src/main.rs and .ckptignore; not target/debug/app.
-    assert!(text.contains("\"total_files\": 3"), "{text}");
+    // The explicit, unanchored target/ rule leaves Cargo.toml and .ckptignore.
+    assert!(text.contains("\"total_files\": 2"), "{text}");
 }

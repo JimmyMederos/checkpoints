@@ -10,6 +10,8 @@ mod ws_sandbox;
 mod automatic;
 #[path = "protect/expiry.rs"]
 mod expiry;
+#[path = "protect/ignore_policy.rs"]
+mod ignore_policy;
 #[path = "protect/timer.rs"]
 mod timer;
 #[path = "protect/trust.rs"]
@@ -186,17 +188,13 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     let out = world.ckpt(&["protect"]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
     let (plan, done) = out.stdout.split_once("\n\n").unwrap();
-    for said in [
-        "make a store",
-        ".ckptignore",
-        "hide the store",
-        ".env",
-        "1 now",
-    ] {
+    for said in ["make a store", "hide the store", ".env", "1 now"] {
         assert!(plan.contains(said), "{said}: {plan}");
     }
     assert!(done.contains("1 worktree(s): 1 up to date"), "{done}");
     assert!(done.contains("ckpt protect --auto"), "{done}");
+    assert!(!world.app().join(".ckptignore").exists());
+    assert!(done.contains("/target/"), "{done}");
     let run = world.ckpt(&["protect", "--run"]).stdout;
     assert!(!run.contains("--auto"), "{run}");
     assert_eq!(mode(&world.store()), 0o700);
@@ -206,7 +204,7 @@ fn one_command_sets_a_project_up_and_again_is_harmless() {
     assert_eq!(world.head_file(&one, ".env"), "SECRET=one\n");
     // Git sees nothing of it, in either tree.
     let app = git(&world.app(), &["status", "--porcelain", "-uall"]);
-    assert_eq!(app, "?? .ckptignore\n?? pom.xml\n");
+    assert_eq!(app, "?? pom.xml\n");
     assert_eq!(
         git(&world.at("one"), &["status", "--porcelain", "-uall"]),
         ""
@@ -755,8 +753,6 @@ fn a_plain_save_names_the_build_output_that_it_leaves_out() {
     let app = world.app();
     let ignored = "target/\nbin/\nobj/\n";
     fs::write(app.join(".git/info/exclude"), ignored).unwrap();
-    // First, so that no starter `.ckptignore` is written.
-    assert_eq!(world.ckpt(&["init"]).code, 0);
     built(&app.join("rs/target"), 10);
     // Settings that somebody wrote can be in the `bin/` of .NET.
     for dir in ["bin", "obj"] {
@@ -765,6 +761,7 @@ fn a_plain_save_names_the_build_output_that_it_leaves_out() {
     fs::write(app.join("a.csproj"), "<Project/>").unwrap();
     fs::write(app.join("obj/project.assets.json"), "{}").unwrap();
     fs::write(app.join("bin/appsettings.Local.json"), "{}").unwrap();
+    assert_eq!(world.ckpt(&["init"]).code, 0);
     let saved = |name: &str| {
         let back = world.at(name);
         let out = world.ckpt(&["materialize", "main", back.to_str().unwrap()]);

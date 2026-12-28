@@ -412,7 +412,7 @@ fn workspace_status_impl(
     let (resolved, ignore_unreadable) = match resolution {
         Ok(resolved) => (resolved, None),
         Err(err) => (
-            ResolvedPolicy::none_because(format!("{} could not be read", err.path)),
+            ResolvedPolicy::none_because(err.message()),
             Some(CannotTell {
                 path: err.path,
                 code: err.code,

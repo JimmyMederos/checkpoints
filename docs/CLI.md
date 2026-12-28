@@ -1081,8 +1081,10 @@ Two things in the tree are not looked at, and never written or deleted:
     wrote, puts the file back, and refuses `restore/directory-in-the-way` if anything
     else is there. ckpt 0.1.1 and older refuse such a stopped restore; finish it with
     the version that started it, or a newer one.
-  - A `.ckptignore` that cannot be read or is not UTF-8 text might name anything:
-    `restore/ignore-unreadable`, and nothing is changed.
+  - If the destination `.ckptignore` is unreadable, invalid UTF-8 or contains
+    NUL bytes, `restore/ignore-unreadable` stops the restore before any change.
+    If the inherited project file has that problem, `ws/policy-unreadable`
+    stops the restore.
   - The restore puts the checkpoint's own `.ckptignore` back (or removes it, if the
     checkpoint has none). From then on that is today's file: what it does not name is
     saved by the next `save`, and is a file like any other to the next restore.
@@ -1504,28 +1506,44 @@ size and times for its content. Older versions kept a table of those in
 
 ## `.ckptignore`: what a save leaves out
 
-Everything in the project directory is saved except what the `.ckptignore` at
-its root names. `ckpt init` writes a starter one when it sees a toolchain at the
-root and none exists yet; it never touches an existing file:
+With no `.ckptignore` file, `ckpt save` keeps project data and skips
+[detected build output](#detected-build-output). A plain save also keeps
+.NET `bin/`, which may contain local settings. Git ignoring a path is
+insufficient on its own. For example, a save can include `.env`.
 
-| At the root | Starter lines |
+`ckpt init` and `ckpt protect` never write or replace `.ckptignore`. When
+a new project has a recognised marker, `init` suggests paths to review.
+`init --json` lists them under `suggested_ignore` with `path`, `markers`
+and `patterns`. No suggestion takes effect automatically.
+
+| At the root | Paths to review |
 |---|---|
-| `Cargo.toml` | `target/` |
-| `package.json` | `node_modules/` |
-| `pyproject.toml`, `requirements.txt`, `setup.py` | `.venv/`, `__pycache__/` |
-| `build.gradle`, `build.gradle.kts` | `build/`, `.gradle/` |
-| `pom.xml` | `target/` |
-| `*.sln`, `*.csproj`, `*.fsproj`, `*.vbproj` | `bin/`, `obj/` |
-| `CMakeLists.txt` | `/build/`, `/out/` (anchored: a source directory called `build` deeper down is kept) |
+| `Cargo.toml` | `/target/` |
+| `package.json` | `/node_modules/` |
+| `pyproject.toml`, `requirements.txt`, `setup.py` | `/.venv/`, `/__pycache__/` |
+| `build.gradle`, `build.gradle.kts` | `/build/`, `/.gradle/` |
+| `pom.xml` | `/target/` |
+| `*.sln`, `*.csproj`, `*.fsproj`, `*.vbproj` | `/bin/`, `/obj/` |
+| `CMakeLists.txt` | `/build/`, `/out/` |
 
-`.vs/` is never offered: it holds your Visual Studio settings, not only
-output. There is one file per project (a workspace tree may have its own, see
-below): `.ckptignore` files in subdirectories, `.gitignore` and global ignore
-files are not read. `.git`, `.jj`, `.sl` and the store itself are never saved,
-whatever the file says. Where the project has no `.ckptignore`, `ckpt save` leaves out the
-[build output that it detects](#detected-build-output), as `ws save` does, but for the `bin/`
-of .NET, where settings that you wrote can be. It names what it leaves out; an empty
-`.ckptignore` turns that off, and all of it is saved.
+**Review existing rules, including older generated files.** A rule can
+exclude tracked edits. For example, `build/` skips
+`src/main/java/example/build/Version.java`. Use `/build/` only if the
+whole top-level path is disposable. Check any existing `target/`, `bin/`
+or `obj/` rules the same way.
+
+A `.ckptignore` at the root replaces automatic detection. An empty file
+turns it off without excluding anything. A workspace can have its own
+rules as described below. A save ignores rules in subdirectories and
+always skips `.git`, `.jj`, `.sl` and the store itself.
+
+Save the file as UTF-8 text without NUL bytes. A leading UTF-8 byte order
+mark is skipped before parsing the first rule. A malformed file stops
+plain capture with `files/ignore-encoding`. An unreadable workspace
+or inherited project file blocks workspace saves and reclaim. Workspace
+status reports `cannot_tell`. A restore refuses an unreadable destination
+file with `restore/ignore-unreadable` or an unreadable inherited file
+with `ws/policy-unreadable`.
 
 One pattern per line. Leading and trailing whitespace is trimmed, and blank
 lines and lines starting with `#` are skipped. **It is not gitignore:**
@@ -1550,14 +1568,14 @@ lines and lines starting with `#` are skipped. **It is not gitignore:**
 
 ```
 # .ckptignore
-target/
-node_modules/
+/target/
+/node_modules/
 *.log
 /scratch
 ```
 
-`ckpt size-report` shows what takes the space and suggests lines for
-directories that look like build output.
+`ckpt size-report` shows what takes the space and suggests root-anchored lines
+for top-level directories that look like build output.
 
 ## Which `.ckptignore` a workspace uses
 
@@ -1662,9 +1680,12 @@ In `--json` documents the same facts are the `policy` object (`source`:
 `roots`, `note`, `warning`). Each of `roots` is `{path, kind, fingerprint}`,
 `kind` one of `cachedir-tag`, `node`, `dotnet-obj`, `dotnet-bin`, `cmake`,
 `python-venv`; it is empty unless `source` is `auto`. The registry's
-`policy_hash` is the hash of the effective file or, for a detected policy, the
-sha256 of `# ckpt auto-detected build output, v1` and then each pattern, one
-per line. A reclaim refuses (`ws/policy-changed`) if
+`policy_hash` is the SHA-256 of the effective file. Files starting with a
+UTF-8 byte order mark use `bom-sha256:` before the digest so an older
+quarantine cannot silently switch how it interprets the first rule.
+For detected output, `auto-sha256:` precedes the SHA-256 of
+`# ckpt auto-detected build output, v1` and then each pattern, one per line.
+A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 
@@ -1863,9 +1884,8 @@ needed each time. Everywhere else the store is the one in the folder of the main
 **What is saved** is everything but what [the workspace's policy](#which-ckptignore-a-workspace-uses)
 names: `target/`, `node_modules/` and a virtual environment that Git ignores are
 [detected](#detected-build-output). A `.ckptignore` turns that off, in every worktree without
-one of its own, so `ckpt protect` writes the starter one of `ckpt init` only for Gradle and
-Maven, whose output cannot be detected. With a `.ckptignore`, what it does not name is saved,
-build output too.
+one of its own. Setup leaves existing rules alone. Gradle and Maven output
+normally stays in the save unless an explicit rule excludes it.
 
 **A run** compares `git worktree list` with the registry:
 

@@ -300,8 +300,10 @@ fn an_unreadable_current_ignore_file_changes_nothing() {
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
         .collect();
-    std::fs::write(&rules, utf16).unwrap();
+    std::fs::write(&rules, &utf16).unwrap();
     refuse("UTF-16");
+    std::fs::write(&rules, &utf16[2..]).unwrap();
+    refuse("UTF-16 without BOM");
     std::fs::remove_file(&rules).unwrap();
     std::fs::create_dir(&rules).unwrap();
     refuse("a directory");

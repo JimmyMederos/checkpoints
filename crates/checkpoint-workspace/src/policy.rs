@@ -46,7 +46,7 @@ pub mod detect;
 
 use std::path::{Path, PathBuf};
 
-use checkpoint_capture::ignore::read_ignore_bytes;
+use checkpoint_capture::ignore::read_ignore_text;
 use checkpoint_capture::{is_legacy_root_identity, root_identity, IgnoreSet, IGNORE_FILE};
 use checkpoint_format::error::refusal;
 use checkpoint_format::{sha256_hex, CheckpointError, JsonObject, JsonValue};
@@ -80,8 +80,7 @@ pub struct ResolvedPolicy {
     pub source: PolicySource,
     /// The effective file, absolute.
     pub file: Option<PathBuf>,
-    /// sha256 of the effective file's bytes, or of a detected policy's
-    /// patterns (what the registry records).
+    /// The effective policy identity from `file_hash` or [`auto_hash`].
     pub hash: Option<String>,
     /// The detected build output, for [`PolicySource::Auto`]; else empty.
     pub roots: Vec<DetectedRoot>,
@@ -100,15 +99,20 @@ pub struct PolicyUnreadable {
     pub code: String,
 }
 
+impl PolicyUnreadable {
+    pub(crate) fn message(&self) -> String {
+        format!(
+            "the ignore file {} could not be read ({}). Make it a readable UTF-8 text file without NUL bytes",
+            self.path, self.code
+        )
+    }
+}
+
 impl From<PolicyUnreadable> for CheckpointError {
     fn from(err: PolicyUnreadable) -> Self {
         refusal(
             "ws/policy-unreadable",
-            format!(
-                "the ignore file {} could not be read ({}), so what is project data cannot be \
-                 told",
-                err.path, err.code
-            ),
+            err.message(),
             JsonObject::from([
                 ("path", JsonValue::from(err.path.as_str())),
                 ("code", JsonValue::from(err.code.as_str())),
@@ -212,7 +216,7 @@ impl ResolvedPolicy {
     /// ```text
     /// { "source": "tree" | "project" | "auto" | "none",
     ///   "file": "<abs path>" | null,
-    ///   "inherited": bool, "hash": "<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
+    ///   "inherited": bool, "hash": "<sha256>" | "bom-sha256:<sha256>" | "auto-sha256:<sha256>" | null, "patterns": n,
     ///   "roots": [{ "path": "/src/Foo/obj", "kind": "dotnet-obj",
     ///               "fingerprint": "<in words>" }],
     ///   "note": "<why the project file was not used>" | null,
@@ -263,6 +267,18 @@ impl ResolvedPolicy {
     }
 }
 
+/// Older binaries treated a leading BOM as part of the first pattern.
+/// A reclaim begun under that interpretation must stop even when the file
+/// bytes are identical. Keep every other explicit policy's identity stable.
+pub(crate) fn file_hash(text: &str) -> String {
+    let hash = sha256_hex(text.as_bytes());
+    if text.starts_with('\u{feff}') {
+        format!("bom-sha256:{hash}")
+    } else {
+        hash
+    }
+}
+
 fn unreadable(path: &Path, err: &CheckpointError) -> PolicyUnreadable {
     PolicyUnreadable {
         path: path.display().to_string(),
@@ -286,13 +302,13 @@ pub fn resolve_in(
     let own_path = tree.join(IGNORE_FILE);
 
     // 1. the tree's own file.
-    match read_ignore_bytes(rooted) {
-        Ok(Some(bytes)) => {
+    match read_ignore_text(rooted) {
+        Ok(Some(text)) => {
             return Ok(ResolvedPolicy {
-                ignore: IgnoreSet::from_text(&String::from_utf8_lossy(&bytes)),
+                ignore: IgnoreSet::from_text(&text),
                 source: PolicySource::Tree,
                 file: Some(own_path),
-                hash: Some(sha256_hex(&bytes)),
+                hash: Some(file_hash(&text)),
                 roots: Vec::new(),
                 note: None,
                 warning: None,
@@ -312,13 +328,13 @@ pub fn resolve_in(
         Ok(Some(project)) => {
             let project_path = project.join(IGNORE_FILE);
             let opened = PlatformRootedDir::open(&project).map_err(|e| unreadable(&project, &e))?;
-            match read_ignore_bytes(&opened) {
-                Ok(Some(bytes)) => {
+            match read_ignore_text(&opened) {
+                Ok(Some(text)) => {
                     return Ok(ResolvedPolicy {
-                        ignore: IgnoreSet::from_text(&String::from_utf8_lossy(&bytes)),
+                        ignore: IgnoreSet::from_text(&text),
                         source: PolicySource::Project,
                         file: Some(project_path),
-                        hash: Some(sha256_hex(&bytes)),
+                        hash: Some(file_hash(&text)),
                         roots: Vec::new(),
                         note: None,
                         warning: None,
@@ -387,7 +403,7 @@ pub const AUTO_SOURCE: &str = "auto-detected build output";
 
 /// The hash of a detected policy: `auto-sha256:` and the sha256 of a fixed
 /// header line, then each pattern on a line of its own. The prefix keeps it
-/// apart from every `.ckptignore`'s hash (bare hex): no file, whatever its
+/// apart from every `.ckptignore`'s hash (bare hex or `bom-sha256:`): no file, whatever its
 /// bytes, records the same policy hash as a detection.
 pub fn auto_hash(patterns: &[String]) -> String {
     let mut text = String::from("# ckpt auto-detected build output, v1\n");
@@ -422,11 +438,11 @@ pub fn left_out_of(root: &Path, store: &Path) -> Result<Vec<String>, CheckpointE
     let is_theirs = theirs.is_some_and(|theirs| same_dir(&theirs, store));
     if let Some(project) = project.filter(|_| is_theirs) {
         let file = project.join(IGNORE_FILE);
-        let read = PlatformRootedDir::open(&project).and_then(|dir| read_ignore_bytes(&dir));
-        let bytes = read
+        let read = PlatformRootedDir::open(&project).and_then(|dir| read_ignore_text(&dir));
+        let text = read
             .map_err(|err| unreadable(&file, &err))?
             .unwrap_or_default();
-        let named = IgnoreSet::from_text(&String::from_utf8_lossy(&bytes));
+        let named = IgnoreSet::from_text(&text);
         patterns.extend_from_slice(named.patterns());
     }
     Ok(patterns)
@@ -549,7 +565,7 @@ fn toolchain_warning(tree: &Path, fix_dir: &Path) -> Option<String> {
         .collect();
     let patterns: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
     Some(format!(
-        "no .ckptignore applies, so {} would be saved as project data; fix: put {} in {}",
+        "no .ckptignore applies, so {} would be saved as project data. Only add {} to {} if you can recreate everything there",
         names.join(", "),
         patterns.join(" and "),
         fix_dir.join(IGNORE_FILE).display()

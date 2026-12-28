@@ -45,7 +45,6 @@ use checkpoint_reconcile::restore_command::fenced;
 use checkpoint_workspace::protect::{self, Done, Project, Row, RowState, Run, Verification};
 use checkpoint_workspace::reclaim::{if_removed, require_project_head};
 use checkpoint_workspace::registry::{git_ignores, is_history, Record, Registry, STATE_REMOVED};
-use checkpoint_workspace::starter;
 
 use crate::args::{FlagValue, ParsedArgs};
 use crate::emit::emit;
@@ -348,14 +347,6 @@ fn set_up(
             "make a store, {}, that only your account can open",
             store.display()
         ));
-        let no_rules = std::fs::symlink_metadata(project.dir.join(".ckptignore")).is_err();
-        let found = starter::detect(&starter::root_names(&project.dir));
-        if no_rules && starter::leaves_no_mark(&found) {
-            plan.push(format!(
-                "write a .ckptignore, so that no save has {}",
-                starter::patterns_of(&found).join(" ")
-            ));
-        }
     }
     if !matches!(git_ignores(&store), Ok(true)) {
         plan.push("hide the store from Git, with a line in the repository's info/exclude".into());

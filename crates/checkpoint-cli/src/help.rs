@@ -76,10 +76,9 @@ name of the current directory. Running it again on an existing store is safe.
 In a Git repository the store goes into the local info/exclude, so Git leaves
 it alone; `git clean -fdx` (with -x) still deletes it.
 
-When the project directory has no .ckptignore and ckpt recognises a toolchain
-there (Cargo.toml: target/, package.json: node_modules/, ...), init writes a
-starter .ckptignore naming the build output. It never overwrites one.
-Everything not named in .ckptignore is saved.",
+When it recognises a toolchain, init suggests possible build output.
+It never writes .ckptignore. Review any rules before adding them. They
+replace automatic detection and can exclude tracked source.",
         flags: &[
             (
                 "--project <id>",
@@ -91,7 +90,7 @@ Everything not named in .ckptignore is saved.",
             ),
             (
                 "--root <dir>",
-                "the project directory the starter .ckptignore goes in (default: here)",
+                "the project directory to check for toolchain markers (default: here)",
             ),
         ],
         exit: "",
@@ -114,7 +113,7 @@ It refuses, and saves nothing, when the directory it found is not the one the
 store's last save was captured from (the project was moved or copied), when
 you are inside a workspace tree (use `ckpt ws save <name>`), or when no store
 is found. A tree identical to the head's tip writes nothing unless you pass
---allow-unchanged. Not saved: what .ckptignore names, or else build output.",
+--allow-unchanged. Skips what .ckptignore names, or else detected build output.",
         flags: &[
             (
                 "-m, --message <text>",

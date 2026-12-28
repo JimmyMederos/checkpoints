@@ -113,21 +113,14 @@ pub fn cmd_init(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
         format!("initialized checkpoint store at {}", store_root.display()),
         format!("project: {project}"),
     ];
-    // A `.ckptignore` turns off that a project's build output is detected, in
-    // every worktree of it.
-    let detected = starter::detect(&starter::root_names(&init_project_root(parsed)?));
-    if parsed.command != "protect" || starter::leaves_no_mark(&detected) {
-        offer_starter_ignore(parsed, &mut payload, &mut lines)?;
-    }
+    suggest_ignore(&init_project_root(parsed)?, &mut payload, &mut lines);
     let mut payload = JsonValue::Object(payload);
     keep_from_git(&store_root, &mut payload, &mut lines);
     emit(parsed, &payload, &lines, stdout)?;
     Ok(0)
 }
 
-/// The project root `init` offers the starter `.ckptignore` at: `--root`,
-/// else the working directory (the same directory init already names the
-/// project after). Nothing else about init depends on it.
+/// Look for toolchain markers at --root or in the current directory.
 fn init_project_root(parsed: &ParsedArgs) -> Result<PathBuf, CliError> {
     match parsed.flag("root") {
         Some(raw) if !raw.trim().is_empty() => Ok(lexical_root(raw)),
@@ -135,54 +128,47 @@ fn init_project_root(parsed: &ParsedArgs) -> Result<PathBuf, CliError> {
     }
 }
 
-/// Write a starter `.ckptignore` when the root has none and a toolchain
-/// marker is recognised there; say what was written. Never overwrites, and a
-/// failure to write it is reported but does not undo the init that already
-/// succeeded.
-fn offer_starter_ignore(
-    parsed: &ParsedArgs,
-    payload: &mut JsonObject,
-    lines: &mut Vec<String>,
-) -> Result<(), CliError> {
-    use checkpoint_workspace::Starter;
-    match checkpoint_workspace::write_starter(&init_project_root(parsed)?) {
-        Starter::Written {
-            path,
-            patterns,
-            markers,
-        } => {
-            lines.push(format!(
-                "wrote a starter {} ({}): {}",
-                path.display(),
-                markers.join(", "),
-                patterns.join(" ")
-            ));
-            lines.push("everything else is saved; delete a line to save that content".to_string());
-            payload.set(
-                "starter_ignore",
-                JsonValue::Object(JsonObject::from([
-                    ("path", JsonValue::from(path.display().to_string())),
-                    (
-                        "markers",
-                        JsonValue::Array(markers.into_iter().map(JsonValue::from).collect()),
-                    ),
-                    (
-                        "patterns",
-                        JsonValue::Array(patterns.into_iter().map(JsonValue::from).collect()),
-                    ),
-                ])),
-            );
-        }
-        Starter::Failed { reason } => {
-            lines.push(format!("could not write a starter .ckptignore: {reason}"));
-            payload.set(
-                "starter_ignore",
-                JsonValue::Object(JsonObject::from([("error", JsonValue::from(reason))])),
-            );
-        }
-        Starter::Existing | Starter::NothingDetected => {}
+/// Setup must not make any file ineligible for capture. Only the user
+/// can judge whether even a top-level build/ contains work worth keeping.
+fn suggest_ignore(root: &Path, payload: &mut JsonObject, lines: &mut Vec<String>) {
+    let path = root.join(checkpoint_capture::IGNORE_FILE);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        let note = "Left .ckptignore unchanged. Review older rules such as build/ that can exclude tracked source at any depth.";
+        lines.push(note.into());
+        payload.set("ignore_note", JsonValue::from(note));
+        return;
     }
-    Ok(())
+    let detected = starter::detect(&starter::root_names(root));
+    if detected.is_empty() {
+        return;
+    }
+    let patterns = starter::patterns_of(&detected);
+    lines.push(format!(
+        "No .ckptignore written. Possible build output for {} includes {}",
+        detected
+            .iter()
+            .map(|d| d.marker)
+            .collect::<Vec<_>>()
+            .join(", "),
+        patterns.join(" ")
+    ));
+    lines.push(
+        "Only add rules for files you can recreate. A .ckptignore replaces automatic detection and can exclude tracked source.".into(),
+    );
+    payload.set(
+        "suggested_ignore",
+        JsonValue::Object(JsonObject::from([
+            ("path", JsonValue::from(path.display().to_string())),
+            (
+                "markers",
+                JsonValue::Array(detected.iter().map(|d| JsonValue::from(d.marker)).collect()),
+            ),
+            (
+                "patterns",
+                JsonValue::Array(patterns.into_iter().map(JsonValue::from).collect()),
+            ),
+        ])),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +244,7 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 
     // THE CALLER NAMED THE CAPTURE ROOT; nothing is inferred. The lane value
     // comes from the one capture helper in checkpoint-store.
-    let detected = detected_output(&tree, &opened.root);
+    let detected = detected_output(&tree, &opened.root)?;
     let request = CaptureRequest {
         store_root: Some(opened.root.clone()),
         ignore: detected.as_ref().map(|policy| policy.ignore.clone()),
@@ -399,13 +385,16 @@ pub fn cmd_save(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, Cli
 /// so, by the rules for a workspace, but for the `bin/` of .NET: settings that
 /// somebody wrote are beside the program there (`appsettings.Local.json`).
 /// `None`: there is none, or a file says what is left out.
-fn detected_output(tree: &Path, store: &Path) -> Option<ResolvedPolicy> {
-    std::fs::symlink_metadata(tree.join(checkpoint_capture::IGNORE_FILE)).err()?;
-    let policy = policy::resolve(tree, store).ok()?;
-    if policy.source != PolicySource::Auto {
-        return None;
+fn detected_output(tree: &Path, store: &Path) -> Result<Option<ResolvedPolicy>, CheckpointError> {
+    if std::fs::symlink_metadata(tree.join(checkpoint_capture::IGNORE_FILE)).is_ok() {
+        // The capture itself reads and validates this file under its root handle.
+        return Ok(None);
     }
-    policy.without(Kind::DotnetBin)
+    let policy = policy::resolve(tree, store)?;
+    if policy.source != PolicySource::Auto {
+        return Ok(None);
+    }
+    Ok(policy.without(Kind::DotnetBin))
 }
 
 /// An ordinary restore into `root`, told what the saves of `root` leave out

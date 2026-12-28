@@ -44,7 +44,7 @@ checkpoint-reconcile = { path = "../checkpoint-reconcile" }
 # captured_paths) shared with load/take
 checkpoint-verbs = { path = "../checkpoint-verbs" }
 # checkpoint-workspace: `ws status` (read-only classification) and the
-# starter `.ckptignore` that `init` offers
+# optional ignore patterns suggested at setup
 checkpoint-workspace = { path = "../checkpoint-workspace" }
 
 [dev-dependencies]

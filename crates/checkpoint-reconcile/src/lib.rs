@@ -773,13 +773,10 @@ impl LiveTreeAuthority {
     /// file). One that cannot be read, or is not text, may name anything, so
     /// it is refused rather than taken for an empty one.
     pub fn current_ignore(&self) -> Result<Vec<String>, CheckpointError> {
-        use checkpoint_capture::ignore::{parse_ignore, read_ignore_bytes};
-        let why = match read_ignore_bytes(&self.rooted) {
+        use checkpoint_capture::ignore::{parse_ignore, read_ignore_text};
+        let why = match read_ignore_text(&self.rooted) {
             Ok(None) => return Ok(Vec::new()),
-            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
-                Ok(text) => return Ok(parse_ignore(text)),
-                Err(_) => "it is not UTF-8 text".to_string(),
-            },
+            Ok(Some(text)) => return Ok(parse_ignore(&text)),
             Err(error) => format!("{}: {}", error.code, error.message),
         };
         Err(checkpoint_format::error::refusal(

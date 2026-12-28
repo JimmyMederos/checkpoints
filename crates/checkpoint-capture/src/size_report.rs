@@ -111,7 +111,7 @@ pub struct SizeCategory {
 /// Advisory `.ckptignore` candidate derived from a selected category.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SizeSuggestion {
-    /// Top-level category rendered with a trailing slash.
+    /// Only the measured top-level path, anchored to avoid excluding source elsewhere.
     pub pattern: String,
     /// The category's numeric byte sum.
     pub bytes: ApiNumber,
@@ -195,7 +195,7 @@ pub fn size_report<D: DirHandle + Sync>(
         .filter(|row| row.path != "." && row.bytes.get() > 0.0)
         .filter_map(|row| {
             build_output_reason(&row.path).map(|reason| SizeSuggestion {
-                pattern: format!("{}/", row.path),
+                pattern: format!("/{}/", row.path),
                 bytes: row.bytes,
                 files: row.files,
                 reason,
