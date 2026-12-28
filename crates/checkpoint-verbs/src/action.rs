@@ -16,9 +16,9 @@ use checkpoint_history::lanes::{
     read_manifest, read_manifest_if_present, LaneRegistryReader, FILES_LANE, STATE_LANE,
 };
 use checkpoint_history::RecordStoreReader;
-use checkpoint_reconcile::announce::DEFAULT_DELETE_THRESHOLDS;
+use checkpoint_reconcile::announce::{assess_delete_set, DEFAULT_DELETE_THRESHOLDS};
 use checkpoint_reconcile::execute::{
-    confirm_plan_abort, execute_restore_with, ExecuteArgs, RestoreContext,
+    confirm_plan_abort, execute_restore_with, ExecuteArgs, RestoreContext, RestorePlan,
 };
 use checkpoint_reconcile::manifest::ManifestEntry;
 use checkpoint_reconcile::{LiveTreeAuthority, RestoreTarget, TreeManifest, VERB_RESTORE_FILES};
@@ -35,6 +35,8 @@ pub struct Review {
     /// Binds direction, both immutable records, witnessed root, and rows.
     pub selection: String,
     pub rows: Vec<Row>,
+    /// A measured, recoverable delete set requiring second confirmation.
+    pub unusual: Option<String>,
     pub applied: bool,
 }
 
@@ -232,6 +234,7 @@ fn compare(
     Ok(Review {
         selection,
         rows,
+        unusual: None,
         applied: false,
     })
 }
@@ -281,6 +284,36 @@ pub fn reverse(
     paths: &[&str],
     approval: Option<&str>,
 ) -> Result<Review, CheckpointError> {
+    reverse_with(
+        store,
+        root,
+        before,
+        after,
+        paths,
+        approval.map(|selection| Approval {
+            selection,
+            confirm_unusual: false,
+        }),
+        || Ok(()),
+    )
+}
+
+pub struct Approval<'a> {
+    pub selection: &'a str,
+    pub confirm_unusual: bool,
+}
+
+/// As in [`reverse`], with an explicit second confirmation for unusually
+/// large removals and a receipt to persist after review, before execution.
+pub fn reverse_with(
+    store: &Path,
+    root: &Path,
+    before: &str,
+    after: &str,
+    paths: &[&str],
+    approval: Option<Approval<'_>>,
+    record: impl FnOnce() -> Result<(), CheckpointError>,
+) -> Result<Review, CheckpointError> {
     let requested: BTreeSet<_> = paths.iter().copied().collect();
     if requested.len() != paths.len() || (approval.is_some() && paths.is_empty()) {
         return Err(refuse(
@@ -319,19 +352,17 @@ pub fn reverse(
     for entry in after.tree.entries() {
         pairs.entry(entry.path()).or_default().after = Some(entry);
     }
-    let review = compare(
+    let mut review = compare(
         &authority, &before, &after, &pairs, &requested, &ignore, &current,
     )?;
-    let Some(guard) = guard else {
-        return Ok(review);
-    };
-    if approval != Some(review.selection.as_str())
-        || review.rows.iter().any(|row| row.state != "ready")
-    {
-        return Err(changed());
+    if requested.is_empty() || review.rows.iter().any(|row| row.state != "ready") {
+        return if approval.is_none() {
+            Ok(review)
+        } else {
+            Err(changed())
+        };
     }
 
-    let expected = verified_files(&blobs, &requested, &pairs)?;
     let selectors: Vec<_> = review.rows.iter().map(|r| r.path.clone()).collect();
     let created: Vec<_> = review
         .rows
@@ -364,7 +395,6 @@ pub fn reverse(
     {
         return Err(changed());
     }
-    source_is_whole(&store, &before.id, &blobs, &planned)?;
     let ctx = RestoreContext {
         target: Some(RestoreTarget {
             verb: VERB_RESTORE_FILES.to_string(),
@@ -379,6 +409,67 @@ pub fn reverse(
     let captured = (!created.is_empty())
         .then(|| captured_store_paths(&store))
         .transpose()?;
+    let mut rehearsal = ExecuteArgs {
+        control_dir: store.root.join("restore"),
+        control: None,
+        dry_run: true,
+    };
+    if let Some(guard) = &guard {
+        rehearsal = ExecuteArgs::held(rehearsal.control_dir, guard.control());
+        rehearsal.dry_run = true;
+    }
+    let measured = execute_restore_with::<StoreRescue>(
+        &authority,
+        plan,
+        &rehearsal,
+        None,
+        None,
+        None,
+        captured.as_ref(),
+        DEFAULT_DELETE_THRESHOLDS,
+        &ctx,
+    )?
+    .announcement;
+    let risk = assess_delete_set(&measured, captured.as_ref(), DEFAULT_DELETE_THRESHOLDS);
+    // Only size, count and share are overridable. Unknown coverage,
+    // exclusions and new assessment reasons must never be waved through.
+    if risk.cannot_tell
+        || !risk.never_captured.is_empty()
+        || risk.reasons.iter().any(|(code, _)| {
+            !matches!(
+                code.as_str(),
+                "count-over-threshold" | "bytes-over-threshold" | "share-over-threshold"
+            )
+        })
+    {
+        return Err(refuse(
+            "action/unsafe",
+            "Cannot verify the selected removals against the saves and exclusions. Use action recover for a separate copy.",
+        ));
+    }
+    review.unusual = risk.unusual.then(|| risk.details());
+    let digest = RestorePlan::consequence_digest(&measured, &risk)?;
+    review.selection = hash_canonical(&JsonValue::Array(vec![
+        review.selection.into(),
+        digest.as_str().into(),
+    ]))?;
+    let (Some(guard), Some(approval)) = (guard, approval) else {
+        return Ok(review);
+    };
+    if approval.selection != review.selection {
+        return Err(changed());
+    }
+    if risk.unusual && !approval.confirm_unusual {
+        return Err(refuse(
+            "action/unusual-delete-set",
+            format!(
+                "{}. Review the selected removals and add --confirm-unusual beside --yes.",
+                risk.details()
+            ),
+        ));
+    }
+    let expected = verified_files(&blobs, &requested, &pairs)?;
+    source_is_whole(&store, &before.id, &blobs, &planned)?;
     // The context-aware confirmation measures scoped deletes without
     // pruning directories. No superseded intent means no abort privileges.
     let token = confirm_plan_abort(
@@ -386,9 +477,12 @@ pub fn reverse(
         plan,
         captured.as_ref(),
         DEFAULT_DELETE_THRESHOLDS,
-        false,
+        risk.unusual && approval.confirm_unusual,
         &ctx,
     )?;
+    if !token.matches_consequence(&digest) {
+        return Err(changed());
+    }
     let rescue = CheckedRescue {
         selectors,
         current,
@@ -400,6 +494,7 @@ pub fn reverse(
             ignore: Some(ignore),
         },
     };
+    record()?;
     execute_restore_with(
         &authority,
         plan,

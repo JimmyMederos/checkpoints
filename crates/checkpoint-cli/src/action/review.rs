@@ -61,19 +61,36 @@ pub(super) fn reverse(
         }
         vault.check(root)?;
         capture::check_policy(root, &row.policy)?;
-        log.replace(vault, row.reversing(&paths, direction))?;
-        review = action::reverse(
+        let mut pending = false;
+        review = action::reverse_with(
             &vault.store,
             root,
             before,
             after,
             &paths,
-            Some(&review.selection),
-        ).map_err(|mut e|{
-            e.message.push_str(&format!(
-                " A reversal receipt is pending. Inspect action history and run action finish {} once writers stop.",
-                row.id,
-            ));
+            Some(action::Approval {
+                selection: &review.selection,
+                confirm_unusual: p.flag_bool("confirm-unusual"),
+            }),
+            || {
+                log.replace(vault, row.reversing(&paths, direction)).map_err(|e| match e {
+                    CliError::Checkpoint(err) => err,
+                    CliError::History(_) => checkpoint_format::error::refusal(
+                        "action/receipt",
+                        "Could not confirm the reversal receipt. Inspect action history before retrying.",
+                        JsonObject::new(),
+                    ),
+                })?;
+                pending = true;
+                Ok(())
+            },
+        ).map_err(|mut e| {
+            if pending {
+                e.message.push_str(&format!(
+                    " A reversal receipt is pending. Inspect action history and run action finish {} once writers stop.",
+                    row.id,
+                ));
+            }
             e
         })?;
         checkpoint_format::seam::crash_point("action:applied-receipt-pending");
@@ -117,6 +134,12 @@ pub(super) fn reverse(
     if !review.applied {
         lines.push("Check the diff for concurrent edits. Stop writers before applying.".into());
         if eligible {
+            let extra = if let Some(reason) = &review.unusual {
+                lines.push(format!("Large removal in this selection: {reason}. Only add --confirm-unusual if you approve these deletions."));
+                " --confirm-unusual"
+            } else {
+                ""
+            };
             let args = paths
                 .iter()
                 .map(|s| shell_quote(s))
@@ -126,7 +149,7 @@ pub(super) fn reverse(
                 && !text(root)?.chars().any(char::is_control)
             {
                 lines.push(format!(
-                    "ckpt action {direction} {} --root {} --pick {token} --yes -- {args}",
+                    "ckpt action {direction} {} --root {} --pick {token} --yes{extra} -- {args}",
                     row.id,
                     shell_quote(text(root)?)
                 ));
@@ -143,6 +166,14 @@ pub(super) fn reverse(
         ("id", row.id.into()),
         ("direction", direction.into()),
         ("applied", review.applied.into()),
+        (
+            "requires_confirm_unusual",
+            (eligible && !review.applied && review.unusual.is_some()).into(),
+        ),
+        (
+            "unusual_reason",
+            review.unusual.map(Value::from).unwrap_or(Value::Null),
+        ),
         (
             "selection",
             if eligible && !review.applied {

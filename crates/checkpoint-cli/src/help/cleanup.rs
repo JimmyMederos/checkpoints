@@ -227,7 +227,7 @@ pub(super) const ACTION: Verb = Verb {
         "ckpt action finish <id> | abandon <id> --yes",
         "ckpt action history | diff <id> [-- <paths>...]",
         "ckpt action recover <id> before|after --into <new-directory>",
-        "ckpt action undo|redo <id> [--pick <selection> --yes] [-- <paths>...]",
+        "ckpt action undo|redo <id> [--pick <selection> --yes [--confirm-unusual]] [-- <paths>...]",
     ],
     about: "Experimental. Preview the files and exclusions first. Run a trusted
 command in this directory, or pair start and finish around one tool call.
@@ -259,6 +259,10 @@ tell who edited a file during a command. Inspect the diff before acting.",
         (
             "--yes",
             "confirm a reviewed reversal or abandon an unfinished action",
+        ),
+        (
+            "--confirm-unusual",
+            "also approve the large removal shown in the exact-path preview",
         ),
         (
             "--json",

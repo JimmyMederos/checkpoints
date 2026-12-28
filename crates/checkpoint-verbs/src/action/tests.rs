@@ -53,6 +53,9 @@ fn reverse_and_redo_all_three_kinds_with_a_scoped_rescue() {
     );
     assert!(!review.applied);
     assert!(rescue_heads(&w.store, "action").is_empty());
+    // The overview has not measured an explicit selection.
+    assert!(undo(&w, ALL, Some(&review.selection)).is_err());
+    let review = undo(&w, ALL, None).unwrap();
     assert!(undo(&w, ALL, Some(&review.selection)).unwrap().applied);
     assert_eq!(fs::read(root.join(ALL[0])).unwrap(), b"SIDE-A\n");
     assert!(!root.join(ALL[1]).exists());
@@ -101,6 +104,39 @@ fn reverse_and_redo_all_three_kinds_with_a_scoped_rescue() {
         fs::read(root.join("src/.env")).unwrap(),
         b"not in any action"
     );
+}
+
+#[test]
+fn incomplete_coverage_and_failed_receipts_stop_even_a_confirmed_removal() {
+    let w = two_line_world();
+    let (before, after) = ids(&w);
+    let root = &w.project_main;
+    let review = undo(&w, ALL, None).unwrap();
+    let run = || {
+        reverse_with(
+            &w.store.store_root,
+            root,
+            &before,
+            &after,
+            ALL,
+            Some(Approval {
+                selection: &review.selection,
+                confirm_unusual: true,
+            }),
+            || Err(refuse("test/receipt", "could not publish")),
+        )
+    };
+    assert_eq!(run().unwrap_err().code, "test/receipt");
+    // An unreadable third record makes history incomplete. Both action
+    // snapshots are still readable, but even a second confirmation must
+    // stop before the receipt callback.
+    let id = "f".repeat(64);
+    let dir = w.store.publisher.paths().records_dir.join(&id[..2]);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{id}.json")), b"bad record").unwrap();
+    assert_eq!(run().unwrap_err().code, "action/unsafe");
+    assert!(rescue_heads(&w.store, "action").is_empty());
+    assert_eq!(fs::read(root.join(ALL[1])).unwrap(), b"B-ONLY-IN-MAIN\n");
 }
 
 #[test]

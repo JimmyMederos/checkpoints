@@ -6,6 +6,14 @@ use crate::{LiveTreeAuthority, RescueSink};
 use checkpoint_cas::BlobReader;
 use checkpoint_format::CheckpointError;
 
+impl ConsentToken {
+    /// Require the confirmation to cover exactly the consequences measured
+    /// by a preceding dry run, including the delete assessment.
+    pub fn matches_consequence(&self, digest: &str) -> bool {
+        self.consequence_digest == digest
+    }
+}
+
 /// Perform the destructive restore (an ordinary run: see [`RestoreContext`]).
 ///
 /// The eight-parameter signature is the PUBLIC API (pinned by every

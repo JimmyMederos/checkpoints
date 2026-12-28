@@ -94,9 +94,10 @@ fn validate(p: &ParsedArgs) -> Result<&str, CliError> {
         "undo" | "redo"
             if pos.len() == 1
                 && p.flag_bool("yes") == p.flag("pick").is_some()
+                && (!p.flag_bool("confirm-unusual") || p.flag_bool("yes"))
                 && (!p.flag_bool("yes") || !p.rest.is_empty()) =>
         {
-            &["pick", "yes"]
+            &["pick", "yes", "confirm-unusual"]
         }
         _ => return Err(usage()),
     };

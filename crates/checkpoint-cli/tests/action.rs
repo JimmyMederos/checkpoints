@@ -108,6 +108,70 @@ fn reviewed_paths_keep_unrelated_edits_index_and_drafts_across_undo_redo() {
 }
 
 #[test]
+fn large_selected_removals_need_review_before_recording_undo_or_redo() {
+    let names: Vec<_> = (0..11).map(|i| format!("file-{i}")).collect();
+    let paths: Vec<_> = names.iter().map(String::as_str).collect();
+    for direction in ["undo", "redo"] {
+        let s = Sandbox::bare("action-removals");
+        let root = s.project();
+        let files = |create| {
+            for path in &paths {
+                if create {
+                    fs::write(root.join(path), path).unwrap();
+                } else {
+                    fs::remove_file(root.join(path)).unwrap();
+                }
+            }
+        };
+        if direction == "redo" {
+            files(true);
+        }
+        let row = success(&s, &["start"]);
+        let id = text(&row, &["id"]);
+        files(direction == "undo");
+        success(&s, &["finish", id]);
+        if direction == "redo" {
+            let pick = select(&s, "undo", id, &paths);
+            let mut undo = vec!["undo", id, "--pick", &pick, "--yes", "--"];
+            undo.extend(&paths);
+            success(&s, &undo);
+        }
+        fs::write(root.join("unrelated"), "draft").unwrap();
+        let history = list(&s);
+        let mut args = vec![direction, id, "--"];
+        args.extend(&paths);
+        let preview = success(&s, &args);
+        assert_eq!(
+            get(&preview, &["requires_confirm_unusual"]),
+            &Value::Bool(true)
+        );
+        assert!(text(&preview, &["unusual_reason"]).contains("11 of the 11"));
+        let human = command(&s).args(&args).output().unwrap();
+        assert!(String::from_utf8_lossy(&human.stdout).contains("--yes --confirm-unusual --"));
+        let pick = text(&preview, &["selection"]);
+        let mut apply = vec![direction, id, "--pick", pick, "--yes", "--"];
+        apply.extend(&paths);
+        let rejected = run(&s, &apply);
+        assert_ne!(rejected.code, 0);
+        assert!(
+            format!("{}{}", rejected.stderr, rejected.stdout).contains("action/unusual-delete-set")
+        );
+        assert_eq!(list(&s), history);
+        assert!(paths.iter().all(|p| root.join(p).exists()));
+        apply.insert(5, "--confirm-unusual");
+        fs::write(root.join(paths[0]), "late edit").unwrap();
+        refuses(&s, &apply);
+        assert_eq!(list(&s), history);
+        assert_eq!(fs::read(root.join(paths[0])).unwrap(), b"late edit");
+        fs::write(root.join(paths[0]), paths[0]).unwrap();
+        success(&s, &apply);
+        assert!(paths.iter().all(|p| !root.join(p).exists()));
+        assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"draft");
+        assert_eq!(text(&list(&s)[0], &["state"]), "complete");
+    }
+}
+
+#[test]
 fn stale_selection_and_new_private_rule_refuse_without_writes() {
     let s = Sandbox::bare("action-stale");
     let file = s.project().join("draft");

@@ -175,6 +175,12 @@ Human history shows the newest rows first. Use full action IDs.
   current contents and mode, exclusions and receipt revision. It saves
   a scoped rescue before changing files. An approved creation can be
   deleted. A different selection needs another preview.
+- For a large removal, the exact-path preview sets `requires_confirm_unusual`
+  and explains why in `unusual_reason`. Counts and proportions refer to the
+  **selection**. Ask the user to review the deletions before adding
+  `--confirm-unusual` alongside `--pick TOKEN --yes`. Without that approval
+  the command leaves the receipt and files alone. This flag cannot override
+  a conflict, an exclusion or missing coverage.
 
 **Ready does not identify the author.** An edit made by someone else
 during capture can match the after snapshot exactly. Never approve all
