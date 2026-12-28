@@ -37,6 +37,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+mod action;
 pub mod answers;
 pub mod args;
 #[cfg(target_os = "linux")]
@@ -300,6 +302,8 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         "gc" => gc_verb::cmd_gc(parsed, stdout),
         "upgrade" => upgrade_verb::cmd_upgrade(parsed, stdout),
         "ws" => ws_verbs::cmd_ws(parsed, stdout),
+        #[cfg(target_os = "linux")]
+        "action" => action::run(parsed, stdout),
         #[cfg(target_os = "linux")]
         "agent" => cleanup::agent::run(parsed, stdout),
         #[cfg(target_os = "linux")]

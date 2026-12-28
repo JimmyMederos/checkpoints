@@ -664,6 +664,8 @@ fn declared_seams_exactly_covered() -> Result<(), String> {
             .iter()
             .map(|s| s.to_string()),
     );
+    // checkpoint-cli/tests/action.rs kills the compiled CLI after apply.
+    all.push("action:applied-receipt-pending".to_string());
     // The pack write and merge windows are proven by crash_seams_packs.rs.
     all.extend(
         checkpoint_store::seam::PACK_CRASH_POINTS

@@ -3,7 +3,7 @@ use super::{workspace, Group, Verb, COMMON_FLAGS};
 
 pub(super) fn common(verb: &Verb) -> &'static [&'static str] {
     match verb.name {
-        "cleanup" | "projects" | "builds" | "agent" => &[],
+        "cleanup" | "projects" | "builds" | "agent" | "action" => &[],
         name if name == workspace::SETUP_HOLDER_SCAN.name => &[],
         _ => &COMMON_FLAGS,
     }
@@ -212,5 +212,65 @@ can confirm the current checkout. Sessions never expire or delete files.",
         "ckpt agent start --task 'Fix parser' --json",
         "ckpt agent list",
         "ckpt agent finish <id>",
+    ],
+};
+
+pub(super) const ACTION: Verb = Verb {
+    name: "action",
+    group: Group::Travel,
+    summary: "save around a command and review selected file reversals (Linux)",
+    usage: &[
+        "ckpt action preview [--root <directory>] [--json]",
+        "ckpt action run [--task <label>] -- <program> [arguments...]",
+        "ckpt action start [--task <label>] [--path <file>]",
+        "ckpt action hook --root <absolute-project>   (Claude Code Edit/Write on stdin)",
+        "ckpt action finish <id> | abandon <id> --yes",
+        "ckpt action history | diff <id> [-- <paths>...]",
+        "ckpt action recover <id> before|after --into <new-directory>",
+        "ckpt action undo|redo <id> [--pick <selection> --yes] [-- <paths>...]",
+    ],
+    about: "Experimental. Preview the files and exclusions first. Run a trusted
+command in this directory, or pair start and finish around one tool call.
+Each action saves working files in private account state outside the tree.
+Saves are local and unencrypted. Add private paths to .ckptignore before use.
+No project registration, automatic purge or backup of Git metadata.
+Stop all writers before finishing a pending action or applying a review.
+Abandon keeps the before save. Undo and redo preview changes unless given
+exact paths and the selection printed for those paths. Checkpoints cannot
+tell who edited a file during a command. Inspect the diff before acting.",
+    flags: &[
+        (
+            "--root <directory>",
+            "project and working directory (default: here)",
+        ),
+        (
+            "--task <label>",
+            "optional short description stored locally",
+        ),
+        (
+            "--path <file>",
+            "limit in-place reversal to the tool’s declared file",
+        ),
+        ("--into <new-directory>", "fresh destination for recovery"),
+        (
+            "--pick <selection>",
+            "approval from the matching action preview",
+        ),
+        (
+            "--yes",
+            "confirm a reviewed reversal or abandon an unfinished action",
+        ),
+        (
+            "--json",
+            "machine output, child output redirected to stderr",
+        ),
+    ],
+    exit: "Run preserves child errors. A successful command with a pending save exits 3.",
+    examples: &[
+        "ckpt action preview",
+        "ckpt action run --task refactor -- python3 refactor.py",
+        "ckpt action history",
+        "ckpt action undo <id> -- src/parser.py",
+        "ckpt action recover <id> before --into ../original",
     ],
 };

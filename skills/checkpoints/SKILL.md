@@ -55,3 +55,24 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
 Finish ends the session and any attached build claim. It does not save
 files or release the workspace. Cleanup, removal and scheduled actions
 require separate authorization. Never infer consent from a preview.
+
+
+## Optional working-file recovery on Linux
+
+Use this only when the user opts into action capture and `ckpt help action`
+is available. Run `ckpt action preview --json` first. Check the actual paths,
+including ignored files and private data. Saves are local and unencrypted.
+Do not edit exclusions, install hooks or enable automatic capture on your own.
+
+- For a trusted foreground command, use `ckpt action run --json -- PROGRAM ARGS...`.
+  Child output goes to stderr. Check the child status and the receipt's
+  `state`. Keep the action ID and project path for handoff.
+- For a single editor call, pair `ckpt action start --path FILE --json` with
+  `ckpt action finish ID --json` after the call has stopped. Skip manual
+  pairing if a wrapper or hook already records this action. Leave any
+  unexpected pending action for its owner.
+- Review `ckpt action history --json` and `ckpt action diff ID --json`.
+  Other people can have edited the same files in the same interval.
+  Prefer `ckpt action recover ID before --into NEW_DIRECTORY` for inspection.
+  Never automatically approve ready paths. Show exact changes and wait
+  for the user's selection before applying an undo or redo.
