@@ -18,6 +18,7 @@ use super::{
 enum WritePlacement<'a, D> {
     Replace,
     NoReplace,
+    Locked(ExistingGuard<'a>),
     Guarded(ExistingGuard<'a>, Option<WriteStagingCheck<'a, D>>),
 }
 
@@ -564,6 +565,27 @@ impl<D: DirHandle> RootedDir<D> {
         )
     }
 
+    /// Check the existing entry after staging, then publish by a single
+    /// rename. For metadata under an exclusive writer lock only. The lock
+    /// must cover the check through the rename. Unlike displacement of a
+    /// live working file, the old name remains readable until replacement.
+    pub fn durable_write_locked(
+        &self,
+        rel: &str,
+        bytes: &[u8],
+        mode: u32,
+        guard: ExistingGuard<'_>,
+    ) -> Result<PublishOutcome, CheckpointError> {
+        self.durable_write_inner(
+            rel,
+            bytes,
+            Some(mode),
+            PublishOptions::DURABLE,
+            WritePlacement::Locked(guard),
+            true,
+        )
+    }
+
     /// [`durable_write`](Self::durable_write) /
     /// [`durable_write_with_mode`](Self::durable_write_with_mode) that shows
     /// `guard` what stands at the destination, opened if it is a regular
@@ -834,6 +856,17 @@ fn finish_write<D: DirHandle>(
         WritePlacement::Replace => dir
             .rename(OsStr::new(staging), dir, OsStr::new(final_name))
             .map_err(|e| io_err(e, "rename", rel))?,
+        WritePlacement::Locked(guard) => {
+            let name = OsStr::new(final_name);
+            let held = hold_existing(dir, name, false, rel)?;
+            guard(held.as_existing())?;
+            if matches!(held.as_existing(), super::Existing::Absent) {
+                dir.rename_noreplace(OsStr::new(staging), dir, name)
+            } else {
+                dir.rename(OsStr::new(staging), dir, name)
+            }
+            .map_err(|e| io_err(e, "publish locked file", rel))?;
+        }
         WritePlacement::Guarded(guard, check) => {
             if let Some(check) = check {
                 checkpoint_format::seam::pause_point("fs:staged-before-replace");

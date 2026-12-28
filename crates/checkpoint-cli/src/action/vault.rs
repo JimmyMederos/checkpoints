@@ -14,7 +14,7 @@ use checkpoint_format::{
 use checkpoint_fs::ntfs::{path_within, real_path, same_path};
 use checkpoint_fs::{
     account::effective_uid, lexical_resolve, mounts, open_directory_nofollow, ByteBudget, Existing,
-    PlatformRootedDir as Dir, PublishOptions,
+    PlatformRootedDir as Dir,
 };
 
 use super::fail;
@@ -351,12 +351,9 @@ impl Vault {
     fn publish(&self, data: JsonValue) -> Result<(), CliError> {
         let bytes = self.encode(data)?;
         let old = self.digest.borrow();
-        let outcome = self.dir.durable_write_replacing(
-            FILE,
-            &bytes,
-            Some(0o600),
-            PublishOptions::DURABLE,
-            &|entry| match entry {
+        let outcome = self
+            .dir
+            .durable_write_locked(FILE, &bytes, 0o600, &|entry| match entry {
                 _ if witness(&self.root).ok().as_ref() != Some(&self.source_id)
                     || witness(&self.store).ok().as_ref() != Some(&self.store_id) =>
                 {
@@ -370,6 +367,7 @@ impl Vault {
                 Existing::File(file)
                     if read_private(file).is_ok_and(|b| sha256_hex(&b) == *old) =>
                 {
+                    checkpoint_format::seam::crash_point("action:receipt-staged");
                     Ok(())
                 }
                 _ => Err(checkpoint_format::error::refusal(
@@ -377,8 +375,7 @@ impl Vault {
                     "action history changed during this operation",
                     JsonObject::new(),
                 )),
-            },
-        )?;
+            })?;
         drop(old);
         if !outcome.dir_synced {
             return Err(fail("action/sync", "could not sync the action history"));

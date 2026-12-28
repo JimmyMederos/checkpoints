@@ -268,6 +268,28 @@ fn edits_outside_a_declared_tool_path_are_visible_but_cannot_be_applied() {
 }
 
 #[test]
+fn a_kill_while_replacing_the_receipt_keeps_the_old_history_and_recovery() {
+    let s = Sandbox::bare("action-receipt");
+    fs::write(s.project().join("draft"), "original").unwrap();
+    let row = success(&s, &["start"]);
+    let id = text(&row, &["id"]);
+    fs::write(s.project().join("draft"), "edited").unwrap();
+    let point = "action:receipt-staged";
+    let out = command(&s)
+        .args(["finish", id])
+        .env("CHECKPOINT_ALLOW_CRASH_POINTS", "1")
+        .env("CHECKPOINT_CRASH_AT", point)
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stdout).contains(point));
+    assert_eq!(list(&s), vec![row.clone()]);
+    success(&s, &["recover", id, "before", "--into", "../saved"]);
+    assert_eq!(fs::read(s.0.join("saved/draft")).unwrap(), b"original");
+    assert_eq!(text(&success(&s, &["finish", id]), &["state"]), "complete");
+    assert_eq!(fs::read(s.project().join("draft")).unwrap(), b"edited");
+}
+
+#[test]
 fn interrupted_reversal_is_durable_and_can_be_reconciled_without_rewriting_files() {
     for point in [
         "action:applied-receipt-pending",
