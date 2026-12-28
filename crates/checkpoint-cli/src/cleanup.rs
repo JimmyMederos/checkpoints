@@ -208,21 +208,18 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         plan.filter_history(query);
     }
     let (mut doc, mut lines, mut incomplete) = view::report(&plan, opts, history);
-    if !history && !paths.is_empty() && !output_only && !archive_output {
+    if !history && !output_only && !archive_output {
         if let Value::Object(report) = &mut doc {
+            // Only the unscoped preview covers all account registrations.
+            if paths.is_empty() {
+                builds::snapshot(report, opts)?;
+                report.set("ownership_key", plan.ownership_key.as_str().into());
+            }
             review::enrich(report, &plan);
-            lines.extend(review::summarize(report));
-        }
-    }
-    // Only the unscoped preview covers all account registrations. IDs,
-    // apply, history and policy remain strictly worktree operations.
-    if !history && paths.is_empty() && !output_only && !archive_output {
-        if let Value::Object(ref mut report) = doc {
-            builds::snapshot(report, opts)?;
-            report.set("ownership_key", plan.ownership_key.as_str().into());
-            review::enrich(report, &plan);
-            builds::validate_snapshot(report)?;
-            plan.check_ownership_key()?;
+            if paths.is_empty() {
+                builds::validate_snapshot(report)?;
+                plan.check_ownership_key()?;
+            }
             let summary = review::summarize(report);
             if let Some(section) = report.get("builds").and_then(Value::as_object) {
                 let mut top = Vec::new();

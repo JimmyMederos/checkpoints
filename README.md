@@ -22,6 +22,35 @@ tool. You can preview a cleanup, reclaim a finished workspace and bring
 it back later. Git keeps the commits, branches and staging area. Checkpoints
 does not back up `.git`.
 
+## Start here on Linux
+
+| What you need | First command |
+| --- | --- |
+| See what fills the drive | `ckpt cleanup .` |
+| Remember a repository once | `ckpt projects add .` |
+| Review the pile of worktrees | `ckpt cleanup -i` and type `triage` |
+| Keep a job visible during cleanup | `ckpt agent run --register -- PROGRAM` |
+| Check what an agent left behind | `ckpt agent handoff ID` |
+| Find an earlier draft by name | `ckpt find parser.py --all` |
+
+Build from source for triage, handoff and [file search](docs/FIND.md).
+Registration alone makes discovery possible. It takes no backup.
+[Protection](docs/CLI.md#every-worktree-of-a-project-ckpt-protect) and
+[action recording](docs/ACTIONS.md) are separate choices.
+
+**Try a cleanup and recovery in a disposable project.** From this source
+checkout on Linux with Git, Python 3 and bubblewrap installed, run
+
+```sh
+cargo build --locked -p checkpoint-cli
+python3 scripts/demo-agent-recovery.py target/debug/ckpt
+```
+
+Watch a late edit invalidate a cleanup, then recover the note from a
+quarantined worktree and a previous file version from an agent action.
+The demo checks the live file and staged draft and measures allocated
+bytes and review time. Everything runs offline in a temporary sandbox.
+
 ## Recover a bad command on Linux
 
 **Experimental, build from source.** In a trusted Git checkout or an

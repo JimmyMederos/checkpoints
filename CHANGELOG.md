@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- [`ckpt find`](docs/FIND.md) searches saved filenames across local Linux
+  recovery sources. `materialize --exact-id` checks the requested ID.
+- Linux `ckpt agent handoff` reports the checkout, build reservation and
+  explicitly recorded actions associated with a session. Try the isolated
+  [agent recovery demo](README.md#start-here-on-linux).
+
 - Linux cleanup adds `triage` in the terminal reviewer, local default-branch
   evidence, and storage estimates across toolchains. These hints grant
   no permission to exclude, trim or remove files.

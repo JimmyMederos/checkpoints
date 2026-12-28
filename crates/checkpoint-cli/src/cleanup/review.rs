@@ -89,6 +89,14 @@ fn matched_default(snapshot: &JsonObject) -> Option<&str> {
         .then(|| field(d, "name"))
 }
 
+fn local_changes(facts: &JsonObject) -> bool {
+    facts.get("local_changes") == Some(&true.into())
+        || facts.get("staged") == Some(&true.into())
+        || ["modified", "untracked", "ignored"]
+            .iter()
+            .any(|key| count(facts, key) > 0)
+}
+
 fn triage(row: &JsonObject) -> (&'static str, &'static str) {
     let facts = evidence(row);
     let assessment = field(row, "assessment");
@@ -99,12 +107,7 @@ fn triage(row: &JsonObject) -> (&'static str, &'static str) {
     if assessment == "active" {
         return ("active", "recent activity or ownership");
     }
-    if facts.get("local_changes") == Some(&true.into())
-        || facts.get("staged") == Some(&true.into())
-        || ["modified", "untracked", "ignored"]
-            .iter()
-            .any(|key| count(facts, key) > 0)
-    {
+    if local_changes(facts) {
         return ("preserve", "local changes");
     }
     if count(facts, "unpushed") > 0 {
@@ -124,6 +127,14 @@ fn triage(row: &JsonObject) -> (&'static str, &'static str) {
     }
     if facts.get("unpushed").and_then(Value::as_int) != Some(0) {
         return ("unknown", "remote history unavailable");
+    }
+    if facts
+        .get("has_exclusions")
+        .and_then(Value::as_bool)
+        .is_none()
+        && facts.get("excluded").and_then(Value::as_array).is_none()
+    {
+        return ("unknown", "refresh exclusion evidence");
     }
     if facts.get("has_exclusions") == Some(&true.into()) || rows(facts, "excluded").next().is_some()
     {
@@ -182,10 +193,7 @@ fn proposal(doc: &mut JsonObject, review: &mut JsonObject, lines: &mut Vec<Strin
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     for (i, ((_, _, path), group, why, row)) in ranked.into_iter().enumerate() {
         if i < 3 && matches!(group, "resume" | "matched" | "inspect" | "preserve") {
-            lines.push(format!(
-                "  Review #{}  ·  {group}  ·  {why}  ·  {path:?}",
-                i + 1
-            ));
+            lines.push(format!("  {group}  ·  {why}  ·  {path:?}"));
         }
         row.set(
             "triage",
@@ -232,6 +240,7 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
     let mut example = None;
     let mut matching = 0;
     let mut defaults = BTreeMap::new();
+    let mut peers = BTreeMap::new();
     let mut storage = BTreeMap::new();
     for row in rows(doc, "worktrees") {
         if let Some(snapshot) = row.get("snapshot").and_then(Value::as_object) {
@@ -239,7 +248,13 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
             if let Some(name) = matched_default(snapshot) {
                 *defaults.entry(name).or_insert(0u64) += 1;
             }
-            same += u64::from(count(snapshot, "other_worktrees") > 0);
+            if count(snapshot, "other_worktrees") > 0 {
+                same += 1;
+                let key = (field(row, "project"), field(snapshot, "tree"));
+                let (paths, dirty) = peers.entry(key).or_insert((Vec::new(), 0u64));
+                paths.push(Value::from(field(row, "path")));
+                *dirty += u64::from(local_changes(evidence(row)));
+            }
             if snapshot.get("possible_squash") == Some(&Value::Bool(true)) {
                 squash += 1;
                 example.get_or_insert(field(row, "path"));
@@ -252,17 +267,28 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
                 .or_insert(0u64);
             *size = size.saturating_add(count(item, "allocated_bytes"));
         }
-        edits += u64::from(
-            facts.get("local_changes") == Some(&Value::Bool(true))
-                || facts.get("staged") == Some(&Value::Bool(true))
-                || ["modified", "untracked", "ignored"]
-                    .iter()
-                    .any(|k| count(facts, k) > 0),
-        );
+        edits += u64::from(local_changes(facts));
         unpushed += u64::from(count(facts, "unpushed") > 0);
         unfinished += u64::from(field(row, "verdict") == "in_progress");
         operations += u64::from(!field(facts, "operation").is_empty());
     }
+    review.set(
+        "shared_snapshots",
+        Value::Array(
+            peers
+                .into_iter()
+                .map(|((project, tree), (paths, dirty))| {
+                    JsonObject::from([
+                        ("project", project.into()),
+                        ("tree", tree.into()),
+                        ("worktrees", Value::Array(paths)),
+                        ("local_changes", number(dirty)),
+                    ])
+                    .into()
+                })
+                .collect(),
+        ),
+    );
     let active = rows(doc, "sessions").count() as u64;
     let long = rows(doc, "sessions")
         .filter(|r| long_running(field(r, "started_at")))

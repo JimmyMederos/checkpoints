@@ -1753,6 +1753,16 @@ accepts `--json` and returns schema 1 with an `action`.
   `builds apply <target> <id> --yes` rechecks with the same options and
   archives eligible files. See [recovery and limits](BUILD-RECLAIM.md).
 
+## Finding saved files and handing off an agent session on Linux
+
+- [`ckpt find`](FIND.md) searches file names in checkpoint, rescue, action
+  and archive manifests. Use the returned `recovery_argv` to recover into a
+  new directory after checking the match.
+- [`ckpt agent handoff`](AGENT-SESSIONS.md#pass-a-job-to-the-next-agent)
+  reports ownership and explicitly recorded actions without ending the job.
+- `materialize --exact-id` refuses a reference that resolves to a different
+  ID. Recovery arguments from `find` use it for project saves.
+
 ## Project registration and cleanup on Linux
 
 [The cleanup guide](CLEANUP-PLAN.md) covers the commands, estimates,
