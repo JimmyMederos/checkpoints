@@ -1680,9 +1680,12 @@ In `--json` documents the same facts are the `policy` object (`source`:
 `roots`, `note`, `warning`). Each of `roots` is `{path, kind, fingerprint}`,
 `kind` one of `cachedir-tag`, `node`, `dotnet-obj`, `dotnet-bin`, `cmake`,
 `python-venv`; it is empty unless `source` is `auto`. The registry's
-`policy_hash` is the hash of the effective file or, for a detected policy, the
-sha256 of `# ckpt auto-detected build output, v1` and then each pattern, one
-per line. A reclaim refuses (`ws/policy-changed`) if
+`policy_hash` is the SHA-256 of the effective file. Files starting with a
+UTF-8 byte order mark use `bom-sha256:` before the digest so an older
+quarantine cannot silently switch how it interprets the first rule.
+For detected output, `auto-sha256:` precedes the SHA-256 of
+`# ckpt auto-detected build output, v1` and then each pattern, one per line.
+A reclaim refuses (`ws/policy-changed`) if
 the policy differs from the one its plan showed, or, when resumed, from the one
 recorded when it began.
 

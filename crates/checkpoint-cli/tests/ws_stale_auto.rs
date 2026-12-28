@@ -158,6 +158,51 @@ fn rescue_is_the_work(sb: &Sandbox, id: &str, dir: &Path) {
     );
 }
 
+#[test]
+fn a_purge_cannot_start_ignoring_unsaved_work_after_a_bom_parser_upgrade() {
+    if !sudo_ok("BOM policy upgrade during quarantine") {
+        return;
+    }
+    let (sb, _, id) = world("stale-bom-upgrade");
+    let rule = "\u{feff}notes/\n";
+    // The old reader treated the leading BOM as part of the first pattern.
+    // Put it on line two to create exactly that rescue with today's reader.
+    write(&sb.project(), ".ckptignore", &format!("# old\n{rule}"));
+    let out = sweep(&sb, || sb.ckpt(&sweep_args("0s")));
+    assert_eq!(
+        result(&out, "w1"),
+        "quarantined",
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    let held = quarantined_tree(&sb);
+    let note = held.join("notes/todo.md");
+    assert_eq!(fs::read_to_string(&note).unwrap(), "remember the milk\n");
+
+    // Restore the original bytes and the raw digest an old binary recorded.
+    write(&sb.project(), ".ckptignore", rule);
+    let mut record = sb.record(&id).into_object().unwrap();
+    record.set(
+        "policy_hash",
+        checkpoint_format::sha256_hex(rule.as_bytes()).into(),
+    );
+    fs::write(
+        sb.store().join("workspaces").join(format!("{id}.json")),
+        checkpoint_format::stringify_json(&record.into()).unwrap(),
+    )
+    .unwrap();
+    fs::write(&note, "still working").unwrap();
+    let out = sweep(&sb, || sb.ckpt(&sweep_args("0s")));
+    assert!(
+        out.stdout.contains("ws/policy-changed"),
+        "{}{}",
+        out.stdout,
+        out.stderr
+    );
+    assert_eq!(fs::read_to_string(&note).unwrap(), "still working");
+}
+
 /// The whole cycle under detection: quarantined (the output freed), then
 /// purged. Before, every purge refused `ws/policy-changed`: detecting again
 /// on the quarantined tree found the output gone.

@@ -224,7 +224,7 @@ impl Rules {
                 return Ok(Self {
                     ignore: IgnoreSet::from_text(&text),
                     custom: Some(source),
-                    hash: Some(sha256_hex(text.as_bytes())),
+                    hash: Some(policy::file_hash(&text)),
                     roots: Vec::new(),
                 });
             }
