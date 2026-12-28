@@ -536,6 +536,9 @@ pub fn git_available() -> bool {
 /// Run git in `dir` with a fixed identity, panicking on failure.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
+        // A fixture commit can leave detached maintenance removing
+        // .git/objects/maintenance.lock between two full-tree snapshots.
+        .args(["-c", "maintenance.auto=false"])
         .arg("-C")
         .arg(dir)
         .args(args)
