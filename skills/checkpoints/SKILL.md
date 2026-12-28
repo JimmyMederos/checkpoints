@@ -76,3 +76,6 @@ Do not edit exclusions, install hooks or enable automatic capture on your own.
   Prefer `ckpt action recover ID before --into NEW_DIRECTORY` for inspection.
   Never automatically approve ready paths. Show exact changes and wait
   for the user's selection before applying an undo or redo.
+  Preview the selected paths again with `--json -- PATHS...`. If
+  `requires_confirm_unusual` is true, show `unusual_reason` and get
+  explicit approval for those removals before adding `--confirm-unusual`.

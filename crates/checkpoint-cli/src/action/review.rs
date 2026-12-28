@@ -21,6 +21,12 @@ pub(super) fn reverse(
     vault.check(root)?;
     capture::check_policy(root, &row.policy)?;
     let paths = p.rest.iter().map(String::as_str).collect::<Vec<_>>();
+    if redo && paths.iter().any(|path| !row.undone.contains(*path)) {
+        return Err(fail(
+            "action/not-undone",
+            "Redo can only apply files undone by this action.",
+        ));
+    }
     let mut review = action::reverse(&vault.store, root, before, after, &paths, None)?;
     if let Some(target) = row.target() {
         for item in &mut review.rows {
@@ -32,12 +38,6 @@ pub(super) fn reverse(
         }
     }
     if redo {
-        if paths.iter().any(|path| !row.undone.contains(*path)) {
-            return Err(fail(
-                "action/not-undone",
-                "Redo can only apply files undone by this action.",
-            ));
-        }
         review.rows.retain(|r| row.undone.contains(&r.path));
     }
     let eligible = !paths.is_empty()
@@ -162,26 +162,18 @@ pub(super) fn reverse(
             lines.push("Nothing to review.".into());
         }
     }
+    let offer = eligible && !review.applied;
+    let unusual = review.unusual.filter(|_| offer);
     let doc = JsonObject::from([
         ("id", row.id.into()),
         ("direction", direction.into()),
         ("applied", review.applied.into()),
-        (
-            "requires_confirm_unusual",
-            (eligible && !review.applied && review.unusual.is_some()).into(),
-        ),
+        ("requires_confirm_unusual", unusual.is_some().into()),
         (
             "unusual_reason",
-            review.unusual.map(Value::from).unwrap_or(Value::Null),
+            unusual.map(Value::from).unwrap_or(Value::Null),
         ),
-        (
-            "selection",
-            if eligible && !review.applied {
-                token.into()
-            } else {
-                Value::Null
-            },
-        ),
+        ("selection", if offer { token.into() } else { Value::Null }),
         ("rows", Value::Array(rows)),
     ]);
     emit(p, &doc.into(), &lines, out)?;

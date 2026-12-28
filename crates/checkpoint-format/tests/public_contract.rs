@@ -147,7 +147,7 @@ fn plain_json_rejects_nonfinite_overflow_with_exact_detail() {
 }
 
 #[test]
-fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts() {
+fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_tool_events_and_api_contexts() {
     fn visit(root: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(root).unwrap() {
             let path = entry.unwrap().path();
@@ -184,6 +184,9 @@ fn plain_json_call_sites_are_firewalled_to_format_gc_receipts_and_api_contexts()
             assert!(
                 format_boundary.contains(&rel.as_ref())
                     || rel == "crates/checkpoint-integrity/src/receipts.rs"
+                    // Incoming tool metadata only. The action store and its
+                    // receipts still require canonical, integer-only JSON.
+                    || rel == "crates/checkpoint-cli/src/action/hook.rs"
                     || rel.starts_with("crates/checkpoint-store/src/gc/")
                     || matches!(
                         rel.as_ref(),

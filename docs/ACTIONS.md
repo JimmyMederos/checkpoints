@@ -72,8 +72,10 @@ explicit exclusions and preview again.
   The stored directory identity prevents a replacement project at the same
   path from applying old reviews. Avoid symlinks and `..` in project paths.
   If Linux renumbers the store's device, history and separate recovery
-  still work when the inode and directory birth time match. In-place
-  reversal still requires the original project identity.
+  still work when the inode and directory birth time match. New captures
+  and in-place reversals require the original project identity. If Linux
+  renumbers the project device, pause hooks and use history and separate
+  recovery with the original project path.
   A process with your privileges can still destroy history. Keep backups
   on separate storage.
 - Blobs are shared within a project. There is no automatic purge. Monitor
@@ -153,7 +155,10 @@ the compiled CLI. A live agent pilot is still needed.
 `action history --json` returns `root`, `store` and `actions` in creation
 order. Each row includes `id`, `state`, `started`, `ended`, `task`, checkpoint
 IDs `before` and `after`, a policy digest, `target`, `revision` and `undone`.
-Human history shows the newest rows first. Use full action IDs.
+Human history shows the newest rows first. Look for the declared target
+beside an Edit or Write and the count of paths currently undone. The
+target identifies the requested file. The diff can include other edits
+from the same interval. Use full action IDs.
 
 - `action diff ID [-- PATHS...]` compares the two saves with the normal diff
   format and display budget. It can print private file contents.
@@ -188,6 +193,11 @@ ready paths automatically. Look at the changes, coordinate with the other
 writer and prefer a separate copy if in doubt.
 
 ## Interrupted work
+
+`action/receipt-missing` can occur while another process sets up the first
+capture. Wait for setup to finish and check `ckpt action history`. If the
+receipt is still missing, stop writers and preserve the entire history
+folder. Never create an empty receipt in its place.
 
 A signal, surviving background process, missing post event or failed final
 save can leave `pending`. Inspect history from a fresh shell. When all

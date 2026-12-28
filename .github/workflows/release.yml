@@ -131,7 +131,7 @@ jobs:
             mkdir -p "$stage/docs" "$stage/skills/checkpoints"
             cp "target/$TARGET/dist/ckpt-holder-scan" skills/checkpoints/SKILL.md "$stage/"
             cp skills/checkpoints/SKILL.md "$stage/skills/checkpoints/"
-            cp docs/{AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,CLI}.md "$stage/docs/"
+            cp docs/{ACTIONS,ACTION-VALIDATION,AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,CLI}.md "$stage/docs/"
             "$stage/ckpt" agent | cmp - "$stage/SKILL.md"
           fi
           cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"

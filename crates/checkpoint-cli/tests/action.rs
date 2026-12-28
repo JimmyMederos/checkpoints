@@ -164,7 +164,13 @@ fn large_selected_removals_need_review_before_recording_undo_or_redo() {
         assert_eq!(list(&s), history);
         assert_eq!(fs::read(root.join(paths[0])).unwrap(), b"late edit");
         fs::write(root.join(paths[0]), paths[0]).unwrap();
-        success(&s, &apply);
+        let applied = success(&s, &apply);
+        assert_eq!(
+            get(&applied, &["requires_confirm_unusual"]),
+            &Value::Bool(false)
+        );
+        assert_eq!(get(&applied, &["unusual_reason"]), &Value::Null);
+        assert_eq!(get(&applied, &["selection"]), &Value::Null);
         assert!(paths.iter().all(|p| !root.join(p).exists()));
         assert_eq!(fs::read(root.join("unrelated")).unwrap(), b"draft");
         assert_eq!(text(&list(&s)[0], &["state"]), "complete");
@@ -266,8 +272,9 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Extra host metadata is ordinary JSON, separate from the receipt.
         let payload = format!(
-            r#"{{"session_id":"{session}","hook_event_name":"{event}","tool_name":"Write","tool_use_id":"{id}","tool_input":{{"file_path":"{}/{file}","content":"sensitive-input"}}}}"#,
+            r#"{{"session_id":"{session}","hook_event_name":"{event}","tool_name":"Write","tool_use_id":"{id}","tool_input":{{"file_path":"{}/{file}","content":"sensitive-input"}},"metadata":{{"elapsed_ms":2.75}}}}"#,
             root.display()
         );
         child
@@ -279,6 +286,7 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
         let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
     };
     hook("PreToolUse", "session1", "id1", ".env", 2);
     hook("PreToolUse", "session1", "id1", "../escape", 2);
@@ -289,6 +297,7 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
     hook("PreToolUse", "session1", "id2", "second", 2);
     hook("PostToolUse", "session1", "id2", "app.rs", 2);
     hook("PostToolUse", "session2", "id1", "app.rs", 2);
+    hook("PostToolUse", "session1", "id1", "other.rs", 2);
     fs::write(root.join("app.rs"), "new").unwrap();
     hook("PostToolUse", "session1", "id1", "app.rs", 0);
     hook("PostToolUse", "session1", "id1", "app.rs", 2);
@@ -297,7 +306,26 @@ fn claude_hooks_pair_by_session_and_call_never_pass_a_permission_decision() {
     let actions = list(&s);
     assert_eq!(actions.len(), 2);
     assert!(actions.iter().all(|a| text(a, &["state"]) == "complete"));
-    assert!(!run(&s, &["history"]).stdout.contains("sensitive-input"));
+    let history = run(&s, &["history"]).stdout;
+    assert!(!history.contains("sensitive-input") && !history.contains("elapsed_ms"));
+    let out = command(&s).arg("history").output().unwrap();
+    let lines = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success() && !lines.contains("sensitive-input"));
+    assert_eq!(lines.matches(r#""Write"  target "app.rs""#).count(), 2);
+    // A missing receipt can mean concurrent setup or interrupted publication.
+    // Neither case authorizes replacing the history or printing tool input.
+    let saved = success(&s, &["history"]);
+    let receipt = std::path::Path::new(text(&saved, &["store"]))
+        .parent()
+        .unwrap()
+        .join("actions.json");
+    let kept = receipt.with_extension("saved");
+    fs::rename(&receipt, &kept).unwrap();
+    let error = hook("PreToolUse", "session1", "id3", "app.rs", 2);
+    assert!(error.contains("action/receipt-missing") && error.contains("First setup"));
+    assert!(!error.contains("sensitive-input") && !receipt.exists());
+    fs::rename(kept, receipt).unwrap();
+    assert_eq!(list(&s), actions);
 }
 
 #[test]
@@ -331,6 +359,10 @@ fn edits_outside_a_declared_tool_path_are_visible_but_cannot_be_applied() {
     let token = select(&s, "undo", id, &["a"]);
     success(&s, &["undo", id, "--pick", &token, "--yes", "--", "a"]);
     assert_eq!(fs::read(s.project().join("b")).unwrap(), b"person");
+    let out = command(&s).arg("history").output().unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains(r#"target "a"  undone 1"#));
 }
 
 #[test]
