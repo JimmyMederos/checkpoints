@@ -190,6 +190,9 @@ impl Screen<'_> {
                     self.style(color, &bar),
                     self.style(color, verdict)
                 )?;
+                if self.sort == "triage" {
+                    writeln!(out, "         {}", self.hints[i].1)?;
+                }
             }
             let pages = self.order.len().div_ceil(PAGE);
             let page = if pages > 1 {
@@ -199,7 +202,7 @@ impl Screen<'_> {
             };
             writeln!(
                 out,
-                "\nOrder [{}]  ready / space / idle{page}   Row number for details",
+                "\nOrder [{}]  ready / triage / space / idle{page}   Row number for details",
                 self.sort
             )?;
             if !opts.sudo_scan

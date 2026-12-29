@@ -114,3 +114,127 @@ fn plain_cleanup_has_a_short_read_only_overview_and_plan_keeps_details() {
     assert!(plain(&["cleanup", "plan"]).contains("work 'one'"));
     assert_eq!(before, snapshot(&w.base));
 }
+
+#[test]
+fn remote_default_is_local_bounded_evidence_even_when_primary_is_on_another_branch() {
+    let w = World::new();
+    for (path, message) in [(&w.main, "squash"), (&w.tree, "topic")] {
+        fs::write(path.join("tracked"), "new work").unwrap();
+        git(path, &["commit", "-qam", message]);
+    }
+    git(
+        &w.main,
+        &["update-ref", "refs/remotes/origin/trunk", "HEAD"],
+    );
+    git(
+        &w.main,
+        &["update-ref", "refs/remotes/origin/topic", "topic"],
+    );
+    git(&w.main, &["switch", "-qc", "another", "HEAD~"]);
+    assert!(get(&w.only(), &["snapshot", "default_branch"]).is_null());
+    git(
+        &w.main,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ],
+    );
+    w.run(&["projects", "add", "."], &[0]);
+    for doc in [
+        w.plan(),
+        w.run(&["cleanup", "scan", "--idle", "0s"], &[0, 3]),
+        w.run(&["cleanup", "status"], &[0, 3]),
+    ] {
+        assert_eq!(int(&doc, &["review", "default_branch_matches"]), 1);
+        let row = &array(&doc, "worktrees")[0];
+        assert_eq!(
+            text(row, &["snapshot", "default_branch", "name"]),
+            "origin/trunk"
+        );
+        assert_eq!(
+            get(row, &["snapshot", "default_branch", "ancestor_observed"]),
+            &false.into()
+        );
+        assert_eq!(get(row, &["snapshot", "possible_squash"]), &true.into());
+        assert_eq!(int(row, &["triage", "rank"]), 1);
+        if text(row, &["verdict"]) == "handoff_required" {
+            assert_eq!(text(row, &["triage", "group"]), "matched");
+        }
+    }
+    git(
+        &w.main,
+        &["update-ref", "refs/remotes/origin/trunk", "topic"],
+    );
+    fs::write(w.tree.join("draft"), "unique").unwrap();
+    let row = w.only();
+    assert_eq!(
+        get(&row, &["snapshot", "default_branch", "ancestor_observed"]),
+        &true.into()
+    );
+    assert_eq!(get(&row, &["merged_handoff"]), &false.into());
+    assert_ne!(text(&row, &["triage", "group"]), "matched");
+    assert_ne!(text(&row, &["verdict"]), "candidate");
+    w.pristine();
+}
+
+#[test]
+fn attribution_counts_only_untracked_single_link_blocks_and_does_not_change_policy() {
+    use std::os::unix::fs::MetadataExt;
+    let w = World::new();
+    let mut total = 0;
+    for path in [
+        "package.json",
+        "node_modules/x/__pycache__/x.pyc",
+        "__pycache__/z.pyc",
+        "venv/pyvenv.cfg",
+        "pom.xml",
+        "target/classes/Test.class",
+        "client.csproj",
+        "obj/project.assets.json",
+        "go.mod",
+        "vendor/modules.txt",
+        "out/CMakeCache.txt",
+        "out/CMakeFiles/a.o",
+        "sub/build.gradle.kts",
+        "sub/build/classes/test",
+        "src/build/classes/real.java",
+        "versioned/package.json",
+        "versioned/node_modules/tracked.js",
+    ] {
+        let file = w.tree.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, [1; 4096]).unwrap();
+        if path.contains('/')
+            && !path.starts_with("versioned/")
+            && !path.starts_with("src/")
+            && !path.ends_with(".kts")
+        {
+            total += fs::metadata(&file).unwrap().blocks() * 512;
+        }
+    }
+    git(&w.tree, &["add", "-f", "versioned/node_modules/tracked.js"]);
+    fs::hard_link(w.tree.join("tracked"), w.tree.join("node_modules/link")).unwrap();
+    w.run(&["projects", "add", "."], &[0]);
+    for doc in [
+        w.plan(),
+        w.run(&["cleanup", "scan"], &[0, 3]),
+        w.run(&["cleanup", "status"], &[0, 3]),
+    ] {
+        let groups = array(get(&doc, &["review"]), "storage");
+        assert_eq!(groups.len(), 8, "{groups:?}");
+        assert_eq!(
+            groups
+                .iter()
+                .map(|r| int(r, &["allocated_bytes"]) as u64)
+                .sum::<u64>(),
+            total
+        );
+        assert_ne!(
+            text(&array(&doc, "worktrees")[0], &["triage", "group"]),
+            "matched"
+        );
+    }
+    assert_eq!(int(&w.only(), &["evidence", "output_bytes"]), 0);
+    w.pristine();
+}

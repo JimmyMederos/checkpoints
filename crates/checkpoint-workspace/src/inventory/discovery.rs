@@ -23,6 +23,56 @@ pub struct Snapshots {
     trees: BTreeMap<String, String>,
     counts: BTreeMap<String, usize>,
     main: BTreeMap<String, String>,
+    default: Option<DefaultBranch>,
+}
+
+struct DefaultBranch {
+    name: String,
+    tip: String,
+    ancestors: BTreeSet<String>,
+    trees: BTreeMap<String, String>,
+}
+
+pub struct Comparison<'a> {
+    pub name: &'a str,
+    pub tip: &'a str,
+    pub ancestor: bool,
+    pub matching_commit: Option<&'a str>,
+}
+
+impl DefaultBranch {
+    fn read(project: &Project, heads: &BTreeSet<&str>) -> Option<Self> {
+        // Read both fields together. Never guess main/master, fetch a remote,
+        // or use a ref name from the checkout as a command argument.
+        let out = evidence::run(
+            &project.dir,
+            &[
+                "for-each-ref",
+                "--format=%(symref) %(objectname)",
+                "refs/remotes/origin/HEAD",
+            ],
+        )
+        .ok()?;
+        let (name, tip) = std::str::from_utf8(&out).ok()?.trim_end().split_once(' ')?;
+        let name = name.strip_prefix("refs/remotes/")?;
+        if !name.starts_with("origin/") || name.chars().any(char::is_control) || !oid(tip) {
+            return None;
+        }
+        let ancestors = evidence::run(&project.dir, &["rev-list", "-n", "65536", tip, "--"])
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default()
+            .lines()
+            .filter(|h| heads.contains(h))
+            .map(str::to_owned)
+            .collect();
+        Some(Self {
+            name: name.into(),
+            tip: tip.into(),
+            ancestors,
+            trees: BTreeMap::new(),
+        })
+    }
 }
 
 impl Snapshots {
@@ -42,18 +92,20 @@ impl Snapshots {
             "--no-color",
             FORMAT,
         ];
-        let args = [
-            log.as_slice(),
-            &["-n", "2048", "--first-parent", "HEAD", "--"],
-        ]
-        .concat();
-        if let Ok(out) = evidence::run(&project.dir, &args) {
-            for (commit, tree) in pairs(&out) {
-                result
-                    .main
-                    .entry(tree.to_owned())
-                    .or_insert_with(|| commit.to_owned());
+        let history = |tip: &str, trees: &mut BTreeMap<String, String>| {
+            let args = [log.as_slice(), &["-n", "2048", "--first-parent", tip, "--"]].concat();
+            if let Ok(out) = evidence::run(&project.dir, &args) {
+                for (commit, tree) in pairs(&out) {
+                    trees
+                        .entry(tree.to_owned())
+                        .or_insert_with(|| commit.to_owned());
+                }
             }
+        };
+        history("HEAD", &mut result.main);
+        result.default = DefaultBranch::read(project, &valid);
+        if let Some(branch) = &mut result.default {
+            history(&branch.tip, &mut branch.trees);
         }
         let valid: Vec<_> = valid.into_iter().collect();
         for batch in valid.chunks(128) {
@@ -70,6 +122,17 @@ impl Snapshots {
             }
         }
         result
+    }
+
+    /// Positive evidence only. Both walks are bounded and the ref can be stale.
+    pub fn default_branch(&self, head: &str) -> Option<Comparison<'_>> {
+        let branch = self.default.as_ref()?;
+        Some(Comparison {
+            name: &branch.name,
+            tip: &branch.tip,
+            ancestor: branch.ancestors.contains(head),
+            matching_commit: branch.trees.get(self.trees.get(head)?).map(String::as_str),
+        })
     }
 
     /// Tree ID, number of other checkouts and matching mainline commit.

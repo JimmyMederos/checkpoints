@@ -26,6 +26,26 @@ with different commits and no confirmed ancestor relationship. It cannot
 confirm a particular merge. Changes after a squash can also obscure a match.
 Missing evidence stays absent. No comparison ever changes eligibility.
 
+When Git has a local symbolic `origin/HEAD`, the same comparison runs
+against its last 2,048 first-parent commits. `snapshot.default_branch`
+reports the ref name, tip, matching commit and whether the worktree commit
+appeared among up to 65,536 ancestors including the tip. No fetch runs.
+These refs can be stale. A missing match proves nothing about uniqueness.
+
+Type `triage` in `cleanup -i` to order rows by the same review rank shown
+in `worktrees[].triage`. It selects nothing. The groups in `review.groups`
+separate unfinished cleanup, integration matches, individual inspection,
+work to preserve, incomplete inspections, blocked and active worktrees.
+Within a group, larger allocations come first. Always check `verdict` and
+`reasons` for blockers. A draft can be visible even with a blocked verdict.
+
+`review.storage` and the live row's `evidence.storage` break out untracked,
+singly linked blocks in recognizable Node, Python, Maven, Gradle, .NET,
+Go, Cargo and CMake layouts. Nested layouts count once. Dependencies,
+caches and artifacts can all contain irreplaceable files. These byte counts
+can overlap detected output and never add exclusions or grant permission
+to trim. Cached rows put `storage` directly on the row.
+
 An active [session](AGENT-SESSIONS.md) or build claim blocks selection,
 including in the policy and output modes. New records follow a checkout
 by directory identity if it moves. A 24-hour reminder means check with
