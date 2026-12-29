@@ -34,6 +34,10 @@ fn matching_committed_trees_never_confer_a_handoff_or_hide_edits() {
             "{report:?}"
         );
         assert_eq!(int(report, &["review", "shared_snapshot_worktrees"]), 2);
+        let groups = array(get(report, &["review"]), "shared_snapshots");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(array(&groups[0], "worktrees").len(), 2);
+        assert_eq!(int(&groups[0], &["local_changes"]), 1);
         assert_eq!(int(report, &["review", "local_changes"]), 1);
         for row in array(report, "worktrees") {
             assert_eq!(int(row, &["snapshot", "other_worktrees"]), 1);

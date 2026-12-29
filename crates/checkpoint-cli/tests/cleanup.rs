@@ -308,6 +308,17 @@ fn first_use_requires_fresh_selection_and_recovers_ignored_notes() {
     let history = w.run(&["cleanup", "history"], &[0]);
     let entry = &array(&history, "receipts")[0];
     assert_eq!(text(entry, &["state"]), "quarantined");
+    let found = w.run(&["find", "notes"], &[0]);
+    let saved = array(&found, "matches")
+        .iter()
+        .find(|r| text(r, &["source"]) == "rescue")
+        .unwrap();
+    assert_eq!(text(saved, &["checkpoint"]), text(action, &["checkpoint"]));
+    w.run(&argv(saved, "recovery_argv")[1..], &[0]);
+    assert_eq!(
+        fs::read(w.base.join("ckpt-recovered/notes")).unwrap(),
+        b"late edit"
+    );
     assert_eq!(text(entry, &["checkpoint"]), text(action, &["checkpoint"]));
     assert_eq!(argv(entry, "recovery_argv"), argv(action, "recovery_argv"));
     assert!(!format!("{history:?}").contains("marker_nonce"));
@@ -903,3 +914,6 @@ mod builds;
 
 #[path = "cleanup/discovery.rs"]
 mod discovery;
+
+#[path = "cleanup/find.rs"]
+mod find;

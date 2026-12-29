@@ -46,6 +46,9 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
    skip. Ignored files such as `.env` can exist even when it is zero.
    Check local commits and Git operations. Report outstanding work,
    missing evidence and test results without exposing file contents.
+   When available, run `handoff_argv` for the workspace identity, claim
+   state and actions tied to this job. Report any incomplete evidence.
+   Never treat the linked count as proof all changes are saved.
 4. Only finish a session you started manually. Once this job and all
    writers have stopped, run `finish_argv` or `ckpt agent finish ID --json`
    with the exact saved ID. Leave wrapped jobs to the runner. On interruption
@@ -71,6 +74,9 @@ Do not edit exclusions, install hooks or enable automatic capture on your own.
   `ckpt action finish ID --json` after the call has stopped. Skip manual
   pairing if a wrapper or hook already records this action. Leave any
   unexpected pending action for its owner.
+- Use `ckpt find NAME --json` to locate an earlier file. Check the scope
+  and incomplete flag. Recovery copies a whole save into a new folder and
+  needs separate authorization.
 - Review `ckpt action history --json` and `ckpt action diff ID --json`.
   Other people can have edited the same files in the same interval.
   Prefer `ckpt action recover ID before --into NEW_DIRECTORY` for inspection.

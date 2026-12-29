@@ -84,6 +84,9 @@ pub(crate) fn cmd_materialize(
     // The checkpoint and its files manifest, read (and hashed) first: a
     // reference that does not resolve writes nothing.
     let resolved = store.resolve(Some(reference))?;
+    if parsed.flag_bool("exact-id") && resolved.id != *reference {
+        return Err(refusal("materialize/ambiguous","The reference no longer resolves to the requested full checkpoint ID. No files were written.", JsonObject::new()).into());
+    }
     let record = store.records.read(&RecordId::new(resolved.id.as_str())?)?;
     let payload = read_manifest(&store.blobs, &store.registry, &record, FILES_LANE)?;
     let manifest = TreeManifest::from_payload(&payload)?;

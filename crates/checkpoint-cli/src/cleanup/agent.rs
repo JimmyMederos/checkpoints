@@ -9,7 +9,9 @@ use checkpoint_fs::PlatformRootedDir;
 use checkpoint_workspace::git::{self, GitFacts, Vcs};
 use std::io::Read;
 
+mod handoff;
 mod runner;
+pub(crate) use handoff::capture_session;
 
 const GUIDE: &str = include_str!("../../../../skills/checkpoints/SKILL.md");
 const ENV: &str = "CKPT_AGENT_SESSION";
@@ -569,6 +571,12 @@ fn report(
         );
     }
     let bin = executable();
+    command(
+        doc,
+        lines,
+        "handoff_argv",
+        &[&bin, "agent", "handoff", &s.id, "--json"],
+    );
     if supervised {
         return;
     }
@@ -658,7 +666,7 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                 true,
             );
         }
-        "finish" | "status" => {
+        "finish" | "status" | "handoff" => {
             // Never let a stale or malformed environment ID fall back to a
             // different owner in the current directory.
             let env = std::env::var_os(ENV);
@@ -673,6 +681,9 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                 ));
             }
             let mut s = lookup(id)?;
+            if cmd == "handoff" {
+                return handoff::show(parsed, out, &s);
+            }
             let tree = Path::new(&s.checkout);
             let facts = if projects::identity(tree).ok().as_ref() == Some(&s.identity)
                 && project(tree).ok().as_ref() == Some(&s.project)

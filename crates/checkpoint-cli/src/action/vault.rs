@@ -24,6 +24,48 @@ use crate::store::{CliError, DEFAULT_STORE_DIR};
 const FILE: &str = "actions.json";
 const MAX: ByteBudget = ByteBudget::custom("action history", 16 << 20);
 
+// Treat the project as a lookup key only. Never visit an original checkout
+// named in a receipt. Vault::open revalidates the full envelope under lock.
+pub(crate) fn saved_roots() -> Result<(Vec<PathBuf>, bool), CliError> {
+    let state = projects::state_dir().ok_or_else(damaged)?;
+    let actions = state.join("actions");
+    let folder = match directory(Path::new("/"), &state, &actions, false) {
+        Err(e) if e.checkpoint().is_some_and(|e| e.code == "action/missing") => {
+            return Ok((vec![], false))
+        }
+        other => other?.0,
+    };
+    let entries = folder.walk_list(
+        &folder.walk_root()?,
+        "",
+        ByteBudget::custom("action histories", 256),
+    )?;
+    let mut paths = Vec::new();
+    let mut incomplete = false;
+    for entry in entries {
+        let key = entry.name.to_str().unwrap_or_default();
+        let path = || -> Result<PathBuf, CliError> {
+            let child = folder.open_private_child_root_no_xdev(key)?;
+            let doc = parse_json_bytes(&receipt(&child)?).map_err(|_| damaged())?;
+            let project = doc
+                .as_object()
+                .and_then(|o| o.get("project"))
+                .and_then(JsonValue::as_str)
+                .ok_or_else(damaged)?;
+            if project.len() > 4096 || sha256_hex(project.as_bytes()) != key {
+                return Err(damaged());
+            }
+            Ok(PathBuf::from(project))
+        };
+        match path() {
+            Ok(p) => paths.push(p),
+            Err(_) => incomplete = true,
+        }
+    }
+    paths.sort();
+    Ok((paths, incomplete))
+}
+
 fn damaged() -> CliError {
     fail(
         "action/damaged",
@@ -190,6 +232,16 @@ impl Drop for Vault {
 }
 
 impl Vault {
+    pub(super) fn reader(&self) -> Result<checkpoint_history::StoreReader, CliError> {
+        let dir = self
+            .dir
+            .open_private_child_root_no_xdev(DEFAULT_STORE_DIR)?;
+        Ok(checkpoint_history::StoreReader::from_authority(
+            &self.store,
+            &dir,
+        )?)
+    }
+
     pub(super) fn open(root: &Path, create: bool) -> Result<Self, CliError> {
         let state = projects::state_dir().ok_or_else(|| {
             fail(

@@ -58,16 +58,16 @@ fn read(root: &PlatformRootedDir, name: &str, limit: u64) -> Result<Vec<u8>, Cli
     Ok(bytes)
 }
 
-struct Entry {
-    source: String,
+pub(super) struct Entry {
+    pub source: String,
     gzip: String,
-    hash: String,
+    pub hash: String,
     size: u64,
     mode: u32,
 }
-struct Manifest {
-    worktree: String,
-    files: Vec<Entry>,
+pub(super) struct Manifest {
+    pub worktree: String,
+    pub files: Vec<Entry>,
 }
 
 fn manifest(root: &PlatformRootedDir) -> Result<Manifest, CliError> {
@@ -288,33 +288,16 @@ pub(super) fn history(
     query: Option<&str>,
     lines: &mut Vec<String>,
 ) -> Result<(Value, bool), CliError> {
-    let folder = directory(path)?;
-    private(&folder)?;
-    let mut entries = folder.walk_list(
-        &folder.walk_root()?,
-        "",
-        ByteBudget::custom("output archives", 4096),
-    )?;
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
     let mut rows = Vec::new();
     let mut incomplete = false;
-    for item in entries {
-        let name = item.name.to_str().ok_or_else(invalid)?;
-        let path = path.join(name);
+    visit(path, |path, receipt| {
         let archive = path.to_str().ok_or_else(invalid)?;
         let mut row = JsonObject::from([("directory", archive.into())]);
-        let receipt = folder
-            .open_private_child_root_no_xdev(name)
-            .map_err(CliError::from)
-            .and_then(|mut dir| {
-                dir.refuse_mount_crossing();
-                manifest(&dir)
-            });
         if let Ok(receipt) = receipt {
             if query.is_some_and(|q| {
                 !archive.to_lowercase().contains(q) && !receipt.worktree.to_lowercase().contains(q)
             }) {
-                continue;
+                return Ok(());
             }
             lines.push(format!(
                 "  Output archive for {:?}  ·  {} files, copies unchecked",
@@ -324,7 +307,7 @@ pub(super) fn history(
             row.set("worktree", receipt.worktree.into());
             row.set("files", view::number(receipt.files.len() as u64));
             row.set("verification", "not_checked".into());
-            recovery_command(&mut row, lines, &path);
+            recovery_command(&mut row, lines, path);
         } else {
             lines.push(format!(
                 "  Incomplete or unreadable archive {path:?}. Inspect the files before recovery."
@@ -333,6 +316,34 @@ pub(super) fn history(
             row.set("verification", "unreadable".into());
         }
         rows.push(Value::Object(row));
-    }
+        Ok(())
+    })?;
     Ok((Value::Array(rows), incomplete))
+}
+
+pub(super) fn visit(
+    path: &Path,
+    mut visitor: impl FnMut(&Path, Result<Manifest, CliError>) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let folder = directory(path)?;
+    private(&folder)?;
+    let mut entries = folder.walk_list(
+        &folder.walk_root()?,
+        "",
+        ByteBudget::custom("output archives", 4096),
+    )?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for item in entries {
+        let name = item.name.to_str().ok_or_else(invalid)?;
+        let path = path.join(name);
+        let receipt = folder
+            .open_private_child_root_no_xdev(name)
+            .map_err(CliError::from)
+            .and_then(|mut dir| {
+                dir.refuse_mount_crossing();
+                manifest(&dir)
+            });
+        visitor(&path, receipt)?;
+    }
+    Ok(())
 }

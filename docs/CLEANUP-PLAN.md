@@ -24,7 +24,8 @@ the last 2,048 first-parent commits of the main checkout. Where available,
 matching mainline commit. `possible_squash` means identical committed files
 with different commits and no confirmed ancestor relationship. It cannot
 confirm a particular merge. Changes after a squash can also obscure a match.
-Missing evidence stays absent. No comparison ever changes eligibility.
+`review.shared_snapshots` groups matching paths by project and tree ID,
+including the number with observed local edits. Missing evidence stays absent. No comparison ever changes eligibility.
 
 When Git has a local symbolic `origin/HEAD`, the same comparison runs
 against its last 2,048 first-parent commits. `snapshot.default_branch`

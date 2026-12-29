@@ -449,3 +449,30 @@ fn portable_handoff_runs_returned_arguments_from_another_directory() {
     assert_eq!(id(&finished), id(&start));
     assert_eq!(rows(&finished, "plan_argv")[0].as_str(), binary.to_str());
 }
+
+#[test]
+fn handoff_is_read_only_and_never_attributes_a_replacement_checkout_to_the_old_job() {
+    let w = World::new();
+    let start = w.run(
+        &[
+            "agent",
+            "start",
+            "--task",
+            "draft",
+            w.tree.to_str().unwrap(),
+        ],
+        0,
+    );
+    let before = snapshot(&w.base);
+    let check = w.run(&["agent", "handoff", id(&start)], 0);
+    assert_eq!(int(&check, &["actions", "linked"]), 0);
+    assert_eq!(snapshot(&w.base), before);
+    fs::rename(&w.tree, w.base.join("moved")).unwrap();
+    fs::create_dir(&w.tree).unwrap();
+    let report = w.run(&["agent", "handoff", id(&start)], 3);
+    assert!(get(&report, &["workspace"]).is_null());
+    assert!(get(&report, &["git"]).is_null());
+    assert_eq!(get(&report, &["checkout_current"]), &false.into());
+    assert_eq!(text(&report, &["session", "state"]), "active");
+    assert!(!report.as_object().unwrap().contains_key("plan_argv"));
+}

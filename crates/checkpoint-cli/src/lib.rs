@@ -305,6 +305,8 @@ fn dispatch_parsed(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, 
         #[cfg(target_os = "linux")]
         "action" => action::run(parsed, stdout),
         #[cfg(target_os = "linux")]
+        "find" => cleanup::find::run(parsed, stdout),
+        #[cfg(target_os = "linux")]
         "agent" => cleanup::agent::run(parsed, stdout),
         #[cfg(target_os = "linux")]
         "builds" => cleanup::builds::run(parsed, stdout),
