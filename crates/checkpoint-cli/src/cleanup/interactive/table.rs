@@ -215,6 +215,12 @@ impl Screen<'_> {
                 writeln!(out,"Process check incomplete. See ckpt ws setup-holder-scan --help and --sudo-scan.")?;
             }
         }
+        if !self.output_only && self.selected.is_empty() {
+            writeln!(
+                out,
+                "batch  ·  mark clean, merged worktrees without exclusions for review"
+            )?;
+        }
         if !self.selected.is_empty() {
             self.selection_totals(out)?;
         }

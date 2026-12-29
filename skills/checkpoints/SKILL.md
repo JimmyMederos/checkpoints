@@ -53,11 +53,22 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
    writers have stopped, run `finish_argv` or `ckpt agent finish ID --json`
    with the exact saved ID. Leave wrapped jobs to the runner. On interruption
    or uncertain ownership, leave the session active and report its ID.
-   Sessions survive restarts.
+   Sessions survive restarts. In the finish or runner receipt, check
+   `incomplete`, `cleanup_review.outstanding`, `actions.pending` and
+   `actions.before_only` when present. Report local work and the relevant
+   action IDs. Never claim authorship of preexisting edits or share the
+   full receipt. `cleanup_review.state` never approves cleanup.
 
 Finish ends the session and any attached build claim. It does not save
 files or release the workspace. Cleanup, removal and scheduled actions
 require separate authorization. Never infer consent from a preview.
+
+For cleanup questions use `ckpt cleanup review . --json` for local paths,
+exclusive commits and the proposed batch. Check `incomplete` and the
+exceptions before drawing conclusions. Use `ckpt cleanup space --json`
+for per-device estimates across registered projects. Distinguish the
+batch from all selectable trees and immediate cost from later savings.
+Keep paths and file contents private. A proposal never grants consent.
 
 
 ## Optional working-file recovery on Linux
@@ -75,8 +86,11 @@ Do not edit exclusions, install hooks or enable automatic capture on your own.
   pairing if a wrapper or hook already records this action. Leave any
   unexpected pending action for its owner.
 - Use `ckpt find NAME --json` to locate an earlier file. Check the scope
-  and incomplete flag. Recovery copies a whole save into a new folder and
-  needs separate authorization.
+  and incomplete flag. With permission to inspect potentially sensitive
+  contents, use `--pick ID` from `matches[].pick` and optionally
+  `--against ID` for a second version. With separate recovery permission,
+  use `--pick ID --into NEW_DIRECTORY` for one file. The original
+  `recovery_argv` copies the entire save.
 - Review `ckpt action history --json` and `ckpt action diff ID --json`.
   Other people can have edited the same files in the same interval.
   Prefer `ckpt action recover ID before --into NEW_DIRECTORY` for inspection.

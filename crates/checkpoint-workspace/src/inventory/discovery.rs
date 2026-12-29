@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const FORMAT: &str = "--format=%H%x20%T";
 
-fn oid(text: &str) -> bool {
+pub(super) fn oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -40,25 +40,37 @@ pub struct Comparison<'a> {
     pub matching_commit: Option<&'a str>,
 }
 
+// Read both fields together. Never guess main/master, fetch a remote,
+// or use a ref name from the checkout as a command argument.
+pub(super) fn origin_default(project: &Project) -> Result<Option<(String, String)>, String> {
+    let out = evidence::run(
+        &project.dir,
+        &[
+            "for-each-ref",
+            "--format=%(symref) %(objectname)",
+            "refs/remotes/origin/HEAD",
+        ],
+    )?;
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let invalid = "invalid local origin/HEAD";
+    let (name, tip) = std::str::from_utf8(&out)
+        .map_err(|_| invalid)?
+        .trim_end()
+        .split_once(' ')
+        .ok_or(invalid)?;
+    let name = name.strip_prefix("refs/remotes/").ok_or(invalid)?;
+    if !name.starts_with("origin/") || name.chars().any(char::is_control) || !oid(tip) {
+        return Err(invalid.into());
+    }
+    Ok(Some((name.into(), tip.into())))
+}
+
 impl DefaultBranch {
     fn read(project: &Project, heads: &BTreeSet<&str>) -> Option<Self> {
-        // Read both fields together. Never guess main/master, fetch a remote,
-        // or use a ref name from the checkout as a command argument.
-        let out = evidence::run(
-            &project.dir,
-            &[
-                "for-each-ref",
-                "--format=%(symref) %(objectname)",
-                "refs/remotes/origin/HEAD",
-            ],
-        )
-        .ok()?;
-        let (name, tip) = std::str::from_utf8(&out).ok()?.trim_end().split_once(' ')?;
-        let name = name.strip_prefix("refs/remotes/")?;
-        if !name.starts_with("origin/") || name.chars().any(char::is_control) || !oid(tip) {
-            return None;
-        }
-        let ancestors = evidence::run(&project.dir, &["rev-list", "-n", "65536", tip, "--"])
+        let (name, tip) = origin_default(project).ok()??;
+        let ancestors = evidence::run(&project.dir, &["rev-list", "-n", "65536", &tip, "--"])
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default()
@@ -67,8 +79,8 @@ impl DefaultBranch {
             .map(str::to_owned)
             .collect();
         Some(Self {
-            name: name.into(),
-            tip: tip.into(),
+            name,
+            tip,
             ancestors,
             trees: BTreeMap::new(),
         })

@@ -1,7 +1,9 @@
 //! On-demand inventory of linked worktrees, including ones ckpt has never
 //! seen. A plan is disposable. Confirmation always observes the trees again.
+mod accounting;
 pub(crate) mod agent;
 mod apply;
+mod batch;
 pub(crate) use apply::lock_tree;
 mod archive;
 pub(crate) mod builds;
@@ -93,6 +95,31 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     }
     if let Some((cmd, args)) = paths.split_first() {
         match cmd.as_str() {
+            "space" => {
+                allowed(&["idle", "sudo-scan"])?;
+                if !args.is_empty() {
+                    return Err(error(
+                        "cli/usage",
+                        "cleanup space uses registered projects only",
+                    ));
+                }
+                return accounting::run(parsed, stdout);
+            }
+            "review" => {
+                allowed(&["idle", "sudo-scan", "context"])?;
+                let idle = stale::parse_age(parsed.flag("idle").unwrap_or("24h"))
+                    .ok_or_else(|| error("cli/usage", "invalid --idle age"))?;
+                let opts = Options {
+                    idle,
+                    sudo_scan: crate::ws_sudo_scan::sudo_scan_requested(
+                        parsed.flag_bool("sudo-scan"),
+                    )?,
+                    handoff: false,
+                    output_only: false,
+                    archive_output: false,
+                };
+                return batch::review(parsed, stdout, args, opts);
+            }
             "scan" | "status" => {
                 let scan = cmd == "scan";
                 allowed(if scan {
@@ -221,6 +248,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
                 plan.check_ownership_key()?;
             }
             let summary = review::summarize(report);
+            report.set("batch", batch::proposal(&plan));
             if let Some(section) = report.get("builds").and_then(Value::as_object) {
                 let mut top = Vec::new();
                 builds::dashboard(section, &mut top, false);

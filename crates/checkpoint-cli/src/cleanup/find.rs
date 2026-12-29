@@ -1,5 +1,6 @@
-//! Search saved names only. A hit is a manifest claim, never verification
+//! Search saved names by default. A hit is a manifest claim, never verification
 //! of the blob, authority over a live path, or an instruction to overwrite.
+mod pick;
 use super::*;
 use crate::{action, projects};
 use checkpoint_format::{ContentHash, RecordId};
@@ -9,6 +10,7 @@ use checkpoint_history::{
     StoreReader,
 };
 use checkpoint_reconcile::{manifest::ManifestEntry, TreeManifest};
+use pick::Source;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
@@ -18,6 +20,7 @@ const MAX_FILES: usize = 2_000_000;
 
 struct Search<'a> {
     query: &'a str,
+    selection: pick::Selection<'a>,
     limit: usize,
     records: usize,
     files: usize,
@@ -29,7 +32,7 @@ struct Search<'a> {
 fn usage() -> CliError {
     error(
         "cli/usage",
-        "use ckpt find <filename or relative path> [--root DIR | --all] [--limit 1..200]",
+        "use ckpt find <filename or relative path> [--root DIR | --all] [--limit 1..200] [--pick ID [--against ID | --into NEW_DIR]]",
     )
 }
 
@@ -62,12 +65,16 @@ impl Search<'_> {
         hash: &str,
         ts: Option<&str>,
         args: &[&str],
-    ) {
+        source: Source<'_>,
+    ) -> Result<(), CliError> {
         let date = ts.and_then(checkpoint_format::parse_iso_ms_utc);
         row.set("path", file.into());
         row.set("hash", hash.into());
         row.set("saved_at", ts.map_or(Value::Null, Value::from));
-        row.set("verification", "not_checked".into());
+        if self.selection.requested() {
+            self.selection.consider(row, source)?;
+            return Ok(());
+        }
         row.set(
             "recovery_argv",
             Value::Array(args.iter().map(|s| Value::from(*s)).collect()),
@@ -78,6 +85,7 @@ impl Search<'_> {
         if self.hits.len() > self.limit {
             self.hits.pop_last();
         }
+        Ok(())
     }
 
     fn record(
@@ -119,7 +127,7 @@ impl Search<'_> {
             }
             let mut row = info.clone();
             row.set("checkpoint", id.into());
-            self.hit(row, path, hash, ts, args);
+            self.hit(row, path, hash, ts, args, Source::Save(reader))?;
         }
         Ok(())
     }
@@ -249,7 +257,14 @@ impl Search<'_> {
                         ("worktree", receipt.worktree.as_str().into()),
                     ]);
                     let args = ["ckpt", "cleanup", "recover", archive, "./ckpt-recovered"];
-                    self.hit(row, &entry.source, &entry.hash, None, &args);
+                    self.hit(
+                        row,
+                        &entry.source,
+                        &entry.hash,
+                        None,
+                        &args,
+                        Source::Archive(path, &entry),
+                    )?;
                 }
             }
             Ok(())
@@ -266,6 +281,9 @@ impl Search<'_> {
     }
 
     fn output(self, p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError> {
+        if self.selection.requested() {
+            return self.selection.output(p, out, self.issues);
+        }
         let incomplete = !self.issues.is_empty();
         let mut lines = vec![format!(
             "{} saved matches for {:?}  ·  showing {}  ·  copies unchecked",
@@ -292,6 +310,8 @@ impl Search<'_> {
                 );
             }
             if let Some(Value::Array(argv)) = row.remove("recovery_argv") {
+                pick::commands(p, &mut row, &mut lines, self.query)?;
+                row.set("verification", "not_checked".into());
                 view::command(
                     &mut row,
                     &mut lines,
@@ -302,7 +322,7 @@ impl Search<'_> {
             hits.push(row.into());
         }
         if !hits.is_empty() {
-            lines.push("Recovery copies the whole selected save into a new directory. Choose an unused destination.".into());
+            lines.push("Use --pick to preview one file. Add --against ID to compare or --into NEW_DIR to copy it. Other recovery commands copy the whole save.".into());
         }
         let doc = JsonObject::from([
             ("schema", 1.into()),
@@ -337,13 +357,17 @@ pub(crate) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
     if !valid(query)
         || !p.rest.is_empty()
         || all && p.flag("root").is_some()
-        || p.flags
-            .iter()
-            .any(|(k, _)| !matches!(k.as_str(), "all" | "root" | "limit" | "json"))
+        || p.flags.iter().any(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "all" | "root" | "limit" | "json" | "pick" | "against" | "into"
+            )
+        })
     {
         return Err(usage());
     }
     let mut search = Search {
+        selection: pick::Selection::parse(p)?,
         query,
         limit,
         records: 0,
@@ -381,7 +405,11 @@ pub(crate) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
         let project = projects::roots(&[root.to_str().ok_or_else(usage)?.into()])?
             .pop()
             .and_then(|(_, r)| r.ok());
-        if project.as_ref().is_none_or(|r| r.dir != root) && search.store(&root).is_err() {
+        if project
+            .as_ref()
+            .is_none_or(|r| !checkpoint_fs::ntfs::same_path(&r.dir, &root))
+            && search.store(&root).is_err()
+        {
             search.issue("project_store");
         }
         if let Some(project) = project {

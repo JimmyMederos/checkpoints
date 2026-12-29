@@ -218,6 +218,7 @@ pub(super) fn read(
     digest.update(parsed.branch.as_deref().unwrap_or_default());
     digest.update([0]);
     facts.modified = parsed.modified.len() as u64;
+    facts.changes.tracked(&status.stdout, parsed.modified.len());
     facts.staged = query(tree, &overrides, None, git::STAGED_DIFF)?.code == 1;
     unlocked()?;
     let after = fs::symlink_metadata(admin.join("index")).map_err(|e| e.to_string())?;
@@ -271,6 +272,7 @@ pub(super) fn read(
         u8::from(facts.merged == Some(true)),
         u8::from(facts.upstream_gone),
     ]);
+    facts.observed_head.clone_from(&head);
     names.head = head;
     Ok(names)
 }

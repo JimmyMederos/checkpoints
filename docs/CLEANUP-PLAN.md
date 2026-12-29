@@ -55,6 +55,55 @@ on the account invalidates old plans. When offline status detects a change
 it withholds affected rows and reports incomplete data. Refresh before
 relying on totals. Session task text and IDs stay out of the report.
 
+## Review a batch on Linux
+
+Run `ckpt cleanup review` for registered projects or `ckpt cleanup review .`
+for one repository. Use the same idle, process and context options in the
+review and terminal. The preview is read-only. For a large fleet it groups
+exceptions by reason, shows up to eight proposed paths and leaves long
+lists of changes to `--json`. Keep the JSON private. It contains filenames,
+including Git-ignored names. Scheduled reports do not retain those lists.
+
+In `ckpt cleanup -i` type `batch` with an empty selection. The proposal
+covers all pages. It only marks selectable worktrees merged into the
+current primary checkout, with remote-tracking evidence, no observed local
+changes, no known open PR and no exclusions. Matches against a different
+default branch, a squashed snapshot or another linked checkout do not
+qualify on their own. As in the merged view, an owner can review a tracked
+example store verified against Git. Real nested stores stay blocked.
+The automatic policy is unchanged. Batch is unavailable in output modes.
+
+Review every path with `a`. Stop writers and confirm ownership before
+giving handoff. The normal confirmation and fresh checks still apply.
+Use `x` to clear. A batch saves files and moves trees to quarantine, so
+available space can fall until a separate purge. [Storage estimates](STORAGE.md)
+include the estimated cost on the device holding each rescue.
+
+The live plan and review expose the same `batch.selections` IDs for tools.
+They are proposals only. Never submit IDs from an old report. A fresh
+`cleanup -i --pick` with the same scope and options can review the exact
+set. Each review row has an `in_batch` flag, an exception reason if omitted,
+and the underlying blocker codes. Review also provides the following.
+
+- `local.paths` identifies staged, modified, deleted, conflicted, untracked
+  and Git-ignored changes. A path can have both staged and later edits.
+  Excluded roots are listed separately. A directory can contain private
+  work even when a toolchain generated most of its contents.
+- `exclusive_commits` lists commit IDs reachable through this linked tip
+  and no other linked tip, primary HEAD or local symbolic origin/HEAD.
+  Other refs may still retain them. Equal contents after a squash do
+  not establish shared history. No network query checks remote state.
+- `branch_changes.paths` lists committed paths changed since the unique
+  merge base with local origin/HEAD (primary HEAD when absent). This
+  can include work shared by several peers. A rename is a delete and add.
+
+Comparisons use at most 1,024 distinct tips and 65,536 commits beyond
+the two base histories. Shallow or unavailable history can leave no
+comparison. A missing field means unavailable. Each name list is limited
+to 128 entries or 32 KiB of paths and each commit list to 128 entries.
+Check `partial`, `exclusive_commits_partial`, per-row `incomplete` and
+exit 3. Missing comparison evidence cannot permit a blocked operation.
+
 ## Headless Linux
 
 Register the main repositories once. Run these commands as the account
@@ -317,6 +366,7 @@ files a rescue would keep. A question mark means no measurement is available.
 | `s page` | In the `merged` order, add only the visible rows labeled **Merged · handoff** to the selection. Nothing on other pages changes. |
 | `n`, `p` | Next or previous page. Enter alone returns to the list. |
 | `s 1,3` | Toggle rows 1 and 3. A blocked, repeated or invalid number leaves the entire selection unchanged. |
+| `batch` | From an empty selection, mark the proposed quarantine across all pages. Review and handoff still apply. |
 | `suggest` | From an empty selection, mark released candidates with measured output and no outstanding work to review. Review and confirmation are still required. |
 | `x`, `r` | Clear the selection, or clear it and rescan. A new scan assigns new numbers. |
 | `a` | Review every selected path and exclusion before confirming. |

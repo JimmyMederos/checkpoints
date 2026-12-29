@@ -2,6 +2,7 @@
 //! Estimates and change detection only. A rescue still needs its own verification.
 
 pub mod archive;
+pub mod comparison;
 pub mod discovery;
 mod evidence;
 mod fixture;
@@ -50,6 +51,9 @@ pub struct Facts {
     pub policy_hash: Option<String>,
     pub custom: bool,
     pub newest_change: Option<SystemTime>,
+    /// Relative names for a live review only. Never written to the scan cache.
+    pub changes: comparison::Changes,
+    pub observed_head: String,
     pub staged: bool,
     pub modified: u64,
     pub untracked: u64,
@@ -484,6 +488,14 @@ impl Scan<'_> {
         self.facts.logical_bytes = self.facts.logical_bytes.saturating_add(bytes);
         self.facts.allocated_bytes += allocated;
         let tracked = self.names.tracked.contains(rel);
+        if !tracked && excluded.is_none() {
+            let kind = if self.names.untracked.contains(rel) {
+                "untracked"
+            } else {
+                "ignored"
+            };
+            self.facts.changes.add(kind, rel);
+        }
         if !tracked && allocated > 0 {
             if let Some(bucket) = self.scope.bucket {
                 *self.facts.storage.entry(bucket).or_default() += allocated;

@@ -3,6 +3,7 @@
 use super::*;
 use checkpoint_fs::process::{run_supervised, SuperviseError};
 use std::fs::File;
+use std::io::IsTerminal;
 use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
@@ -209,19 +210,15 @@ pub(super) fn run(
         doc.set("exit_code", i64::from(code).into());
         doc.set("release_pending", pending.is_some().into());
         doc.set("pending_reason", pending.map_or(Value::Null, Value::from));
-        let facts = if job.check_paths().is_ok() {
-            inspect(Path::new(&job.session.checkout))
-        } else {
-            None
-        };
-        report(
+        handoff::completion(
+            &job.session,
+            job.check_paths().is_ok(),
             &mut doc,
             &mut Vec::new(),
-            &job.session,
-            facts.as_deref(),
-            false,
         );
         emit(parsed, &doc.into(), &[], out)?;
+    } else if std::io::stderr().is_terminal() {
+        handoff::terminal(&job.session, job.check_paths().is_ok(), code);
     }
     Ok(code)
 }

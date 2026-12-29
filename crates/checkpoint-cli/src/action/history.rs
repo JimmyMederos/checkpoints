@@ -215,6 +215,8 @@ impl History {
         let key = checkpoint_format::sha256_hex(session.as_bytes());
         let mut rows = Vec::new();
         let mut total = 0u64;
+        let mut pending = 0i64;
+        let mut before_only = 0i64;
         for action in self
             .actions
             .iter()
@@ -222,6 +224,8 @@ impl History {
             .filter(|a| a.doc.get("session_key").and_then(Value::as_str) == Some(key.as_str()))
         {
             total += 1;
+            pending += i64::from(matches!(action.state(), "pending" | "reversing"));
+            before_only += i64::from(matches!(action.state(), "pending" | "abandoned"));
             if rows.len() < 25 {
                 rows.push(
                     JsonObject::from([
@@ -236,6 +240,8 @@ impl History {
         }
         JsonObject::from([
             ("linked", Value::Int(total as i64)),
+            ("pending", pending.into()),
+            ("before_only", before_only.into()),
             ("recent", Value::Array(rows)),
         ])
     }

@@ -264,3 +264,27 @@ fn interrupted_archives_keep_history_partial_and_never_offer_recovery() {
     assert_eq!(text(row, &["verification"]), "unreadable");
     assert!(!row.as_object().unwrap().contains_key("recovery_argv"));
 }
+
+#[test]
+fn find_copies_one_verified_archive_member_as_private_data() {
+    let a = Archive::new();
+    git(&a.base, &["init", "-q", "-b", "main"]);
+    let search = a.cli(&["find", "demo"], 3);
+    let first = &get(&search, &["matches"]).as_array().unwrap()[0];
+    let key = text(first, &["pick"]);
+    let preview = a.cli(&["find", "demo", "--pick", key], 0);
+    assert_eq!(get(&preview, &["search_incomplete"]), &true.into());
+    assert_eq!(text(&preview, &["preview_state"]), "too-large");
+    assert_eq!(get(&preview, &["text"]), &Value::Null);
+    a.cli(&["find", "demo", "--pick", key, "--into", "one"], 0);
+    let member = a.base.join("one/target/debug/demo");
+    assert!(fs::read(&member).unwrap() == a.content);
+    assert_eq!(
+        fs::metadata(member).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!a.base.join("one/target/release").exists());
+    fs::write(a.dir.join("target/debug/demo.gz"), b"broken").unwrap();
+    a.cli(&["find", "demo", "--pick", key, "--into", "out"], 1);
+    a.no_partial();
+}

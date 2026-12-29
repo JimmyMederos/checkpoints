@@ -493,7 +493,11 @@ pub(super) fn screen(doc: &JsonObject, summary: Vec<String>) -> Vec<String> {
     if metric("totals", "custom_excluded_bytes") > 0 {
         lines.push("Check excluded Cargo binaries with ckpt cleanup --archive-output.".into());
     }
-    lines.push("\nReview  ·  ckpt cleanup -i   ·   Full details  ·  ckpt cleanup plan".into());
+    lines.push(format!(
+        "\n{} clean, merged trees for batch review  ·  ckpt cleanup review  ·  ckpt cleanup space",
+        metric("batch", "count")
+    ));
+    lines.push("Review  ·  ckpt cleanup -i   ·   Full details  ·  ckpt cleanup plan".into());
     lines.push("Recovery  ·  ckpt cleanup history   ·   Preview only. No files removed.".into());
     lines
 }

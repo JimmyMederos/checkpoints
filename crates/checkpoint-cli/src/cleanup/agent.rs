@@ -595,7 +595,7 @@ fn report(
             "finish_argv",
             &[&bin, "agent", "finish", &s.id, "--json"],
         );
-    } else {
+    } else if facts.is_some() {
         command(
             doc,
             lines,
@@ -684,16 +684,14 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
             if cmd == "handoff" {
                 return handoff::show(parsed, out, &s);
             }
-            let tree = Path::new(&s.checkout);
-            let facts = if projects::identity(tree).ok().as_ref() == Some(&s.identity)
-                && project(tree).ok().as_ref() == Some(&s.project)
-            {
-                inspect(tree)
-            } else {
-                None
+            let current_facts = |s: &Session| {
+                handoff::current(s)
+                    .then(|| inspect(Path::new(&s.checkout)))
+                    .flatten()
             };
             if cmd == "finish" && s.is_active() {
                 if needs_prompt(parsed) {
+                    let facts = current_facts(&s);
                     writeln!(out, "{}", s.line())?;
                     let mut review = Vec::new();
                     git_report(facts.as_deref(), &mut review);
@@ -714,7 +712,17 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                 }
                 s = finish(&s.id, None)?;
             }
-            report(&mut doc, &mut lines, &s, facts.as_deref(), false);
+            if cmd == "finish" {
+                handoff::completion(&s, true, &mut doc, &mut lines);
+            } else {
+                report(
+                    &mut doc,
+                    &mut lines,
+                    &s,
+                    current_facts(&s).as_deref(),
+                    false,
+                );
+            }
         }
         _ => return Err(usage()),
     }

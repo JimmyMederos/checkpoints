@@ -13,12 +13,15 @@ pub(super) const FIND: Verb = Verb {
     name: "find",
     group: Group::Workspaces,
     summary: "find saved versions of a file across local recovery sources (Linux)",
-    usage: &["ckpt find <name-or-relative-path> [--root <dir> | --all] [--limit <n>] [--json]"],
+    usage: &[
+        "ckpt find <name-or-relative-path> [--root <dir> | --all] [--limit <n>] [--json]",
+        "          [--pick <id> [--against <id> | --into <new-directory>]]",
+    ],
     about: "Match a complete filename or project-relative path, case sensitively.
 Read checkpoint and rescue manifests, action history and output archive
-receipts. No file contents are searched or restored. Check the returned
-command before recovering a whole save to a new directory. Copies are
-unverified until recovery. Use --all to include deleted action roots.",
+receipts. Listing reads names only. Repeat the search with --pick to verify
+and preview one file. Whole-save recovery commands remain separate.
+Use --all to include deleted action roots.",
     flags: &[
         (
             "--root <dir>",
@@ -29,6 +32,15 @@ unverified until recovery. Use --all to include deleted action roots.",
             "registered projects and all private action histories",
         ),
         ("--limit <n>", "show 1 to 200 matches, default 25"),
+        ("--pick <id>", "select a saved file from this search"),
+        (
+            "--against <id>",
+            "compare the selection with another saved version",
+        ),
+        (
+            "--into <new-directory>",
+            "copy only the selected file, without replacing anything",
+        ),
         ("--json", "include recovery argument arrays and coverage"),
     ],
     exit: "3 for unavailable sources or an incomplete search.",
@@ -66,6 +78,8 @@ pub(super) const CLEANUP: Verb = Verb {
     summary: "inspect agent worktrees and quarantine selected ones (Linux)",
     usage: &[
         "ckpt cleanup inventory <project> [--json]",
+        "ckpt cleanup review [<project>...] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup space [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
         "                 [--output-only | --archive-output] (also plan/apply)",
@@ -78,18 +92,15 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
-    about: "Inventory measures logical bytes on Linux, Windows and macOS. It cannot
-authorize cleanup. Other modes are Linux only. Plan and history write nothing.
-Without paths, cleanup summarizes registered projects or the current repo.
-Use cleanup plan for the full evidence and the commands for each tree.
-The main checkout is excluded. Stop writers and review exclusions first.
-Use -i to inspect, select and confirm. Nothing starts selected. Use merged
-for handoffs, suggest for output, b for builds, h for history, q to quit.
-
-Scan saves ranked estimates for registered projects. Status reads the last
-report. --auto schedules read-only scans with user systemd. Off stops them.
-Policy previews quarantine of clean, merged, released managed worktrees
-with no exclusions. It requires at least 24h idle. Only --yes executes it.
+    about: "Inventory measures logical bytes on Linux, Windows and macOS.
+Other modes are Linux only. Preview registered projects or the current
+repo. Plan shows evidence. Review lists changes and exclusive commits.
+Space estimates storage and rescue costs per device. Main stays put.
+In -i nothing starts selected. Use batch for clean, merged trees without
+exclusions, suggest for released output, b for builds or h for history.
+Scan saves estimates. Status reads them. --auto schedules scans only.
+Policy needs merged, released managed trees, no exclusions and at least
+24h idle. Stop writers and review exclusions before approving any change.
 
 Apply checks IDs again. Quarantine saves working files before moving the
 tree. Excluded output is lost immediately. Purge is separate after 24h.
@@ -218,6 +229,9 @@ in a session. It finishes on normal exit, including nonzero, unless a
 descendant remains or ownership is uncertain. Check agent list after
 interruption. Start and finish are for separate runner hooks. Handoff is
 a read-only summary of checkout ownership, build claim and linked actions.
+Finish and run report outstanding work and cleanup blockers. For a wrapped
+job use --json for the receipt or see the summary on terminal stderr.
+Ending a session never grants cleanup permission or makes a backup.
 
 Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
 approved build parents. Use builds add --allocate to set a default.

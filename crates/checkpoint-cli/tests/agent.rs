@@ -130,6 +130,21 @@ fn linked_session_reports_changes_and_never_modifies_the_checkout_or_index() {
     assert_eq!(id(&run(status, 0)), id(&start));
     let end = w.run(&["agent", "finish", id(&start)], 0);
     assert!(!active(&end));
+    assert_eq!(text(&end, &["cleanup_review", "state"]), "preserve");
+    assert_eq!(
+        get(&end, &["cleanup_review", "head_changed"]),
+        &false.into()
+    );
+    assert_eq!(
+        get(&end, &["cleanup_review", "outstanding"])
+            .as_array()
+            .unwrap(),
+        &[Value::from("modified"), Value::from("untracked")]
+    );
+    assert_eq!(int(&end, &["actions", "linked"]), 0);
+    assert_eq!(int(&end, &["actions", "pending"]), 0);
+    assert!(!w.base.join("state/ckpt/actions").exists());
+    assert!(!w.main.join(".checkpoints").exists());
     assert_eq!(
         get(&end, &["session"]),
         get(&w.run(&["agent", "finish", id(&start)], 0), &["session"])
@@ -466,6 +481,7 @@ fn handoff_is_read_only_and_never_attributes_a_replacement_checkout_to_the_old_j
     let before = snapshot(&w.base);
     let check = w.run(&["agent", "handoff", id(&start)], 0);
     assert_eq!(int(&check, &["actions", "linked"]), 0);
+    assert_eq!(text(&check, &["cleanup_review", "state"]), "active");
     assert_eq!(snapshot(&w.base), before);
     fs::rename(&w.tree, w.base.join("moved")).unwrap();
     fs::create_dir(&w.tree).unwrap();
@@ -475,4 +491,65 @@ fn handoff_is_read_only_and_never_attributes_a_replacement_checkout_to_the_old_j
     assert_eq!(get(&report, &["checkout_current"]), &false.into());
     assert_eq!(text(&report, &["session", "state"]), "active");
     assert!(!report.as_object().unwrap().contains_key("plan_argv"));
+    let end = w.run(&["agent", "finish", id(&start)], 0);
+    assert_eq!(text(&end, &["cleanup_review", "state"]), "unknown");
+    assert_eq!(get(&end, &["incomplete"]), &true.into());
+    assert!(get(&end, &["git"]).is_null());
+    assert!(!end.as_object().unwrap().contains_key("plan_argv"));
+}
+
+#[test]
+fn finish_points_out_head_movement_and_unpublished_work_without_releasing_a_workspace() {
+    let w = World::new();
+    let start = w.run(
+        &[
+            "agent",
+            "start",
+            "--task",
+            "commit",
+            w.tree.to_str().unwrap(),
+        ],
+        0,
+    );
+    fs::write(w.tree.join("tracked"), "work").unwrap();
+    git(&w.tree, &["commit", "-qam", "work"]);
+    let end = w.run(&["agent", "finish", id(&start)], 0);
+    assert_eq!(get(&end, &["cleanup_review", "head_changed"]), &true.into());
+    assert_eq!(
+        get(&end, &["cleanup_review", "outstanding"])
+            .as_array()
+            .unwrap(),
+        &[Value::from("local_commits")]
+    );
+    assert_eq!(text(&end, &["workspace", "ownership"]), "external");
+    assert!(get(&end, &["workspace", "released_at"]).is_null());
+    let check = w.run(&["agent", "handoff", id(&start)], 0);
+    assert_eq!(
+        get(&check, &["cleanup_review"]),
+        get(&end, &["cleanup_review"])
+    );
+}
+
+#[test]
+fn finish_surfaces_an_unpaired_capture_without_finishing_it() {
+    let w = World::new();
+    let start = w.run(
+        &["agent", "start", "--task", "work", w.tree.to_str().unwrap()],
+        0,
+    );
+    let mut begin = w.cmd(&["action", "start", "--task", "private label"]);
+    begin
+        .current_dir(&w.tree)
+        .env("CKPT_AGENT_SESSION", id(&start));
+    let before = run(begin, 0);
+    let end = w.run(&["agent", "finish", id(&start)], 0);
+    assert_eq!(text(&end, &["cleanup_review", "state"]), "preserve");
+    assert_eq!(int(&end, &["actions", "before_only"]), 1);
+    assert_eq!(int(&end, &["actions", "pending"]), 1);
+    assert!(!format!("{end:?}").contains("private label"));
+    let recent = &rows(get(&end, &["actions"]), "recent")[0];
+    assert_eq!(text(recent, &["id"]), text(&before, &["id"]));
+    assert_eq!(text(recent, &["before"]), text(&before, &["before"]));
+    assert!(get(recent, &["after"]).is_null());
+    assert_eq!(text(recent, &["state"]), "pending");
 }
