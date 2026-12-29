@@ -142,6 +142,8 @@ fn first_run_registers_only_on_request_and_keeps_argv_and_streams_separate() {
     assert_eq!(text(&doc, &["session", "project"]), s(&w.main));
     assert_eq!(text(&doc, &["session", "state"]), "finished");
     assert_eq!(int(&doc, &["exit_code"]), 17);
+    assert_eq!(text(&doc, &["cleanup_review", "state"]), "review");
+    assert_eq!(int(&doc, &["actions", "linked"]), 0);
     assert_eq!(get(&doc, &["release_pending"]), &false.into());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
@@ -160,6 +162,7 @@ fn first_run_registers_only_on_request_and_keeps_argv_and_streams_separate() {
         .output()
         .unwrap();
     assert!(second.status.success(), "{second:?}");
+    assert!(second.stderr.is_empty(), "{second:?}");
     assert_eq!(
         String::from_utf8(second.stdout).unwrap(),
         format!("{}\n", s(&sub))
@@ -303,6 +306,7 @@ fn signaled_command_retains_the_session_for_reconciliation() {
         143,
     );
     assert_eq!(int(&doc, &["exit_code"]), 143);
+    assert_eq!(text(&doc, &["cleanup_review", "state"]), "active");
     assert_eq!(get(&doc, &["release_pending"]), &true.into());
     w.reconcile(text(&doc, &["session", "session_id"]));
 }
@@ -435,8 +439,34 @@ fn runner_handoff_connects_only_explicit_captures_for_this_checkout() {
     assert_eq!(text(&after, &["build_claim"]), "released");
     assert!(get(&after, &["workspace", "released_at"]).is_null());
     assert_eq!(get(&after, &["actions"]), get(&before, &["actions"]));
+    assert_eq!(get(&after, &["actions"]), get(&result, &["actions"]));
+    assert_eq!(text(&result, &["build_claim"]), "released");
+    assert_eq!(text(&result, &["cleanup_review", "state"]), "preserve");
+    assert_eq!(int(&result, &["actions", "before_only"]), 0);
+    assert_eq!(int(&result, &["git", "modified"]), 1);
     let other = w.json(&["action", "history", "--root", s(&w.main)], 0);
     assert!(get(&rows(&other, "actions")[0], &["session_key"]).is_null());
     assert_eq!(fs::read(w.tree.join("file")).unwrap(), b"changed\n");
     assert!(!w.main.join(".checkpoints").exists());
+}
+
+#[test]
+fn a_busy_action_history_cannot_change_the_child_status_or_look_like_zero_captures() {
+    let w = Job::new();
+    w.json(&["action", "run", "--", "true"], 0);
+    let path = w
+        .base
+        .join("state/ckpt/actions")
+        .join(checkpoint_format::sha256_hex(s(&w.tree).as_bytes()));
+    let held = fs::File::open(path).unwrap();
+    held.try_lock().unwrap();
+    let result = w.json(
+        &["agent", "run", "--register", "--", "sh", "-c", "exit 23"],
+        23,
+    );
+    assert_eq!(int(&result, &["exit_code"]), 23);
+    assert_eq!(get(&result, &["release_pending"]), &false.into());
+    assert_eq!(get(&result, &["incomplete"]), &true.into());
+    assert_eq!(text(&result, &["cleanup_review", "state"]), "unknown");
+    assert!(get(&result, &["actions"]).is_null());
 }

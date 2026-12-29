@@ -2,7 +2,7 @@
 //! file capture, build mutation or cleanup consent occurs here.
 use super::*;
 
-fn current(s: &Session) -> bool {
+pub(super) fn current(s: &Session) -> bool {
     let path = Path::new(&s.checkout);
     projects::identity(path).ok().as_ref() == Some(&s.identity)
         && project(path).ok().as_ref() == Some(&s.project)
@@ -84,13 +84,23 @@ fn reservation(s: &Session, catalog: &Catalog) -> &'static str {
     }
 }
 
-pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<i32, CliError> {
+struct Evidence {
+    bound: bool,
+    git: Option<Box<GitFacts>>,
+    ownership: Option<JsonObject>,
+    actions: Option<JsonObject>,
+    claim: &'static str,
+}
+
+fn observe(s: &Session, paths_ok: bool) -> Result<Evidence, CliError> {
     let tree = Path::new(&s.checkout);
-    let bound = current(s);
+    let bound = paths_ok && current(s);
     let git = bound.then(|| inspect(tree)).flatten();
     let ownership = bound.then(|| workspace(s)).flatten();
     let actions = crate::action::for_session(tree, &s.id).ok();
-    // Don't combine a stale session with a new owner's reservation.
+    let bound = bound && current(s);
+    // A new agent can start as soon as finish releases the account lock.
+    // Never report that agent's checkout as this session's result.
     let catalog = Catalog::read()?;
     if !catalog.sessions.iter().any(|r| r.value() == s.value()) {
         return Err(error(
@@ -98,54 +108,184 @@ pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<
             "session changed during handoff. Request a new handoff",
         ));
     }
-    let bound = bound && current(s);
-    let claim = reservation(s, &catalog);
-    let incomplete = !bound
-        || git.is_none()
-        || ownership.is_none()
-        || actions.is_none()
-        || claim == "unavailable";
+    Ok(Evidence {
+        bound,
+        git: if bound { git } else { None },
+        ownership: if bound { ownership } else { None },
+        actions,
+        claim: reservation(s, &catalog),
+    })
+}
+
+fn action_summary(items: Option<&JsonObject>, reasons: &mut Vec<&'static str>) -> String {
+    let Some(items) = items else {
+        return "Action history unavailable.".into();
+    };
+    let pending = report::count(items, "pending");
+    let linked = report::count(items, "linked");
+    let before = report::count(items, "before_only");
+    if pending > 0 {
+        reasons.push("action_pending");
+    }
+    if before > 0 {
+        reasons.push("before_only");
+    }
+    if linked == 0 {
+        return "No explicit actions linked. The session itself saves no files.".into();
+    }
+    let latest = items
+        .get("recent")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_object)
+        .map(|row| report::field(row, "id"))
+        .filter(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|id| format!("  ·  latest {id}"))
+        .unwrap_or_default();
+    format!("Explicit actions {linked}{latest}  ·  pending {pending}  ·  before only {before}  ·  coverage unverified")
+}
+
+impl Evidence {
+    // Advisory only. Git status misses ignored files, and the account can
+    // change again before the next operation. Never issue a selection here.
+    fn append(self, s: &Session, doc: &mut JsonObject, lines: &mut Vec<String>) -> bool {
+        let git = self.git.as_deref();
+        let incomplete = !self.bound
+            || git.is_none_or(|g| g.unpushed.is_none())
+            || self.ownership.is_none()
+            || self.actions.is_none()
+            || self.claim == "unavailable";
+        let owner = self
+            .ownership
+            .as_ref()
+            .map_or("unknown", |o| report::field(o, "ownership"));
+        let moved = s
+            .head
+            .as_ref()
+            .zip(git.and_then(|g| g.head.as_ref()))
+            .map(|(a, b)| a != b);
+        let mut reasons = Vec::new();
+        if s.is_active() {
+            reasons.push("session_active");
+        }
+        if self.claim == "held" {
+            reasons.push("build_held");
+        }
+        if let Some(g) = git {
+            for (observed, reason) in [
+                (g.modified != 0, "modified"),
+                (g.untracked != 0, "untracked"),
+                (!g.hidden.is_empty(), "hidden_tracked"),
+                (g.in_progress.is_some(), "git_in_progress"),
+                (g.unpushed.is_some_and(|n| n > 0), "local_commits"),
+            ] {
+                if observed {
+                    reasons.push(reason);
+                }
+            }
+        }
+        lines.push(action_summary(self.actions.as_ref(), &mut reasons));
+        let (state, advice) = if incomplete {
+            (
+                "unknown",
+                "Incomplete evidence. Inspect the checkout, reservations and action history.",
+            )
+        } else if s.is_active() || self.claim == "held" {
+            (
+                "active",
+                "Leave this checkout in place until its owner finishes.",
+            )
+        } else if owner == "primary" {
+            ("primary", "The primary checkout stays in place.")
+        } else if !reasons.is_empty() {
+            (
+                "preserve",
+                "Review outstanding work and preserve wanted files first.",
+            )
+        } else {
+            (
+                "review",
+                "Check ignored files and ownership in a fresh cleanup plan.",
+            )
+        };
+        if moved == Some(true) {
+            lines.push("HEAD differs from the starting commit.".into());
+        }
+        lines.push(format!(
+            "Workspace {owner}  ·  build claim {}  ·  {advice}",
+            self.claim
+        ));
+        doc.set(
+            "cleanup_review",
+            JsonObject::from([
+                ("state", state.into()),
+                (
+                    "outstanding",
+                    Value::Array(reasons.into_iter().map(Value::from).collect()),
+                ),
+                ("head_changed", moved.map_or(Value::Null, Value::from)),
+            ])
+            .into(),
+        );
+        doc.set("checkout_current", self.bound.into());
+        doc.set("workspace", self.ownership.map_or(Value::Null, Value::from));
+        doc.set("build_claim", self.claim.into());
+        doc.set("actions", self.actions.map_or(Value::Null, Value::from));
+        doc.set("incomplete", incomplete.into());
+        incomplete
+    }
+}
+
+// A completed job already has its exit status. A failed read, a busy
+// vault or an intervening owner cannot turn success into a failed command.
+fn best_effort(s: &Session, paths_ok: bool) -> Evidence {
+    observe(s, paths_ok).unwrap_or(Evidence {
+        bound: false,
+        git: None,
+        ownership: None,
+        actions: None,
+        claim: "unavailable",
+    })
+}
+
+pub(super) fn terminal(s: &Session, paths_ok: bool, code: i32) {
+    let seen = best_effort(s, paths_ok);
+    let mut lines = Vec::new();
+    git_report(seen.git.as_deref(), &mut lines);
+    seen.append(s, &mut JsonObject::new(), &mut lines);
+    crate::emit::diagnostic(format_args!(
+        "ckpt  ·  exit {code}  ·  {}",
+        lines.join("\n")
+    ));
+}
+
+pub(super) fn completion(
+    s: &Session,
+    paths_ok: bool,
+    doc: &mut JsonObject,
+    lines: &mut Vec<String>,
+) {
+    let seen = best_effort(s, paths_ok);
+    report(doc, lines, s, seen.git.as_deref(), false);
+    seen.append(s, doc, lines);
+}
+
+pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<i32, CliError> {
+    let seen = observe(s, true)?;
+    let bound = seen.bound;
     let mut lines = vec![format!(
-        "Agent handoff  ·  {}  ·  {:?}  ·  build claim {claim}",
+        "Agent handoff  ·  {}  ·  {:?}",
         s.state(),
         s.checkout
     )];
-    if incomplete {
-        lines.push("INCOMPLETE  ·  check unavailable evidence before continuing.".into());
-    }
-    if bound {
-        if let Some(o) = &ownership {
-            lines.push(format!("Workspace  ·  {}", report::field(o, "ownership")));
-        }
-    }
-    if let Some(items) = &actions {
-        lines.push(format!(
-            "Linked actions {}  ·  includes only explicitly recorded actions",
-            report::count(items, "linked")
-        ));
-    }
-    lines.push("Session completion never authorizes cleanup. Check the owner and preserve local work first.".into());
     let mut doc = JsonObject::from([
         ("schema", 1.into()),
         ("action", "handoff".into()),
         ("session", s.summary()),
-        ("checkout_current", bound.into()),
-        (
-            "workspace",
-            if bound {
-                ownership.map_or(Value::Null, Value::from)
-            } else {
-                Value::Null
-            },
-        ),
-        (
-            "git",
-            git_report(if bound { git.as_deref() } else { None }, &mut lines),
-        ),
-        ("build_claim", claim.into()),
-        ("actions", actions.map_or(Value::Null, Value::from)),
-        ("incomplete", incomplete.into()),
+        ("git", git_report(seen.git.as_deref(), &mut lines)),
     ]);
+    let incomplete = seen.append(s, &mut doc, &mut lines);
+    lines.push("Session completion never authorizes cleanup. Check the owner and preserve local work first.".into());
     let bin = executable();
     command(
         &mut doc,

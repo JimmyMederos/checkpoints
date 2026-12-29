@@ -68,6 +68,11 @@ then go to stderr. Check `exit_code`, `release_pending` and `pending_reason`.
 The runner returns the child's exit code or 128 plus its signal number
 when it can record the outcome. A zero exit alone does not imply release.
 
+On a terminal, the runner prints a short handoff on stderr after the job.
+Redirected streams get no extra summary. Use `--json` for automation. The
+receipt includes the handoff fields described below. An incomplete read
+does not change the command's exit code or undo a completed finish.
+
 ## Start and finish a task
 
 Register the main project once with `ckpt projects add ~/src/app`. A
@@ -185,8 +190,11 @@ skills directory. For Codex, the default destination is
 
 ## Pass a job to the next agent
 
-Run `ckpt agent handoff ID --json` with the ID from start or run. You can
-also execute the response's `handoff_argv` directly. The summary works while
+Read the handoff in `ckpt agent finish ID --json` or `ckpt agent run --json
+-- PROGRAM`. Keep these receipts private. They include session identifiers
+and the task label. To share a smaller report without those fields, run
+`ckpt agent handoff ID --json` or the response's `handoff_argv`. This
+refreshes the observations, so later edits may appear. The summary works while
 the job is running and after it finishes, until its session record is
 superseded or evicted. Save the summary if you need a longer-lived receipt.
 
@@ -202,10 +210,22 @@ superseded or evicted. Save the summary if you need a longer-lived receipt.
 - An [explicit action capture](ACTIONS.md) started with the job's
   `CKPT_AGENT_SESSION` in the same active checkout stores a digest of the
   session ID. `actions.linked` counts these receipts and `actions.recent`
-  shows up to 25, latest first. This excludes unrelated and unrecorded
-  edits. A pending action may have only a before image. The summary omits
-  task text. Treat all receipt data as private.
-- Exit 3 means incomplete evidence. A busy or damaged action history has
+  shows up to 25, latest first. `actions.pending` counts pending captures and
+  reversals across all linked actions. `actions.before_only` counts actions
+  with only a starting save, including abandoned captures. Counts can overlap.
+  Records identify recovery points. They do not verify the stored bytes or
+  prove coverage of every edit. Finish never closes an action for its owner.
+- `cleanup_review.head_changed` compares the two known commit IDs, or is
+  null when either is unavailable. `outstanding` lists observations including
+  local changes, pending actions and active reservations. Git reports the
+  whole checkout. Edits can predate the job or belong to another writer.
+- `cleanup_review.state` is `unknown` for incomplete evidence, `active` for
+  a live session or claim, `primary` for a finished job in the main checkout
+  and `preserve` for outstanding work in a linked checkout. `review` means
+  request a new cleanup plan and inspect ignored files, exclusions, owners
+  and active processes. None of these states authorizes removal.
+- Check `incomplete` on every receipt. Standalone `handoff` also returns
+  exit 3 for incomplete observations. A busy or damaged action history has
   `actions: null`. Use `history_argv` to inspect history and
   [find](FIND.md) to locate previous versions. Only a fresh cleanup plan
   can tell you which worktrees are selectable.

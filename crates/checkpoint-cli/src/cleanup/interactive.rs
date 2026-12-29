@@ -193,6 +193,21 @@ impl<'a> Screen<'a> {
                             .filter(|&i| self.plan.rows[i].merged_handoff()),
                     );
                 }
+                "batch" if !self.output_only => {
+                    if !self.selected.is_empty() {
+                        writeln!(out, "Clear your selection with x before using batch.")?;
+                        continue;
+                    }
+                    self.selected = batch::indices(self.plan).collect();
+                    if self.selected.is_empty() {
+                        writeln!(out, "No clean, merged trees without exclusions to review.")?;
+                        continue;
+                    }
+                    self.order.sort_by_key(|i| !self.selected.contains(i));
+                    self.sort = "batch";
+                    self.page = 0;
+                    writeln!(out, "Marked {} clean, merged trees without exclusions. Review every path with a.", self.selected.len())?;
+                }
                 "suggest" => {
                     if !self.selected.is_empty() {
                         writeln!(out, "Clear your selection with x before using suggestions.")?;
@@ -304,6 +319,17 @@ impl<'a> Screen<'a> {
                 "    Workspace {}  ·  {}",
                 record.workspace_id, record.state
             )?;
+        }
+        if let Some(f) = &row.facts {
+            for (kind, path) in &f.changes.paths {
+                writeln!(out, "    {kind}  {path:?}")?;
+            }
+            if f.changes.partial {
+                writeln!(
+                    out,
+                    "    Additional local changes may be missing from this list."
+                )?;
+            }
         }
         for why in &row.reasons {
             if why.code == "cleanup/handoff-required" && row.selection.is_some() {

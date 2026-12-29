@@ -63,6 +63,8 @@ def demo():
 
         job = cli("agent", "run", "--allocate", "--", "/ckpt", "action", "run",
                   "--", "sh", "-ec", "printf replacement >parser.py", cwd=busy)
+        check(job["actions"]["linked"] == 1 and job["cleanup_review"]["state"] == "preserve"
+              and "modified" in job["cleanup_review"]["outstanding"], job)
         handoff = cli(*job["handoff_argv"][1:])
         check(handoff["actions"]["linked"] == 1 and handoff["build_claim"] == "released"
               and handoff["workspace"]["released_at"] is None, handoff)
@@ -92,6 +94,7 @@ def demo():
         saved = allocated(main / ".checkpoints")
         found = cli("find", "notes.md", "--all")
         rescue = next(row for row in found["matches"] if row["source"] == "rescue")
+        check(cli(*rescue["preview_argv"][1:])["text"] == "the last edit", rescue)
         recovered = restore(rescue)
         check((recovered / note.name).read_text() == "the last edit" and
               (recovered / ".env").read_text() == "keep this setting", "rescue content")
@@ -100,6 +103,16 @@ def demo():
         versions = cli("find", "parser.py", "--all")
         original = next(row for row in versions["matches"]
                         if row["source"] == "action" and row["side"] == "before")
+        current = next(row for row in versions["matches"]
+                       if row["source"] == "action" and row["side"] == "after")
+        one = original["preview_argv"][1:]
+        check(not cli(*one, "--against", current["pick"])["equal"], "draft diff missing")
+        dest = base / "only one"
+        cli(*one, "--into", dest)
+        check(list(dest.iterdir()) == [dest / "parser.py"]
+              and (dest / "parser.py").read_text() == "later draft", "single-file recovery")
+        cli(*one, "--into", dest, code=1)
+        check((dest / "parser.py").read_text() == "later draft", "existing recovery replaced")
         recovered.rename(base / "saved notes")
         check((restore(original) / "parser.py").read_text() == "later draft"
               and (busy / "parser.py").read_text() == "replacement"
@@ -108,6 +121,37 @@ def demo():
         check(cli("agent", "status", session)["session"]["state"] == "active", "owner lost")
         cli("agent", "finish", session)
         print("5  Recovered the previous edit separately. The live file and Git index are unchanged.")
+        # Two clean handoffs and a seemingly identical checkout with one
+        # ignored setting. Review membership and costs against the same plan.
+        clean = [base / "trial one", base / "trial two"]
+        extra = base / "trial three"
+        for tree in [*clean, extra]:
+            run("git", "worktree", "add", "--detach", tree, "HEAD")
+        (extra / ".env").write_text("private")
+        report = cli("cleanup", "review", "--idle", "0s")
+        proposed = report["batch"]
+        check(proposed["count"] == proposed["handoffs"] == 2 and
+              {Path(r["path"]) for r in report["worktrees"] if r["in_batch"]} == set(clean), report)
+        detail = next(r for r in report["worktrees"] if Path(r["path"]) == extra)
+        check({"kind": "ignored", "path": ".env"} in detail["local"]["paths"], detail)
+        costs = cli("cleanup", "space", "--idle", "0s")
+        check(costs["batch"]["count"] == 2 and sum(v["batch"]["rescue_cost_logical_bytes"]
+              for v in costs["filesystems"]) == proposed["rescue_logical_bytes"], costs)
+        apply = ("cleanup", "apply", *proposed["selections"], "--idle", "0s", "--yes")
+        check(cli(*apply, code=1)["code"] == "cleanup/handoff-required", "owner bypass")
+        late = clean[1] / "draft"
+        late.write_text("don't move")
+        check(cli(*apply, "--handoff", code=1)["code"] == "cleanup/changed"
+              and all(t.exists() for t in clean), "stale batch wrote before refusal")
+        fresh = cli("cleanup", "review", "--idle", "0s")["batch"]
+        check(fresh["count"] == 1, fresh)
+        done, = cli("cleanup", "apply", *fresh["selections"], "--idle", "0s",
+                    "--yes", "--handoff")["actions"]
+        check(done["result"] == "quarantined" and not clean[0].exists()
+              and late.read_text() == "don't move" and (extra / ".env").read_text() == "private", done)
+        cli(*done["move_back_argv"][1:])
+        check((clean[0] / "parser.py").read_text() == "original", "move back failed")
+        print("6  Reviewed the batch and storage together. An ignored setting and late edit stayed put.")
         print(json.dumps({"fixture_net_bytes_before_restore": before - after,
                           "checkpoint_store_bytes": saved,
                           "private_state_bytes": allocated(state),

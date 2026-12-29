@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- On Linux, `ckpt cleanup review` lists local paths, branch changes and
+  commits exclusive to a linked worktree. In the terminal reviewer,
+  `batch` marks clean, merged trees for explicit review and owner handoff.
+  [`ckpt cleanup space`](docs/STORAGE.md) estimates net savings by device.
+- Compare or copy one verified file with `ckpt find --pick`. Agent finish
+  and run now report outstanding work and recorded recovery points.
+
 - [`ckpt find`](docs/FIND.md) searches saved filenames across local Linux
   recovery sources. `materialize --exact-id` checks the requested ID.
 - Linux `ckpt agent handoff` reports the checkout, build reservation and

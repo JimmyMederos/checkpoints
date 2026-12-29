@@ -799,6 +799,7 @@ fn a_tracked_fixture_requires_handoff_and_is_part_of_the_verified_rescue() {
     fs::write(root.join("store.json"), "{}").unwrap();
     git(&w.tree, &["add", "."]);
     git(&w.tree, &["commit", "-qm", "a sample store"]);
+    git(&w.main, &["merge", "--ff-only", "topic"]);
     git(
         &w.tree,
         &["update-ref", "refs/remotes/origin/topic", "HEAD"],
@@ -812,6 +813,8 @@ fn a_tracked_fixture_requires_handoff_and_is_part_of_the_verified_rescue() {
         return;
     }
     assert_eq!(text(&first, &["verdict"]), "handoff_required");
+    let batch = w.run(&["cleanup", "review", "--idle", "0s"], &[0]);
+    assert_eq!(int(&batch, &["batch", "handoffs"]), 1);
     let late = root.join("objects/.env");
     fs::write(&late, "keep").unwrap();
     let changed = w.run(&argv(&first, "apply_argv")[1..], &[1]);
@@ -917,3 +920,9 @@ mod discovery;
 
 #[path = "cleanup/find.rs"]
 mod find;
+
+#[path = "cleanup/accounting.rs"]
+mod accounting;
+
+#[path = "cleanup/batch.rs"]
+mod batch;

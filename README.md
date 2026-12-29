@@ -28,12 +28,15 @@ does not back up `.git`.
 | --- | --- |
 | See what fills the drive | `ckpt cleanup .` |
 | Remember a repository once | `ckpt projects add .` |
-| Review the pile of worktrees | `ckpt cleanup -i` and type `triage` |
+| See local changes and commits exclusive to a worktree | `ckpt cleanup review` |
+| Estimate storage costs on each drive | [`ckpt cleanup space`](docs/STORAGE.md) |
+| Review a proposed quarantine together | `ckpt cleanup -i` and type `batch` |
 | Keep a job visible during cleanup | `ckpt agent run --register -- PROGRAM` |
 | Check what an agent left behind | `ckpt agent handoff ID` |
 | Find an earlier draft by name | `ckpt find parser.py --all` |
 
-Build from source for triage, handoff and [file search](docs/FIND.md).
+Build from source for batch review, storage estimates, agent handoffs and
+[single-file recovery](docs/FIND.md).
 Registration alone makes discovery possible. It takes no backup.
 [Protection](docs/CLI.md#every-worktree-of-a-project-ckpt-protect) and
 [action recording](docs/ACTIONS.md) are separate choices.
@@ -48,8 +51,9 @@ python3 scripts/demo-agent-recovery.py target/debug/ckpt
 
 Watch a late edit invalidate a cleanup, then recover the note from a
 quarantined worktree and a previous file version from an agent action.
-The demo checks the live file and staged draft and measures allocated
-bytes and review time. Everything runs offline in a temporary sandbox.
+The demo checks the live file and staged draft, compares versions, restores
+a single file and catches an ignored setting in a group of matching trees.
+It measures allocated bytes and review time in an offline sandbox.
 
 ## Recover a bad command on Linux
 
@@ -189,6 +193,12 @@ Registration remembers the repositories. It starts no service and makes
 no saves. The preview shows build output, edits, ignored files, staged
 drafts, local commits and signs a worktree is still in use. It leaves the
 main checkout out of cleanup.
+
+Try `ckpt cleanup review` first. In `ckpt cleanup -i`, type `batch` to mark
+clean, merged trees without exclusions across all pages. Use `a` to review
+every path. External worktrees still need owner handoff. This batch makes
+no space available immediately. Check the estimated cost of rescues with
+`ckpt cleanup space` before approving a quarantine.
 
 In `ckpt cleanup -i`, type a row number to see its full path, working
 changes and exclusions. Use `s 1,3` to toggle rows, `a` to review them or

@@ -422,6 +422,12 @@ impl Row {
                     return;
                 }
             };
+        if at.head.as_deref() != Some(facts.observed_head.as_str()) {
+            self.problem(
+                "cleanup/head-changed",
+                "Git HEAD changed during inspection. Scan again",
+            );
+        }
         for why in &facts.unknown {
             self.problem("cleanup/incomplete", why.clone());
         }

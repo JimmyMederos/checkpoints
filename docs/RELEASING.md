@@ -40,6 +40,12 @@ all of the following.
   excluded files stay out of the copy. Undo and redo must preserve the Git
   index and an independent edit.
 
+The Linux packaging job also runs `scripts/demo-agent-recovery.py` on the
+staged executable. It checks the agent receipt, review batch, per-device
+storage projection, late edits, individual file comparison and recovery,
+and moving a quarantined tree back. The archive includes the
+[file recovery](FIND.md) and [storage](STORAGE.md) guides.
+
 Exit zero and a JSON receipt identify the tested archive, build and payload
 savings. The figure excludes metadata and is not a free-space guarantee.
 On failure, keep the failing case, fix the cause and rerun on a fresh

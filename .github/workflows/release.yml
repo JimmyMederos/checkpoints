@@ -15,6 +15,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/check-linux-candidate.py
+      - scripts/demo-agent-recovery.py
       - scripts/install.sh
       - scripts/install.ps1
       - scripts/test-install-rollback.ps1
@@ -131,7 +132,7 @@ jobs:
             mkdir -p "$stage/docs" "$stage/skills/checkpoints"
             cp "target/$TARGET/dist/ckpt-holder-scan" skills/checkpoints/SKILL.md "$stage/"
             cp skills/checkpoints/SKILL.md "$stage/skills/checkpoints/"
-            cp docs/{ACTIONS,ACTION-VALIDATION,AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,CLI}.md "$stage/docs/"
+            cp docs/{ACTIONS,ACTION-VALIDATION,AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,FIND,STORAGE,CLI}.md "$stage/docs/"
             "$stage/ckpt" agent | cmp - "$stage/SKILL.md"
           fi
           cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
@@ -158,6 +159,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           python3 scripts/check-linux-candidate.py "${{ steps.package.outputs.file }}" --sums "${{ steps.package.outputs.sums }}"
+          python3 scripts/demo-agent-recovery.py "$RUNNER_TEMP/ckpt-$TARGET/ckpt"
       - name: Installer test (unpublished archive)
         if: runner.os != 'Windows'
         shell: bash

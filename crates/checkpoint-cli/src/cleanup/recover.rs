@@ -141,7 +141,85 @@ fn private(dir: &PlatformRootedDir) -> Result<(), CliError> {
     Ok(())
 }
 
+type Tree = checkpoint_fs::FreshTree<checkpoint_fs::PlatformDir>;
+
+fn member(source: &PlatformRootedDir, file: &Entry) -> Result<Vec<u8>, CliError> {
+    let packed = read(source, &file.gzip, file.size)?;
+    Ok(inventory::archive::unpack(packed, file.size, &file.hash)?)
+}
+
+pub(super) fn one(path: &Path, file: &Entry) -> Result<Vec<u8>, CliError> {
+    let mut source = directory(path)?;
+    private(&source)?;
+    source.refuse_mount_crossing();
+    member(&source, file)
+}
+
+fn verify(tree: &Tree, path: &str, size: u64, hash: &str) -> Result<(), CliError> {
+    let budget = ByteBudget::custom("recovered file", size);
+    if !tree
+        .root()
+        .hash_file_streaming(path, budget)?
+        .is_some_and(|(_, actual)| actual == hash)
+    {
+        return Err(error(
+            "cleanup/archive-verify",
+            "the restored file did not match its receipt",
+        ));
+    }
+    Ok(())
+}
+
 fn place(source: &PlatformRootedDir, files: &[Entry], out: &Path) -> Result<(), CliError> {
+    publish(
+        source,
+        out,
+        files.iter().map(|f| f.source.as_str()),
+        |tree| {
+            tree.create_dir("target")?;
+            for file in files {
+                let bytes = member(source, file)?;
+                tree.create_dir(file.source.rsplit_once('/').ok_or_else(invalid)?.0)?;
+                tree.write_file(&file.source, &bytes, Some(file.mode), true)?;
+                drop(bytes);
+                verify(tree, &file.source, file.size, &file.hash)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+// Single-file recovery uses the identical private staging, read-back and
+// no-replace publication as a whole archive. A copy is data, never executable.
+pub(super) fn place_one(
+    source: &Path,
+    out: &Path,
+    path: &str,
+    bytes: &[u8],
+    hash: &str,
+) -> Result<(), CliError> {
+    checkpoint_fs::validate_rel_path(path)?;
+    publish(&directory(source)?, out, [path].into_iter(), |tree| {
+        let policy =
+            checkpoint_reconcile::ReconcilePolicy::default().for_destination(tree.name_semantics());
+        if policy.boundary_for(path).is_some() {
+            return Err(error(
+                "find/protected",
+                "cannot recover a protected metadata path",
+            ));
+        }
+        tree.create_dirs(path.match_indices('/').map(|(end, _)| &path[..end]))?;
+        tree.write_file(path, bytes, Some(0o600), true)?;
+        verify(tree, path, bytes.len() as u64, hash)
+    })
+}
+
+fn publish<'a>(
+    source: &PlatformRootedDir,
+    out: &Path,
+    paths: impl Iterator<Item = &'a str>,
+    write: impl FnOnce(&mut Tree) -> Result<(), CliError>,
+) -> Result<(), CliError> {
     let name = out
         .file_name()
         .and_then(|s| s.to_str())
@@ -180,25 +258,7 @@ fn place(source: &PlatformRootedDir, files: &[Entry], out: &Path) -> Result<(), 
         let build = (|| {
             stage.chmod_dir("tree", 0o700)?.ok_or_else(invalid)?;
             private(tree.root())?;
-            tree.create_dir("target")?;
-            for file in files {
-                let packed = read(source, &file.gzip, file.size)?;
-                let bytes = inventory::archive::unpack(packed, file.size, &file.hash)?;
-                tree.create_dir(file.source.rsplit_once('/').ok_or_else(invalid)?.0)?;
-                tree.write_file(&file.source, &bytes, Some(file.mode), true)?;
-                drop(bytes);
-                let budget = ByteBudget::custom("recovered executable", file.size);
-                if !tree
-                    .root()
-                    .hash_file_streaming(&file.source, budget)?
-                    .is_some_and(|(_, hash)| hash == file.hash)
-                {
-                    return Err(error(
-                        "cleanup/archive-verify",
-                        "the restored file did not match its receipt",
-                    ));
-                }
-            }
+            write(&mut tree)?;
             if !tree.sync_directories()? || !parent.is_same_directory(&directory(parent_path)?)? {
                 return Err(error(
                     "cleanup/archive-place",
@@ -209,7 +269,7 @@ fn place(source: &PlatformRootedDir, files: &[Entry], out: &Path) -> Result<(), 
             Ok(())
         })();
         if build.is_err() {
-            tree.discard(files.iter().map(|f| f.source.as_str()))?;
+            tree.discard(paths)?;
             stage.remove_empty_dir("tree")?;
         }
         build

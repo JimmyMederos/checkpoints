@@ -309,3 +309,43 @@ fn triage_orders_evidence_without_selecting_anything() {
         "{log}"
     );
 }
+
+#[test]
+fn batch_only_marks_clean_merged_rows_and_requires_owner_confirmation() {
+    let mut plan = fixture();
+    for row in &mut plan.rows {
+        let f = row.facts.as_mut().unwrap();
+        f.merged = Some(true);
+        f.has_remote_refs = true;
+        f.output_bytes = 0;
+        f.excluded.clear();
+        f.untracked = 0;
+    }
+    plan.rows[3].signals.pulls.push((9, "OPEN".into()));
+    plan.rows[4].facts.as_mut().unwrap().ignored = 1;
+    plan.rows[5]
+        .facts
+        .as_mut()
+        .unwrap()
+        .excluded
+        .push(Default::default());
+    plan.rows[6].facts.as_mut().unwrap().merged = Some(false);
+    plan.rows[7].facts.as_mut().unwrap().nested = true;
+    plan.rows[8].facts.as_mut().unwrap().unpushed = Some(1);
+    let (next, out) = session(&plan, "batch\na\nyes\nq\n");
+    assert_eq!(next, Next::Quit);
+    assert!(out.contains("Owner handoff required"));
+    let (next, _) = session(&plan, "batch\na\nhandoff\nyes\n");
+    let Next::Apply { ids, handoff } = next else {
+        panic!()
+    };
+    assert!(handoff);
+    let expected: Vec<_> = [0, 1, 9, 10, 11]
+        .iter()
+        .map(|&i: &usize| plan.rows[i].selection.clone().unwrap())
+        .collect();
+    assert_eq!(ids, expected);
+    let (next, out) = session(&plan, "s 1\nbatch\nq\n");
+    assert_eq!(next, Next::Quit);
+    assert!(out.contains("Clear your selection"));
+}

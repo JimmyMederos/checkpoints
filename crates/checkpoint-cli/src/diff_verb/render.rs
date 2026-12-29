@@ -14,7 +14,7 @@ pub(super) fn escape_text(text: &str) -> Cow<'_, str> {
 /// Escape one line of file content: as [`escape_text`], except that a tab
 /// is shown as itself, so tab-indented source still reads as it does in the
 /// file. A tab cannot move the cursor off the line or hide what follows it.
-fn escape_content(text: &str) -> Cow<'_, str> {
+pub(crate) fn escape_content(text: &str) -> Cow<'_, str> {
     escape_with(text, true)
 }
 
@@ -244,7 +244,7 @@ fn push_selectors(result: &JsonValue, lines: &mut Vec<String>) {
     }
 }
 
-fn push_hunks(row: &JsonValue, indent: &str, lines: &mut Vec<String>) {
+pub(crate) fn push_hunks(row: &JsonValue, indent: &str, lines: &mut Vec<String>) {
     for hunk in array_field(row, "hunks") {
         lines.push(format!(
             "{indent}{}",

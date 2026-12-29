@@ -66,6 +66,8 @@ pub(crate) fn for_session(root: &Path, session: &str) -> Result<JsonObject, CliE
         Err(e) if e.checkpoint().is_some_and(|e| e.code == "action/missing") => {
             return Ok(JsonObject::from([
                 ("linked", 0.into()),
+                ("pending", 0.into()),
+                ("before_only", 0.into()),
                 ("recent", Value::Array(Vec::new())),
             ]))
         }
@@ -87,13 +89,16 @@ pub(crate) fn visit_saves(
     let log = History::read(&vault, root)?;
     let reader = vault.reader()?;
     let mut seen = std::collections::BTreeSet::new();
-    for row in log.actions.iter().rev() {
+    // A selected version must never come from an ambiguous receipt.
+    for row in &log.actions {
         if row.id.len() != 24
             || !row.id.bytes().all(|b| b.is_ascii_hexdigit())
             || !seen.insert(&row.id)
         {
             return Err(fail("action/receipt", "invalid action identity"));
         }
+    }
+    for row in log.actions.iter().rev() {
         if let Ok(after) = row.after() {
             if !visit(&reader, &row.id, "after", after) {
                 break;
