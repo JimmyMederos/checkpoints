@@ -43,7 +43,8 @@ The `equal` field compares verified contents even when no line diff fits.
 The third command copies just that file at its saved relative path under a
 **new private directory**. For example, a match for `src/parser.rs` becomes
 `$HOME/recovered-parser/src/parser.rs`. Use an existing trusted parent
-outside the original project, worktree and account history. Avoid symlinks
+outside the original project, worktree and account history. Recovery also
+excludes the physical location of a symlinked state directory. Avoid symlinks
 and `..` components. The copy has mode 0600, even for executables. Recovery
 checks the written bytes and refuses to replace an existing destination.
 

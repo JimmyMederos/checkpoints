@@ -243,3 +243,29 @@ fn large_files_are_verified_even_when_only_the_digests_can_be_compared() {
     assert_eq!(text(&err, &["code"]), "cas/corrupt-object");
     assert!(!out.exists());
 }
+
+#[test]
+fn symlinked_state_never_accepts_a_physical_path_for_recovery() {
+    let w = World::new();
+    w.run(&["init"], &[0]);
+    w.run(&["save", "--files"], &[0]);
+    let found = w.run(&["find", "tracked"], &[0]);
+    let hit = &array(&found, "matches")[0];
+    let physical = w.base.join("real-state");
+    fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(&physical, w.base.join("state")).unwrap();
+    for relative in ["ckpt", "ckpt/other/recovery"] {
+        let dest = physical.join(relative);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let mut args = argv(hit, "preview_argv");
+        args.extend(["--into", dest.to_str().unwrap()]);
+        let refused = w.run(&args[1..], &[1]);
+        assert_eq!(text(&refused, &["code"]), "find/destination");
+        assert!(!dest.exists());
+    }
+    let sibling = physical.join("elsewhere");
+    let mut args = argv(hit, "preview_argv");
+    args.extend(["--into", sibling.to_str().unwrap()]);
+    w.run(&args[1..], &[0]);
+    assert_eq!(fs::read(sibling.join("tracked")).unwrap(), b"base\n");
+}

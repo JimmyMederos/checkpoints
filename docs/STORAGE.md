@@ -55,7 +55,8 @@ As with a live plan, `--sudo-scan` can request the configured holder helper.
 
 Exit 3 and `incomplete` indicate missing evidence. Inspect `issues` and treat
 the figures as partial. Examples include a missing checkout, an incomplete
-process scan, overlapping roots or a directory crossing a mount. Additional
-walks for stored data and quarantines share a budget of two million entries
-and stop at depth 128. A failed walk contributes no partial total for that root.
+process scan, an interrupted reclaim, overlapping roots or a directory
+crossing a mount. Additional walks for stored data and quarantines share a
+budget of two million entries and stop at depth 128. A failed walk contributes
+no partial total for that root.
 The observations can change during a scan. Run a new preview before acting.

@@ -180,3 +180,39 @@ fn excessive_depth_withholds_the_entire_failed_root() {
     );
     assert!(int(v, &["available_bytes"]) > 0);
 }
+
+#[test]
+fn interrupted_reclaim_does_not_silently_disappear_from_storage() {
+    let w = World::new();
+    w.run(&["projects", "add", "."], &[0]);
+    let row = w.only();
+    if reason(&row, "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    w.run(&argv(&row, "apply_argv")[1..], &[0]);
+    let history = w.run(&["cleanup", "history"], &[0]);
+    let id = text(&array(&history, "receipts")[0], &["workspace_id"]);
+    let file = w
+        .main
+        .join(".checkpoints/workspaces")
+        .join(format!("{id}.json"));
+    let mut record = checkpoint_format::parse_json_bytes(&fs::read(&file).unwrap())
+        .unwrap()
+        .into_object()
+        .unwrap();
+    record.set("state", "reclaiming".into());
+    fs::write(
+        &file,
+        checkpoint_format::canonical_bytes(&record.into()).unwrap(),
+    )
+    .unwrap();
+    let before = snapshot(&w.base);
+    let doc = w.run(&["cleanup", "space"], &[3]);
+    assert!(
+        array(&doc, "issues").contains(&"worktrees".into()),
+        "{doc:?}"
+    );
+    assert_eq!(int(&doc, &["selectable"]), 0);
+    assert_eq!(snapshot(&w.base), before);
+}

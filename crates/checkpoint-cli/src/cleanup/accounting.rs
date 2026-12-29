@@ -7,6 +7,13 @@ use checkpoint_workspace::reclaim;
 use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::PathBuf};
 use view::number;
 
+fn in_quarantine(record: &Record) -> bool {
+    matches!(
+        record.state.as_str(),
+        registry::STATE_QUARANTINED | registry::STATE_HELD
+    )
+}
+
 fn changed() -> CliError {
     error(
         "cleanup/changed",
@@ -316,10 +323,12 @@ impl Report {
         proposed: bool,
     ) -> Result<(), CliError> {
         let Some(f) = &r.facts else {
-            if r.head.is_some() && r.ownership != "registry" {
-                return Err(changed());
+            // Only stable quarantines are counted separately. During an
+            // interrupted move we cannot infer where the bytes remain.
+            if r.record.as_ref().is_some_and(in_quarantine) {
+                return Ok(());
             }
-            return Ok(());
+            return Err(changed());
         };
         let path = Path::new(&r.path);
         let dir = PlatformRootedDir::open(path)?;
@@ -394,11 +403,7 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
         }
         stores.push(store);
         for record in &repo.records {
-            if matches!(
-                record.state.as_str(),
-                registry::STATE_QUARANTINED | registry::STATE_HELD
-            ) && report.quarantine(repo, record).is_err()
-            {
+            if in_quarantine(record) && report.quarantine(repo, record).is_err() {
                 report.issues.insert("quarantines");
             }
         }

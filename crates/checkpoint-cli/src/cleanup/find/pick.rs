@@ -5,7 +5,7 @@ use super::*;
 use crate::diff_verb::{escape_content, push_hunks};
 use checkpoint_diff::text_diff::{classify_content, diff_file_content};
 use checkpoint_format::hash_canonical;
-use checkpoint_fs::ntfs::path_within;
+use checkpoint_fs::ntfs::{path_within, real_path};
 use report::field;
 use std::path::PathBuf;
 
@@ -177,6 +177,30 @@ impl<'a> Selection<'a> {
     }
 }
 
+// Publication requires an existing, symlink-free parent. Account storage
+// can have a different physical spelling, even before its last directory
+// has been created under a symlinked XDG_STATE_HOME.
+fn in_account_history(out: &Path) -> Result<bool, CliError> {
+    let Some(state) = projects::state_dir() else {
+        return Ok(false);
+    };
+    if path_within(out, &checkpoint_fs::lexical_resolve(&state)) {
+        return Ok(true);
+    }
+    match real_path(&state) {
+        Ok(real) => Ok(path_within(out, &real)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let (parent, name) = state.parent().zip(state.file_name()).ok_or(e)?;
+            match real_path(parent) {
+                Ok(real) => Ok(path_within(out, &real.join(name))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Version {
     fn copy(&self, dest: &str) -> Result<(), CliError> {
         let out = std::path::absolute(dest)?;
@@ -184,8 +208,7 @@ impl Version {
             .iter()
             .filter_map(|k| self.row.get(k)?.as_str())
             .any(|s| path_within(&out, Path::new(s)))
-            || projects::state_dir()
-                .is_some_and(|state| path_within(&out, &checkpoint_fs::lexical_resolve(&state)))
+            || in_account_history(&out)?
         {
             return Err(error(
                 "find/destination",
