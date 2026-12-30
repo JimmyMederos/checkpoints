@@ -8,6 +8,8 @@ use checkpoint_fs::{ByteBudget, Existing, PublishOptions};
 use std::io::Read;
 use std::process::Command;
 
+pub mod detected;
+
 const MAX: u64 = 192 << 20;
 
 #[derive(Clone, Debug)]
@@ -21,6 +23,7 @@ pub struct Binary {
     // External targets need not be named "target". Keep schema-1 recovery
     // names separate from the exact source path and digest the user saw.
     external: Option<(String, String)>,
+    detected_hash: Option<String>,
 }
 
 /// A schema-1 output path, length and permission bits. Recovery must not
@@ -75,6 +78,7 @@ pub(super) fn candidate(
         device: meta.dev(),
         inode: meta.ino(),
         external: None,
+        detected_hash: None,
     })
 }
 
@@ -90,11 +94,25 @@ fn executable(header: &[u8]) -> bool {
 /// Only the bytes read from a named archive member reach gzip. Never use
 /// the archived argv or any filenames embedded in the gzip stream.
 pub fn unpack(packed: Vec<u8>, size: u64, hash: &str) -> Result<Vec<u8>, CheckpointError> {
+    unpack_member(packed, size, hash, false)
+}
+
+pub fn unpack_member(
+    packed: Vec<u8>,
+    size: u64,
+    hash: &str,
+    detected: bool,
+) -> Result<Vec<u8>, CheckpointError> {
     if !(1 << 20..=MAX).contains(&size) || packed.len() as u64 > size {
         return Err(stop("invalid size for archived output"));
     }
     let bytes = gzip(packed, true, size)?;
-    if bytes.len() as u64 != size || !executable(&bytes) || sha256_hex(&bytes) != hash {
+    let valid = if detected {
+        detected::header(&bytes)
+    } else {
+        executable(&bytes)
+    };
+    if bytes.len() as u64 != size || !valid || sha256_hex(&bytes) != hash {
         return Err(stop("archived executable did not match its receipt"));
     }
     Ok(bytes)
@@ -189,7 +207,13 @@ impl Binary {
     }
 
     pub fn planned_hash(&self) -> Option<&str> {
-        self.external.as_ref().map(|(_, hash)| hash.as_str())
+        self.detected_hash
+            .as_deref()
+            .or_else(|| self.external.as_ref().map(|(_, hash)| hash.as_str()))
+    }
+
+    pub fn detected(&self) -> bool {
+        self.detected_hash.is_some()
     }
 
     pub fn copy(
@@ -206,12 +230,17 @@ impl Binary {
             return Err(stop("executable changed since preview"));
         }
         let packed = gzip(bytes, false, self.size + (1 << 20))?;
-        // Leave room for the receipt and directory entries, even for a
-        // single binary. Never trade the original for a larger archive.
-        if packed.len() as u64 + 65536 >= self.allocated {
+        // Recovery bounds the gzip member by the logical size, even if
+        // extra blocks were reserved past EOF. Leave room for the receipt too.
+        let packed_size = packed.len() as u64;
+        if packed_size > self.size || packed_size + 65536 >= self.allocated {
             return Err(stop("insufficient compression. The original was kept"));
         }
-        let name = format!("{}.gz", self.path);
+        let name = if self.detected() {
+            detected::member_name(&self.path)
+        } else {
+            format!("{}.gz", self.path)
+        };
         if !dest
             .durable_write_noreplace(&name, &packed, Some(0o600), PublishOptions::DURABLE)?
             .dir_synced
@@ -221,7 +250,7 @@ impl Binary {
         let compressed = sha256_hex(&packed);
         drop(packed);
         let saved = read(dest, &name, self.size)?;
-        unpack(saved, self.size, &hash)?;
+        unpack_member(saved, self.size, &hash, self.detected())?;
         let allocated = dest
             .open_regular_file(&name)?
             .ok_or_else(|| stop("archive missing"))?

@@ -37,6 +37,38 @@ fn run(cwd: &Path, args: &[&str]) -> Out {
 }
 
 #[test]
+fn scoped_purge_is_documented_and_parsed_only_on_linux() {
+    let dir = scratch("purge-pick");
+    let help = run(&dir, &["help", "ws", "reclaim"]);
+    assert_eq!(help.code, 0, "{}", help.stderr);
+    assert_eq!(help.stdout.contains("--pick"), cfg!(target_os = "linux"));
+
+    // No platform may silently fall back to a store-wide purge.
+    let out = run(
+        &dir,
+        &[
+            "ws",
+            "reclaim",
+            "--stale",
+            "--purge-only",
+            "--pick",
+            "bad",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(out.code, 2, "{} {}", out.stdout, out.stderr);
+    let expected = if cfg!(target_os = "linux") {
+        "cli/usage"
+    } else {
+        "cli/unknown-flag"
+    };
+    assert!(out.stdout.contains(expected), "{}", out.stdout);
+    assert!(out.stdout.contains("--pick"), "{}", out.stdout);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+}
+
+#[test]
 fn every_command_has_a_page_behind_all_three_doors_and_asking_writes_nothing() {
     let dir = scratch("doors");
     let names = checkpoint_cli::help::command_names();

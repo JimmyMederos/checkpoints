@@ -117,7 +117,7 @@ impl Screen<'_> {
         if !self.archive_output && total.custom != 0 {
             writeln!(
                 out,
-                "{} in custom exclusions kept. Try --archive-output for Cargo binaries.",
+                "{} in custom exclusions kept. Try --archive-output for artifact review.",
                 bytes(total.custom as f64)
             )?;
         }

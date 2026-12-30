@@ -3,6 +3,7 @@
 use super::*;
 use inventory::comparison::{self, Changes};
 use view::number;
+mod integration;
 
 fn exception(r: &Row) -> Option<&'static str> {
     if r.unknown() {
@@ -103,6 +104,8 @@ pub(super) fn review(
     let mut rows = vec![];
     let mut submitted = vec![];
     let mut grouped = std::collections::BTreeMap::new();
+    let mut groups = integration::Groups::default();
+    let mut divergence = vec![];
     let mut local_count = 0;
     let mut exclusive_count = 0;
     let mut limited = 0;
@@ -128,6 +131,21 @@ pub(super) fn review(
             lines.push(format!("Commit comparison unavailable for {root:?}"));
             partial = true;
         }
+        let position = history.as_ref().and_then(|c| c.primary_vs_default).map_or(
+            Value::Null,
+            |(ahead, behind)| {
+                if ahead != 0 || behind != 0 {
+                    let name = history
+                        .as_ref()
+                        .and_then(|h| h.default_name.as_deref())
+                        .unwrap_or("origin/HEAD");
+                    divergence.push(format!(
+                        "  {root:?}  ·  Primary is {ahead} ahead, {behind} behind local {name:?}"
+                    ));
+                }
+                JsonObject::from([("ahead", number(ahead)), ("behind", number(behind))]).into()
+            },
+        );
         for why in &repo.errors {
             lines.push(format!("Check {root:?}  {why:?}"));
         }
@@ -140,6 +158,13 @@ pub(super) fn review(
                         .as_ref()
                         .map_or(Value::Null, |c| c.primary.as_str().into()),
                 ),
+                (
+                    "default_branch",
+                    history
+                        .as_ref()
+                        .map_or(Value::Null, |c| view::text(&c.default_name)),
+                ),
+                ("primary_vs_default", position),
                 (
                     "default_tip",
                     history
@@ -224,10 +249,17 @@ pub(super) fn review(
             }
             if let Some(changes) = diff.and_then(|d| d.branch_paths.as_ref()) {
                 item.set("branch_changes", paths(changes, "branch", &mut lines));
-                incomplete |= changes.partial;
+                incomplete |= changes.partial
+                    || (!changes.paths.is_empty()
+                        && diff.and_then(|d| d.changed_paths_match_tip).is_none());
             } else {
                 incomplete = true;
             }
+            row.signals.json(&mut item);
+            item.set(
+                "integration",
+                groups.add(row, history.as_ref(), diff, incomplete, &mut lines),
+            );
             if incomplete {
                 limited += 1;
                 lines.push(format!("    Partial evidence for {:?}", row.path));
@@ -260,6 +292,8 @@ pub(super) fn review(
     for (why, n) in grouped {
         result.push(format!("  {n:>5}  {why}"));
     }
+    let integration_groups = groups.render(&mut result);
+    result.extend(divergence.into_iter().take(3));
     result.extend(submitted.into_iter().take(8));
     if count > 8 {
         result.push(format!(
@@ -282,6 +316,7 @@ pub(super) fn review(
         ("schema", 1.into()),
         ("incomplete", partial.into()),
         ("batch", proposal(&plan)),
+        ("integration_groups", integration_groups),
         ("projects", Value::Array(projects)),
         ("worktrees", Value::Array(rows)),
     ]);

@@ -143,8 +143,9 @@ pub(super) fn in_place(
         return Err(changed());
     }
     let now = SystemTime::now();
+    let before = row.facts.as_ref().ok_or_else(changed)?;
     if let Some(record) = row.record.as_ref().filter(|_| marked) {
-        let judged = judge(
+        let mut judged = judge(
             &registry,
             record,
             opts.idle,
@@ -152,6 +153,9 @@ pub(super) fn in_place(
             opts.sudo_scan,
             now,
         );
+        if opts.archive_output {
+            super::archive::check_reclaim(&mut judged, opts, before);
+        }
         clear(&judged.reasons)?;
         if judged.verdict() != "candidate" {
             return Err(changed());
@@ -159,10 +163,9 @@ pub(super) fn in_place(
     } else {
         clear(&activity_checks(&registry, tree, opts.idle, opts.sudo_scan, now).1)?;
     }
-    let before = row.facts.as_ref().ok_or_else(changed)?;
     if opts.archive_output {
         let id = row.selection.as_deref().ok_or_else(changed)?;
-        return super::archive::run(project, tree, &held, id, before, opts)
+        return super::archive::run(project, tree, &held, id, before, opts, plan)
             .map(super::Outcome::Archive);
     }
     Ok(super::Outcome::Trim(
@@ -466,6 +469,7 @@ mod tests {
                 handoff: false,
                 output_only: false,
                 archive_output: false,
+                recommend: false,
             },
             false,
             false,

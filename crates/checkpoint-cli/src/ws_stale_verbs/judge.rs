@@ -1,6 +1,18 @@
 //! What a stale reclaim makes of one workspace.
 
 use super::*;
+use checkpoint_workspace::registry::{ReclaimInfo, PHASE_DELETING, PHASE_INTENT, STATE_RECLAIMING};
+
+/// Share the resume criteria with the purge-only preview. A deadline
+/// alone can refer to a live tree whose move was interrupted.
+pub(super) fn interrupted_purge(record: &Record) -> Option<&ReclaimInfo> {
+    record.reclaim.as_ref().filter(|info| {
+        record.state == STATE_RECLAIMING
+            && info.due_at.is_some()
+            && ((info.phase == PHASE_DELETING && info.delete_started)
+                || reclaim::purge_not_begun(info))
+    })
+}
 
 /// Is there something at `path`? One that cannot be looked at is no answer.
 fn there(path: &Path) -> std::io::Result<bool> {
@@ -22,6 +34,8 @@ pub(crate) fn judge(
 ) -> Judged {
     let mut judged = Judged {
         record: record.clone(),
+        #[cfg(target_os = "linux")]
+        pick: None,
         activity: None,
         idle_for: None,
         reasons: Vec::new(),
@@ -59,10 +73,7 @@ pub(crate) fn judge(
                 ),
             ));
         } else {
-            let due = checkpoint_format::parse_iso_ms_utc(&due_at).is_some_and(|due| {
-                now.duration_since(UNIX_EPOCH)
-                    .is_ok_and(|n| i64::try_from(n.as_millis()).unwrap_or(i64::MAX) >= due)
-            });
+            let due = due(&due_at, now);
             judged.stage = Some(if due { "due" } else { "quarantined" });
             judged.reasons.push(Reason::skip(
                 "ws/quarantined",
@@ -75,32 +86,26 @@ pub(crate) fn judge(
         }
         return judged;
     }
+    if let Some(info) = interrupted_purge(record) {
+        // Older versions recorded deleting before the last check (H116).
+        // Until deletion actually starts, every check must run again.
+        let (stage, message) = if info.delete_started {
+            ("finish", "the purge matched the rescue and stopped during deletion. A store-wide purge can finish it")
+        } else {
+            (
+                "due",
+                "the purge stopped before deletion. A store-wide purge repeats every check",
+            )
+        };
+        judged.stage = Some(stage);
+        judged
+            .reasons
+            .push(Reason::skip("ws/quarantined", message.into()));
+        return judged;
+    }
     let stale_info = record.reclaim.as_ref().filter(|i| i.due_at.is_some());
-    let reclaiming = record.state == "reclaiming";
-    // A purge whose content check passed and whose delete stopped part way:
-    // finished as an ordinary reclaim finishes (the timer's job too).
-    if reclaiming && stale_info.is_some_and(|i| i.phase == "deleting" && i.delete_started) {
-        judged.stage = Some("finish");
-        judged.reasons.push(Reason::skip(
-            "ws/quarantined",
-            "its purge matched the rescue and its delete stopped part way; this run finishes it"
-                .to_string(),
-        ));
-        return judged;
-    }
-    // A purge that stopped part way: purged again, every check repeated.
-    // An older binary recorded `deleting` before its last look; with no
-    // delete begun, that is a purge that stopped too (H116).
-    if reclaiming && stale_info.is_some_and(reclaim::purge_not_begun) {
-        judged.stage = Some("due");
-        judged.reasons.push(Reason::skip(
-            "ws/quarantined",
-            "a purge of it stopped part way; this run purges it again, every check repeated"
-                .to_string(),
-        ));
-        return judged;
-    }
-    let interrupted = reclaiming && stale_info.is_some_and(|i| i.phase == "intent");
+    let interrupted =
+        record.state == STATE_RECLAIMING && stale_info.is_some_and(|i| i.phase == PHASE_INTENT);
     let trash = stale_info.filter(|_| interrupted).map(|i| &i.trash_path);
     let in_trash = trash.map_or(Ok(false), |path| there(Path::new(path)));
     if let Err(err) = &in_trash {

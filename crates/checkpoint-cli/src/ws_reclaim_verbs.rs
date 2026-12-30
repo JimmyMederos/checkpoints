@@ -273,14 +273,7 @@ pub(crate) fn cmd_ws_reclaim(
     if stale {
         return crate::ws_stale_verbs::cmd_ws_reclaim_stale(parsed, stdout);
     }
-    for flag in ["idle", "grace", "released-only", "sudo-scan", "purge-only"] {
-        if parsed.flag(flag).is_some() || parsed.flag_bool(flag) {
-            return Err(usage(
-                &format!("--{flag} goes with --stale"),
-                format!("--{flag}"),
-            ));
-        }
-    }
+    crate::ws_stale_verbs::reject_stale_flags(parsed)?;
     let selector = one_selector(parsed, "reclaim")?;
     let dry_run = parsed.flag_bool("dry-run");
     if move_back {

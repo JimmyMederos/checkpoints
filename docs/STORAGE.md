@@ -18,6 +18,22 @@ figures together. Both include trees that still require explicit owner handoff.
 No selection, approval, purge or archive happens here. Inspect the live
 [cleanup plan](CLEANUP-PLAN.md) before making changes.
 
+## Check a budget and measure the outcome
+
+`ckpt cleanup space --budget 5368709120` checks the measured categories
+against 5 GiB on each device. Supply a positive integer in bytes.
+`filesystems[].budget` reports `limit_bytes`, `measured_over_bytes` and
+`status`. A partial inventory can show `over`. Otherwise it returns `unknown`
+until a complete scan can confirm `within`. This is an advisory threshold.
+It changes no policy, schedule or retention period.
+
+After an approved cleanup, compare `filesystems[].change_bytes` (free
+space gained) with `stores[].change_bytes` (allocation added to a project
+store). These signed measurements cover the entire run, including other
+writers. Store totals include metadata files. A missing measurement is
+null. A newly created store starts at zero. Check archive receipts for
+the actual size of compressed copies, which live outside the store.
+
 ## Read the numbers
 
 - The measured total counts allocated blocks of regular files with a single
@@ -41,6 +57,29 @@ No selection, approval, purge or archive happens here. Inspect the live
   a later, separate purge. Existing quarantine contents, external builds,
   checkpoint history and archives contribute no forecast savings.
 
+## What a shared store can save
+
+The **After deduplication** line prices the proposed batch a second way.
+Checkpoints reads and hashes its regular files. It counts identical content
+once per destination store, even across branches, filenames and worktrees.
+It then verifies matching objects in that store before subtracting their
+size. Two independent stores on one device each need their own copy.
+No file contents or hashes appear in the report.
+
+For example, three clean worktrees each containing an identical 10 MiB file
+need 30 MiB under the full-copy assumption. They need 10 MiB of new payload
+in an empty shared store, or none if the file already exists there. The
+originals remain in quarantine until a separate purge. Keep headroom for
+full copies and metadata. A zero payload estimate still requires room for
+manifests, receipts and other bookkeeping.
+
+This extra pass covers at most 250,000 file and link names and 2 GiB of
+logical data across the proposed batch. It allows 64 MiB per regular file
+and walks up to 250,000 entries and depth 128 per worktree. A failed read,
+changed measurement, damaged matching object or exceeded limit withholds
+the deduplicated projection for the whole batch. The full-copy figures
+remain available for measured trees. No estimate approves a cleanup.
+
 ## For agents
 
 The schema 1 JSON response has one entry per observed device in
@@ -52,6 +91,14 @@ observed roots are absent. Each device's `estimated_net_now_bytes`,
 `batch` object has the same fields for the proposal. Top-level `selectable`
 and `batch.count` give the respective counts. The idle default is 24 hours.
 As with a live plan, `--sudo-scan` can request the configured holder helper.
+
+Each device also has `batch.dedup`. When its `status` is `complete`,
+subtract `reused_in_batch_bytes` from the batch's `rescue_cost_logical_bytes`
+to obtain `distinct_payload_bytes`. Subtract `reused_from_store_bytes` once
+to obtain `incremental_payload_bytes`. The two net fields inside `dedup`
+use that incremental cost. Check `batch.initial_save_unpriced` and the
+overall inspection status separately. On failure `status` is `unavailable`,
+the nested estimates are absent and `issues` includes `batch_dedup`.
 
 Exit 3 and `incomplete` indicate missing evidence. Inspect `issues` and treat
 the figures as partial. Examples include a missing checkout, an incomplete

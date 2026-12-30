@@ -1,7 +1,11 @@
 //! Live, advisory evidence only. A commit can be exclusive to a linked
 //! checkout here and still be reachable via other refs or a squash merge.
-use super::{discovery::oid, evidence, Project};
+use super::{
+    discovery::{oid, origin_default, Snapshots},
+    evidence, Project,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 const LIMIT: usize = 128;
 
@@ -62,11 +66,17 @@ pub struct Difference {
     pub commits: Vec<String>,
     pub truncated: bool,
     pub branch_paths: Option<Changes>,
+    pub fork: Option<String>,
+    /// Only measured for a complete, non-empty list of branch changes.
+    pub changed_paths_match_tip: Option<bool>,
 }
 
 pub struct Comparison {
     pub primary: String,
     pub default: Option<String>,
+    pub default_name: Option<String>,
+    pub primary_vs_default: Option<(u64, u64)>,
+    pub snapshots: Snapshots,
     pub differences: BTreeMap<String, Difference>,
 }
 
@@ -96,13 +106,34 @@ pub fn compare(project: &Project, heads: &[&str]) -> Option<Comparison> {
     if !oid(&primary) {
         return None;
     }
-    let default = super::discovery::origin_default(project)
-        .ok()?
-        .map(|(_, id)| id);
+    let origin = origin_default(project).ok()?;
+    let snapshots = Snapshots::read_at(project, heads, &primary, origin.clone());
+    let (default_name, default) = origin.unzip();
+    let primary_vs_default = default.as_deref().and_then(|tip| {
+        if tip == primary {
+            return Some((0, 0));
+        }
+        let range = format!("{primary}...{tip}");
+        let out = run(&[
+            "rev-list",
+            "--count",
+            "--left-right",
+            "--max-count=65537",
+            &range,
+            "--",
+        ])?;
+        let (ahead, behind) = out.trim().split_once('\t')?;
+        let ahead = ahead.parse::<u64>().ok()?;
+        let behind = behind.parse::<u64>().ok()?;
+        (ahead.checked_add(behind)? <= 65536).then_some((ahead, behind))
+    });
     if heads.is_empty() {
         return Some(Comparison {
             primary,
             default,
+            default_name,
+            primary_vs_default,
+            snapshots,
             differences: BTreeMap::new(),
         });
     }
@@ -146,16 +177,36 @@ pub fn compare(project: &Project, heads: &[&str]) -> Option<Comparison> {
     }
     let base = default.as_deref().unwrap_or(&primary);
     for (head, diff) in &mut differences {
-        diff.branch_paths = branch_paths(project, base, head);
+        // A positive hit in the bounded history already proves which
+        // merge base to use. A miss must still ask Git.
+        if head == base || snapshots.default_branch(head).is_some_and(|d| d.ancestor) {
+            diff.fork = Some(head.clone());
+            diff.branch_paths = Some(Changes::default());
+            continue;
+        }
+        if let Some((fork, changes)) = branch_paths(project, base, head) {
+            if !changes.partial && !changes.paths.is_empty() {
+                diff.changed_paths_match_tip = if fork == base {
+                    Some(false)
+                } else {
+                    paths_match(project, base, head, &changes)
+                };
+            }
+            diff.fork = Some(fork);
+            diff.branch_paths = Some(changes);
+        }
     }
     Some(Comparison {
         primary,
         default,
+        default_name,
+        primary_vs_default,
+        snapshots,
         differences,
     })
 }
 
-fn branch_paths(project: &Project, base: &str, head: &str) -> Option<Changes> {
+fn branch_paths(project: &Project, base: &str, head: &str) -> Option<(String, Changes)> {
     let out = evidence::run(&project.dir, &["merge-base", "--all", base, head]).ok()?;
     let fork = std::str::from_utf8(&out).ok()?.trim();
     if !oid(fork) {
@@ -163,7 +214,7 @@ fn branch_paths(project: &Project, base: &str, head: &str) -> Option<Changes> {
     }
     let mut result = Changes::default();
     if fork == head {
-        return Some(result);
+        return Some((fork.to_owned(), result));
     }
     let out = evidence::run(
         &project.dir,
@@ -172,6 +223,7 @@ fn branch_paths(project: &Project, base: &str, head: &str) -> Option<Changes> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=none",
             "--no-commit-id",
             "--name-status",
             "-r",
@@ -193,5 +245,47 @@ fn branch_paths(project: &Project, base: &str, head: &str) -> Option<Changes> {
         };
         result.add(kind, fields.next()?);
     }
-    Some(result)
+    Some((fork.to_owned(), result))
+}
+
+// A squash can carry every changed path without ever reproducing the whole
+// topic tree. Compare both tips, including mode changes, deletions and type
+// changes. Keep names out of argv and avoid Git pathspec interpretation.
+fn paths_match(project: &Project, base: &str, head: &str, changes: &Changes) -> Option<bool> {
+    let out = evidence::run(
+        &project.dir,
+        &[
+            "diff-tree",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            head,
+            base,
+            "--",
+        ],
+    )
+    .ok()?;
+    let paths = changes
+        .paths
+        .iter()
+        .map(|(_, name)| Path::new(name))
+        .collect::<BTreeSet<_>>();
+    // File-to-directory transitions can appear as changes to different
+    // path names. Reject differences at a parent or below a removed path.
+    let parents = paths
+        .iter()
+        .flat_map(|p| p.ancestors().skip(1))
+        .collect::<BTreeSet<_>>();
+    for name in std::str::from_utf8(&out).ok()?.split_terminator('\0') {
+        let path = Path::new(name);
+        if parents.contains(path) || path.ancestors().any(|p| paths.contains(p)) {
+            return Some(false);
+        }
+    }
+    Some(true)
 }

@@ -147,6 +147,8 @@ fn every_flag_a_commands_source_reads_is_on_that_commands_page() {
             &["ws save", "ws reclaim"],
         ),
         (include_str!("../ws_stale_verbs.rs"), &["ws reclaim"]),
+        #[cfg(target_os = "linux")]
+        (include_str!("../ws_stale_verbs/purge.rs"), &["ws reclaim"]),
         (include_str!("../ws_stale_verbs/run.rs"), &["ws run"]),
         (
             include_str!("../ws_registry_verbs.rs"),

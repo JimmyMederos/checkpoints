@@ -108,6 +108,10 @@ fn mutating_commands_preview_or_refuse_without_writing() {
             Preview("dry_run", true),
         ),
         (
+            &["ws", "reclaim", "--stale", "--purge-only", "--dry-run"],
+            Preview("dry_run", true),
+        ),
+        (
             &["ws", "reclaim", "ready", "--dry-run"],
             Preview("dry_run", true),
         ),
@@ -145,7 +149,6 @@ fn mutating_commands_preview_or_refuse_without_writing() {
         &["restore-files", "main", "--dry-run", "--yes"],
         &["ws", "reclaim", "ready", "--dry-run", "--yes"],
         &["ws", "reclaim", "--stale", "--dry-run", "--yes"],
-        &["ws", "reclaim", "--stale", "--purge-only", "--dry-run"],
         &["ws", "reclaim", "ready", "--purge-only", "--yes"],
         &["ws", "reclaim", "ready", "--released-only", "--yes"],
         &["ws", "reclaim", "ready", "--idle", "24h", "--dry-run"],

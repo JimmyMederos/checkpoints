@@ -68,8 +68,7 @@ pub(super) fn origin_default(project: &Project) -> Result<Option<(String, String
 }
 
 impl DefaultBranch {
-    fn read(project: &Project, heads: &BTreeSet<&str>) -> Option<Self> {
-        let (name, tip) = origin_default(project).ok()??;
+    fn read(project: &Project, heads: &BTreeSet<&str>, (name, tip): (String, String)) -> Self {
         let ancestors = evidence::run(&project.dir, &["rev-list", "-n", "65536", &tip, "--"])
             .ok()
             .and_then(|b| String::from_utf8(b).ok())
@@ -78,18 +77,34 @@ impl DefaultBranch {
             .filter(|h| heads.contains(h))
             .map(str::to_owned)
             .collect();
-        Some(Self {
+        Self {
             name,
             tip,
             ancestors,
             trees: BTreeMap::new(),
-        })
+        }
     }
 }
 
 impl Snapshots {
     /// A missing comparison means unavailable evidence, never a negative proof.
     pub fn read(project: &Project, heads: &[&str]) -> Self {
+        Self::read_at(
+            project,
+            heads,
+            "HEAD",
+            origin_default(project).ok().flatten(),
+        )
+    }
+
+    // Live review already resolved the refs. Keep history and tree
+    // comparisons on the same tips if a branch moves during inspection.
+    pub(super) fn read_at(
+        project: &Project,
+        heads: &[&str],
+        primary: &str,
+        default: Option<(String, String)>,
+    ) -> Self {
         let mut result = Self::default();
         let valid: BTreeSet<_> = heads.iter().copied().filter(|s| oid(s)).collect();
         if valid.is_empty() {
@@ -114,8 +129,8 @@ impl Snapshots {
                 }
             }
         };
-        history("HEAD", &mut result.main);
-        result.default = DefaultBranch::read(project, &valid);
+        history(primary, &mut result.main);
+        result.default = default.map(|d| DefaultBranch::read(project, &valid, d));
         if let Some(branch) = &mut result.default {
             history(&branch.tip, &mut branch.trees);
         }

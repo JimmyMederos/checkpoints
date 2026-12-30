@@ -55,6 +55,37 @@ on the account invalidates old plans. When offline status detects a change
 it withholds affected rows and reports incomplete data. Refresh before
 relying on totals. Session task text and IDs stay out of the report.
 
+## One approval for recoverable actions
+
+On Linux, start with `ckpt cleanup recommend` across registered projects
+or give one or more project paths. The preview lists every proposed action
+and file. Review the owner handoffs and stop writers before approving.
+
+- Quarantine saves a clean, merged worktree with no exclusions. Space for
+  the original tree stays occupied until a separate purge. Inspect
+  [storage estimates](STORAGE.md) first.
+- Archive keeps the checkout and removes only the listed build artifacts,
+  after verifying smaller private copies. Check for files you need in
+  place. Rebuilding may be necessary. The combined proposal skips observed
+  local edits outside excluded output and open PRs in the supplied context.
+- No worktree gets both actions. This proposal cannot run an unarchived
+  trim, a purge or a scheduled cleanup. For exceptions, use `cleanup plan`
+  and [review branch integration](INTEGRATION.md).
+
+Use `ckpt cleanup recommend -i` to review in a terminal. Type `yes`, or
+`handoff yes` when prompted if you own every listed workspace. Anything
+else cancels. To choose fewer trees, cancel and review them individually
+with `cleanup -i` or `cleanup -i --archive-output`.
+
+For an agent, `ckpt cleanup recommend --json` returns `actions`, the number
+of `handoffs` and, for a nonempty proposal, `pick` and `apply_argv`.
+Inspect `incomplete` and the unresolved worktrees first. Keep paths private.
+Obtain explicit approval of the precise list and any handoffs before
+running the argument array. A fresh scan must reproduce the approved
+list. A stale selection stops before the first action. Each action then
+rechecks its own conditions under lock. A later refusal leaves earlier
+actions in place. Check the returned receipts and `cleanup history`.
+
 ## Review a batch on Linux
 
 Run `ckpt cleanup review` for registered projects or `ckpt cleanup review .`
@@ -254,14 +285,25 @@ tree. The usual activity, Git, ownership and exclusion checks still apply.
 Only detected roots with measurable output qualify. A custom exclusion
 never grants permission. The summary separates its size from detected output.
 
-## Archive excluded Cargo executables
+## Archive individual build artifacts
 
 ```sh
 ckpt cleanup --archive-output .       # read-only preview
 ckpt cleanup -i --archive-output .    # select and review exact files
 ```
 
-This Linux mode is for worktrees where a custom `.ckptignore` excludes
+On Linux, under automatically detected output roots, this mode looks for
+Git-ignored, single-link files with recognized ELF, static library, Rust
+metadata or WebAssembly headers. It lists up to 32 large files per tree,
+each 1–192 MiB and together at most 512 MiB of logical input. It hashes
+the selected contents during preview. Directory names alone cannot select
+files. Other files and directory structure stay in place.
+
+This narrow archival action can leave unpushed commits in place. They
+still block worktree cleanup and `--output-only`. Staged changes, active
+claims, unresolved activity and incomplete inspections remain blockers.
+
+A separate rule applies when a custom `.ckptignore` excludes
 `target/` and little remains of a Cargo build. A custom rule alone never
 authorizes deletion. The scan requires a tracked, regular `Cargo.toml`,
 one excluded root named `target` and a positive Git ignore check for every
@@ -303,7 +345,9 @@ For manual recovery, `ckpt cleanup history .` shows the archive directory under
 `$XDG_STATE_HOME/ckpt`, defaulting to `~/.local/state/ckpt`. Each run
 creates a private folder for each selected tree. Open its `manifest.json`
 to check the original worktree, paths, SHA-256 hashes and Unix modes.
-From that folder, recover copies with standard gzip.
+For schema 2, `gzip` names a flat compressed member for each `source`.
+Use `cleanup recover` to recreate their directory structure. For schema 1
+you can also recover copies from that folder with standard gzip.
 
 ```sh
 gzip -dkr target                      # keep the .gz files
@@ -557,7 +601,10 @@ ID and an unused destination. A split rescue needs all its parts. After
 purge, use the printed `ckpt ws restore ... --dry-run` and review it first.
 
 Quarantine lasts at least 24 hours. Passing the deadline alone does nothing.
-A separately configured stale sweep can purge eligible trees.
+A separately configured stale sweep can purge eligible trees. For one
+due tree, start with `purge_preview_argv` from history. To select several
+or extend the minimum age, [preview specific quarantines](CLI.md#review-and-purge-specific-quarantines-on-linux).
+Keep `--pick` when confirming.
 `ckpt ws reclaim --stale --purge-only --yes` acts on **all due quarantines
 in that store**. Inspect `ckpt ws reclaim --stale --dry-run` first.
 A purge compares against the rescue and can hold a changed tree for review.

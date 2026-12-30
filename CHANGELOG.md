@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- On Linux, `ckpt cleanup recommend` previews clean quarantines and
+  verified archives of individual build artifacts for one approval.
+  Recover archived files in a fresh directory with `ckpt cleanup recover`.
+- `cleanup review` separates primary and default history, matching changes
+  and reported PRs. `cleanup space` estimates shared rescue payload and
+  checks per-device budgets. Apply reports measured store growth.
+- Preview a scoped Linux purge with
+  `ckpt ws reclaim --stale --purge-only --dry-run`. Keep `--pick` to
+  limit confirmation to specific due quarantines.
+
 - On Linux, `ckpt cleanup review` lists local paths, branch changes and
   commits exclusive to a linked worktree. In the terminal reviewer,
   `batch` marks clean, merged trees for explicit review and owner handoff.

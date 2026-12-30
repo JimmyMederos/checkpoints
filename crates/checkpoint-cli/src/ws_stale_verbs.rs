@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ckpt ws reclaim --stale (--dry-run | --yes) [--idle <age>] [--grace <age>]
-//!                 [--released-only] [--sudo-scan] [--purge-only]
+//!                 [--released-only] [--sudo-scan] [--purge-only [--pick ID,...]]
 //!                 [--store <dir>] [--json]
 //! ckpt ws reclaim <name|id|path> --move-back [--store <dir>] [--json]
 //! ```
@@ -44,6 +44,10 @@ use crate::store::{resolve_store, CliError};
 
 mod judge;
 mod on_windows;
+#[cfg(target_os = "linux")]
+mod purge;
+#[cfg(target_os = "linux")]
+pub(crate) use purge::due_selection;
 mod run;
 #[cfg(target_os = "linux")]
 pub(crate) use judge::activity_checks;
@@ -72,6 +76,25 @@ fn usage(message: &str, got: String) -> CliError {
         JsonObject::from([("got", JsonValue::from(got))]),
     )
     .into()
+}
+
+pub(crate) fn reject_stale_flags(parsed: &ParsedArgs) -> Result<(), CliError> {
+    for flag in [
+        "idle",
+        "grace",
+        "released-only",
+        "sudo-scan",
+        "purge-only",
+        "pick",
+    ] {
+        if parsed.flag(flag).is_some() || parsed.flag_bool(flag) {
+            return Err(usage(
+                &format!("--{flag} goes with --stale"),
+                format!("--{flag}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn count(value: u64) -> JsonValue {
@@ -130,9 +153,18 @@ impl Reason {
     }
 }
 
+fn due(due_at: &str, now: SystemTime) -> bool {
+    checkpoint_format::parse_iso_ms_utc(due_at).is_some_and(|due| {
+        now.duration_since(UNIX_EPOCH)
+            .is_ok_and(|n| i64::try_from(n.as_millis()).unwrap_or(i64::MAX) >= due)
+    })
+}
+
 /// One workspace, judged.
 pub(crate) struct Judged {
     record: Record,
+    #[cfg(target_os = "linux")]
+    pick: Option<purge::Pick>,
     pub(crate) activity: Option<Activity>,
     pub(crate) idle_for: Option<Duration>,
     pub(crate) reasons: Vec<Reason>,
@@ -169,10 +201,17 @@ pub(crate) fn cmd_ws_reclaim_stale(
     parsed: &ParsedArgs,
     stdout: &mut impl Write,
 ) -> Result<i32, CliError> {
-    if parsed.positional.len() > 1 {
+    if parsed.positional.len() > 1 || !parsed.rest.is_empty() {
         return Err(usage(
             "ws reclaim --stale looks at every workspace and takes no name",
-            parsed.positional[1..].join(" "),
+            parsed
+                .positional
+                .iter()
+                .skip(1)
+                .chain(&parsed.rest)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" "),
         ));
     }
     // A stale reclaim never keeps a branch: a linked worktree with unpushed
@@ -185,12 +224,20 @@ pub(crate) fn cmd_ws_reclaim_stale(
             "--keep-branch".to_string(),
         ));
     }
-    let dry_run = parsed.flag_bool("dry-run");
     let yes = parsed.flag_bool("yes");
     let purge_only = parsed.flag_bool("purge-only");
-    if purge_only && !yes {
+    #[cfg(target_os = "linux")]
+    let picks = purge::parse(parsed, purge_only)?;
+    #[cfg(target_os = "linux")]
+    let targeted = picks.is_some();
+    // On other platforms the command's flag allowlist rejects --pick
+    // before dispatch, so only a store-wide purge can reach this point.
+    #[cfg(not(target_os = "linux"))]
+    let targeted = false;
+    let dry_run = parsed.flag_bool("dry-run") || (targeted && !yes);
+    if purge_only && !yes && !(dry_run && cfg!(target_os = "linux")) {
         return Err(usage(
-            "--purge-only goes with --stale --yes",
+            "--purge-only needs --yes or, on Linux, --dry-run",
             "--purge-only".to_string(),
         ));
     }
@@ -228,12 +275,43 @@ pub(crate) fn cmd_ws_reclaim_stale(
     let judged: Vec<Judged> = listing
         .records
         .iter()
+        .filter(|record| {
+            // No live inventory (or activity scan) for targeted purges or
+            // their preview. Preserve the full report of the legacy sweep.
+            !purge_only
+                || (yes && !targeted)
+                || matches!(record.state.as_str(), STATE_QUARANTINED | STATE_HELD)
+                || judge::interrupted_purge(record).is_some()
+        })
         .map(|record| judge(&registry, record, idle, released_only, sudo_scan, now))
         .collect();
+    #[cfg(target_os = "linux")]
+    let judged = if purge_only {
+        purge::review(
+            &opened.root,
+            judged,
+            picks,
+            parsed.flag("grace").map(|_| grace),
+            now,
+            sudo_scan,
+            !yes,
+        )?
+    } else {
+        judged
+    };
     let cannot_tell =
         !listing.damaged.is_empty() || judged.iter().any(|j| j.verdict() == "cannot_tell");
     let mut doc = stale_json(&judged, idle, released_only, listing.damaged.len());
     let mut lines = stale_lines(&judged, idle, listing.damaged.len(), !yes);
+    if purge_only {
+        if let JsonValue::Object(o) = &mut doc {
+            o.set("purge_only", true.into());
+            o.set("targeted", targeted.into());
+        }
+        if !yes {
+            lines.push("With --yes, keep --pick to purge only the selected quarantines. Omitting --pick authorizes the entire store.".into());
+        }
+    }
     let mut uninspected = judged.iter().any(|j| {
         j.activity
             .as_ref()
@@ -279,6 +357,8 @@ pub(crate) fn cmd_ws_reclaim_stale(
             Some(blocker) => Err(blocker.refuse("It was left as it is")),
             None => crate::ws_reclaim_lock::hold_judged(&registry, &j.record),
         };
+        #[cfg(target_os = "linux")]
+        let held = held.and_then(|lock| purge::recheck(&registry, j).map(|()| lock));
         let result = match held {
             Err(err) => Err(err),
             Ok(_lock) => {
@@ -323,7 +403,8 @@ pub(crate) fn cmd_ws_reclaim_stale(
             }
         };
         let (row, line, unknown) = record_action_outcome(&name, action, result);
-        any_unknown |= unknown;
+        any_unknown |= unknown
+            || (targeted && row.get("result").and_then(JsonValue::as_str) != Some("purged"));
         uninspected |= row.contains_key(activity::UNINSPECTABLE);
         lines.push(line);
         actions.push(JsonValue::Object(row));
@@ -538,6 +619,11 @@ fn stale_json(judged: &[Judged], idle: Duration, released_only: bool, damaged: u
         let mut o = JsonObject::new();
         o.set("workspace", JsonValue::Object(public_record(&j.record)));
         o.set("verdict", JsonValue::from(j.verdict()));
+        #[cfg(target_os = "linux")]
+        if let Some(pick) = &j.pick {
+            o.set("purge_selection", pick.id.as_str().into());
+            o.set("purge_argv", crate::ws_sudo_scan::strings_json(&pick.argv));
+        }
         o.set(
             "reasons",
             JsonValue::Array(
@@ -685,6 +771,10 @@ fn stale_lines(
                     _ => "????",
                 };
                 lines.push(format!("  {label}  {}{released}{quiet}", r.name));
+                #[cfg(target_os = "linux")]
+                if let Some(pick) = j.pick.as_ref().filter(|_| only_looking) {
+                    lines.push(format!("          --pick {}", pick.id));
+                }
                 for reason in &j.reasons {
                     lines.push(format!("          {}: {}", reason.code, reason.message));
                 }

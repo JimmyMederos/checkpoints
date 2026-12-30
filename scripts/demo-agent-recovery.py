@@ -137,6 +137,11 @@ def demo():
         costs = cli("cleanup", "space", "--idle", "0s")
         check(costs["batch"]["count"] == 2 and sum(v["batch"]["rescue_cost_logical_bytes"]
               for v in costs["filesystems"]) == proposed["rescue_logical_bytes"], costs)
+        # Both clean copies have identical contents already saved with the spare.
+        dedup = costs["filesystems"][0]["batch"]["dedup"]
+        check(dedup["status"] == "complete" and dedup["incremental_payload_bytes"] == 0
+              and dedup["reused_in_batch_bytes"] == dedup["reused_from_store_bytes"]
+              == proposed["rescue_logical_bytes"] // 2 > 0, costs)
         apply = ("cleanup", "apply", *proposed["selections"], "--idle", "0s", "--yes")
         check(cli(*apply, code=1)["code"] == "cleanup/handoff-required", "owner bypass")
         late = clean[1] / "draft"
@@ -145,13 +150,42 @@ def demo():
               and all(t.exists() for t in clean), "stale batch wrote before refusal")
         fresh = cli("cleanup", "review", "--idle", "0s")["batch"]
         check(fresh["count"] == 1, fresh)
-        done, = cli("cleanup", "apply", *fresh["selections"], "--idle", "0s",
-                    "--yes", "--handoff")["actions"]
+        print("6  Checked shared storage costs and refused a stale batch before moving either tree.")
+
+        # Keep an unpushed commit. Only its individual build artifact can move.
+        local = clean[1]
+        run("git", "add", late.name, cwd=local)
+        run("git", "-c", "user.name=Demo", "-c", "user.email=demo@example.invalid",
+            "commit", "-qm", "local work", cwd=local)
+        head = run("git", "rev-parse", "HEAD", cwd=local)
+        artifact = local / "target/tool"
+        artifact.parent.mkdir()
+        (artifact.parent / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        binary = Path("/usr/bin/true").read_bytes() + b"x" * (2 << 20)
+        artifact.write_bytes(binary)
+        artifact.chmod(0o755)
+        recommend = ("cleanup", "recommend", "--idle", "0s")
+        mixed = cli(*recommend)
+        check({Path(r["path"]): r["action"] for r in mixed["actions"]}
+              == {clean[0]: "quarantine", local: "archive_output"}, mixed)
+        binary = binary[:-1] + b"y"
+        artifact.write_bytes(binary)
+        check(cli(*mixed["apply_argv"][1:], code=1)["code"] == "cleanup/changed" and
+              artifact.read_bytes() == binary and clean[0].exists(), "stale recommendation wrote")
+        current = cli(*recommend)
+        check(current["pick"] != mixed["pick"], "changed artifact kept approval")
+        actions = cli(*current["apply_argv"][1:])["actions"]
+        done, = [r for r in actions if r["result"] == "quarantined"]
+        archive, = [r for r in actions if r["result"] == "output_archived"]
+        check(not artifact.exists() and run("git", "rev-parse", "HEAD", cwd=local) == head, archive)
+        dest = base / "recovered build"
+        cli(*archive["recovery_argv"][1:-1], dest)
+        check((dest / "target/tool").read_bytes() == binary, "artifact recovery mismatch")
         check(done["result"] == "quarantined" and not clean[0].exists()
               and late.read_text() == "don't move" and (extra / ".env").read_text() == "private", done)
         cli(*done["move_back_argv"][1:])
         check((clean[0] / "parser.py").read_text() == "original", "move back failed")
-        print("6  Reviewed the batch and storage together. An ignored setting and late edit stayed put.")
+        print("7  Recovered a build and moved a worktree back. Local work and ignored settings survived.")
         print(json.dumps({"fixture_net_bytes_before_restore": before - after,
                           "checkpoint_store_bytes": saved,
                           "private_state_bytes": allocated(state),

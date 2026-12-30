@@ -1816,21 +1816,22 @@ overlap. Apply returns `filesystems` with measured `available_before`,
 `available_after` and signed `change_bytes` (null for unknown). Concurrent
 activity affects these readings. Output-only success is `output_removed`.
 
-Use `--archive-output` on both preview and apply to [archive excluded
-Cargo executables](CLEANUP-PLAN.md#archive-excluded-cargo-executables).
+Use `--archive-output` on both preview and apply to [archive individual
+build artifacts](CLEANUP-PLAN.md#archive-individual-build-artifacts).
 Check `archive_output`, `evidence.archive_files` and
 `evidence.archive_input_bytes`. The total `selectable_archive_input_bytes`
 counts allocated input blocks before compression. The project field
 `archive_directory` names the private archive root in this mode and in
 history when it exists. Successful actions return `output_archived` and
 an `archive` object matching the stored manifest. Each file includes
-`source`, `gzip`, `sha256`, `mode`, sizes and `unpack_argv` for recovering
-a copy in the private folder. The original worktree is never the unpack
+`source`, `gzip`, `sha256`, `mode` and sizes. Use `recovery_argv` with a
+fresh destination. Schema 1 also includes `unpack_argv` for a private
+copy. Schema 2 uses flat member names for detected artifacts. The original worktree is never the unpack
 destination. The archive location is bound to the selection. Use the
 same state directory when reviewing, applying and looking up archives.
 
 On Linux an optional `--context <absolute-file>` for plan, interactive
-review and apply supplies [session and pull request observations](CLEANUP-PLAN.md#agent-and-pull-request-context)
+review, recommend and apply supplies [session and pull request observations](CLEANUP-PLAN.md#agent-and-pull-request-context)
 for one project. Each plan row reports `agent`, `session_state` and
 `pull_requests`. External observations cannot authorize a cleanup.
 
@@ -2082,6 +2083,40 @@ schema 1 again, and nothing is left to read as an earlier boot's after a
 restart). A refusal (`ws/not-ready`) changes nothing, the session included.
 Any other session whose end cannot be told (another installation's,
 Linux's, one whose runner cannot be asked about) is left as it is.
+
+### Review and purge specific quarantines on Linux
+
+First review the due workspaces. Adding `--grace 7d` to this preview asks
+for at least seven days from the start of each quarantine, even if the
+recorded due date is earlier. A shorter age never advances a recorded
+deadline. This additional limit only applies to this invocation.
+
+```sh
+ckpt ws reclaim --stale --purge-only --dry-run --grace 7d
+ckpt ws reclaim --stale --purge-only --pick ID1,ID2 --grace 7d --dry-run
+ckpt ws reclaim --stale --purge-only --pick ID1,ID2 --grace 7d --yes
+```
+
+Replace the placeholders with full selection IDs printed beside due
+quarantines. With `--json` use `workspaces[].purge_selection` or inspect
+the individual `purge_argv` array before running it. **Keep `--pick` when
+adding `--yes`. Omitting it authorizes a store-wide purge.** A selected
+run without `--yes` is read-only.
+
+Each ID identifies the store and that specific quarantine record, including
+the rescue and deadline. Use the same optional minimum age for preview and
+apply. A missing or stale ID refuses the set before any purge starts.
+Held, pending and interrupted operations have no selection ID. The
+store-wide command can also resume interrupted purges.
+
+After checking the set, each selected purge independently rechecks the record
+under its lock and runs the usual activity, rescue and content checks. A
+later failure does not roll back an earlier purge. A selected run returns
+exit 3 if any requested purge was refused or held. Inspect `actions` and
+run a fresh preview before retrying. Purging ends the move-back option.
+The rescue remains subject to the existing retention policy.
+
+### Store-wide stale reclaim
 
 `ckpt ws reclaim --stale --dry-run` judges every registered workspace and
 writes nothing. Each row's `verdict` is `candidate`, `skip`, `cannot_tell`,

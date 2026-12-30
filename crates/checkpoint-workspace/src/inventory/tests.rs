@@ -297,6 +297,37 @@ fn archive_removal_rechecks_the_original_and_the_verified_copy() {
 }
 
 #[test]
+fn overallocated_incompressible_output_leaves_no_unusable_archive_member() {
+    let w = World::new();
+    let file = w.output().join("lib.a");
+    let mut bytes = vec![0; 1 << 20];
+    let mut seed = 123456789u32;
+    for chunk in bytes.as_chunks_mut::<4>().0 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        chunk.copy_from_slice(&seed.to_le_bytes());
+    }
+    bytes[..8].copy_from_slice(b"!<arch>\n");
+    fs::write(&file, &bytes).unwrap();
+    let mut artifact = inspect_archives(&w.project, &w.tree)
+        .unwrap()
+        .binaries
+        .pop()
+        .unwrap();
+    // Simulate a linker that reserved extra blocks past EOF.
+    artifact.allocated = 2 * artifact.size;
+    let root = PlatformRootedDir::open(&w.tree).unwrap();
+    let dest = PlatformRootedDir::open(&w.base)
+        .unwrap()
+        .create_private_child_root("archive")
+        .unwrap();
+    assert!(artifact.copy(&root, &dest).is_err());
+    assert_eq!(fs::read_dir(w.base.join("archive")).unwrap().count(), 0);
+    assert!(fs::read(&file).unwrap() == bytes);
+}
+
+#[test]
 fn hard_links_sparse_files_and_symlinks_do_not_inflate_output() {
     let w = World::new();
     let root = w.output();

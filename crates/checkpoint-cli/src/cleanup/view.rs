@@ -203,8 +203,8 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
         ("in_progress", number(pending as u64)),
     ]);
     let mut title = if opts.archive_output {
-        format!("Archive Cargo output  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} in custom exclusions\nReleased {ready}  ·  Needs handoff {handoff}  ·  Keep {keep}  ·  Unknown {unknown}  ·  In progress {pending}",
-            checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.custom as f64))
+        format!("Archive build artifacts  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} detected output  ·  {} in custom exclusions\nReleased {ready}  ·  Needs handoff {handoff}  ·  Keep {keep}  ·  Unknown {unknown}  ·  In progress {pending}",
+            checkpoint_workspace::activity::age(opts.idle), totals.measured, bytes(totals.output as f64), bytes(totals.custom as f64))
     } else {
         format!(
         "Worktree cleanup  ·  preview  ·  minimum idle {}\nMeasured {}  ·  {} allocated  ·  {} detected output\nReleased {} ({} output)  ·  Needs handoff {} ({} output)  ·  Keep {}  ·  Unknown {}  ·  In progress {}",
@@ -222,7 +222,7 @@ fn summary(plan: &Plan, totals: &Totals, opts: Options) -> (JsonObject, String) 
         title.push_str(&format!("\nArchive only  ·  {} before compression across selectable trees. Verify gzip copies before removing originals. Worktrees stay in place.",bytes(totals.archive as f64)));
     } else if totals.custom > 0 {
         title.push_str(&format!(
-            "\n{} in custom exclusions kept. Preview eligible Cargo binaries with --archive-output.",
+            "\n{} in custom exclusions kept. Preview eligible artifacts with --archive-output.",
             bytes(totals.custom as f64)
         ));
     }
@@ -348,6 +348,29 @@ pub(super) fn report(plan: &Plan, opts: Options, history: bool) -> (Value, Vec<S
                 o.set("verification", "not_checked".into());
                 if row.ownership != "unknown" && !row.unknown() {
                     recovery(&mut o, &mut lines, project, r, row.checkpoint.as_deref());
+                    if history {
+                        let store = project.dir.join(DEFAULT_STORE_DIR);
+                        if let Some(id) = stale::due_selection(&store, r) {
+                            lines.push("  Due for review. Preview this quarantine only".into());
+                            command(
+                                &mut o,
+                                &mut lines,
+                                "purge_preview_argv",
+                                &[
+                                    "ckpt",
+                                    "ws",
+                                    "reclaim",
+                                    "--stale",
+                                    "--purge-only",
+                                    "--dry-run",
+                                    "--pick",
+                                    &id,
+                                    "--store",
+                                    &store.to_string_lossy(),
+                                ],
+                            );
+                        }
+                    }
                 }
             } else if row.ownership != "unknown" {
                 recovery(

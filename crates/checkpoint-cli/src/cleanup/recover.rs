@@ -1,4 +1,4 @@
-//! Recover a schema-1 Cargo archive as a new directory. Neither Git nor
+//! Recover a verified output archive as a new directory. Neither Git nor
 //! the original worktree is needed. The only output path comes from the
 //! caller. A manifest describes relative names, never executable commands.
 use super::*;
@@ -64,6 +64,7 @@ pub(super) struct Entry {
     pub hash: String,
     size: u64,
     mode: u32,
+    detected: bool,
 }
 pub(super) struct Manifest {
     pub worktree: String,
@@ -87,10 +88,12 @@ fn manifest(root: &PlatformRootedDir) -> Result<Manifest, CliError> {
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(invalid)?;
-    if doc.get("schema").and_then(Value::as_int) != Some(1)
-        || absolute("directory").is_none()
-        || !(1..=32).contains(&list.len())
-    {
+    let detected = match doc.get("schema").and_then(Value::as_int) {
+        Some(1) => false,
+        Some(2) => true,
+        _ => return Err(invalid()),
+    };
+    if absolute("directory").is_none() || !(1..=32).contains(&list.len()) {
         return Err(invalid());
     }
     let mut seen = BTreeSet::new();
@@ -108,9 +111,14 @@ fn manifest(root: &PlatformRootedDir) -> Result<Manifest, CliError> {
             .ok_or_else(invalid)?;
         let bits = field("mode")?;
         let mode = u32::from_str_radix(bits, 8).map_err(|_| invalid())?;
-        if !inventory::archive::valid_output(source, size, mode)
+        let valid = if detected {
+            inventory::archive::detected::valid_path(source, size, mode)
+                && gzip == inventory::archive::detected::member_name(source)
+        } else {
+            inventory::archive::valid_output(source, size, mode) && gzip == format!("{source}.gz")
+        };
+        if !valid
             || !seen.insert(source)
-            || gzip != format!("{source}.gz")
             || bits != format!("{mode:04o}")
             || hash.len() != 64
             || !hash
@@ -125,6 +133,7 @@ fn manifest(root: &PlatformRootedDir) -> Result<Manifest, CliError> {
             hash: hash.into(),
             size,
             mode,
+            detected,
         });
     }
     Ok(Manifest { worktree, files })
@@ -145,7 +154,12 @@ type Tree = checkpoint_fs::FreshTree<checkpoint_fs::PlatformDir>;
 
 fn member(source: &PlatformRootedDir, file: &Entry) -> Result<Vec<u8>, CliError> {
     let packed = read(source, &file.gzip, file.size)?;
-    Ok(inventory::archive::unpack(packed, file.size, &file.hash)?)
+    Ok(inventory::archive::unpack_member(
+        packed,
+        file.size,
+        &file.hash,
+        file.detected,
+    )?)
 }
 
 pub(super) fn one(path: &Path, file: &Entry) -> Result<Vec<u8>, CliError> {
@@ -176,10 +190,13 @@ fn place(source: &PlatformRootedDir, files: &[Entry], out: &Path) -> Result<(), 
         out,
         files.iter().map(|f| f.source.as_str()),
         |tree| {
-            tree.create_dir("target")?;
             for file in files {
                 let bytes = member(source, file)?;
-                tree.create_dir(file.source.rsplit_once('/').ok_or_else(invalid)?.0)?;
+                tree.create_dirs(
+                    file.source
+                        .match_indices('/')
+                        .map(|(end, _)| &file.source[..end]),
+                )?;
                 tree.write_file(&file.source, &bytes, Some(file.mode), true)?;
                 drop(bytes);
                 verify(tree, &file.source, file.size, &file.hash)?;
@@ -326,7 +343,7 @@ pub(super) fn run(
             view::number(receipt.files.iter().map(|e| e.size).sum()),
         ),
     ]);
-    let line = format!("Recovered {files} verified executables under {to:?}. Archive kept. Only run copies you trust.");
+    let line = format!("Recovered {files} verified artifacts under {to:?}. Archive kept. Only run copies you trust.");
     emit(parsed, &Value::Object(doc), &[line], stdout)?;
     Ok(0)
 }

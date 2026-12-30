@@ -70,6 +70,13 @@ for per-device estimates across registered projects. Distinguish the
 batch from all selectable trees and immediate cost from later savings.
 Keep paths and file contents private. A proposal never grants consent.
 
+When available, `ckpt cleanup recommend --json` previews recoverable
+actions together. Show the owner each quarantine, artifact path and
+handoff. Explain which originals will move and where copies will live.
+Wait for explicit approval before using `apply_argv`. If the list changes,
+review again. Report outcomes and recovery commands even on partial failure.
+Purge requires separate approval. Always retain the selected `--pick` IDs.
+
 
 ## Optional working-file recovery on Linux
 

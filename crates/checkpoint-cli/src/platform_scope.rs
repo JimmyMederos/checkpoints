@@ -429,7 +429,12 @@ mod tests {
                 }
                 let answer =
                     refuse_unsupported_verbs_on(Platform::Windows, &parse_args(&words).unwrap());
-                assert!(answer.is_ok(), "{sub} {name}");
+                // Linux help includes a scoped purge which Windows must reject.
+                if *sub == "reclaim" && name == "pick" {
+                    assert!(answer.is_err(), "Windows accepted --pick");
+                } else {
+                    assert!(answer.is_ok(), "{sub} {name}");
+                }
             }
             assert_eq!(known, runs.len(), "{sub}: a listed flag it does not have");
             // One that no verb has, as one added later would be.

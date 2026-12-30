@@ -368,7 +368,7 @@ impl<'a> Screen<'a> {
         }
         self.selection_totals(out)?;
         if self.archive_output {
-            writeln!(out, "Stop all writers first. Verify private gzip copies, then remove only the listed executables. Worktrees stay in place.")?;
+            writeln!(out, "Stop all writers first. Verify private gzip copies, then remove only the listed artifacts. Worktrees stay in place.")?;
         } else {
             if self.output_only {
                 writeln!(

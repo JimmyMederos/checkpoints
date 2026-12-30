@@ -375,6 +375,13 @@ pub(crate) fn parse_for_dispatch(
             if cfg!(windows) && PATHS.contains(&name) && value.contains('"') {
                 return Err(quote_in_a_path(name, value));
             }
+            if name == "pick" && flags.iter().any(|(flag, _)| flag == "pick") {
+                return Err(refusal(
+                    "cli/usage",
+                    "supply --pick only once",
+                    JsonObject::new(),
+                ));
+            }
             set_flag(&mut flags, name, FlagValue::Value(value.to_string()));
         } else {
             if inline.is_some() && BOOLEAN_FLAGS.contains(&name) {
