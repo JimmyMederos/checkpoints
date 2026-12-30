@@ -196,6 +196,27 @@ fn never_recommend_raw_output_or_dirty_worktrees_or_guess_a_file_by_name() {
 }
 
 #[test]
+fn malformed_recommendation_ids_fail_before_project_discovery() {
+    let w = World::new();
+    let before = snapshot(&w.base);
+    for id in ["bad", &"z".repeat(64)] {
+        let out = w.run(
+            &[
+                "cleanup",
+                "recommend",
+                "missing-project",
+                "--pick",
+                id,
+                "--yes",
+            ],
+            &[2],
+        );
+        assert_eq!(text(&out, &["code"]), "cli/usage");
+    }
+    assert_eq!(snapshot(&w.base), before);
+}
+
+#[test]
 fn budget_is_per_device_and_never_grants_permission() {
     let w = World::new();
     w.run(&["projects", "add", "."], &[0]);

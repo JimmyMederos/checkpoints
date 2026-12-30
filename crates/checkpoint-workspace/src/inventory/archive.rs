@@ -230,9 +230,10 @@ impl Binary {
             return Err(stop("executable changed since preview"));
         }
         let packed = gzip(bytes, false, self.size + (1 << 20))?;
-        // Leave room for the receipt and directory entries, even for a
-        // single binary. Never trade the original for a larger archive.
-        if packed.len() as u64 + 65536 >= self.allocated {
+        // Recovery bounds the gzip member by the logical size, even if
+        // extra blocks were reserved past EOF. Leave room for the receipt too.
+        let packed_size = packed.len() as u64;
+        if packed_size > self.size || packed_size + 65536 >= self.allocated {
             return Err(stop("insufficient compression. The original was kept"));
         }
         let name = if self.detected() {

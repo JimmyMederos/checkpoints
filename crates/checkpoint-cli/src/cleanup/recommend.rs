@@ -2,7 +2,7 @@
 //! unarchived trim, purge, or a quarantine that would remove exclusions.
 use super::*;
 use crate::emit::bytes;
-use checkpoint_format::hash_canonical;
+use checkpoint_format::{hash_canonical, ContentHash};
 use std::io::BufRead;
 
 struct Proposal {
@@ -170,6 +170,12 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
         || interactive && (pick.is_some() || p.flag_bool("json"))
     {
         return Err(usage());
+    }
+    if pick.is_some_and(|id| ContentHash::new(id).is_err()) {
+        return Err(error(
+            "cli/usage",
+            "--pick needs the full ID from cleanup recommend",
+        ));
     }
     let mut opts = Options {
         idle: stale::parse_age(p.flag("idle").unwrap_or("24h")).ok_or_else(usage)?,

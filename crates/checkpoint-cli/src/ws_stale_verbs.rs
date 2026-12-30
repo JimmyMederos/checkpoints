@@ -281,12 +281,8 @@ pub(crate) fn cmd_ws_reclaim_stale(
             // their preview. Preserve the full report of the legacy sweep.
             !purge_only
                 || (yes && !targeted)
-                || matches!(
-                    record.state.as_str(),
-                    STATE_QUARANTINED
-                        | STATE_HELD
-                        | checkpoint_workspace::registry::STATE_RECLAIMING
-                )
+                || matches!(record.state.as_str(), STATE_QUARANTINED | STATE_HELD)
+                || judge::interrupted_purge(record).is_some()
         })
         .map(|record| judge(&registry, record, idle, released_only, sudo_scan, now))
         .collect();

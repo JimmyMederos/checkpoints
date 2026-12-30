@@ -152,6 +152,53 @@ fn approval_cannot_follow_a_move_back_and_requarantine_or_bypass_a_hold() {
 }
 
 #[test]
+fn purge_preview_skips_pre_move_intents_and_reports_interrupted_purges() {
+    use checkpoint_workspace::registry::{
+        Registry, PHASE_DELETING, PHASE_INTENT, STATE_RECLAIMING,
+    };
+
+    let sb = Sandbox::new("purge-scope");
+    let tree = sb.tree("before-move");
+    let intent = sb.adopt(&tree);
+    let deleting = sb.adopt(&sb.tree("deleting"));
+    let retry = sb.adopt(&sb.tree("retry"));
+    let legacy = sb.adopt(&sb.tree("legacy"));
+    let Some(scan) = quarantine(&sb, "0s") else {
+        return;
+    };
+    let registry = Registry::open(sb.store());
+    for (id, phase, started) in [
+        (&intent, PHASE_INTENT, false),
+        (&deleting, PHASE_DELETING, true),
+        (&retry, "purging", false),
+        (&legacy, PHASE_DELETING, false),
+    ] {
+        registry
+            .update("fixture", id, |r| {
+                r.state = STATE_RECLAIMING.into();
+                let q = r.reclaim.as_mut().unwrap();
+                q.phase = phase.into();
+                q.delete_started = started;
+                Ok(())
+            })
+            .unwrap();
+    }
+    fs::rename(text(&sb.record(&intent), &["reclaim", "trash_path"]), &tree).unwrap();
+    let before = snapshot(&sb.0);
+    let doc = preview(&sb, &scan);
+    assert_eq!(rows(&doc).len(), 3);
+    for (name, verdict) in [("deleting", "finish"), ("retry", "due"), ("legacy", "due")] {
+        let interrupted = row(&doc, name);
+        assert_eq!(text(interrupted, &["verdict"]), verdict);
+        assert!(!interrupted
+            .as_object()
+            .unwrap()
+            .contains_key("purge_selection"));
+    }
+    assert_eq!(snapshot(&sb.0), before);
+}
+
+#[test]
 fn a_minimum_age_can_only_defer_a_due_purge_and_is_bound_to_the_approval() {
     let sb = Sandbox::new("picked-age");
     let id = sb.adopt(&sb.tree("one"));
