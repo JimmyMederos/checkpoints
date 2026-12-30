@@ -22,6 +22,8 @@ pub(crate) fn judge(
 ) -> Judged {
     let mut judged = Judged {
         record: record.clone(),
+        #[cfg(target_os = "linux")]
+        pick: None,
         activity: None,
         idle_for: None,
         reasons: Vec::new(),
@@ -59,10 +61,7 @@ pub(crate) fn judge(
                 ),
             ));
         } else {
-            let due = checkpoint_format::parse_iso_ms_utc(&due_at).is_some_and(|due| {
-                now.duration_since(UNIX_EPOCH)
-                    .is_ok_and(|n| i64::try_from(n.as_millis()).unwrap_or(i64::MAX) >= due)
-            });
+            let due = due(&due_at, now);
             judged.stage = Some(if due { "due" } else { "quarantined" });
             judged.reasons.push(Reason::skip(
                 "ws/quarantined",

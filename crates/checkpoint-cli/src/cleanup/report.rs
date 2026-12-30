@@ -58,6 +58,7 @@ pub(super) fn run(parsed: &ParsedArgs, out: &mut impl Write, scan: bool) -> Resu
         handoff: false,
         output_only: false,
         archive_output: false,
+        recommend: false,
     };
     let path = projects::state_dir()
         .filter(|p| p.is_dir())

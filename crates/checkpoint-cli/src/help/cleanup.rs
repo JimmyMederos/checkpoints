@@ -79,7 +79,9 @@ pub(super) const CLEANUP: Verb = Verb {
     usage: &[
         "ckpt cleanup inventory <project> [--json]",
         "ckpt cleanup review [<project>...] [--idle <age>] [--sudo-scan] [--json]",
-        "ckpt cleanup space [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup space [--budget <bytes>] [--idle <age>] [--sudo-scan] [--json]",
+        "ckpt cleanup recommend [<project>...] [--idle <age>] [--sudo-scan]",
+        "                       [-i | --pick <id> --yes [--handoff]] [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
         "                 [--output-only | --archive-output] (also plan/apply)",
@@ -96,17 +98,20 @@ pub(super) const CLEANUP: Verb = Verb {
 Other modes are Linux only. Preview registered projects or the current
 repo. Plan shows evidence. Review lists changes and exclusive commits.
 Space estimates storage and rescue costs per device. Main stays put.
-In -i nothing starts selected. Use batch for clean, merged trees without
-exclusions, suggest for released output, b for builds or h for history.
+Recommend lists clean quarantines and verified archives for approval.
+In cleanup -i use batch for clean trees or suggest for released output.
 Scan saves estimates. Status reads them. --auto schedules scans only.
 Policy needs merged, released managed trees, no exclusions and at least
 24h idle. Stop writers and review exclusions before approving any change.
-
 Apply checks IDs again. Quarantine saves working files before moving the
 tree. Excluded output is lost immediately. Purge is separate after 24h.
 Both output modes keep the tree. --output-only deletes detected output.
 --archive-output verifies gzip copies first. Recover writes fresh copies.",
     flags: &[
+        (
+            "--budget <bytes>",
+            "report space above this per-device storage limit",
+        ),
         ("--auto", "schedule inventory only, every 30 minutes"),
         ("--fresh", "inspect every tree during scan"),
         (
@@ -119,11 +124,11 @@ Both output modes keep the tree. --output-only deletes detected output.
         ),
         (
             "--archive-output",
-            "archive eligible Cargo binaries in private state",
+            "archive selected artifacts in private state",
         ),
         (
             "--pick <ids>",
-            "mark comma-separated preview IDs for review in -i",
+            "mark IDs in -i or confirm one exact recommendation",
         ),
         (
             "--find <text>",

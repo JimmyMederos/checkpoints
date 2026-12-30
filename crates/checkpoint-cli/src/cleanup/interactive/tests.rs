@@ -8,6 +8,7 @@ fn options() -> Options {
         handoff: false,
         output_only: false,
         archive_output: false,
+        recommend: false,
     }
 }
 

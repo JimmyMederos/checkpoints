@@ -414,14 +414,17 @@ impl Row {
         if at.head.is_none() {
             self.problem("cleanup/no-head", "no Git commit was reported");
         }
-        let facts =
-            match inventory::inspect_mode(&repo.project, tree, opts.archive_output || report) {
-                Ok(f) => f,
-                Err(why) => {
-                    self.problem("cleanup/inspection", why);
-                    return;
-                }
-            };
+        let facts = match if opts.archive_output || opts.recommend {
+            inventory::inspect_archives(&repo.project, tree)
+        } else {
+            inventory::inspect_mode(&repo.project, tree, report)
+        } {
+            Ok(f) => f,
+            Err(why) => {
+                self.problem("cleanup/inspection", why);
+                return;
+            }
+        };
         if at.head.as_deref() != Some(facts.observed_head.as_str()) {
             self.problem(
                 "cleanup/head-changed",
@@ -441,10 +444,7 @@ impl Row {
             self.block("ws/untracked-ignored", "an exclusion covers untracked files that Git does not ignore. Review the excluded directory first");
         }
         if opts.archive_output && facts.binaries.is_empty() {
-            self.block(
-                "cleanup/no-archive",
-                "no eligible custom-excluded Cargo executables",
-            );
+            self.block("cleanup/no-archive", "no eligible artifacts to archive");
         }
         if opts.output_only && facts.output_bytes == 0 {
             self.block("cleanup/no-output", "no measured build output to remove");
@@ -472,6 +472,9 @@ impl Row {
         }
         match facts.unpushed {
             Some(0) => {}
+            // Only an explicit verified-archive plan may leave local
+            // commits in place while moving individual ignored artifacts.
+            Some(_) if archive::keeps_commits(opts, &facts) => {}
             Some(_) => self.block(
                 "ws/unpushed-commits",
                 if facts.has_remote_refs {
@@ -502,7 +505,8 @@ impl Row {
             .as_ref()
             .filter(|_| !self.unknown() && !self.claimed() && !facts.nested && marked)
         {
-            let judged = stale::judge(registry, r, opts.idle, true, opts.sudo_scan, now);
+            let mut judged = stale::judge(registry, r, opts.idle, true, opts.sudo_scan, now);
+            archive::check_reclaim(&mut judged, opts, &facts);
             if judged.ended_session.is_some() {
                 self.released = Some("ended_session");
             }
@@ -621,7 +625,7 @@ impl Row {
             Value::from(self.released.unwrap_or_default()),
             Value::from(opts.idle.as_secs().to_string()),
             Value::Bool(opts.sudo_scan),
-            if opts.archive_output {
+            if opts.archive_output || (opts.recommend && !facts.binaries.is_empty()) {
                 Value::from(archive::directory(&repo.project)?.to_str()?)
             } else {
                 Value::Bool(opts.output_only)

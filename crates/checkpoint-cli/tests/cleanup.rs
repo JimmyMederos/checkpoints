@@ -923,6 +923,8 @@ mod find;
 
 #[path = "cleanup/accounting.rs"]
 mod accounting;
+#[path = "cleanup/recommend.rs"]
+mod recommend;
 
 #[path = "cleanup/batch.rs"]
 mod batch;

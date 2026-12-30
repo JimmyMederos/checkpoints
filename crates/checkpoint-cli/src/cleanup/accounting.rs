@@ -1,5 +1,7 @@
 //! Account storage once per device. The hypothetical batch is deliberately
 //! separate from selection and approval. No paths from cached reports are used.
+mod dedup;
+
 use super::*;
 use crate::{emit::bytes, projects};
 use checkpoint_fs::{ntfs::same_path, ByteBudget, HandleIdentity, PlatformRootedDir};
@@ -23,7 +25,7 @@ fn changed() -> CliError {
 
 // Stores, quarantine directories and archives aren't live worktree inventories.
 // No link traversal, file contents or nested mounts. Discard a failed root.
-fn walk(
+pub(super) fn walk(
     dir: &PlatformRootedDir,
     path: &Path,
     left: &mut u64,
@@ -90,7 +92,14 @@ impl Volume {
         std::iter::once(&mut self.selectable).chain(proposed.then_some(&mut self.batch))
     }
 
-    fn render(self, device: u64, lines: &mut Vec<String>) -> Value {
+    fn render(
+        self,
+        device: u64,
+        lines: &mut Vec<String>,
+        dedup: Option<dedup::Payload>,
+        budget: Option<u64>,
+        incomplete: bool,
+    ) -> Value {
         let mut totals = JsonObject::new();
         let mut measured = 0u64;
         let available = fs::symlink_metadata(&self.path)
@@ -124,31 +133,102 @@ impl Volume {
         result.set("example_path", self.path.to_string_lossy().as_ref().into());
         result.set("allocated_bytes", number(measured));
         result.set("categories", totals.into());
+        if let Some(limit) = budget {
+            // Partial counts can prove an overage, never that usage is within budget.
+            let over = measured.saturating_sub(limit);
+            let status = if over > 0 {
+                "over"
+            } else if incomplete {
+                "unknown"
+            } else {
+                "within"
+            };
+            lines.push(format!(
+                "  {} budget  ·  {status}  ·  {} measured above budget",
+                bytes(limit as f64),
+                bytes(over as f64)
+            ));
+            result.set(
+                "budget",
+                JsonObject::from([
+                    ("limit_bytes", number(limit)),
+                    ("status", status.into()),
+                    ("measured_over_bytes", number(over)),
+                ])
+                .into(),
+            );
+        }
         result.set("recorded_rescue_logical_bytes", number(self.rescue_logical));
-        result.set("batch", self.batch.render("Proposed batch", lines).into());
+        let mut batch = self.batch.render("Proposed batch", lines);
+        batch.set("dedup", self.batch.payload(dedup, lines).into());
+        result.set("batch", batch.into());
         result.into()
     }
 }
 
+fn signed(n: Option<i64>) -> String {
+    n.map_or_else(
+        || "unknown".to_owned(),
+        |n| {
+            format!(
+                "{}{}",
+                if n < 0 { "-" } else { "+" },
+                bytes(n.unsigned_abs() as f64)
+            )
+        },
+    )
+}
+
 impl Estimate {
-    fn render(self, label: &str, lines: &mut Vec<String>) -> JsonObject {
+    fn net(&self, cost: u64) -> (Option<i64>, Option<i64>) {
+        let net = |gross: u64| i64::try_from(i128::from(gross) - i128::from(cost)).ok();
+        (
+            net(self.output),
+            net(self.output.saturating_add(self.later)),
+        )
+    }
+
+    fn payload(&self, dedup: Option<dedup::Payload>, lines: &mut Vec<String>) -> JsonObject {
+        let Some(payload) = dedup else {
+            return JsonObject::from([("status", "unavailable".into())]);
+        };
+        let repeated = self.cost - payload.distinct;
+        let added = payload.distinct - payload.existing;
+        let (now, later) = self.net(added);
+        if self.cost != 0 || self.later != 0 {
+            lines.push(format!(
+                "    After deduplication  ·  new content {}  ·  repeated {}  ·  already stored {}",
+                bytes(added as f64),
+                bytes(repeated as f64),
+                bytes(payload.existing as f64)
+            ));
+            lines.push(format!(
+                "    Net now {}  ·  net after purge {} (payload only)",
+                signed(now),
+                signed(later)
+            ));
+        }
+        JsonObject::from([
+            ("status", "complete".into()),
+            ("distinct_payload_bytes", number(payload.distinct)),
+            ("reused_in_batch_bytes", number(repeated)),
+            ("reused_from_store_bytes", number(payload.existing)),
+            ("incremental_payload_bytes", number(added)),
+            (
+                "estimated_net_now_bytes",
+                now.map_or(Value::Null, Value::Int),
+            ),
+            (
+                "estimated_net_after_purge_bytes",
+                later.map_or(Value::Null, Value::Int),
+            ),
+        ])
+    }
+
+    fn render(&self, label: &str, lines: &mut Vec<String>) -> JsonObject {
         // A full logical copy is a transparent planning assumption. Physical
         // costs depend on deduplication, compression, metadata and sparse files.
-        let net = |gross: u64| i64::try_from(i128::from(gross) - i128::from(self.cost)).ok();
-        let now = net(self.output);
-        let later = net(self.output.saturating_add(self.later));
-        let signed = |n: Option<i64>| {
-            n.map_or_else(
-                || "unknown".to_owned(),
-                |n| {
-                    format!(
-                        "{}{}",
-                        if n < 0 { "-" } else { "+" },
-                        bytes(n.unsigned_abs() as f64)
-                    )
-                },
-            )
-        };
+        let (now, later) = self.net(self.cost);
         if self.output != 0 || self.later != 0 || self.cost != 0 || self.first_save {
             lines.push(format!(
                 "  {label}  ·  rescue {}  ·  net now {}  ·  net after purge {}",
@@ -265,12 +345,12 @@ impl Report {
         Ok(())
     }
 
-    fn store(&mut self, repo: &plan::Repo) -> Result<(u64, bool), CliError> {
+    fn store(&mut self, repo: &plan::Repo) -> Result<(HandleIdentity, bool), CliError> {
         let root = &repo.project.dir;
         let main = PlatformRootedDir::open(root)?;
         let path = root.join(DEFAULT_STORE_DIR);
         if !repo.store_exists {
-            return Ok((main.identity().device, true));
+            return Ok((main.identity(), true));
         }
         let dir = main.open_child_root(DEFAULT_STORE_DIR)?;
         self.add(&path, &dir, "checkpoints", None)?;
@@ -291,7 +371,7 @@ impl Report {
             Err(err) if err.code == "ws/no-project-head" => true,
             Err(err) => return Err(err.into()),
         };
-        Ok((device, first_save))
+        Ok((dir.identity(), first_save))
     }
 
     fn quarantine(&mut self, repo: &plan::Repo, r: &Record) -> Result<(), CliError> {
@@ -319,7 +399,7 @@ impl Report {
         &mut self,
         r: &Row,
         repo: &plan::Repo,
-        store: Option<(u64, bool)>,
+        store: Option<(HandleIdentity, bool)>,
         proposed: bool,
     ) -> Result<(), CliError> {
         let Some(f) = &r.facts else {
@@ -349,7 +429,7 @@ impl Report {
                     .later
                     .saturating_add(f.allocated_bytes.saturating_sub(f.output_bytes));
             }
-            let sink = self.volume(dest, &repo.project.dir);
+            let sink = self.volume(dest.device, &repo.project.dir);
             for estimate in sink.estimates(proposed) {
                 estimate.cost = estimate.cost.saturating_add(f.rescue_bytes);
                 estimate.first_save |= first;
@@ -364,6 +444,22 @@ impl Report {
 }
 
 pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError> {
+    let budget = p
+        .flag("budget")
+        .map(|raw| {
+            raw.parse::<u64>()
+                .ok()
+                .filter(|&n| {
+                    (1..=i64::MAX as u64).contains(&n) && raw.bytes().all(|b| b.is_ascii_digit())
+                })
+                .ok_or_else(|| {
+                    error(
+                        "cli/usage",
+                        "--budget needs a positive number of bytes per device",
+                    )
+                })
+        })
+        .transpose()?;
     let opts = Options {
         idle: stale::parse_age(p.flag("idle").unwrap_or("24h"))
             .ok_or_else(|| error("cli/usage", "use --idle with a duration such as 24h"))?,
@@ -371,6 +467,7 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
         handoff: false,
         output_only: false,
         archive_output: false,
+        recommend: false,
     };
     let missing = || {
         error(
@@ -433,6 +530,14 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             report.issues.insert("worktrees");
         }
     }
+    let mut payloads = if report.proposed == batch.len() as u64 {
+        dedup::measure(&plan, &batch, &stores).ok()
+    } else {
+        None
+    };
+    if payloads.is_none() {
+        report.issues.insert("batch_dedup");
+    }
     let builds = builds::live(opts)?;
     if builds.get("incomplete") == Some(&true.into()) {
         report.issues.insert("build_scan");
@@ -476,10 +581,18 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
     let volumes = report
         .volumes
         .into_iter()
-        .map(|(dev, v)| v.render(dev, &mut lines))
+        .map(|(dev, v)| {
+            let payload = payloads
+                .as_mut()
+                .map(|m| m.remove(&dev).unwrap_or_default());
+            v.render(dev, &mut lines, payload, budget, incomplete)
+        })
         .collect();
     lines.push("The batch is a subset of all selectable trees. No deletion approved.".into());
-    lines.push("Net estimates assume a full rescue per tree. Deduplication, metadata and other writes can change savings.".into());
+    if payloads.is_none() {
+        lines.push("Batch deduplication unavailable. Use the full-copy estimates.".into());
+    }
+    lines.push("Plan for full rescue copies. Deduplicated estimates count payload only. Metadata, compression and other writes can change savings.".into());
     let doc = JsonObject::from([
         ("schema", 1.into()),
         ("action", "space".into()),

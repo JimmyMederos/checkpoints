@@ -4,6 +4,7 @@ mod accounting;
 pub(crate) mod agent;
 mod apply;
 mod batch;
+mod recommend;
 pub(crate) use apply::lock_tree;
 mod archive;
 pub(crate) mod builds;
@@ -53,6 +54,7 @@ struct Options {
     handoff: bool,
     output_only: bool,
     archive_output: bool,
+    recommend: bool,
 }
 
 pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Result<i32, CliError> {
@@ -95,8 +97,20 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
     }
     if let Some((cmd, args)) = paths.split_first() {
         match cmd.as_str() {
+            "recommend" => {
+                allowed(&[
+                    "idle",
+                    "sudo-scan",
+                    "context",
+                    "pick",
+                    "yes",
+                    "handoff",
+                    "interactive",
+                ])?;
+                return recommend::run(parsed, stdout, args);
+            }
             "space" => {
-                allowed(&["idle", "sudo-scan"])?;
+                allowed(&["idle", "sudo-scan", "budget"])?;
                 if !args.is_empty() {
                     return Err(error(
                         "cli/usage",
@@ -117,6 +131,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
                     handoff: false,
                     output_only: false,
                     archive_output: false,
+                    recommend: false,
                 };
                 return batch::review(parsed, stdout, args, opts);
             }
@@ -152,6 +167,9 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
             }
             _ => {}
         }
+    }
+    if parsed.flag("budget").is_some() {
+        return Err(error("cli/usage", "use --budget with cleanup space"));
     }
     let interactive = parsed.flag_bool("interactive");
     if let Some(picks) = parsed.flag("pick") {
@@ -210,6 +228,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         handoff,
         output_only,
         archive_output,
+        recommend: false,
     };
     if interactive {
         return interactive::run(parsed, paths, opts, &mut std::io::stdin().lock(), stdout);
@@ -318,8 +337,24 @@ fn execute(
         }
         selected.push(row);
     }
+    // Only the combined reviewer can mix these actions. No unarchived
+    // trim is ever a recommended action.
+    let mode = |r: &Row| Options {
+        archive_output: opts.archive_output || (opts.recommend && r.archive_bytes() != 0),
+        ..opts
+    };
+    let growth = space::Stores::observe(
+        selected
+            .iter()
+            .filter(|r| {
+                let mode = mode(r);
+                !mode.output_only && !mode.archive_output
+            })
+            .map(|r| plan.projects[r.project].project.dir.as_path()),
+    );
     let mut volumes = space::Volumes::default();
     for row in &selected {
+        let opts = mode(row);
         if let Some(parent) = Path::new(&row.path).parent() {
             volumes.observe(parent);
         }
@@ -339,6 +374,7 @@ fn execute(
     let mut lines = Vec::new();
     let mut actions = Vec::new();
     for row in selected {
+        let opts = mode(row);
         let project = &plan.projects[row.project].project;
         let tree = Path::new(&row.path);
         let recheck = || {
@@ -355,6 +391,12 @@ fn execute(
                 || facts.untracked_excluded > 0
                 || facts.unpushed != Some(0)
                 || (by_policy && !policy::clean(&facts))
+                || (opts.recommend
+                    && (facts.merged != Some(true)
+                        || !facts.excluded.is_empty()
+                        || !facts.has_remote_refs
+                        || facts.changes.partial
+                        || !facts.changes.paths.is_empty()))
                 || row
                     .facts
                     .as_ref()
@@ -395,7 +437,7 @@ fn execute(
         match result {
             Ok(Outcome::Archive(receipt)) => {
                 lines.push(format!(
-                    "Archived {} executables from {:?} in {:?}. Worktree kept.",
+                    "Archived {} artifacts from {:?} in {:?}. Worktree kept.",
                     receipt.files, row.path, receipt.path
                 ));
                 recover::recovery_command(&mut entry, &mut lines, &receipt.path);
@@ -451,7 +493,7 @@ fn execute(
         }
         actions.push(Value::Object(entry));
     }
-    if failed && opts.archive_output {
+    if failed && (opts.archive_output || opts.recommend) {
         lines.push(
             "Some files may already be archived. Check cleanup history and the original paths."
                 .into(),
@@ -468,9 +510,11 @@ fn execute(
         ("schema", Value::Int(1)),
         ("action", "apply".into()),
         ("policy", by_policy.into()),
+        ("combined", opts.recommend.into()),
         ("output_only", opts.output_only.into()),
         ("archive_output", opts.archive_output.into()),
         ("filesystems", volumes.finish(&mut lines)),
+        ("stores", growth.finish(&mut lines)),
         ("actions", Value::Array(actions)),
     ]);
     emit(parsed, &Value::Object(doc), &lines, stdout)?;

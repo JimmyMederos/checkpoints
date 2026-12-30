@@ -83,10 +83,10 @@ pub(super) fn enrich(doc: &mut JsonObject, plan: &Plan) {
     doc.set("worktrees", Value::Array(trees));
 }
 
-fn matched_default(snapshot: &JsonObject) -> Option<&str> {
+fn matched_default(snapshot: &JsonObject) -> Option<(&str, bool)> {
     let d = snapshot.get("default_branch")?.as_object()?;
-    (d.get("ancestor_observed") == Some(&true.into()) || !field(d, "matching_commit").is_empty())
-        .then(|| field(d, "name"))
+    let ancestor = d.get("ancestor_observed") == Some(&true.into());
+    (ancestor || !field(d, "matching_commit").is_empty()).then(|| (field(d, "name"), ancestor))
 }
 
 fn local_changes(facts: &JsonObject) -> bool {
@@ -144,8 +144,12 @@ fn triage(row: &JsonObject) -> (&'static str, &'static str) {
         return ("matched", "in primary history");
     }
     if let Some(snapshot) = row.get("snapshot").and_then(Value::as_object) {
-        if matched_default(snapshot).is_some() {
-            return ("matched", "in local default history or same tree");
+        if let Some((_, ancestor)) = matched_default(snapshot) {
+            return if ancestor {
+                ("matched", "in local default history")
+            } else {
+                ("matched", "same tree in local default history")
+            };
         }
         if !field(snapshot, "matching_main_commit").is_empty() {
             return ("matched", "same tree in primary history");
@@ -154,7 +158,10 @@ fn triage(row: &JsonObject) -> (&'static str, &'static str) {
             return ("inspect", "shared tree only");
         }
     }
-    ("inspect", "no integration evidence")
+    if rows(row, "pull_requests").any(|pr| field(pr, "state") == "MERGED") {
+        return ("inspect", "merged PR reported. Verify the target");
+    }
+    ("inspect", "check integration with ckpt cleanup review")
 }
 
 // Keep the original order and selection IDs. The review rank is advisory,
@@ -245,7 +252,7 @@ pub(super) fn summarize(doc: &mut JsonObject) -> Vec<String> {
     for row in rows(doc, "worktrees") {
         if let Some(snapshot) = row.get("snapshot").and_then(Value::as_object) {
             matching += 1;
-            if let Some(name) = matched_default(snapshot) {
+            if let Some((name, _)) = matched_default(snapshot) {
                 *defaults.entry(name).or_insert(0u64) += 1;
             }
             if count(snapshot, "other_worktrees") > 0 {
@@ -491,7 +498,7 @@ pub(super) fn screen(doc: &JsonObject, summary: Vec<String>) -> Vec<String> {
         builds::dashboard(builds, &mut lines, false);
     }
     if metric("totals", "custom_excluded_bytes") > 0 {
-        lines.push("Check excluded Cargo binaries with ckpt cleanup --archive-output.".into());
+        lines.push("Check individual artifacts with ckpt cleanup --archive-output.".into());
     }
     lines.push(format!(
         "\n{} clean, merged trees for batch review  ·  ckpt cleanup review  ·  ckpt cleanup space",

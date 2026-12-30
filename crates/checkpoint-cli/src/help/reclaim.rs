@@ -17,6 +17,8 @@ const USAGE: &[&str] = &[
     "ckpt ws reclaim <name|id|path> [--dry-run | --yes] [--keep-branch]",
     "ckpt ws reclaim --stale [--dry-run | --yes [--purge-only]] [--idle <age>] [--grace <age>]",
     "    [--released-only] [--sudo-scan]",
+    #[cfg(target_os = "linux")]
+    "ckpt ws reclaim --stale --purge-only [--pick <id,...>] [--grace <age>] [--dry-run | --yes]",
     "ckpt ws reclaim <name|id|path> --move-back",
 ];
 
@@ -70,7 +72,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("--yes", "go ahead (after reading the plan)"),
     (
         "--keep-branch",
-        "leave the branch of a linked git worktree in the shared repository",
+        "keep the linked worktree branch in the shared repo",
     ),
     (
         "--stale",
@@ -82,7 +84,7 @@ const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--grace <age>",
-        "with --stale: how long quarantine lasts (24h)",
+        "quarantine time (24h) or a longer minimum to purge",
     ),
     (
         "--released-only",
@@ -93,7 +95,7 @@ const FLAGS: &[(&str, &str)] = &[
         if cfg!(windows) {
             "does nothing on Windows, which does not need it"
         } else {
-            "with --stale: read uninspectable processes (sudo -n; on by CKPT_SUDO_SCAN=1)"
+            "retry via sudo -n (also enabled by CKPT_SUDO_SCAN=1)"
         },
     ),
     (
@@ -102,7 +104,12 @@ const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--purge-only",
-        "with --stale --yes: only purge due quarantines (for a timer)",
+        "purge due trees in the entire store unless scoped",
+    ),
+    #[cfg(target_os = "linux")]
+    (
+        "--pick <id,...>",
+        "only purge these preview IDs. Keep --pick with --yes",
     ),
 ];
 
@@ -118,6 +125,7 @@ const EXAMPLES: &[&str] = if cfg!(windows) {
         "ckpt ws reclaim agent-2 --dry-run",
         "ckpt ws reclaim agent-2 --yes",
         "ckpt ws reclaim --stale --dry-run --idle 48h",
-        "ckpt ws reclaim --stale --yes --sudo-scan",
+        #[cfg(target_os = "linux")]
+        "ckpt ws reclaim --stale --purge-only --dry-run --grace 7d",
     ]
 };

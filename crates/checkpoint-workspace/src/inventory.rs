@@ -95,6 +95,21 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
 }
 
 pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Facts, String> {
+    inspect_inner(project, tree, archive, false)
+}
+
+/// Only an explicit output review should read and hash detected output.
+/// The background report keeps the original orphan-Cargo discovery path.
+pub fn inspect_archives(project: &Project, tree: &Path) -> Result<Facts, String> {
+    inspect_inner(project, tree, true, true)
+}
+
+fn inspect_inner(
+    project: &Project,
+    tree: &Path,
+    archive: bool,
+    detected: bool,
+) -> Result<Facts, String> {
     let root_meta = fs::symlink_metadata(tree).map_err(|e| e.to_string())?;
     if !root_meta.is_dir() {
         return Err("the worktree is not a real directory".into());
@@ -142,6 +157,7 @@ pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Fac
     digest.update(rules.custom.unwrap_or("auto"));
     digest.update(rules.hash.as_deref().unwrap_or_default());
     let mut scan = Scan {
+        detected: detected && !facts.custom,
         archive: archive
             && facts.custom
             && names.tracked.contains("Cargo.toml")
@@ -167,7 +183,9 @@ pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Fac
         scan.facts.newest_change = Some(changed(&root_meta));
     }
     scan.walk(&root, tree, "", 0, None, None)?;
-    if archive {
+    if scan.detected {
+        archive::detected::finish(tree, &root, &mut scan.facts, &mut scan.digest)?;
+    } else if archive {
         archive::classify(tree, &mut scan.facts)?;
     }
     for byte in scan.digest.finalize() {
@@ -260,6 +278,7 @@ impl Rules {
 }
 
 struct Scan<'a> {
+    detected: bool,
     archive: bool,
     fixtures: fixture::Fixtures<'a>,
     facts: Facts,
@@ -454,6 +473,13 @@ impl Scan<'_> {
                     if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
                         self.facts.binaries.push(file);
                     }
+                }
+                if self.detected
+                    && excluded.is_some()
+                    && !self.names.tracked.contains(&rel)
+                    && !self.names.untracked.contains(&rel)
+                {
+                    archive::detected::offer(&mut self.facts.binaries, dir, name, &rel, &meta);
                 }
                 self.file(&meta, &rel, excluded);
             } else {

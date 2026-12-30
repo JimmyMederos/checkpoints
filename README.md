@@ -30,6 +30,7 @@ does not back up `.git`.
 | Remember a repository once | `ckpt projects add .` |
 | See local changes and commits exclusive to a worktree | `ckpt cleanup review` |
 | Estimate storage costs on each drive | [`ckpt cleanup space`](docs/STORAGE.md) |
+| Preview recoverable actions in one list | [`ckpt cleanup recommend`](docs/CLEANUP-PLAN.md#one-approval-for-recoverable-actions) |
 | Review a proposed quarantine together | `ckpt cleanup -i` and type `batch` |
 | Keep a job visible during cleanup | `ckpt agent run --register -- PROGRAM` |
 | Check what an agent left behind | `ckpt agent handoff ID` |
@@ -124,7 +125,7 @@ ckpt cleanup                         # one screen with review options and risks
 ckpt cleanup plan                    # inspect each worktree and its exclusions
 ckpt cleanup -i                      # sort, inspect and select at a terminal
 ckpt cleanup -i --output-only        # keep worktrees, remove detected output
-ckpt cleanup -i --archive-output     # compress eligible excluded Cargo binaries
+ckpt cleanup -i --archive-output     # compress individual build artifacts
 ckpt cleanup history                 # find past rescues and recovery commands
 ```
 
@@ -194,7 +195,12 @@ no saves. The preview shows build output, edits, ignored files, staged
 drafts, local commits and signs a worktree is still in use. It leaves the
 main checkout out of cleanup.
 
-Try `ckpt cleanup review` first. In `ckpt cleanup -i`, type `batch` to mark
+Use `ckpt cleanup recommend` to preview clean quarantines and individual
+build artifacts that can be archived while their worktrees stay in place.
+Add `-i` to approve the exact list in a terminal. Skip the approval if
+any path looks wrong. Purge always takes a separate step.
+
+For a closer look at branches, try [`ckpt cleanup review`](docs/INTEGRATION.md). In `ckpt cleanup -i`, type `batch` to mark
 clean, merged trees without exclusions across all pages. Use `a` to review
 every path. External worktrees still need owner handoff. This batch makes
 no space available immediately. Check the estimated cost of rescues with
@@ -212,7 +218,7 @@ stay in place, with no backup or quarantine.
 An external tree needs an explicit owner handoff. **Excluded output goes
 immediately.** For quarantine the other files are saved and verified, and the
 quarantined copy stays for at least 24 hours before a separate purge.
-For custom-excluded Cargo binaries, `--archive-output` verifies private
+For eligible build artifacts, `--archive-output` verifies private
 gzip copies before removing individual originals. Use `ckpt cleanup history`
 to find the archives and a `ckpt cleanup recover` command for each one.
 [See how selection, space estimates and recovery work](docs/CLEANUP-PLAN.md).

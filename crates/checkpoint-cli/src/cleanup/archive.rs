@@ -19,6 +19,23 @@ pub(super) fn directory(project: &Project) -> Option<PathBuf> {
     Some(crate::projects::state_dir()?.join(format!("output-{}", &key[..24])))
 }
 
+/// Reclaim judges the entire worktree. Only verified, individually listed
+/// artifacts can be archived while the branch has local commits.
+pub(super) fn keeps_commits(opts: Options, facts: &inventory::Facts) -> bool {
+    (opts.archive_output || opts.recommend)
+        && facts.unpushed.is_some()
+        && !facts.binaries.is_empty()
+        && facts.binaries.iter().all(|b| b.detected())
+}
+
+pub(super) fn check_reclaim(judged: &mut stale::Judged, opts: Options, facts: &inventory::Facts) {
+    if keeps_commits(opts, facts) {
+        judged
+            .reasons
+            .retain(|r| r.cannot_tell || r.code != "ws/unpushed-commits");
+    }
+}
+
 fn stop(msg: &str) -> CliError {
     error("cleanup/archive", msg)
 }
@@ -81,18 +98,25 @@ pub(super) fn run(
     id: &str,
     before: &inventory::Facts,
     opts: Options,
+    plan: &Plan,
 ) -> Result<Receipt, CliError> {
     let recheck = || {
         held.assert_path_binding(tree)?;
-        let fresh = inventory::inspect_mode(project, tree, true)
-            .map_err(|e| error("cleanup/changed", e))?;
+        plan.recheck_ownership(tree)?;
+        if let Some(context) = &plan.context {
+            context.unchanged()?;
+        }
+        let fresh =
+            inventory::inspect_archives(project, tree).map_err(|e| error("cleanup/changed", e))?;
         if fresh.fingerprint != before.fingerprint
             || fresh.binaries.is_empty()
             || !fresh.unknown.is_empty()
+            || (opts.recommend && (fresh.changes.partial || !fresh.changes.paths.is_empty()))
             || fresh.staged
             || fresh.in_progress.is_some()
             || fresh.nested
-            || fresh.unpushed != Some(0)
+            || fresh.unpushed.is_none()
+            || (fresh.unpushed != Some(0) && !keeps_commits(opts, &fresh))
             || fresh.untracked_excluded != 0
         {
             return Err(error(
@@ -128,6 +152,10 @@ pub(super) fn save(
     if !(1..=32).contains(&binaries.len()) {
         return Err(stop("an output archive must contain 1 to 32 files"));
     }
+    let detected = binaries[0].detected();
+    if binaries.iter().any(|file| file.detected() != detected) {
+        return Err(stop("inconsistent archive selection"));
+    }
     let base = directory(project).ok_or_else(|| stop("no archive directory"))?;
     let folder = create(&base, tree, project)?;
     // Never overwrite or reuse an interrupted attempt.
@@ -158,14 +186,16 @@ pub(super) fn save(
             ("allocated_bytes", view::number(binary.allocated)),
             ("archive_allocated_bytes", view::number(copy.allocated)),
         ]);
-        if binary.planned_hash().is_some() {
+        if detected {
+            file.remove("unpack_argv");
+        } else if binary.planned_hash().is_some() {
             file.set("external_source", binary.source().into());
         }
         files.push(Value::Object(file));
         copies.push(copy);
     }
     let doc = Value::Object(JsonObject::from([
-        ("schema", Value::Int(1)),
+        ("schema", Value::Int(if detected { 2 } else { 1 })),
         ("worktree", tree.to_string_lossy().as_ref().into()),
         ("directory", path.to_string_lossy().as_ref().into()),
         ("files", Value::Array(files)),

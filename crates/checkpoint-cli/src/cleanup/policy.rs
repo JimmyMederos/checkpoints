@@ -67,6 +67,7 @@ pub(super) fn run(
         handoff: false,
         output_only: false,
         archive_output: false,
+        recommend: false,
     };
     let main = real_path(Path::new(path))?;
     if !same_path(&main, &checkpoint_fs::lexical_resolve(Path::new(path))) {
