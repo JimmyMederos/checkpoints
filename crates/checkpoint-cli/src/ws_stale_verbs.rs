@@ -226,13 +226,14 @@ pub(crate) fn cmd_ws_reclaim_stale(
     }
     let yes = parsed.flag_bool("yes");
     let purge_only = parsed.flag_bool("purge-only");
-    let targeted = parsed.flag("pick").is_some();
-    if targeted && !(purge_only && cfg!(target_os = "linux")) {
-        return Err(usage(
-            "--pick requires --stale --purge-only on Linux",
-            "--pick".into(),
-        ));
-    }
+    #[cfg(target_os = "linux")]
+    let picks = purge::parse(parsed, purge_only)?;
+    #[cfg(target_os = "linux")]
+    let targeted = picks.is_some();
+    // On other platforms the command's flag allowlist rejects --pick
+    // before dispatch, so only a store-wide purge can reach this point.
+    #[cfg(not(target_os = "linux"))]
+    let targeted = false;
     let dry_run = parsed.flag_bool("dry-run") || (targeted && !yes);
     if purge_only && !yes && !(dry_run && cfg!(target_os = "linux")) {
         return Err(usage(
@@ -240,8 +241,6 @@ pub(crate) fn cmd_ws_reclaim_stale(
             "--purge-only".to_string(),
         ));
     }
-    #[cfg(target_os = "linux")]
-    let picks = purge::parse(parsed.flag("pick"))?;
     let age_flag = |flag: &str, default: Duration| -> Result<Duration, CliError> {
         match parsed.flag(flag) {
             None => Ok(default),

@@ -84,6 +84,8 @@ fn a_selection_only_purges_the_reviewed_operations() {
     let stale = cli(&sb, &[PURGE, &["--pick", &missing, "--yes"]].concat(), 1);
     assert_eq!(text(&stale, &["code"]), "ws/stale-changed");
     assert_eq!(snapshot(&sb.ws_dir()), before);
+    // A valid pick without --purge-only must never start a full sweep.
+    cli(&sb, &["ws", "reclaim", "--stale", "--pick", a, "--yes"], 2);
     for flags in [
         vec!["--pick", a, "--pick", b],
         vec!["--pick", "bad"],

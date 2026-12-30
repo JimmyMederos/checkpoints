@@ -84,7 +84,11 @@ const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--grace <age>",
-        "quarantine time (24h) or a longer minimum to purge",
+        if cfg!(target_os = "linux") {
+            "quarantine time (24h) or a longer minimum to purge"
+        } else {
+            "how long a new quarantine lasts (24h)"
+        },
     ),
     (
         "--released-only",
@@ -104,7 +108,11 @@ const FLAGS: &[(&str, &str)] = &[
     ),
     (
         "--purge-only",
-        "purge due trees in the entire store unless scoped",
+        if cfg!(target_os = "linux") {
+            "purge due trees in the entire store unless scoped"
+        } else {
+            "with --stale --yes, purge due trees in the whole store"
+        },
     ),
     #[cfg(target_os = "linux")]
     (

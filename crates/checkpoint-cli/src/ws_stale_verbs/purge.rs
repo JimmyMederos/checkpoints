@@ -90,8 +90,19 @@ pub(super) fn command(
     args
 }
 
-pub(super) fn parse(pick: Option<&str>) -> Result<Option<BTreeSet<&str>>, CliError> {
-    let Some(list) = pick else { return Ok(None) };
+pub(super) fn parse(
+    parsed: &ParsedArgs,
+    purge_only: bool,
+) -> Result<Option<BTreeSet<&str>>, CliError> {
+    let Some(list) = parsed.flag("pick") else {
+        return Ok(None);
+    };
+    if !purge_only {
+        return Err(usage(
+            "--pick requires --stale --purge-only on Linux",
+            "--pick".into(),
+        ));
+    }
     let mut ids = BTreeSet::new();
     for id in list.split(',') {
         if ContentHash::new(id).is_err() || !ids.insert(id) {
