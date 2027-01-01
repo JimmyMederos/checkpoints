@@ -15,6 +15,7 @@ use crate::args::{FlagValue, ParsedArgs};
 use crate::emit::emit;
 use crate::store::CliError;
 use history::History;
+pub(crate) use history::Recording;
 use vault::Vault;
 
 fn fail(code: &'static str, message: impl Into<String>) -> CliError {
@@ -59,7 +60,9 @@ pub(crate) fn root_path(p: &ParsedArgs, offline: bool) -> Result<PathBuf, CliErr
     Ok(path)
 }
 
-pub(crate) use vault::saved_roots;
+pub(crate) use vault::{
+    receipt_count, saved_roots, FILE as RECEIPT_FILE, HISTORIES, MAX as RECEIPT_LIMIT,
+};
 
 pub(crate) fn for_session(root: &Path, session: &str) -> Result<JsonObject, CliError> {
     let vault = match Vault::open(root, false) {

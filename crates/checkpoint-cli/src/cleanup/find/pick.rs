@@ -34,7 +34,7 @@ pub(super) struct Selection<'a> {
 
 // The metadata includes the original project or archive, checkpoint, action
 // side or workspace where applicable. No command, display rank or limit.
-fn id(row: &JsonObject) -> Result<String, CliError> {
+pub(super) fn id(row: &JsonObject) -> Result<String, CliError> {
     Ok(hash_canonical(&Value::Object(row.clone()))?)
 }
 

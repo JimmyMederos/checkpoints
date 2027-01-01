@@ -8,6 +8,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Component;
 
+pub(super) const ARCHIVES: ByteBudget = ByteBudget::custom("output archives", 4096);
+
 fn invalid() -> CliError {
     error(
         "cleanup/archive-invalid",
@@ -72,7 +74,15 @@ pub(super) struct Manifest {
 }
 
 fn manifest(root: &PlatformRootedDir) -> Result<Manifest, CliError> {
-    let raw = read(root, "manifest.json", ByteBudget::STORE_CONFIG.bytes)?;
+    bounded_manifest(root, ByteBudget::STORE_CONFIG.bytes)
+}
+
+pub(super) fn bounded_manifest(root: &PlatformRootedDir, limit: u64) -> Result<Manifest, CliError> {
+    let raw = read(
+        root,
+        "manifest.json",
+        limit.min(ByteBudget::STORE_CONFIG.bytes),
+    )?;
     let value = parse_json_bytes(&raw).map_err(|_| invalid())?;
     if canonical_bytes(&value)? != raw {
         return Err(invalid());
@@ -404,11 +414,7 @@ pub(super) fn visit(
 ) -> Result<(), CliError> {
     let folder = directory(path)?;
     private(&folder)?;
-    let mut entries = folder.walk_list(
-        &folder.walk_root()?,
-        "",
-        ByteBudget::custom("output archives", 4096),
-    )?;
+    let mut entries = folder.walk_list(&folder.walk_root()?, "", ARCHIVES)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     for item in entries {
         let name = item.name.to_str().ok_or_else(invalid)?;

@@ -128,12 +128,6 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
         "{} quarantines  ·  {} archives  ·  {handoffs} owner handoffs  ·  {} other worktrees left alone",
         ids.len() - archives, archives, plan.rows.len() - ids.len()
     ));
-    if plan.incomplete() {
-        lines.insert(
-            0,
-            "INCOMPLETE  ·  unresolved worktrees are excluded. Inspect cleanup plan.".into(),
-        );
-    }
     if !rows.is_empty() {
         lines.push(format!(
             "Rescue input {} before sharing. Quarantine keeps originals until a separate purge.",
@@ -185,10 +179,12 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
         archive_output: false,
         recommend: true,
     };
-    let scan = |options| Plan::scan(paths, options, false)?.with_context(p);
+    let scan = |options| Plan::preview(p, paths, options, false)?.with_context(p);
     let mut plan = scan(opts)?;
     let mut preview = propose(&plan)?;
     let observed = if interactive {
+        let mut advice = JsonObject::from([("actions", Value::Array(preview.rows))]);
+        diagnostics::append(&plan, opts.sudo_scan, &mut advice, &mut preview.lines);
         for line in &preview.lines {
             writeln!(out, "{line}")?;
         }
@@ -227,6 +223,7 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
             ("handoffs", view::number(preview.handoffs as u64)),
             ("actions", Value::Array(preview.rows)),
         ]);
+        diagnostics::append(&plan, opts.sudo_scan, &mut doc, &mut preview.lines);
         if !preview.ids.is_empty() {
             let mut argv = vec!["ckpt", "cleanup", "recommend"];
             argv.extend(paths.iter().map(String::as_str));
@@ -251,8 +248,6 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
             }
             doc.set("pick", preview.token.as_str().into());
             view::command(&mut doc, &mut preview.lines, "apply_argv", &argv);
-        } else {
-            preview.lines.push("No recommended actions.".into());
         }
         emit(p, &doc.into(), &preview.lines, out)?;
         return Ok(if plan.incomplete() { 3 } else { 0 });

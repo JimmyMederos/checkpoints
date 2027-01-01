@@ -65,7 +65,14 @@ pub(super) fn run(p: &ParsedArgs) -> Result<(), CliError> {
     let vault = Vault::open(&root, pre)?;
     let mut log = History::read(&vault, &root)?;
     if pre {
-        log.begin(&vault, &root, Some(tool), Some(key), Some(Path::new(path)))?;
+        log.begin(
+            &vault,
+            &root,
+            Some(tool),
+            Some(key),
+            Some(Path::new(path)),
+            None,
+        )?;
         Ok(())
     } else {
         log.end_hook(&vault, &root, &key)

@@ -49,6 +49,92 @@ fn present(path: &Path) -> Result<bool, CliError> {
     }
 }
 
+fn action_source(root: &str, action: &str, side: &str) -> JsonObject {
+    JsonObject::from([
+        ("source", "action".into()),
+        ("root", root.into()),
+        ("action_id", action.into()),
+        ("side", side.into()),
+    ])
+}
+
+fn describe(row: &mut JsonObject, file: &str, hash: &str, ts: Option<&str>) {
+    row.set("path", file.into());
+    row.set("hash", hash.into());
+    row.set("saved_at", ts.map_or(Value::Null, Value::from));
+}
+
+// One explicit handoff question, scoped to a particular linked before save.
+// Reopen under the vault lock, verify identity and use the same pick as find.
+// The rules in today's checkout could differ, or the checkout may be gone.
+pub(super) fn before_file(
+    root: &str,
+    action: &str,
+    id: &str,
+    file: &str,
+) -> Result<JsonObject, CliError> {
+    let unavailable = || error("agent/coverage", "could not verify the before save");
+    let read = |reader: &StoreReader| -> Result<JsonObject, CliError> {
+        let record = reader.records.read(&RecordId::new(id)?)?;
+        let payload =
+            read_manifest_if_present(&reader.blobs, &reader.registry, &record, FILES_LANE)?
+                .ok_or_else(unavailable)?;
+        let tree = TreeManifest::from_payload(&payload)?;
+        let mut row = action_source(root, action, "before");
+        row.set("checkpoint", id.into());
+        // Only leaves have entries. Infer a directory from saved descendants
+        // and stop at a saved link without following it into today's checkout.
+        let below = |path: &str, parent: &str| {
+            path.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/'))
+        };
+        let entry = tree.entries().iter().find(|e| {
+            e.path() == file || matches!(e, ManifestEntry::Link { path, .. } if below(file, path))
+        });
+        let state = match entry {
+            Some(ManifestEntry::File { hash, .. }) => {
+                if reader.heads.exists(id)? {
+                    return Err(unavailable());
+                }
+                let hash = hash.as_deref().ok_or_else(unavailable)?;
+                let bytes = reader.blobs.read_bytes(&ContentHash::new(hash)?)?;
+                let ts = record.value().get("ts").and_then(Value::as_str);
+                describe(&mut row, file, hash, ts);
+                let token = pick::id(&row)?;
+                row.set("pick", token.into());
+                row.set("bytes", view::number(bytes.len() as u64));
+                "verified"
+            }
+            Some(ManifestEntry::Link { .. }) => "link",
+            None if tree.entries().iter().any(|e| below(e.path(), file)) => "directory",
+            None => {
+                let rules =
+                    checkpoint_capture::IgnoreSet::explicit(None, tree.ignore_patterns().to_vec());
+                let boundary = checkpoint_capture::Boundary::new(Path::new(root));
+                if checkpoint_capture::is_ignored(file, &rules)
+                    || checkpoint_capture::walk::protected_boundary(&boundary, file).is_some()
+                {
+                    "excluded"
+                } else {
+                    "absent"
+                }
+            }
+        };
+        row.set("state", state.into());
+        row.set("path", file.into());
+        Ok(row)
+    };
+    let mut result = Err(unavailable());
+    action::visit_saves(Path::new(root), |reader, key, side, checkpoint| {
+        if key == action && side == "before" && checkpoint == id {
+            result = read(reader);
+            return false;
+        }
+        true
+    })?;
+    result
+}
+
 impl Search<'_> {
     fn issue(&mut self, name: &str) {
         self.issues.insert(name.into());
@@ -68,9 +154,7 @@ impl Search<'_> {
         source: Source<'_>,
     ) -> Result<(), CliError> {
         let date = ts.and_then(checkpoint_format::parse_iso_ms_utc);
-        row.set("path", file.into());
-        row.set("hash", hash.into());
-        row.set("saved_at", ts.map_or(Value::Null, Value::from));
+        describe(&mut row, file, hash, ts);
         if self.selection.requested() {
             self.selection.consider(row, source)?;
             return Ok(());
@@ -151,12 +235,7 @@ impl Search<'_> {
             if !self.budget() {
                 return false;
             }
-            let info = JsonObject::from([
-                ("source", "action".into()),
-                ("root", path.into()),
-                ("action_id", action.into()),
-                ("side", side.into()),
-            ]);
+            let info = action_source(path, action, side);
             let args = [
                 "ckpt", "action", "recover", action, side, "--root", path, "--into", target,
             ];

@@ -577,6 +577,18 @@ fn report(
         "handoff_argv",
         &[&bin, "agent", "handoff", &s.id, "--json"],
     );
+    if s.is_active() {
+        lines.push("The session reserves this checkout without saving files. Review action exclusions before recording.".into());
+        doc.set("session_saves_files", false.into());
+    }
+    if s.is_active() && facts.is_some() {
+        command(
+            doc,
+            lines,
+            "capture_preview_argv",
+            &[&bin, "action", "preview", "--root", &s.checkout, "--json"],
+        );
+    }
     if supervised {
         return;
     }
@@ -630,6 +642,8 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
             && (parsed.flag_bool("no-allocate") || parsed.flag("target").is_some()))
         || parsed.flags.iter().any(|(k, _)| {
             k != "json"
+                && !(wrapped && k == "record")
+                && !(cmd == "handoff" && k == "path")
                 && (!matches!(cmd.as_str(), "start" | "run")
                     || !matches!(
                         k.as_str(),
@@ -637,6 +651,13 @@ pub(crate) fn run(parsed: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliE
                     ))
         })
     {
+        return Err(usage());
+    }
+    if parsed.flag("path").is_some_and(|path| {
+        path.len() > 4096
+            || path.starts_with("--")
+            || checkpoint_fs::validate_rel_path(path).is_err()
+    }) {
         return Err(usage());
     }
     let mut doc = JsonObject::from([("schema", 1.into()), ("action", cmd.as_str().into())]);

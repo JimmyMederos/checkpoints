@@ -1,6 +1,7 @@
 //! Optional Linux command wrapper. No session expires on its own. A live
 //! wrapper owns finish, even if the command tries to follow a manual hook.
 use super::*;
+use crate::action::Recording;
 use checkpoint_fs::process::{run_supervised, SuperviseError};
 use std::fs::File;
 use std::io::IsTerminal;
@@ -167,10 +168,46 @@ pub(super) fn run(
         };
         command.stdout(stderr);
     }
+    command.env_remove("CKPT_AGENT_RECORDING");
+    let root = Path::new(&job.session.checkout);
+    let recording = if parsed.flag_bool("record") {
+        let capture = match Recording::start(root, &job.session.id) {
+            Ok(capture) => capture,
+            Err(e) => {
+                job.rollback()?;
+                return Err(e);
+            }
+        };
+        if let Err(e) = job.check_paths() {
+            let cancelled = capture.cancel(root);
+            job.rollback()?;
+            cancelled?;
+            return Err(e);
+        }
+        command.env("CKPT_AGENT_RECORDING", capture.id());
+        doc.set("recorded_action", capture.id().into());
+        if std::io::stderr().is_terminal() {
+            crate::emit::diagnostic(format_args!(
+                "ckpt: saved before action {}. Exclusions apply, including Git metadata and .env. Local saves are unencrypted.",
+                capture.id()
+            ));
+        }
+        Some(capture)
+    } else {
+        doc.set("recorded_action", Value::Null);
+        if std::io::stderr().is_terminal() {
+            crate::emit::diagnostic(format_args!(
+                "ckpt: reservation only. The runner saves no files. For recording, review ckpt action preview first."
+            ));
+        }
+        None
+    };
     let (status, drained) = match run_supervised(&mut command) {
         Ok(result) => result,
         Err(SuperviseError::BeforeSpawn(e)) => {
+            let cancelled = recording.map(|capture| capture.cancel(root)).transpose();
             job.rollback()?;
+            cancelled?;
             return Err(error(
                 "agent/spawn",
                 format!("could not launch the command ({e}). Reservation rolled back"),
@@ -189,20 +226,37 @@ pub(super) fn run(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-    let pending = if !drained {
+    let mut pending = if !drained {
         Some("a background process may still be running")
     } else if status.signal().is_some() {
         Some("the command ended by signal")
     } else if job.check_paths().is_err() {
         Some("the checkout or build directory changed")
     } else {
-        job.session = finish(&job.session.id, job.lease.as_ref())?;
         None
     };
+    if let Some(capture) = recording {
+        if capture.finish(root, code, pending) {
+            crate::emit::diagnostic(format_args!(
+                "ckpt: final save unconfirmed. Inspect ckpt action history before finishing."
+            ));
+            pending.get_or_insert("action capture is pending");
+        } else if job.check_paths().is_err() {
+            pending = Some("the checkout or build directory changed");
+        }
+    }
+    if pending.is_none() {
+        // A catalog write can fail even after publication. Keep the child's
+        // status and report the last known session until release is confirmed.
+        match finish(&job.session.id, job.lease.as_ref()) {
+            Ok(session) => job.session = session,
+            Err(_) => pending = Some("could not confirm session release in the catalog"),
+        }
+    }
     drop(job.lease.take());
     if let Some(why) = pending {
         crate::emit::diagnostic(format_args!(
-            "ckpt: {why}. Session {} remains active. Check ckpt agent status before finishing.",
+            "ckpt: {why}. Check ckpt agent status {} before finishing.",
             job.session.id
         ));
     }

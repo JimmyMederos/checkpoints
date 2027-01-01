@@ -220,23 +220,26 @@ pub(super) const AGENT: Verb = Verb {
     summary: "reserve a checkout and optional Cargo target (Linux)",
     usage: &[
         "ckpt agent [--json]",
-        "ckpt agent run [--register] [--task <text>] [<checkout>] -- <command> [args...]",
+        "ckpt agent run [--register] [--record] [--task <text>] [<checkout>] -- <command> [args...]",
         "ckpt agent start [--register] --task <text> [<checkout>]",
         "               [--agent <name>] [--target <dir>] (also run)",
         "               [--allocate | --no-allocate] (also run)",
         "ckpt agent status [<id>]",
-        "ckpt agent handoff [<id>] [--json]",
+        "ckpt agent handoff [<id>] [--path <file>] [--json]",
         "ckpt agent list",
         "ckpt agent finish [<id>]",
     ],
     about: "Run ckpt agent to read the bundled instructions. Run wraps a command
-in a session. It finishes on normal exit, including nonzero, unless a
-descendant remains or ownership is uncertain. Check agent list after
-interruption. Start and finish are for separate runner hooks. Handoff is
-a read-only summary of checkout ownership, build claim and linked actions.
+in a session. It finishes on normal exit, including nonzero, unless
+a descendant remains, ownership is uncertain or the final save is pending.
+After interruption check agent list. Start and finish also work as hooks.
+Handoff is a read-only summary of checkout ownership, build claim and linked actions.
 Finish and run report outstanding work and cleanup blockers. For a wrapped
 job use --json for the receipt or see the summary on terminal stderr.
-Ending a session never grants cleanup permission or makes a backup.
+Sessions alone save no files. Review ckpt action preview --json at the
+checkout root before using run --record. Saves are unencrypted and skip
+Git metadata and private names such as .env. Handoff --path checks only
+the latest linked action's before save. Cleanup needs separate approval.
 
 Run and start recognize CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR under
 approved build parents. Use builds add --allocate to set a default.
@@ -246,6 +249,8 @@ Supply the session ID or CKPT_AGENT_SESSION to finish. Terminal finish
 can confirm the current checkout. Sessions never expire or delete files.",
     flags: &[
         ("--register", "remember this Git project before starting"),
+        ("--record", "run only. Save working files before and after a trusted command"),
+        ("--path <file>", "handoff only. Verify one checkout-relative path"),
         ("--allocate", "assign a private Cargo target for this job"),
         ("--no-allocate", "skip automatic allocation for this job"),
         ("--task <text>", "describe the work in private state"),
@@ -259,6 +264,8 @@ can confirm the current checkout. Sessions never expire or delete files.",
     exit: "Run returns the child exit code, or 128 plus its signal. Check release_pending.",
     examples: &[
         "ckpt agent run --register --allocate -- cargo test",
+        "ckpt agent run --record -- python3 refactor.py",
+        "ckpt agent handoff <id> --path notes.md --json",
         "ckpt agent start --task 'Fix parser' --json",
         "ckpt agent list",
         "ckpt agent finish <id>",

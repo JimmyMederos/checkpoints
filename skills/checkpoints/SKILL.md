@@ -26,6 +26,9 @@ use `ckpt cleanup plan . --json` without registering or starting a session.
    Stop and report any mismatch. Reuse the session and its Cargo target.
    With `runner_active`, leave finish to the runner. Never launch a second
    session or pass this job's environment into an unrelated checkout.
+   The session itself saves no files. If `CKPT_AGENT_RECORDING` is set
+   by the trusted wrapper, avoid nested recording and leave that action
+   to the wrapper. Check the final receipt after the command stops.
 2. Otherwise run `ckpt agent start --task 'short non-sensitive summary' --json`
    before editing. Include `--register` if the user authorized project
    setup. Keep any assigned Cargo environment. An approved target or
@@ -85,13 +88,23 @@ is available. Run `ckpt action preview --json` first. Check the actual paths,
 including ignored files and private data. Saves are local and unencrypted.
 Do not edit exclusions, install hooks or enable automatic capture on your own.
 
-- For a trusted foreground command, use `ckpt action run --json -- PROGRAM ARGS...`.
+- When asked to launch a trusted job with recording from outside a session,
+  review `ckpt action preview --json` at the checkout root. Then use
+  `ckpt agent run --record --json -- PROGRAM ARGS...`. Check the child
+  status, `recorded_action`, `action_capture` and `release_pending`.
+  Resolve pending actions with their owner before ending a reservation.
+- For a trusted foreground command inside a plain session, use
+  `ckpt action run --json -- PROGRAM ARGS...`.
   Child output goes to stderr. Check the child status and the receipt's
   `state`. Keep the action ID and project path for handoff.
 - For a single editor call, pair `ckpt action start --path FILE --json` with
   `ckpt action finish ID --json` after the call has stopped. Skip manual
   pairing if a wrapper or hook already records this action. Leave any
   unexpected pending action for its owner.
+- With permission, use `ckpt agent handoff ID --path FILE --json` to check
+  a checkout-relative file in the latest linked action's before save.
+  Only `file_coverage.state` of `verified` confirms the saved file's bytes.
+  `excluded`, `absent` and `unrecorded` leave other sources unexamined.
 - Use `ckpt find NAME --json` to locate an earlier file. Check the scope
   and incomplete flag. With permission to inspect potentially sensitive
   contents, use `--pick ID` from `matches[].pick` and optionally

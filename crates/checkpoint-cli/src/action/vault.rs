@@ -21,8 +21,9 @@ use super::fail;
 use crate::projects;
 use crate::store::{CliError, DEFAULT_STORE_DIR};
 
-const FILE: &str = "actions.json";
-const MAX: ByteBudget = ByteBudget::custom("action history", 16 << 20);
+pub(crate) const FILE: &str = "actions.json";
+pub(crate) const MAX: ByteBudget = ByteBudget::custom("action history", 16 << 20);
+pub(crate) const HISTORIES: ByteBudget = ByteBudget::custom("action histories", 256);
 
 // Treat the project as a lookup key only. Never visit an original checkout
 // named in a receipt. Vault::open revalidates the full envelope under lock.
@@ -35,11 +36,7 @@ pub(crate) fn saved_roots() -> Result<(Vec<PathBuf>, bool), CliError> {
         }
         other => other?.0,
     };
-    let entries = folder.walk_list(
-        &folder.walk_root()?,
-        "",
-        ByteBudget::custom("action histories", 256),
-    )?;
+    let entries = folder.walk_list(&folder.walk_root()?, "", HISTORIES)?;
     let mut paths = Vec::new();
     let mut incomplete = false;
     for entry in entries {
@@ -469,20 +466,57 @@ impl Vault {
 }
 
 fn read_private(file: &File) -> Result<Vec<u8>, CliError> {
+    read_bounded(file, MAX.bytes)
+}
+
+fn read_bounded(file: &File, limit: u64) -> Result<Vec<u8>, CliError> {
+    let limit = limit.min(MAX.bytes);
     let meta = file.metadata()?;
     if Some(meta.uid()) != effective_uid()
         || meta.mode() & 0o077 != 0
         || meta.nlink() != 1
-        || meta.len() > MAX.bytes
+        || meta.len() > limit
     {
         return Err(damaged());
     }
     let mut bytes = Vec::new();
-    file.take(MAX.bytes + 1).read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 != meta.len() {
         return Err(damaged());
     }
     Ok(bytes)
+}
+
+// Advisory counts only. Never open a checkout or store named in a receipt.
+pub(crate) fn receipt_count(dir: &Dir, key: &str, limit: u64) -> Result<u64, CliError> {
+    let file = dir.open_regular_file(FILE)?.ok_or_else(damaged)?;
+    let raw = read_bounded(&file, limit)?;
+    let mut doc = parse_json_bytes(&raw)
+        .ok()
+        .and_then(JsonValue::into_object)
+        .ok_or_else(damaged)?;
+    let checksum = doc.remove("checksum").ok_or_else(damaged)?;
+    let project = doc
+        .get("project")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(damaged)?;
+    let count = match doc.get("data") {
+        Some(JsonValue::Null) => 0,
+        Some(JsonValue::Object(data)) => data
+            .get("actions")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(damaged)?
+            .len() as u64,
+        _ => return Err(damaged()),
+    };
+    if doc.get("schema") != Some(&1.into())
+        || project.len() > 4096
+        || sha256_hex(project.as_bytes()) != key
+        || checksum != sha256_hex(&canonical_bytes(&doc.into())?).into()
+    {
+        return Err(damaged());
+    }
+    Ok(count)
 }
 
 fn receipt(dir: &Dir) -> Result<Vec<u8>, CliError> {

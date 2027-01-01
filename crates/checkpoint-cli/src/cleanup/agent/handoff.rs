@@ -142,15 +142,22 @@ fn action_summary(items: Option<&JsonObject>, reasons: &mut Vec<&'static str>) -
         .filter(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|id| format!("  ·  latest {id}"))
         .unwrap_or_default();
-    format!("Explicit actions {linked}{latest}  ·  pending {pending}  ·  before only {before}  ·  coverage unverified")
+    format!("Explicit actions {linked}{latest}  ·  pending {pending}  ·  before only {before}  ·  counts alone cannot confirm file coverage")
 }
 
 impl Evidence {
     // Advisory only. Git status misses ignored files, and the account can
     // change again before the next operation. Never issue a selection here.
-    fn append(self, s: &Session, doc: &mut JsonObject, lines: &mut Vec<String>) -> bool {
+    fn append(
+        self,
+        s: &Session,
+        doc: &mut JsonObject,
+        lines: &mut Vec<String>,
+        file_unknown: bool,
+    ) -> bool {
         let git = self.git.as_deref();
-        let incomplete = !self.bound
+        let incomplete = file_unknown
+            || !self.bound
             || git.is_none_or(|g| g.unpushed.is_none())
             || self.ownership.is_none()
             || self.actions.is_none()
@@ -230,6 +237,15 @@ impl Evidence {
         doc.set("checkout_current", self.bound.into());
         doc.set("workspace", self.ownership.map_or(Value::Null, Value::from));
         doc.set("build_claim", self.claim.into());
+        let capture = match &self.actions {
+            None => "unknown",
+            Some(a) if report::count(a, "linked") == 0 => "unrecorded",
+            Some(a) if report::count(a, "pending") > 0 => "pending",
+            Some(a) if report::count(a, "before_only") > 0 => "before_only",
+            Some(_) => "recorded",
+        };
+        doc.set("session_saves_files", false.into());
+        doc.set("action_capture", capture.into());
         doc.set("actions", self.actions.map_or(Value::Null, Value::from));
         doc.set("incomplete", incomplete.into());
         incomplete
@@ -252,7 +268,7 @@ pub(super) fn terminal(s: &Session, paths_ok: bool, code: i32) {
     let seen = best_effort(s, paths_ok);
     let mut lines = Vec::new();
     git_report(seen.git.as_deref(), &mut lines);
-    seen.append(s, &mut JsonObject::new(), &mut lines);
+    seen.append(s, &mut JsonObject::new(), &mut lines, false);
     crate::emit::diagnostic(format_args!(
         "ckpt  ·  exit {code}  ·  {}",
         lines.join("\n")
@@ -267,7 +283,78 @@ pub(super) fn completion(
 ) {
     let seen = best_effort(s, paths_ok);
     report(doc, lines, s, seen.git.as_deref(), false);
-    seen.append(s, doc, lines);
+    seen.append(s, doc, lines, false);
+}
+
+// A linked receipt counts as evidence of a save, never proof that it
+// contains a particular file. Read contents only on an explicit query.
+fn file_coverage(
+    s: &Session,
+    actions: Option<&JsonObject>,
+    path: &str,
+    lines: &mut Vec<String>,
+) -> (JsonObject, bool) {
+    let latest = actions
+        .and_then(|a| a.get("recent"))
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_object);
+    let mut result = latest
+        .and_then(|a| {
+            find::before_file(
+                &s.checkout,
+                report::field(a, "id"),
+                report::field(a, "before"),
+                path,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            let unrecorded = actions.is_some_and(|a| report::count(a, "linked") == 0);
+            JsonObject::from([
+                ("path", path.into()),
+                (
+                    "state",
+                    if unrecorded { "unrecorded" } else { "unknown" }.into(),
+                ),
+            ])
+        });
+    let state = report::field(&result, "state");
+    let unavailable = state == "unknown";
+    let advice = match state {
+        "unrecorded" => "No action recorded for this session. Check other saves with ckpt find.",
+        "verified" => "Verified regular file in the latest linked action's before save.",
+        "excluded" => "Excluded under the latest linked action's before-save rules.",
+        "absent" => {
+            "Absent from the latest linked action's before save. Check older saves with ckpt find."
+        }
+        "directory" => "The before save has entries under this directory. Name one file to verify it.",
+        "link" => "The path or an ancestor was a link in the before save. Use action recover to inspect it.",
+        _ => "Could not verify the latest linked before save. Inspect action history.",
+    };
+    lines.push(format!("{path:?}  ·  {advice}"));
+    if let Some(token) = result
+        .get("pick")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        command(
+            &mut result,
+            lines,
+            "preview_argv",
+            &[
+                &executable(),
+                "find",
+                path,
+                "--root",
+                &s.checkout,
+                "--pick",
+                &token,
+            ],
+        );
+        lines.push("Add --into NEW_DIR to copy only this file.".into());
+    }
+    (result, unavailable)
 }
 
 pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<i32, CliError> {
@@ -284,7 +371,12 @@ pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<
         ("session", s.summary()),
         ("git", git_report(seen.git.as_deref(), &mut lines)),
     ]);
-    let incomplete = seen.append(s, &mut doc, &mut lines);
+    let file_unknown = p.flag("path").is_some_and(|path| {
+        let (file, unknown) = file_coverage(s, seen.actions.as_ref(), path, &mut lines);
+        doc.set("file_coverage", file.into());
+        unknown
+    });
+    let incomplete = seen.append(s, &mut doc, &mut lines, file_unknown);
     lines.push("Session completion never authorizes cleanup. Check the owner and preserve local work first.".into());
     let bin = executable();
     command(
