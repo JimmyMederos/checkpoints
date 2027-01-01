@@ -9,6 +9,7 @@ pub(crate) use apply::lock_tree;
 mod archive;
 pub(crate) mod builds;
 mod context;
+mod diagnostics;
 pub(crate) mod find;
 mod interactive;
 mod plan;
@@ -249,7 +250,7 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         return execute(parsed, stdout, &plan, paths, opts, Approval::Selection);
     }
     let history = action == "history";
-    let mut plan = Plan::scan(paths, opts, history)?.with_context(parsed)?;
+    let mut plan = Plan::preview(parsed, paths, opts, history)?.with_context(parsed)?;
     if let Some(query) = find {
         plan.filter_history(query);
     }

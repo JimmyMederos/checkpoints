@@ -2,6 +2,8 @@
 use super::*;
 use checkpoint_fs::ntfs::same_path;
 use std::collections::HashMap;
+use std::io::{self, IsTerminal};
+use std::time::Instant;
 
 // Limit parallel work to a consecutive run of unregistered trees. A
 // workspace elsewhere in the same repository must not serialize this run.
@@ -70,6 +72,54 @@ fn an_unrelated_registration_does_not_serialize_external_trees() {
 }
 
 impl Plan {
+    pub(in crate::cleanup) fn preview(
+        p: &ParsedArgs,
+        paths: &[String],
+        opts: Options,
+        history: bool,
+    ) -> Result<Self, CliError> {
+        if history || p.flag_bool("interactive") || p.flag_bool("yes") {
+            return Self::scan(paths, opts, history);
+        }
+        Self::scan_progress(paths, opts, false, Self::preview_progress(p))
+    }
+
+    pub(in crate::cleanup) fn terminal_preview(p: &ParsedArgs) -> bool {
+        !p.flag_bool("json") && io::stdout().is_terminal() && io::stderr().is_terminal()
+    }
+
+    // Announce the scan before project discovery can block on Git or a slow
+    // mount. Progress is best effort and has no bearing on the result.
+    pub(in crate::cleanup) fn preview_progress(
+        p: &ParsedArgs,
+    ) -> impl FnMut(usize, usize) -> io::Result<()> {
+        let visible = Self::terminal_preview(p);
+        let mut last = Instant::now();
+        let mut start = last;
+        if visible {
+            let _ = writeln!(io::stderr(), "Scanning linked worktrees...");
+        }
+        move |done, total| {
+            if visible && (done == 0 || done == total || last.elapsed() >= Duration::from_secs(1)) {
+                let ms = start.elapsed().as_millis();
+                if done == 0 {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Discovered {total} linked worktrees in {ms} ms."
+                    );
+                    start = Instant::now();
+                } else {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "Inspected {done} of {total} worktrees in {ms} ms."
+                    );
+                }
+                last = Instant::now();
+            }
+            Ok(())
+        }
+    }
+
     pub fn scan(paths: &[String], opts: Options, history: bool) -> Result<Self, CliError> {
         Self::scan_progress(paths, opts, history, |_, _| Ok(()))
     }

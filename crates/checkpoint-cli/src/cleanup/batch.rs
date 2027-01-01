@@ -97,7 +97,7 @@ pub(super) fn review(
     roots: &[String],
     opts: Options,
 ) -> Result<i32, CliError> {
-    let plan = Plan::scan(roots, opts, false)?.with_context(p)?;
+    let plan = Plan::preview(p, roots, opts, false)?.with_context(p)?;
     let mut partial = plan.incomplete();
     let mut lines = vec![];
     let mut projects = vec![];
