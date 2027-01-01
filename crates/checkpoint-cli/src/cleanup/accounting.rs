@@ -1,11 +1,13 @@
 //! Account storage once per device. The hypothetical batch is deliberately
 //! separate from selection and approval. No paths from cached reports are used.
 mod dedup;
+mod retention;
 
 use super::*;
 use crate::{emit::bytes, projects};
 use checkpoint_fs::{ntfs::same_path, ByteBudget, HandleIdentity, PlatformRootedDir};
 use checkpoint_workspace::reclaim;
+use std::time::Instant;
 use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::PathBuf};
 use view::number;
 
@@ -24,12 +26,22 @@ fn changed() -> CliError {
 }
 
 // Stores, quarantine directories and archives aren't live worktree inventories.
-// No link traversal, file contents or nested mounts. Discard a failed root.
+// No link traversal or nested mounts. Discard a failed root.
 pub(super) fn walk(
     dir: &PlatformRootedDir,
     path: &Path,
     left: &mut u64,
     depth: usize,
+) -> Result<u64, CliError> {
+    walk_root(dir, path, left, depth, None)
+}
+
+fn walk_root(
+    dir: &PlatformRootedDir,
+    path: &Path,
+    left: &mut u64,
+    depth: usize,
+    mut history: Option<retention::Observer<'_>>,
 ) -> Result<u64, CliError> {
     if depth > 128 || *left == 0 {
         return Err(changed());
@@ -46,6 +58,9 @@ pub(super) fn walk(
         ByteBudget::custom("storage entries", *left),
     )?;
     *left = left.checked_sub(entries.len() as u64).ok_or_else(changed)?;
+    if let Some(observer) = &mut history {
+        observer.entries(entries.len() as u64);
+    }
     let mut total = 0u64;
     for entry in entries {
         let name = entry.name.to_str().ok_or_else(changed)?;
@@ -55,7 +70,11 @@ pub(super) fn walk(
             return Err(changed());
         }
         let size = if m.is_dir() {
-            walk(&dir.open_child_root_no_xdev(name)?, &child, left, depth + 1)?
+            let mut held = dir.open_child_root_no_xdev(name)?;
+            if let Some(observer) = &mut history {
+                observer.receipt(&mut held, name);
+            }
+            walk(&held, &child, left, depth + 1)?
         } else if m.is_file() && m.nlink() == 1 {
             m.blocks().checked_mul(512).ok_or_else(changed)?
         } else {
@@ -266,6 +285,8 @@ struct Report {
     ancestors: BTreeSet<(u64, u128)>,
     issues: BTreeSet<&'static str>,
     remaining: u64,
+    retention: retention::Totals,
+    receipt_budget: u64,
     selectable: u64,
     handoffs: u64,
     proposed: u64,
@@ -309,9 +330,18 @@ impl Report {
         {
             return Err(changed());
         }
+        // Commit counts only if the entire root was measured. An invalid
+        // receipt still consumes space, even when history cannot list it.
+        let mut retention = self.retention;
         let size = match measured {
             Some(n) => n,
-            None => walk(dir, path, &mut self.remaining, 0)?,
+            None => walk_root(
+                dir,
+                path,
+                &mut self.remaining,
+                0,
+                retention.observer(category, &mut self.receipt_budget),
+            )?,
         };
         self.roots.insert(root);
         self.ancestors.extend(parents.into_iter().map(id));
@@ -321,6 +351,7 @@ impl Report {
             .entry(category)
             .or_default();
         *total = total.checked_add(size).ok_or_else(changed)?;
+        self.retention = retention;
         Ok(())
     }
 
@@ -475,6 +506,13 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             "first register a project with ckpt projects add <path>",
         )
     };
+    let start = Instant::now();
+    let mut progress = Plan::preview_progress(p);
+    let stage = |description: &str| {
+        if Plan::terminal_preview(p) {
+            let _ = writeln!(std::io::stderr(), "{description}...");
+        }
+    };
     let state = projects::state_dir()
         .filter(|dir| dir.is_dir())
         .ok_or_else(missing)?;
@@ -484,13 +522,25 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
     if roots.is_empty() {
         return Err(missing());
     }
-    let plan = Plan::scan_roots(roots, opts, false, None, |_, _| Ok(()))?;
+    let mut discovered = start;
+    let plan = Plan::scan_roots(roots, opts, false, None, |done, total| {
+        if done == 0 {
+            discovered = Instant::now();
+        }
+        progress(done, total)
+    })?;
+    let inspected = Instant::now();
+    stage("Measuring storage and retained history");
     let mut report = Report {
         remaining: 2_000_000,
+        receipt_budget: retention::RECEIPT_BUDGET,
         ..Default::default()
     };
     if plan.incomplete() {
         report.issues.insert("cleanup_plan");
+    }
+    if !plan.unavailable.is_empty() {
+        report.issues.insert("archives");
     }
     let mut stores = Vec::new();
     for repo in &plan.projects {
@@ -530,6 +580,8 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             report.issues.insert("worktrees");
         }
     }
+    let measured = Instant::now();
+    stage("Checking shared rescue payloads");
     let mut payloads = if report.proposed == batch.len() as u64 {
         dedup::measure(&plan, &batch, &stores).ok()
     } else {
@@ -538,6 +590,8 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
     if payloads.is_none() {
         report.issues.insert("batch_dedup");
     }
+    let priced = Instant::now();
+    stage("Inspecting registered build targets");
     let builds = builds::live(opts)?;
     if builds.get("incomplete") == Some(&true.into()) {
         report.issues.insert("build_scan");
@@ -558,12 +612,13 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             }
         }
     }
+    let built = Instant::now();
     plan.check_ownership_key()?;
     base.assert_path_binding(&state)?;
     if projects::catalog_key(&base)? != key {
         return Err(changed());
     }
-    let incomplete = !report.issues.is_empty();
+    let finished = Instant::now();
     let mut lines = vec![format!(
         "Storage across registered projects and account history  ·  {} selectable worktrees, {} require handoff",
         report.selectable,report.handoffs
@@ -572,6 +627,10 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
         "Proposed batch of {} worktrees  ·  {} require handoff",
         report.proposed, report.proposed_handoffs
     ));
+    let retention = report
+        .retention
+        .render(&report.volumes, &mut report.issues, &mut lines);
+    let incomplete = !report.issues.is_empty();
     if incomplete {
         lines.push(format!(
             "INCOMPLETE  ·  measured sources only  ·  {:?}",
@@ -593,6 +652,22 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
         lines.push("Batch deduplication unavailable. Use the full-copy estimates.".into());
     }
     lines.push("Plan for full rescue copies. Deduplicated estimates count payload only. Metadata, compression and other writes can change savings.".into());
+    let mut timings = JsonObject::new();
+    let mut times = Vec::new();
+    for (key, from, to) in [
+        ("discovery", start, discovered),
+        ("worktrees", discovered, inspected),
+        ("storage", inspected, measured),
+        ("batch_dedup", measured, priced),
+        ("external_builds", priced, built),
+        ("recheck", built, finished),
+        ("total", start, finished),
+    ] {
+        let ms = (to - from).as_millis();
+        timings.set(key, number(ms as u64));
+        times.push(format!("{} {ms} ms", key.replace('_', " ")));
+    }
+    lines.push(format!("Scan timings  ·  {}", times.join("  ·  ")));
     let doc = JsonObject::from([
         ("schema", 1.into()),
         ("action", "space".into()),
@@ -608,6 +683,8 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write) -> Result<i32, CliError>
             .into(),
         ),
         ("filesystems", Value::Array(volumes)),
+        ("retention", retention),
+        ("timings_ms", timings.into()),
         ("incomplete", incomplete.into()),
         (
             "issues",

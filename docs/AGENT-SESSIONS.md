@@ -56,7 +56,8 @@ and any [coordinated Cargo target](AGENT-BUILDS.md). Inside the job,
 `"$CKPT_AGENT_BIN" agent status --json` reports `runner_active`.
 Manual finish is refused while the runner owns the session.
 
-A normal exit, even a test failure, closes the session and its claim.
+A normal exit, even a test failure, closes the session and its claim
+when any requested final recording also succeeds.
 A signal, surviving descendant, changed directory identity or uncertain
 exit leaves them active. Inspect the session before finishing by ID.
 Killing only the wrapper can leave the child running. Work handed to a
@@ -72,6 +73,70 @@ On a terminal, the runner prints a short handoff on stderr after the job.
 Redirected streams get no extra summary. Use `--json` for automation. The
 receipt includes the handoff fields described below. An incomplete read
 does not change the command's exit code or undo a completed finish.
+
+## Choose whether to record files before editing
+
+By default, the session only reserves the checkout. A job can delete an
+untracked note and finish with a clean Git status. That gives no way to
+recover the note unless another tool or an earlier save captured it.
+
+For a trusted foreground command, review the included and excluded paths
+from the checkout root first. Then opt into a single [action](ACTIONS.md)
+around the entire job if the coverage is right.
+
+```sh
+ckpt action preview --json
+ckpt agent run --register --record --json -- python3 refactor.py
+ckpt agent handoff ID --path notes.md --json
+```
+
+Replace `ID` with the run receipt's `session.session_id`. In a separate
+hook integration, use the `capture_preview_argv` from start or active status
+and request individual actions explicitly. The preview is a live observation.
+Check that writers have stopped and no policy has changed before recording.
+
+- The command keeps the requested working directory, while capture covers
+  the **checkout root**. The rules also apply to untracked files. Git metadata,
+  the index and common private names such as `.env` are excluded. Other
+  sensitive or Git-ignored files can be included. The private store is local,
+  unencrypted and retained after the session. One action does not capture
+  intermediate versions or changes outside the checkout.
+- The child starts only after the initial save and its receipt are durable.
+  The child receives `CKPT_AGENT_RECORDING` with that action ID. Disable
+  automatic action hooks for this job. The wrapper owns the action lock, so
+  nested recordings and history inspection may be unavailable until exit.
+  An unsuccessful spawn rolls back the reservation and retains the before
+  save with an abandoned action.
+- `recorded_action` is the wrapper's action ID or null for a plain run.
+  The runner preserves child status even if the last save fails. Check
+  `release_pending`, `pending_reason`, `action_capture` and `incomplete`. On
+  an unconfirmed final save the reservation stays active. Stop all writers,
+  inspect `ckpt action history` from the checkout root and follow the
+  [interruption guidance](ACTIONS.md) before finishing the session.
+
+### Verify one earlier file
+
+`handoff --path` looks in the **before save of the most recent linked
+action**. Use an exact checkout-relative file path without an initial
+`--` or `..` components. The check uses the
+captured manifest, including the exclusions at save time. It never prints
+contents and leaves the working tree and Git index untouched.
+
+| `file_coverage.state` | Meaning |
+| --- | --- |
+| `verified` | The saved regular file was read and its digest verified. |
+| `excluded` | The path falls outside the saved rules. This cannot establish whether the file existed. |
+| `absent` | The path was missing from this save. Search older versions separately. |
+| `link` | The save contains a link. Use whole-save recovery to inspect it. |
+| `unrecorded` | No linked action was found for this session. |
+| `unknown` | Evidence could not be verified. Handoff exits 3. |
+
+For a verified file, append `--into NEW_DIR` to the returned
+`file_coverage.preview_argv` to recover just that file. Executing the
+array without those extra arguments can display its contents. See
+[find](FIND.md) for other saves, including older actions and checkpoints.
+An earlier verification is no guarantee that the stored bytes will
+remain available. The recovery command verifies them again.
 
 ## Start and finish a task
 
@@ -207,6 +272,11 @@ superseded or evicted. Save the summary if you need a longer-lived receipt.
 - `workspace.ownership` distinguishes primary, external, protected and
   managed checkouts. `released_at` records a separate workspace release.
   Handoff is read-only and session finish never releases a workspace.
+- `session_saves_files` is false. The reservation itself makes no save.
+  `action_capture` summarizes linked receipts. Values in priority order
+  are `unknown` (unavailable history), `unrecorded` (no linked actions),
+  `pending`, `before_only` and `recorded`. Counts in `actions` show
+  overlapping conditions. Only `handoff --path` verifies a file.
 - An [explicit action capture](ACTIONS.md) started with the job's
   `CKPT_AGENT_SESSION` in the same active checkout stores a digest of the
   session ID. `actions.linked` counts these receipts and `actions.recent`

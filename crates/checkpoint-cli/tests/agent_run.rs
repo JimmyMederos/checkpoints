@@ -470,3 +470,270 @@ fn a_busy_action_history_cannot_change_the_child_status_or_look_like_zero_captur
     assert_eq!(text(&result, &["cleanup_review", "state"]), "unknown");
     assert!(get(&result, &["actions"]).is_null());
 }
+
+#[test]
+fn handoff_can_verify_one_recorded_file_without_disclosing_or_restoring_it() {
+    let w = Job::new();
+    let sub = w.tree.join("sub dir");
+    fs::create_dir(&sub).unwrap();
+    let note = w.tree.join("my note");
+    fs::write(&note, "a unique draft").unwrap();
+    fs::write(w.tree.join(".env"), "private").unwrap();
+    fs::write(w.tree.join("file"), "staged").unwrap();
+    git(&w.tree, &["add", "file"]);
+    fs::write(w.tree.join("file"), "working").unwrap();
+    let index = w
+        .tree
+        .join(git(&w.tree, &["rev-parse", "--git-path", "index"]).trim());
+    let staged = fs::read(&index).unwrap();
+    let preview = w.json(&["action", "preview"], 0);
+    assert!(rows(&preview, "included").contains(&"my note".into()));
+    assert!(rows(&preview, "excluded")
+        .iter()
+        .any(|x| text(x, &["path"]) == ".env"));
+    assert!(!w.base.join("state/ckpt/actions").exists());
+
+    let result = w
+        .cmd(&[
+            "agent",
+            "run",
+            "--register",
+            "--record",
+            "--json",
+            s(&sub),
+            "--",
+            "sh",
+            "-ec",
+            r#"test -n "$CKPT_AGENT_RECORDING"
+            echo captured
+            rm "../my note" ../.env
+            printf revised > ../file
+            exit 17"#,
+        ])
+        .output()
+        .unwrap();
+    let doc = receipt(&result, 17);
+    assert_eq!(String::from_utf8(result.stderr).unwrap(), "captured\n");
+    assert_eq!(int(&doc, &["exit_code"]), 17);
+    assert_eq!(get(&doc, &["release_pending"]), &false.into());
+    assert_eq!(text(&doc, &["action_capture"]), "recorded");
+    let id = text(&doc, &["session", "session_id"]);
+    let action = text(&doc, &["recorded_action"]);
+    let before = w.json(&["agent", "handoff", id, "--path", "my note"], 0);
+    let file = get(&before, &["file_coverage"]);
+    assert_eq!(text(file, &["state"]), "verified");
+    assert_eq!(text(file, &["action_id"]), action);
+    assert!(!format!("{before:?}").contains("a unique draft"));
+    assert!(!note.exists());
+    let argv = rows(file, "preview_argv")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    let dest = w.base.join("recovered");
+    let recovered = w
+        .cmd(&argv[1..])
+        .args(["--into", s(&dest), "--json"])
+        .current_dir(&*w.base)
+        .output()
+        .unwrap();
+    assert_eq!(text(&receipt(&recovered, 0), &["verification"]), "verified");
+    assert_eq!(
+        fs::read_to_string(dest.join("my note")).unwrap(),
+        "a unique draft"
+    );
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+    assert!(!note.exists());
+    assert_eq!(fs::read_to_string(w.tree.join("file")).unwrap(), "revised");
+    assert_eq!(fs::read(&index).unwrap(), staged);
+
+    // New rules do not retroactively change the save.
+    fs::write(w.tree.join(".ckptignore"), "my note\nabsent\n").unwrap();
+    for (path, state) in [
+        ("my note", "verified"),
+        (".env", "excluded"),
+        (".git/index", "excluded"),
+        ("absent", "absent"),
+    ] {
+        let h = w.json(&["agent", "handoff", id, "--path", path], 0);
+        assert_eq!(text(&h, &["file_coverage", "state"]), state);
+        let shown = w
+            .cmd(&["agent", "handoff", id, "--path", path])
+            .output()
+            .unwrap();
+        let text = String::from_utf8(shown.stdout).unwrap();
+        assert!(text.to_lowercase().contains(state), "{text}");
+        assert!(!text.contains("a unique draft"));
+    }
+}
+
+#[test]
+fn reservation_and_clean_handoff_do_not_imply_a_capture() {
+    let w = Job::new();
+    let start = w.json(&["agent", "start", "--register", "--task", "plain"], 0);
+    assert_eq!(get(&start, &["session_saves_files"]), &false.into());
+    let preview = rows(&start, "capture_preview_argv")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect::<Vec<_>>();
+    receipt(
+        &w.cmd(&preview[1..]).current_dir(&*w.base).output().unwrap(),
+        0,
+    );
+    w.json(
+        &["agent", "finish", text(&start, &["session", "session_id"])],
+        0,
+    );
+    fs::write(w.tree.join("note"), "draft").unwrap();
+    let doc = w.json(&["agent", "run", "--", "rm", "note"], 0);
+    assert_eq!(text(&doc, &["cleanup_review", "state"]), "review");
+    assert_eq!(text(&doc, &["action_capture"]), "unrecorded");
+    assert!(get(&doc, &["recorded_action"]).is_null());
+    let id = text(&doc, &["session", "session_id"]);
+    let h = w.json(&["agent", "handoff", id, "--path", "note"], 0);
+    assert_eq!(text(&h, &["file_coverage", "state"]), "unrecorded");
+    let shown = w
+        .cmd(&["agent", "handoff", id, "--path", "note"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(shown.stdout)
+        .unwrap()
+        .contains("No action recorded"));
+    assert!(!w.base.join("state/ckpt/actions").exists());
+    w.json(&["agent", "handoff", id, "--path", "../file"], 2);
+    w.json(&["agent", "start", "--task", "bad", "--record"], 2);
+    w.json(&["agent", "run", "--path", "file", "--", "true"], 2);
+}
+
+#[test]
+fn failed_final_capture_keeps_before_save_and_reservation_without_changing_child_status() {
+    let w = Job::new();
+    let doc = w.json(
+        &[
+            "agent",
+            "run",
+            "--register",
+            "--record",
+            "--",
+            "sh",
+            "-ec",
+            "rm file; echo 'new-rule' >.ckptignore",
+        ],
+        0,
+    );
+    let id = text(&doc, &["session", "session_id"]);
+    assert_eq!(get(&doc, &["release_pending"]), &true.into());
+    assert_eq!(text(&doc, &["action_capture"]), "pending");
+    assert_eq!(int(&doc, &["actions", "before_only"]), 1);
+    let h = w.json(&["agent", "handoff", id, "--path", "file"], 0);
+    assert_eq!(text(&h, &["file_coverage", "state"]), "verified");
+    assert_eq!(text(&h, &["action_capture"]), "pending");
+    w.json(
+        &[
+            "action",
+            "abandon",
+            text(&doc, &["recorded_action"]),
+            "--yes",
+        ],
+        0,
+    );
+    let end = w.json(&["agent", "finish", id], 0);
+    assert_eq!(text(&end, &["action_capture"]), "before_only");
+}
+
+#[test]
+fn recording_setup_refusal_or_failed_spawn_cannot_leave_an_active_job() {
+    let w = Job::new();
+    let target = w.target();
+    fs::write(w.tree.join(".ckptignore"), b"bad\0policy").unwrap();
+    let rejected = w
+        .cmd(&[
+            "agent",
+            "run",
+            "--record",
+            "--target",
+            s(&target),
+            "--",
+            "touch",
+            "started",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(!w.tree.join("started").exists());
+    fs::remove_file(w.tree.join(".ckptignore")).unwrap();
+    let failed = w.json(
+        &[
+            "agent",
+            "run",
+            "--record",
+            "--target",
+            s(&target),
+            "--",
+            "./does-not-exist",
+        ],
+        1,
+    );
+    assert_eq!(text(&failed, &["code"]), "agent/spawn");
+    assert_eq!(
+        text(
+            &rows(&w.json(&["action", "history"], 0), "actions")[0],
+            &["state"]
+        ),
+        "abandoned"
+    );
+    assert!(rows(&w.json(&["agent", "list"], 0), "sessions").is_empty());
+    assert!(rows(&w.json(&["builds", "list"], 0), "claims").is_empty());
+}
+
+#[test]
+fn bad_saved_bytes_are_unknown_even_with_a_complete_receipt() {
+    let w = Job::new();
+    let done = w.json(
+        &["agent", "run", "--register", "--record", "--", "rm", "file"],
+        0,
+    );
+    let id = text(&done, &["session", "session_id"]);
+    let history = w.json(&["action", "history"], 0);
+    let hash = checkpoint_format::sha256_hex(b"base");
+    let object = Path::new(text(&history, &["store"]))
+        .join("objects")
+        .join(&hash[..2])
+        .join(hash);
+    assert!(object.is_file());
+    fs::write(object, "lost").unwrap();
+    let report = w.json(&["agent", "handoff", id, "--path", "file"], 3);
+    assert_eq!(text(&report, &["action_capture"]), "recorded");
+    assert_eq!(text(&report, &["file_coverage", "state"]), "unknown");
+    assert_eq!(get(&report, &["incomplete"]), &true.into());
+    assert!(!get(&report, &["file_coverage"])
+        .as_object()
+        .unwrap()
+        .contains_key("preview_argv"));
+}
+
+#[test]
+fn signal_during_a_recorded_job_keeps_a_verified_before_save_and_claim() {
+    let w = Job::new();
+    let target = w.target();
+    let result = w.json(
+        &[
+            "agent",
+            "run",
+            "--record",
+            "--target",
+            s(&target),
+            "--",
+            "sh",
+            "-c",
+            "rm file; kill -TERM $$",
+        ],
+        143,
+    );
+    assert_eq!(int(&result, &["exit_code"]), 143);
+    assert_eq!(text(&result, &["action_capture"]), "pending");
+    assert_eq!(text(&result, &["build_claim"]), "held");
+    let id = text(&result, &["session", "session_id"]);
+    let report = w.json(&["agent", "handoff", id, "--path", "file"], 0);
+    assert_eq!(text(&report, &["file_coverage", "state"]), "verified");
+    assert_eq!(get(&report, &["session", "state"]), &"active".into());
+}

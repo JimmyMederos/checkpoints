@@ -230,6 +230,15 @@ impl Evidence {
         doc.set("checkout_current", self.bound.into());
         doc.set("workspace", self.ownership.map_or(Value::Null, Value::from));
         doc.set("build_claim", self.claim.into());
+        let capture = match &self.actions {
+            None => "unknown",
+            Some(a) if report::count(a, "linked") == 0 => "unrecorded",
+            Some(a) if report::count(a, "pending") > 0 => "pending",
+            Some(a) if report::count(a, "before_only") > 0 => "before_only",
+            Some(_) => "recorded",
+        };
+        doc.set("session_saves_files", false.into());
+        doc.set("action_capture", capture.into());
         doc.set("actions", self.actions.map_or(Value::Null, Value::from));
         doc.set("incomplete", incomplete.into());
         incomplete
@@ -270,6 +279,76 @@ pub(super) fn completion(
     seen.append(s, doc, lines);
 }
 
+// A linked receipt counts as evidence of a save, never proof that it
+// contains a particular file. Read contents only on an explicit query.
+fn file_coverage(
+    s: &Session,
+    actions: Option<&JsonObject>,
+    path: &str,
+    lines: &mut Vec<String>,
+) -> (JsonObject, bool) {
+    let latest = actions
+        .and_then(|a| a.get("recent"))
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.first())
+        .and_then(Value::as_object);
+    let mut result = latest
+        .and_then(|a| {
+            find::before_file(
+                &s.checkout,
+                report::field(a, "id"),
+                report::field(a, "before"),
+                path,
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| {
+            let unrecorded = actions.is_some_and(|a| report::count(a, "linked") == 0);
+            JsonObject::from([
+                ("path", path.into()),
+                (
+                    "state",
+                    if unrecorded { "unrecorded" } else { "unknown" }.into(),
+                ),
+            ])
+        });
+    let state = report::field(&result, "state");
+    let unavailable = state == "unknown";
+    let advice = match state {
+        "unrecorded" => "No action recorded for this session. Check other saves with ckpt find.",
+        "verified" => "Verified regular file in the latest linked action's before save.",
+        "excluded" => "Excluded under the latest linked action's before-save rules.",
+        "absent" => {
+            "Absent from the latest linked action's before save. Check older saves with ckpt find."
+        }
+        "link" => "Saved as a link. Use action recover to inspect the whole save.",
+        _ => "Could not verify the latest linked before save. Inspect action history.",
+    };
+    lines.push(format!("{path:?}  ·  {advice}"));
+    if let Some(token) = result
+        .get("pick")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        command(
+            &mut result,
+            lines,
+            "preview_argv",
+            &[
+                &executable(),
+                "find",
+                path,
+                "--root",
+                &s.checkout,
+                "--pick",
+                &token,
+            ],
+        );
+        lines.push("Add --into NEW_DIR to copy only this file.".into());
+    }
+    (result, unavailable)
+}
+
 pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<i32, CliError> {
     let seen = observe(s, true)?;
     let bound = seen.bound;
@@ -284,7 +363,14 @@ pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<
         ("session", s.summary()),
         ("git", git_report(seen.git.as_deref(), &mut lines)),
     ]);
-    let incomplete = seen.append(s, &mut doc, &mut lines);
+    let mut incomplete = seen.append(s, &mut doc, &mut lines);
+    if let Some(path) = p.flag("path") {
+        let actions = doc.get("actions").and_then(Value::as_object);
+        let (file, unknown) = file_coverage(s, actions, path, &mut lines);
+        incomplete |= unknown;
+        doc.set("file_coverage", file.into());
+        doc.set("incomplete", incomplete.into());
+    }
     lines.push("Session completion never authorizes cleanup. Check the owner and preserve local work first.".into());
     let bin = executable();
     command(

@@ -9,6 +9,13 @@ ckpt cleanup space
 ckpt cleanup space --idle 7d --json
 ```
 
+When both output streams are terminals, `cleanup`, `plan`, `recommend`,
+`review` and `space` announce a fresh scan on stderr before looking up
+projects. They show discovery time and progress as worktrees finish.
+Redirect either stream or use `--json` to suppress these messages. The
+interactive picker keeps its own progress display. For the last dated
+report, use `ckpt cleanup status` if a report already exists.
+
 Each device has two estimates. **Proposed batch** uses the same worktree
 criteria as `ckpt cleanup review` across registered projects. **All selectable**
 includes the proposed batch and any other linked worktrees the ordinary
@@ -33,6 +40,40 @@ store). These signed measurements cover the entire run, including other
 writers. Store totals include metadata files. A missing measurement is
 null. A newly created store starts at zero. Check archive receipts for
 the actual size of compressed copies, which live outside the store.
+
+## Watch retained history
+
+`cleanup space` reports two scopes under `retention`. Both totals are
+already included in the device categories. Compare fresh reports over
+time to track growth. Neither history expires automatically.
+
+- `archives` covers output archives for available registered projects.
+  It counts readable manifests and the files they list. Compare
+  `max_project_entries` with `project_entry_limit` (4,096). Each project
+  has its own history listing limit. Removing a registration leaves its
+  archives in place and outside this inventory.
+- `action_history` includes all account action stores, even for moved,
+  deleted or unregistered checkouts. It counts actions in readable receipts.
+  The 256-entry `search_entry_limit` applies to the account history listing
+  used by `ckpt find --all`. The 16 MiB `receipt_limit_bytes` applies to
+  **each** project's action receipt. `receipt_bytes` is the sum of logical
+  receipt sizes. Compare `largest_receipt_bytes` with the cap. Further
+  writes can fail before a new action finishes. See [actions](ACTIONS.md).
+
+At 90% of a limit, `near_limit` (archives), `near_search_limit` (action
+history) or `receipts_near_limit` (a count) warns of limited room. A
+warning alone does not change the exit status. Exceeding a listing limit
+adds `archive_history_limit` or `action_history_limit` to `issues`.
+Listing limits count every direct entry, including interrupted attempts.
+
+Each scope reports `allocated_bytes`, `entries`, `unreadable_entries`,
+`unchecked_entries` and `incomplete`. Missing or invalid receipts add
+`archive_receipts` or `action_receipts` to `issues`. The scan reads up to
+64 MiB of receipts in total. It marks entries beyond that budget unchecked
+and reports `retention_budget`. Measured files still count toward allocation.
+Preserve incomplete folders and inspect `ckpt cleanup history` or
+`ckpt action history --root DIR`. Counts describe receipt contents.
+They do not verify the stored copies or guarantee recovery.
 
 ## Read the numbers
 
@@ -91,6 +132,12 @@ observed roots are absent. Each device's `estimated_net_now_bytes`,
 `batch` object has the same fields for the proposal. Top-level `selectable`
 and `batch.count` give the respective counts. The idle default is 24 hours.
 As with a live plan, `--sudo-scan` can request the configured holder helper.
+
+The top-level `timings_ms` object reports elapsed milliseconds for
+`discovery` (catalog, ownership and Git lists), `worktrees` (including
+process checks), `storage` (including receipt counts), `batch_dedup`,
+`external_builds` and `recheck` (ownership and catalog). The `total` covers
+those stages before rendering. Each interval rounds down independently.
 
 Each device also has `batch.dedup`. When its `status` is `complete`,
 subtract `reused_in_batch_bytes` from the batch's `rescue_cost_logical_bytes`

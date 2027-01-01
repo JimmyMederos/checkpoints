@@ -344,6 +344,7 @@ impl History {
         task: Option<&str>,
         hook: Option<String>,
         target: Option<&Path>,
+        runner_session: Option<&str>,
     ) -> Result<Action, CliError> {
         self.idle()?;
         let target = target
@@ -351,7 +352,9 @@ impl History {
             .transpose()?;
         let id = random_id()?;
         let (before, policy) = capture::save(vault, root, None)?;
-        let session = crate::cleanup::agent::capture_session(root);
+        let session = runner_session
+            .map(|id| checkpoint_format::sha256_hex(id.as_bytes()))
+            .or_else(|| crate::cleanup::agent::capture_session(root));
         let row = Action::decode(JsonObject::from([
             ("id", id.into()),
             ("session_key", session.map_or(Value::Null, Value::from)),
@@ -405,6 +408,7 @@ impl History {
             p.flag("task"),
             None,
             p.flag("path").map(Path::new),
+            None,
         )?;
         let id = &row.id;
         if p.positional[0] == "start" {
@@ -460,16 +464,45 @@ impl History {
         let code = status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
-        row.doc.set("exit_code", i64::from(code).into());
         let pending = if !drained {
             Some("background process may still be running")
         } else if status.signal().is_some() {
             Some("command ended by signal")
-        } else if let Err(e) = row.close(vault, root, false) {
-            Some(e.checkpoint().map_or("final save failed", |e| e.code))
         } else {
             None
         };
+        let incomplete = self.record_outcome(vault, root, &mut row, code, pending);
+        let mut lines = vec![row.line()];
+        if incomplete {
+            lines.push(format!(
+                "{}; inspect action history before finish or recover.",
+                row.doc
+                    .get("pending_reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("final save pending")
+            ));
+        } else {
+            lines.push(format!("Review with {}", next(root, "diff", &row.id)));
+        }
+        emit(p, &row.json(), &lines, out)?;
+        Ok(if code == 0 && incomplete { 3 } else { code })
+    }
+
+    // The wrapped agent and a standalone action share the same receipt protocol.
+    fn record_outcome(
+        &mut self,
+        vault: &Vault,
+        root: &Path,
+        row: &mut Action,
+        code: i32,
+        pending: Option<&'static str>,
+    ) -> bool {
+        row.doc.set("exit_code", i64::from(code).into());
+        let pending = pending.or_else(|| {
+            row.close(vault, root, false)
+                .err()
+                .map(|e| e.checkpoint().map_or("final save failed", |e| e.code))
+        });
         row.doc
             .set("pending_reason", pending.map_or(Value::Null, Value::from));
         // The before receipt is durable even when the project vanished or
@@ -485,20 +518,38 @@ impl History {
                 "could not confirm receipt publication".into(),
             );
         }
-        let mut lines = vec![row.line()];
-        let incomplete = pending.is_some() || !saved;
-        if incomplete {
-            lines.push(format!(
-                "{}; inspect action history before finish or recover.",
-                row.doc
-                    .get("pending_reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("final save pending")
-            ));
-        } else {
-            lines.push(format!("Review with {}", next(root, "diff", &row.id)));
-        }
-        emit(p, &row.json(), &lines, out)?;
-        Ok(if code == 0 && incomplete { 3 } else { code })
+        pending.is_some() || !saved
+    }
+}
+
+// Hold the action lock for the supervised command. This avoids a second
+// supervisor, reinterpreting signal exits, and changing the job's cwd.
+pub(crate) struct Recording {
+    vault: Vault,
+    log: History,
+    row: Action,
+}
+
+impl Recording {
+    pub(crate) fn start(root: &Path, session: &str) -> Result<Self, CliError> {
+        capture::check_root(root)?;
+        let vault = Vault::open(root, true)?;
+        let mut log = History::read(&vault, root)?;
+        let row = log.begin(&vault, root, None, None, None, Some(session))?;
+        Ok(Self { vault, log, row })
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.row.id
+    }
+
+    pub(crate) fn cancel(mut self, root: &Path) -> Result<(), CliError> {
+        self.row.close(&self.vault, root, true)?;
+        self.log.replace(&self.vault, self.row)
+    }
+
+    pub(crate) fn finish(mut self, root: &Path, code: i32, pending: Option<&'static str>) -> bool {
+        self.log
+            .record_outcome(&self.vault, root, &mut self.row, code, pending)
     }
 }
