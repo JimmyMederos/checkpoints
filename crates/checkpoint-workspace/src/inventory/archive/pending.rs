@@ -162,13 +162,14 @@ mod tests {
             "edited",
             "extra",
             "moved",
+            "swapped-parent",
         ] {
             let (name, dest) = folder.create_private_dir(case).unwrap();
             let path = base.join(&name);
-            let file = path.join("one.gz");
+            let file = path.join("target/debug/one.gz");
             let mut pending = Pending::new(&folder, &name, &dest);
             pending
-                .write("one.gz", b"data", &sha256_hex(b"data"))
+                .write("target/debug/one.gz", b"data", &sha256_hex(b"data"))
                 .unwrap();
             match case {
                 "published" => fs::write(path.join("manifest.json"), b"receipt").unwrap(),
@@ -179,6 +180,11 @@ mod tests {
                 }
                 "edited" => fs::write(&file, b"edit").unwrap(),
                 "extra" => fs::write(path.join("different"), b"unrelated").unwrap(),
+                "swapped-parent" => {
+                    fs::rename(path.join("target"), path.join("saved")).unwrap();
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(&file, b"replacement").unwrap();
+                }
                 "moved" => {
                     fs::rename(&path, base.join("old")).unwrap();
                     fs::create_dir(&path).unwrap();
@@ -190,7 +196,11 @@ mod tests {
             match case {
                 "refused" => assert!(!path.exists()),
                 "extra" => assert_eq!(fs::read(path.join("different")).unwrap(), b"unrelated"),
-                "moved" => assert!(path.exists() && base.join("old/one.gz").exists()),
+                "moved" => assert!(path.exists() && base.join("old/target/debug/one.gz").exists()),
+                "swapped-parent" => {
+                    assert_eq!(fs::read(&file).unwrap(), b"replacement");
+                    assert_eq!(fs::read(path.join("saved/debug/one.gz")).unwrap(), b"data");
+                }
                 "edited" => assert_eq!(fs::read(&file).unwrap(), b"edit"),
                 _ => assert_eq!(fs::read(&file).unwrap(), b"data"),
             }

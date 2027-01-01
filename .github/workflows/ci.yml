@@ -120,7 +120,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            strace btrfs-progs dosfstools e2fsprogs
+            strace btrfs-progs dosfstools e2fsprogs bubblewrap
           sudo -n true
       - name: Install the holder-scan helper on the test VM
         run: |
@@ -160,6 +160,8 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --workspace --no-fail-fast 2>&1 | tee test.log
+      - name: Require real cleanup selections in an isolated process namespace
+        run: scripts/check-cleanup-selection.sh
       - name: Tests left nothing in their scratch
         # The tmpfs above was empty and only the tests write to it; each test
         # removes what it makes, also when it fails (#166). Runs only when

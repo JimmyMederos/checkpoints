@@ -235,7 +235,7 @@ pub(super) fn save(
                     .map(|e| e.message.as_str())
                     .unwrap_or("archive write failed");
                 return Err(stop(&format!(
-                    "{message}. Inspect {path:?} ({allocated}). Rollback stopped. {}",
+                    "{message}. Rollback stopped at {path:?} ({allocated}). {}",
                     why.message
                 )));
             }
