@@ -48,6 +48,8 @@ pub struct Facts {
     pub excluded: Vec<Excluded>,
     /// Populated only by the archive preview. Never authority to trim a root.
     pub binaries: Vec<archive::Binary>,
+    /// A recommendation withheld an installed or ambiguous output root.
+    pub archive_review_required: bool,
     pub policy_hash: Option<String>,
     pub custom: bool,
     pub newest_change: Option<SystemTime>,
@@ -95,21 +97,31 @@ pub fn inspect(project: &Project, tree: &Path) -> Result<Facts, String> {
 }
 
 pub fn inspect_mode(project: &Project, tree: &Path, archive: bool) -> Result<Facts, String> {
-    inspect_inner(project, tree, archive, false)
+    let mode = if archive { Output::Report } else { Output::Off };
+    inspect_inner(project, tree, mode)
 }
 
 /// Only an explicit output review should read and hash detected output.
 /// The background report keeps the original orphan-Cargo discovery path.
 pub fn inspect_archives(project: &Project, tree: &Path) -> Result<Facts, String> {
-    inspect_inner(project, tree, true, true)
+    inspect_inner(project, tree, Output::Explicit)
 }
 
-fn inspect_inner(
-    project: &Project,
-    tree: &Path,
-    archive: bool,
-    detected: bool,
-) -> Result<Facts, String> {
+/// Same verification as an explicit archive, narrowed to suggested build output.
+/// Repeat this inspection, including the narrower rules, under the apply lock.
+pub fn inspect_recommended(project: &Project, tree: &Path) -> Result<Facts, String> {
+    inspect_inner(project, tree, Output::Recommended)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Output {
+    Off,
+    Report,
+    Explicit,
+    Recommended,
+}
+
+fn inspect_inner(project: &Project, tree: &Path, output: Output) -> Result<Facts, String> {
     let root_meta = fs::symlink_metadata(tree).map_err(|e| e.to_string())?;
     if !root_meta.is_dir() {
         return Err("the worktree is not a real directory".into());
@@ -157,8 +169,9 @@ fn inspect_inner(
     digest.update(rules.custom.unwrap_or("auto"));
     digest.update(rules.hash.as_deref().unwrap_or_default());
     let mut scan = Scan {
-        detected: detected && !facts.custom,
-        archive: archive
+        advice: (output == Output::Recommended).then(archive::detected::Advice::default),
+        detected: matches!(output, Output::Explicit | Output::Recommended) && !facts.custom,
+        archive: output != Output::Off
             && facts.custom
             && names.tracked.contains("Cargo.toml")
             && root
@@ -185,7 +198,7 @@ fn inspect_inner(
     scan.walk(&root, tree, "", 0, None, None)?;
     if scan.detected {
         archive::detected::finish(tree, &root, &mut scan.facts, &mut scan.digest)?;
-    } else if archive {
+    } else if scan.archive {
         archive::classify(tree, &mut scan.facts)?;
     }
     for byte in scan.digest.finalize() {
@@ -278,6 +291,7 @@ impl Rules {
 }
 
 struct Scan<'a> {
+    advice: Option<archive::detected::Advice>,
     detected: bool,
     archive: bool,
     fixtures: fixture::Fixtures<'a>,
@@ -403,6 +417,14 @@ impl Scan<'_> {
                 .iter()
                 .filter_map(|e| Some((e.name.to_str()?, e.kind))),
         );
+        if let Some(advice) = &mut self.advice {
+            advice.enter(
+                prefix,
+                listing().map(|(name, _)| name),
+                exclude,
+                &mut self.facts,
+            );
+        }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
             let name = entry.name.to_str().ok_or("non-UTF-8 path in worktree")?;
@@ -459,6 +481,7 @@ impl Scan<'_> {
             if meta.is_dir() {
                 let child = dir.open_child_root_no_xdev(name).map_err(|e| e.message)?;
                 let parent = self.scope;
+                let ancestor = self.advice.as_ref().is_some_and(|a| a.installed);
                 self.walk(
                     &child,
                     &full,
@@ -468,14 +491,22 @@ impl Scan<'_> {
                     fixture,
                 )?;
                 self.scope = parent;
+                if let Some(advice) = &mut self.advice {
+                    advice.installed = ancestor;
+                }
             } else if meta.is_file() || meta.is_symlink() {
-                if self.archive && excluded.is_some() && self.facts.binaries.len() < 32 {
+                let offer = excluded.is_some_and(|i| {
+                    self.advice
+                        .as_ref()
+                        .is_none_or(|advice| advice.held != Some(i))
+                });
+                if self.archive && offer && self.facts.binaries.len() < 32 {
                     if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
                         self.facts.binaries.push(file);
                     }
                 }
                 if self.detected
-                    && excluded.is_some()
+                    && offer
                     && !self.names.tracked.contains(&rel)
                     && !self.names.untracked.contains(&rel)
                 {

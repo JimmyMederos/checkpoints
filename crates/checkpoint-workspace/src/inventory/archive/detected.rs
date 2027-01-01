@@ -34,6 +34,78 @@ pub(super) fn header(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"rust\0\0\0")
 }
 
+/// While walking an excluded root, a package installation anywhere inside
+/// disqualifies the entire root. Detection stops at the outermost marker,
+/// so even a Cache Directory tag can hide an environment further down.
+#[derive(Default)]
+pub(in crate::inventory) struct Advice {
+    pub(in crate::inventory) installed: bool,
+    // Exclusions are disjoint and visited depth first. A later sibling root
+    // always has a new index.
+    pub(in crate::inventory) held: Option<usize>,
+}
+
+impl Advice {
+    pub(in crate::inventory) fn enter<'a>(
+        &mut self,
+        prefix: &str,
+        names: impl Iterator<Item = &'a str>,
+        exclude: Option<usize>,
+        facts: &mut Facts,
+    ) {
+        let directory = prefix
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let environment = |name: &str| {
+            matches!(
+                name,
+                "node_modules"
+                    | ".pnpm"
+                    | ".yarn"
+                    | "vendor"
+                    | ".venv"
+                    | "venv"
+                    | "site-packages"
+                    | "dist-packages"
+                    | "__pypackages__"
+                    | "conda-meta"
+            )
+        };
+        self.installed |= environment(directory)
+            || names.into_iter().any(|name| {
+                name == "pyvenv.cfg"
+                    || (exclude.is_some()
+                        && (environment(name)
+                            || name == "package.json"
+                            || name.ends_with(".node")
+                            || name.ends_with(".dist-info")))
+            });
+        let Some(i) = exclude else { return };
+        if self.held == Some(i) {
+            return;
+        }
+        let root = &facts.excluded[i];
+        // Generic caches and installed runtime layouts need individual review.
+        // The custom Cargo route has its own whole-directory checks.
+        let build = match root.source.as_str() {
+            "cachedir-tag" => root.path.rsplit('/').next() == Some("target"),
+            "cmake" | "dotnet-obj" | "tree" | "project" => true,
+            _ => false,
+        };
+        if !self.installed && build {
+            return;
+        }
+        self.held = Some(i);
+        facts.archive_review_required = true;
+        // A sibling binary may have been seen before the installation marker.
+        // Drop it before hashing so both preview and apply bind the same files.
+        let start = format!("{}/", root.path);
+        facts.binaries.retain(|file| !file.path.starts_with(&start));
+    }
+}
+
 pub(in crate::inventory) fn offer(
     files: &mut Vec<Binary>,
     dir: &PlatformRootedDir,

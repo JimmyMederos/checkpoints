@@ -928,3 +928,6 @@ mod recommend;
 
 #[path = "cleanup/batch.rs"]
 mod batch;
+
+#[path = "cleanup/dependencies.rs"]
+mod dependencies;
