@@ -122,3 +122,121 @@ fn approval_rechecks_dependencies_and_only_archives_the_independent_build() {
     assert_eq!(kept.each_ref().map(|d| snapshot(d)), before);
     w.pristine();
 }
+
+fn paths(w: &World, expert: bool) -> Vec<String> {
+    let project = Project {
+        dir: w.main.clone(),
+        common: w.main.join(".git"),
+    };
+    let facts = if expert {
+        inventory::inspect_archives(&project, &w.tree)
+    } else {
+        inventory::inspect_recommended(&project, &w.tree)
+    }
+    .unwrap();
+    facts.binaries.into_iter().map(|f| f.path).collect()
+}
+
+#[test]
+fn cmake_dependency_sources_and_installs_withhold_the_whole_build_root() {
+    let w = World::new();
+    write(&w, ".gitignore", "target/\nbuild/\n");
+    add_build(&w);
+    let contents = fs::read(w.tree.join(CARGO)).unwrap();
+    write(
+        &w,
+        "build/CMakeCache.txt",
+        "# This is the CMakeCache file.\n",
+    );
+    write(&w, "build/liblocal.a", &contents);
+    assert_eq!(paths(&w, false), ["build/liblocal.a", CARGO]);
+    for rel in [
+        "build/vcpkg_installed/x64-linux/lib/libssl.a",
+        "build/_deps/ort-src/lib/libort.a",
+        "build/external/codec/libnative.a",
+        "build/third_party/codec/libnative.a",
+    ] {
+        write(&w, rel, &contents);
+        assert_eq!(paths(&w, true).len(), 3, "{rel}");
+        assert_eq!(paths(&w, false), [CARGO], "{rel}");
+        let root = Path::new(rel)
+            .ancestors()
+            .find(|p| p.parent() == Some(Path::new("build")))
+            .unwrap();
+        fs::remove_dir_all(w.tree.join(root)).unwrap();
+    }
+}
+
+#[test]
+fn late_dependency_veto_cannot_evict_an_earlier_build_from_the_top_32() {
+    let w = World::new();
+    add_build(&w);
+    write(&w, "z/target/CACHEDIR.TAG", TAG);
+    let mut larger = fs::read(w.tree.join(CARGO)).unwrap();
+    larger.resize(larger.len() + 65536, 7);
+    for n in 0..32 {
+        write(&w, &format!("z/target/a{n}.a"), &larger);
+    }
+    let full = paths(&w, false);
+    assert_eq!(full.len(), 32);
+    assert!(full.iter().all(|p| p.starts_with("z/target/")));
+    // Only the last subdirectory reveals the mixed layout.
+    write(&w, "z/target/zz/pyvenv.cfg", "home = /usr/bin\n");
+    assert_eq!(paths(&w, true), full);
+    assert_eq!(paths(&w, false), [CARGO]);
+}
+
+#[test]
+fn build_script_outputs_stay_in_place_without_hiding_independent_cargo_files() {
+    let w = World::new();
+    add_build(&w);
+    let contents = fs::read(w.tree.join(CARGO)).unwrap();
+    for rel in [
+        "target/debug/build/sys-1/out/libssl.a",
+        "target/cross/release/build/sys-2/out/nested/libssl.a",
+        "target/debug/build/sys-3/out/vendor/codec/libnative.a",
+    ] {
+        write(&w, rel, &contents);
+    }
+    assert_eq!(paths(&w, true).len(), 4);
+    assert_eq!(paths(&w, false), [CARGO]);
+    if reason(&w.only(), "stale/process-unreadable") {
+        assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());
+        return;
+    }
+    let before = snapshot(&w.tree.join("target/debug/build"));
+    let recommendation = w.run(&["cleanup", "recommend", "--idle", "0s"], &[0]);
+    w.run(&argv(&recommendation, "apply_argv")[1..], &[0]);
+    assert!(!w.tree.join(CARGO).exists());
+    assert_eq!(snapshot(&w.tree.join("target/debug/build")), before);
+}
+
+#[test]
+fn dotnet_runtime_output_is_held_while_intermediate_output_remains_selectable() {
+    let w = World::new();
+    write(&w, ".gitignore", "target/\nobj/\nbin/\n");
+    write(&w, "app.csproj", "<Project/>");
+    write(&w, "obj/project.assets.json", "{}");
+    let mut contents = vec![4; 1 << 20];
+    contents[..8].copy_from_slice(b"!<arch>\n");
+    write(&w, "obj/Release/liblocal.a", &contents);
+    write(&w, "bin/Release/libnative.a", &contents);
+    assert_eq!(paths(&w, true).len(), 2);
+    assert_eq!(paths(&w, false), ["obj/Release/liblocal.a"]);
+}
+
+#[test]
+fn an_environment_above_the_root_overrides_both_custom_and_detected_output() {
+    for custom in [false, true] {
+        let w = World::new();
+        if custom {
+            cargo_output(&w);
+        } else {
+            add_build(&w);
+        }
+        assert_eq!(paths(&w, false).len(), 1);
+        write(&w, "pyvenv.cfg", "home = /usr/bin\n");
+        assert_eq!(paths(&w, true).len(), 1);
+        assert!(paths(&w, false).is_empty());
+    }
+}

@@ -39,13 +39,36 @@ pub(super) fn header(bytes: &[u8]) -> bool {
 /// so even a Cache Directory tag can hide an environment further down.
 #[derive(Default)]
 pub(in crate::inventory) struct Advice {
-    pub(in crate::inventory) installed: bool,
-    // Exclusions are disjoint and visited depth first. A later sibling root
-    // always has a new index.
-    pub(in crate::inventory) held: Option<usize>,
+    pub(in crate::inventory) scope: Scope,
+    held: bool,
+    // Keep this root's top 32 separate until even the last directory has
+    // been checked. A late veto must never evict an earlier root's files.
+    pending: Vec<Binary>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::inventory) struct Scope {
+    installed: bool,
+    script_output: bool,
 }
 
 impl Advice {
+    pub(in crate::inventory) fn candidates(&mut self) -> Option<&mut Vec<Binary>> {
+        (!self.held && !self.scope.script_output).then_some(&mut self.pending)
+    }
+
+    // Excluded roots are disjoint. The depth-first walk closes one before
+    // it can enter the next, so only one pending list is ever needed.
+    pub(in crate::inventory) fn finish_root(&mut self, files: &mut Vec<Binary>) {
+        if self.held {
+            self.pending.clear();
+            self.held = false;
+        } else if !self.pending.is_empty() {
+            files.append(&mut self.pending);
+            keep_largest(files);
+        }
+    }
+
     pub(in crate::inventory) fn enter<'a>(
         &mut self,
         prefix: &str,
@@ -53,11 +76,21 @@ impl Advice {
         exclude: Option<usize>,
         facts: &mut Facts,
     ) {
-        let directory = prefix
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("");
+        if self.held || self.scope.script_output {
+            return;
+        }
+        let mut parts = prefix.trim_end_matches('/').rsplit('/');
+        let directory = parts.next().unwrap_or("");
+        // Cargo may consider a build script up to date after one of its
+        // outputs disappears. Leave OUT_DIR and everything below it intact.
+        if directory == "out"
+            && parts.nth(1) == Some("build")
+            && exclude.is_some_and(|i| facts.excluded[i].source == "cachedir-tag")
+        {
+            self.scope.script_output = true;
+            facts.archive_review_required = true;
+            return;
+        }
         let environment = |name: &str| {
             matches!(
                 name,
@@ -71,9 +104,19 @@ impl Advice {
                     | "dist-packages"
                     | "__pypackages__"
                     | "conda-meta"
+                    | "vcpkg_installed"
+                    | "_deps"
+                    | "third_party"
+                    | "third-party"
+                    | "3rdparty"
+                    | "external"
+                    | "externals"
+                    | ".conan"
+                    | ".conan2"
+                    | ".nuget"
             )
         };
-        self.installed |= environment(directory)
+        self.scope.installed |= environment(directory)
             || names.into_iter().any(|name| {
                 name == "pyvenv.cfg"
                     || (exclude.is_some()
@@ -83,9 +126,6 @@ impl Advice {
                             || name.ends_with(".dist-info")))
             });
         let Some(i) = exclude else { return };
-        if self.held == Some(i) {
-            return;
-        }
         let root = &facts.excluded[i];
         // Generic caches and installed runtime layouts need individual review.
         // The custom Cargo route has its own whole-directory checks.
@@ -94,15 +134,10 @@ impl Advice {
             "cmake" | "dotnet-obj" | "tree" | "project" => true,
             _ => false,
         };
-        if !self.installed && build {
-            return;
+        if self.scope.installed || !build {
+            self.held = true;
+            facts.archive_review_required = true;
         }
-        self.held = Some(i);
-        facts.archive_review_required = true;
-        // A sibling binary may have been seen before the installation marker.
-        // Drop it before hashing so both preview and apply bind the same files.
-        let start = format!("{}/", root.path);
-        facts.binaries.retain(|file| !file.path.starts_with(&start));
     }
 }
 
@@ -141,6 +176,10 @@ pub(in crate::inventory) fn offer(
         external: None,
         detected_hash: None,
     });
+    keep_largest(files);
+}
+
+fn keep_largest(files: &mut Vec<Binary>) {
     files.sort_by_key(|f| std::cmp::Reverse(f.allocated));
     files.truncate(32);
 }

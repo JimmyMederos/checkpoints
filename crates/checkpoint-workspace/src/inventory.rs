@@ -481,7 +481,7 @@ impl Scan<'_> {
             if meta.is_dir() {
                 let child = dir.open_child_root_no_xdev(name).map_err(|e| e.message)?;
                 let parent = self.scope;
-                let ancestor = self.advice.as_ref().is_some_and(|a| a.installed);
+                let ancestor = self.advice.as_ref().map(|a| a.scope);
                 self.walk(
                     &child,
                     &full,
@@ -491,26 +491,30 @@ impl Scan<'_> {
                     fixture,
                 )?;
                 self.scope = parent;
-                if let Some(advice) = &mut self.advice {
-                    advice.installed = ancestor;
-                }
-            } else if meta.is_file() || meta.is_symlink() {
-                let offer = excluded.is_some_and(|i| {
-                    self.advice
-                        .as_ref()
-                        .is_none_or(|advice| advice.held != Some(i))
-                });
-                if self.archive && offer && self.facts.binaries.len() < 32 {
-                    if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
-                        self.facts.binaries.push(file);
+                if let (Some(advice), Some(scope)) = (&mut self.advice, ancestor) {
+                    advice.scope = scope;
+                    if exclude.is_none() && excluded.is_some() {
+                        advice.finish_root(&mut self.facts.binaries);
                     }
                 }
-                if self.detected
-                    && offer
-                    && !self.names.tracked.contains(&rel)
-                    && !self.names.untracked.contains(&rel)
-                {
-                    archive::detected::offer(&mut self.facts.binaries, dir, name, &rel, &meta);
+            } else if meta.is_file() || meta.is_symlink() {
+                if excluded.is_some() {
+                    let files = match &mut self.advice {
+                        Some(advice) => advice.candidates(),
+                        None => Some(&mut self.facts.binaries),
+                    };
+                    if let Some(files) = files {
+                        if self.archive && files.len() < 32 {
+                            if let Some(file) = archive::candidate(dir, name, &rel, &meta) {
+                                files.push(file);
+                            }
+                        } else if self.detected
+                            && !self.names.tracked.contains(&rel)
+                            && !self.names.untracked.contains(&rel)
+                        {
+                            archive::detected::offer(files, dir, name, &rel, &meta);
+                        }
+                    }
                 }
                 self.file(&meta, &rel, excluded);
             } else {

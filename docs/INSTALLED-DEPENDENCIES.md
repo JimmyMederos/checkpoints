@@ -15,8 +15,15 @@ still apply to every suggestion.
 
 An installation marker inside a detected root, including `pyvenv.cfg`,
 `node_modules`, `site-packages` or `vendor`, keeps the entire root out of
-the suggestion. An independent build root in the same checkout can still
-qualify. When no artifact qualifies and an installation or ambiguous
+the suggestion. This includes CMake builds containing `vcpkg_installed`,
+`_deps` or third-party source trees such as `third_party` and `external`.
+An independent build root in the same checkout can still qualify.
+
+A Cargo build script might stay up to date even if one of its outputs
+disappears. Within tagged targets, the reviewer skips each
+`build/<unit>/out` subtree while still considering other artifacts.
+
+When no artifact qualifies and an installation or ambiguous
 root was withheld, the recommendation reports the blocker
 `cleanup/archive-review-required`. Checkpoints repeats the inspection
 before applying a selection.
