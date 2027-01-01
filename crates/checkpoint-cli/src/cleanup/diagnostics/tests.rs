@@ -138,7 +138,7 @@ fn known_activity_explains_a_complete_empty_result_without_helper_advice() {
     assert!(!doc.contains_key("next_diagnostic_argv"));
     assert!(!doc.contains_key("stale"));
     let screen = lines.join("\n");
-    assert!(screen.contains("No worktree met the recommendation criteria"));
+    assert!(screen.contains("No worktree in scope met the recommendation criteria"));
     assert!(screen.contains("stale/recent-change (1)"));
     assert!(!screen.contains("helper"));
 }

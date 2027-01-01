@@ -197,8 +197,16 @@ main checkout out of cleanup.
 
 Use `ckpt cleanup recommend` to preview clean quarantines and individual
 build artifacts that can be archived while their worktrees stay in place.
-Add `-i` to approve the exact list in a terminal. Skip the approval if
-any path looks wrong. Purge always takes a separate step.
+When your home drive fills up, try `ckpt cleanup recommend --drive "$HOME" --estimate`.
+Review the cost on each drive. Narrow the list with `--only` and the
+comma-separated tree IDs you want. Add `-i` to approve the exact list in
+a terminal. Purge always takes a separate step. If the preview is empty,
+[check what blocked it](docs/CLEANUP-DIAGNOSTICS.md).
+
+For recovery during a trusted job, [review the files before opting
+in](docs/AGENT-SESSIONS.md#choose-whether-to-record-files-before-editing)
+with `ckpt agent run --record -- PROGRAM`. Ordinary agent sessions save no
+files. Use `ckpt agent handoff ID --path FILE` to check a specific earlier copy.
 
 For a closer look at branches, try [`ckpt cleanup review`](docs/INTEGRATION.md). In `ckpt cleanup -i`, type `batch` to mark
 clean, merged trees without exclusions across all pages. Use `a` to review

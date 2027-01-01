@@ -13,7 +13,7 @@ const MAX_BYTES: u64 = 2 << 30;
 const MAX_FILE: u64 = 64 << 20;
 
 #[derive(Default)]
-pub(super) struct Payload {
+pub(in crate::cleanup) struct Payload {
     pub distinct: u64,
     pub existing: u64,
 }
@@ -85,7 +85,7 @@ fn existing(store: &StoreReader, hash: &ContentHash, size: u64) -> Result<bool, 
     }
 }
 
-pub(super) fn measure(
+pub(in crate::cleanup) fn measure(
     plan: &Plan,
     batch: &BTreeSet<usize>,
     stores: &[Option<(HandleIdentity, bool)>],

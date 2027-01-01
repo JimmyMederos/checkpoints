@@ -1,6 +1,6 @@
 //! Account storage once per device. The hypothetical batch is deliberately
 //! separate from selection and approval. No paths from cached reports are used.
-mod dedup;
+pub(super) mod dedup;
 mod retention;
 
 use super::*;
@@ -185,7 +185,7 @@ impl Volume {
     }
 }
 
-fn signed(n: Option<i64>) -> String {
+pub(super) fn signed(n: Option<i64>) -> String {
     n.map_or_else(
         || "unknown".to_owned(),
         |n| {

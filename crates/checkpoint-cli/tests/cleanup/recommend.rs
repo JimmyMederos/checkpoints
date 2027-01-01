@@ -317,3 +317,268 @@ fn a_managed_checkout_keeps_its_local_commits_when_archiving() {
     );
     assert!(reason(&after, "ws/unpushed-commits"));
 }
+
+#[test]
+fn device_and_exact_subset_bind_approval_to_the_reviewed_actions() {
+    let w = World::new();
+    if !can_inspect(&w) {
+        return;
+    }
+    let file = artifact(&w);
+    let clean = w.base.join("excluded from selection");
+    git(
+        &w.main,
+        &["worktree", "add", "-q", "--detach", clean.to_str().unwrap()],
+    );
+    fs::create_dir(w.main.join("--volume")).unwrap();
+    let drive = w.main.to_str().unwrap();
+    let before = snapshot(&w.base);
+    let proposal = w.run(
+        &["cleanup", "recommend", "--idle", "0s", "--drive", drive],
+        &[0],
+    );
+    let rows = array(&proposal, "actions");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(text(&rows[0], &["action"]), "archive_output");
+    let id = text(&rows[0], &["selection"]);
+    assert_eq!(
+        get(
+            &array(&proposal, "filesystems")[0],
+            &["archive_write_bytes"]
+        ),
+        &Value::Null
+    );
+    let subset = [
+        "cleanup",
+        "recommend",
+        "--idle",
+        "0s",
+        "--drive=--volume",
+        "--only",
+        id,
+        "--estimate",
+    ];
+    let narrowed = w.run(&subset, &[0]);
+    assert_eq!(array(&narrowed, "actions").len(), 1);
+    let volume = &array(&narrowed, "filesystems")[0];
+    assert_eq!(text(&narrowed, &["scope", "only"]), id);
+    assert_eq!(
+        get(&narrowed, &["scope", "source_device"]),
+        get(volume, &["device"])
+    );
+    assert!(argv(&narrowed, "apply_argv").contains(&"--drive=--volume"));
+    assert!(int(volume, &["estimated_net_now_bytes"]) > 1 << 20);
+    assert_eq!(
+        int(volume, &["temporary_budget_bytes"]),
+        int(volume, &["archive_write_bytes"])
+    );
+    assert_eq!(int(volume, &["after_purge_additional_bytes"]), 0);
+    assert_eq!(snapshot(&w.base), before);
+    let apply = argv(&narrowed, "apply_argv");
+    // Omitting the scope cannot extend approval to all eligible actions.
+    let mut wider = argv(&proposal, "apply_argv");
+    let token = wider.iter().position(|x| *x == "--pick").unwrap() + 1;
+    wider[token] = text(&narrowed, &["pick"]);
+    assert_eq!(
+        text(&w.run(&wider[1..], &[1]), &["code"]),
+        "cleanup/changed"
+    );
+    assert!(clean.is_dir() && file.exists());
+    // Unrelated changes shouldn't invalidate this selection.
+    fs::write(clean.join("draft"), "keep").unwrap();
+    let outcome = w.run(&apply[1..], &[0]);
+    assert_eq!(array(&outcome, "actions").len(), 1);
+    assert_eq!(fs::read_to_string(clean.join("draft")).unwrap(), "keep");
+    assert!(!file.exists());
+    assert_eq!(
+        text(&w.run(&apply[1..], &[1]), &["code"]),
+        "cleanup/changed"
+    );
+}
+
+#[test]
+fn a_missing_repeated_or_stale_tree_never_falls_back_to_the_whole_proposal() {
+    let w = World::new();
+    let id = "tree-0123456789abcdef01234567";
+    for invalid in ["bad", &format!("{id},{id}"), &format!("{id},")] {
+        w.run(&["cleanup", "recommend", "--only", invalid], &[2]);
+    }
+    w.run(
+        &["cleanup", "recommend", "--drive", ".", "--drive", "."],
+        &[2],
+    );
+    w.run(&["cleanup", "recommend", "--only", id, "--only", id], &[2]);
+    w.run(&["cleanup", "recommend", "--drive", "no-such-dir"], &[1]);
+    w.run(&["cleanup", "plan", "--estimate"], &[2]);
+    if !can_inspect(&w) {
+        return;
+    }
+    let file = artifact(&w);
+    let d = recommend(&w);
+    let selected = text(&array(&d, "actions")[0], &["selection"]);
+    let only = [
+        "cleanup",
+        "recommend",
+        "--idle",
+        "0s",
+        "--only",
+        selected,
+        "--estimate",
+    ];
+    let reviewed = w.run(&only, &[0]);
+    let mut data = fs::read(&file).unwrap();
+    data[800] = 5;
+    fs::write(&file, &data).unwrap();
+    let stopped = w.run(&argv(&reviewed, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&stopped, &["code"]), "cleanup/changed");
+    assert_eq!(fs::read(&file).unwrap(), data);
+    w.pristine();
+}
+
+#[test]
+fn incompressible_tree_is_identified_without_losing_other_priced_choices() {
+    let w = World::new();
+    if !can_inspect(&w) {
+        return;
+    }
+    let good = artifact(&w);
+    for tree in ["../clean", "../noise"] {
+        git(&w.main, &["worktree", "add", "-q", "--detach", tree]);
+    }
+    let noise = w.base.join("noise/target");
+    fs::create_dir(&noise).unwrap();
+    fs::copy(
+        w.tree.join("target/CACHEDIR.TAG"),
+        noise.join("CACHEDIR.TAG"),
+    )
+    .unwrap();
+    let mut bytes = fs::read(&good).unwrap();
+    let mut seed = 43_u32;
+    for byte in &mut bytes[20..] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    fs::write(noise.join("large.a"), bytes).unwrap();
+    let before = snapshot(&w.base);
+    let all = recommend(&w);
+    assert_eq!(array(&all, "actions").len(), 3);
+    let preview = w.run(
+        &[
+            "cleanup",
+            "recommend",
+            "--idle",
+            "0s",
+            "--drive",
+            ".",
+            "--estimate",
+        ],
+        &[0],
+    );
+    let kept = array(&preview, "actions");
+    assert_eq!(kept.len(), 2);
+    assert_eq!(text(&kept[0], &["action"]), "archive_output");
+    assert_eq!(text(&kept[1], &["action"]), "quarantine");
+    let skipped = array(&preview, "estimate_exclusions");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(text(&skipped[0], &["reason"]), "insufficient_compression");
+    assert_eq!(
+        Path::new(text(&skipped[0], &["path"])),
+        w.base.join("noise")
+    );
+    let id = text(&skipped[0], &["selection"]);
+    let refused = w.run(
+        &[
+            "cleanup",
+            "recommend",
+            "--idle",
+            "0s",
+            "--estimate",
+            "--only",
+            id,
+        ],
+        &[1],
+    );
+    assert_eq!(text(&refused, &["code"]), "cleanup/estimate");
+    assert_eq!(snapshot(&w.base), before);
+    w.run(&argv(&preview, "apply_argv")[1..], &[0]);
+    assert!(noise.join("large.a").exists());
+    assert!(!good.exists() && !w.base.join("clean").exists());
+}
+
+#[test]
+fn a_changed_sharing_cost_invalidates_json_and_terminal_approvals() {
+    let w = World::new();
+    if !can_inspect(&w) {
+        return;
+    }
+    w.run(&["init"], &[0]);
+    // Make a real project head that lacks one of the selected tree's blobs.
+    fs::write(w.main.join("tracked"), "different\n").unwrap();
+    w.run(&["save", "--files"], &[0]);
+    fs::write(w.main.join("tracked"), "base\n").unwrap();
+    let all = recommend(&w);
+    let id = text(&array(&all, "actions")[0], &["selection"]);
+    let args = [
+        "cleanup",
+        "recommend",
+        "--idle",
+        "0s",
+        "--drive",
+        ".",
+        "--estimate",
+        "--only",
+        id,
+    ];
+    let initial = w.run(&args, &[0]);
+    let cost = |doc: &Value| int(&array(doc, "filesystems")[0], &["incremental_rescue_bytes"]);
+    assert!(cost(&initial) > 0);
+    // Publish that blob while the terminal waits. The changed price is the
+    // only change in the proposal. Both forms of confirmation must stop.
+    let script = r#"
+import os, pty, select, subprocess, sys
+master, slave = pty.openpty()
+with subprocess.Popen([*sys.argv[1:], '-i'], stdin=slave, stdout=slave, stderr=slave) as prompt:
+    os.close(slave)
+    try:
+        buf = b''
+        while b'anything else to cancel:' not in buf:
+            assert select.select([master], [], [], 30)[0], buf
+            buf += os.read(master, 8192)
+        subprocess.run([sys.argv[1], 'save', '--files'], check=True, timeout=30)
+        os.write(master, b'handoff yes\n')
+        assert prompt.wait(timeout=30) == 1, buf
+    finally:
+        if prompt.poll() is None:
+            prompt.kill()
+        os.close(master)
+"#;
+    let run = Command::new("python3")
+        .current_dir(&w.main)
+        .env("HOME", &*w.base)
+        .env("XDG_STATE_HOME", w.base.join("state"))
+        .env_remove("CKPT_SUDO_SCAN")
+        .args(["-I", "-c", script, BIN])
+        .args(args)
+        .output();
+    match run {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none() =>
+        {
+            w.run(&["save", "--files"], &[0]);
+        }
+        other => {
+            let out = other.unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+    let updated = w.run(&args, &[0]);
+    assert_eq!(cost(&updated), 0);
+    assert_eq!(array(&initial, "actions"), array(&updated, "actions"));
+    assert_ne!(text(&initial, &["pick"]), text(&updated, &["pick"]));
+    let stopped = w.run(&argv(&initial, "apply_argv")[1..], &[1]);
+    assert_eq!(text(&stopped, &["code"]), "cleanup/changed");
+    assert!(w.tree.join("tracked").exists());
+}

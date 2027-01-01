@@ -75,8 +75,10 @@ and file. Review the owner handoffs and stop writers before approving.
 
 Use `ckpt cleanup recommend -i` to review in a terminal. Type `yes`, or
 `handoff yes` when prompted if you own every listed workspace. Anything
-else cancels. To choose fewer trees, cancel and review them individually
-with `cleanup -i` or `cleanup -i --archive-output`.
+else cancels. To choose fewer trees, cancel and start a new preview with
+`--only` and the comma-separated tree IDs on the rows you want. An ID that
+is missing, duplicated, out of scope or no longer eligible stops the preview.
+If nothing is offered, check the [diagnostic](CLEANUP-DIAGNOSTICS.md).
 
 For an agent, `ckpt cleanup recommend --json` returns `actions`, the number
 of `handoffs` and, for a nonempty proposal, `pick` and `apply_argv`.
@@ -86,6 +88,49 @@ running the argument array. A fresh scan must reproduce the approved
 list. A stale selection stops before the first action. Each action then
 rechecks its own conditions under lock. A later refusal leaves earlier
 actions in place. Check the returned receipts and `cleanup history`.
+
+### Choose a drive and price the selected work
+
+```sh
+ckpt cleanup recommend --drive "$HOME" --estimate
+ckpt cleanup recommend --drive "$HOME" --only "$TREE_ID" --estimate --json
+```
+
+Use an existing path on the filesystem that needs space. Set `TREE_ID` to
+a selection from the first preview. Keep the same project paths and other
+options. A drive filters the **original worktrees**, with immediate archive
+savings listed before quarantine. The private copies may use another drive.
+A preview writes no archive or rescue. Pricing reads the selected files again
+and compresses up to 2 GiB of inputs in memory, one file at a time. Narrow
+larger sets with `--only`. A single tree over the limit stays unpriced
+even when selected alone. A row beyond the budget remains
+visible with an unknown cost and `estimate_issue: compression_budget`.
+If even one file compresses too little, the estimate leaves that tree out
+and reports its ID under `estimate_exclusions`. Explicitly asking for such
+an ID stops the preview. Apply still verifies every copy.
+
+Device numbers come from Linux `st_dev`. Btrfs subvolumes can have distinct
+numbers while sharing free space. Check the backing filesystem before
+treating these figures as separate storage pools.
+
+The JSON `scope` records the source device, requested IDs and estimate flag.
+Inspection totals and diagnostics cover all projects queried, even when the
+scope is empty. The approval binds the scope, actions and cost estimates.
+Each action reports its source and destination device. The `filesystems`
+list includes both sides even if you filtered by drive. A positive
+`estimated_net_now_bytes` means space gained, a negative value means space
+consumed. `estimated_net_after_purge_bytes` includes the additional space
+from a separate future purge. Neither command authorizes a purge.
+
+- Archive inputs use allocated bytes. `--estimate` rounds each gzip stream
+  up to 4 KiB and checks shared rescue payloads across the selection.
+- An unavailable sharing estimate assumes the full rescue size. Without
+  compression pricing, archive write cost on the destination is unknown.
+  A required initial project save is also unpriced. Affected net totals and
+  temporary budgets are `null` in JSON.
+- `temporary_budget_bytes` allows for all selected gzip copies plus logical
+  rescue sizes before crediting any removals. Actual filesystem allocation,
+  metadata, staging and receipts can require more. Leave a margin.
 
 ## Review a batch on Linux
 

@@ -100,6 +100,9 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
         match cmd.as_str() {
             "recommend" => {
                 allowed(&[
+                    "drive",
+                    "only",
+                    "estimate",
                     "idle",
                     "sudo-scan",
                     "context",
@@ -168,6 +171,15 @@ pub(crate) fn cmd_cleanup(parsed: &ParsedArgs, stdout: &mut impl Write) -> Resul
             }
             _ => {}
         }
+    }
+    if parsed.flag("drive").is_some()
+        || parsed.flag("only").is_some()
+        || parsed.flag_bool("estimate")
+    {
+        return Err(error(
+            "cli/usage",
+            "use --drive, --only and --estimate with cleanup recommend",
+        ));
     }
     if parsed.flag("budget").is_some() {
         return Err(error("cli/usage", "use --budget with cleanup space"));

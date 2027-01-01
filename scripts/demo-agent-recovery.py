@@ -134,6 +134,11 @@ def demo():
               {Path(r["path"]) for r in report["worktrees"] if r["in_batch"]} == set(clean), report)
         detail = next(r for r in report["worktrees"] if Path(r["path"]) == extra)
         check({"kind": "ignored", "path": ".env"} in detail["local"]["paths"], detail)
+        plan = cli("cleanup", "plan", "--idle", "0s")
+        mixed = cli("cleanup", "recommend", "--idle", "0s", "--estimate")
+        check(plan["batch"] == proposed and
+              {a["selection"] for a in mixed["actions"] if a["action"] == "quarantine"}
+              == set(proposed["selections"]), (plan["batch"], proposed, mixed))
         costs = cli("cleanup", "space", "--idle", "0s")
         check(costs["batch"]["count"] == 2 and sum(v["batch"]["rescue_cost_logical_bytes"]
               for v in costs["filesystems"]) == proposed["rescue_logical_bytes"], costs)
@@ -142,6 +147,8 @@ def demo():
         check(dedup["status"] == "complete" and dedup["incremental_payload_bytes"] == 0
               and dedup["reused_in_batch_bytes"] == dedup["reused_from_store_bytes"]
               == proposed["rescue_logical_bytes"] // 2 > 0, costs)
+        check(mixed["filesystems"][0]["incremental_rescue_bytes"]
+              == dedup["incremental_payload_bytes"], mixed)
         apply = ("cleanup", "apply", *proposed["selections"], "--idle", "0s", "--yes")
         check(cli(*apply, code=1)["code"] == "cleanup/handoff-required", "owner bypass")
         late = clean[1] / "draft"
@@ -186,6 +193,34 @@ def demo():
         cli(*done["move_back_argv"][1:])
         check((clean[0] / "parser.py").read_text() == "original", "move back failed")
         print("7  Recovered a build and moved a worktree back. Local work and ignored settings survived.")
+        # The artifact lives on another device, its private copy goes to HOME.
+        far = Path("/second/other")
+        run("git", "worktree", "add", "-q", "--detach", far)
+        distant = far / "target/tool"
+        distant.parent.mkdir()
+        (distant.parent / "CACHEDIR.TAG").write_bytes((artifact.parent / "CACHEDIR.TAG").read_bytes())
+        distant.write_bytes(binary)
+        distant.chmod(0o755)
+        artifact.write_bytes(binary)
+        here = cli(*recommend, "--drive", "/tmp", "--estimate")
+        check(Path(here["actions"][0]["path"]) == local and
+              all(Path(a["path"]) != far for a in here["actions"]), here)
+        there = cli(*recommend, "--drive", "/second", "--estimate")
+        moved, = there["actions"]
+        src, dest = far.stat().st_dev, base.stat().st_dev
+        costs = {row["device"]: row for row in there["filesystems"]}
+        check(src != dest and Path(moved["path"]) == far and
+              costs[src]["estimated_net_now_bytes"] == distant.stat().st_blocks * 512 and
+              costs[dest]["estimated_net_now_bytes"] == -moved["estimated_archive_bytes"] and
+              costs[dest]["temporary_budget_bytes"] > 0, there)
+        check(artifact.read_bytes() == distant.read_bytes() == binary, "pricing modified an artifact")
+        remote, = cli(*there["apply_argv"][1:])["actions"]
+        check(remote["result"] == "output_archived" and not distant.exists()
+              and artifact.read_bytes() == binary, remote)
+        restored = base / "second drive recovery"
+        cli(*remote["recovery_argv"][1:-1], restored)
+        check((restored / "target/tool").read_bytes() == binary, "cross-device recovery mismatch")
+        print("8  Recovered the second drive's archive and left the home drive's build alone.")
         print(json.dumps({"fixture_net_bytes_before_restore": before - after,
                           "checkpoint_store_bytes": saved,
                           "private_state_bytes": allocated(state),
@@ -199,7 +234,7 @@ def main():
     args = ["bwrap", "--unshare-all", "--new-session", "--die-with-parent", "--clearenv",
             "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", "/tmp/home",
             "--setenv", "LANG", "C.UTF-8", "--proc", "/proc", "--dev", "/dev",
-            "--tmpfs", "/tmp", "--dir", "/tmp/home", "--chdir", "/tmp"]
+            "--tmpfs", "/tmp", "--tmpfs", "/second", "--dir", "/tmp/home", "--chdir", "/tmp"]
     for path in ("/usr", "/bin", "/lib", "/lib64"):
         if Path(path).exists():
             args.extend(["--ro-bind", path, path])
