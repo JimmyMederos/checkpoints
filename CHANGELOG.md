@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.1.3-rc.6
+
+- Failed Linux archive attempts withdraw their own unpublished work on a
+  handled error. Installed dependencies and ambiguous caches stay out of
+  recommendations. Explicit output review remains available.
+- Narrow a mixed recommendation with `--drive` and `--only`. Add
+  `--estimate` to price compression and shared rescues before approving.
+  Diagnostics distinguish incomplete inspections from an empty list.
+- Launch a trusted job with `ckpt agent run --record` to save working files.
+  Check coverage with `ckpt agent handoff ID --path FILE`. Ordinary sessions
+  still make no saves.
+- Live previews show progress in a terminal. `cleanup space` reports scan
+  timings and retained history. `ckpt --version --json` advertises supported
+  operations. Linux package checks now exercise Python and Node alongside Rust.
+
 - On Linux, `ckpt cleanup recommend` previews clean quarantines and
   verified archives of individual build artifacts for one approval.
   Recover archived files in a fresh directory with `ckpt cleanup recover`.

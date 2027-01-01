@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import posixpath
 import re
 import shutil
 import subprocess as sp
@@ -25,6 +26,30 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_guides(package, name):
+    files = {item.name for item in package if item.isfile()}
+    for path in ("README.md", "docs/INTEGRATION.md", "docs/UPGRADING.md", "docs/HAZARDS.md",
+                 "docs/CLEANUP-DIAGNOSTICS.md", "docs/INSTALLED-DEPENDENCIES.md",
+                 "docs/AGENT-SESSIONS.md", "docs/CLEANUP-PLAN.md", "docs/STORAGE.md", "docs/FIND.md"):
+        require(f"{name}/{path}" in files, f"missing guide {path}")
+    guides = {path: package.extractfile(path).read().decode("utf-8")
+              for path in sorted(files) if path.endswith(".md")}
+    headings = {}
+    for path, text in guides.items():
+        require(text.strip(), f"empty {path}")
+        headings[path] = {re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+                          for title in re.findall(r"^#{1,6} +(.+)$", text, re.MULTILINE)}
+    for path, text in guides.items():
+        for link in re.findall(r"\]\(([^\s)]+)\)", text):
+            if "://" in link:
+                continue
+            rel, _, anchor = link.partition("#")
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(path), rel)) if rel else path
+            require(target.startswith(name + "/") and target in files, f"{path} links to absent {link}")
+            if anchor:
+                require(anchor in headings.get(target, ()), f"{path} links to absent heading {link}")
+
+
 def unpack(archive, sums, root):
     name = f"ckpt-{platform.machine()}-unknown-linux-gnu"
     require(archive.name == name + ".tar.gz", f"expected {name}.tar.gz")
@@ -35,6 +60,7 @@ def unpack(archive, sums, root):
     require(matches == [sha], f"missing, ambiguous or incorrect SHA256 for {archive.name}")
     binaries = ("ckpt", "checkpoint-recover", "ckpt-holder-scan")
     with tarfile.open(fileobj=io.BytesIO(contents), mode="r:gz") as package:
+        check_guides(package, name)
         for item in (*binaries, "SKILL.md", "skills/checkpoints/SKILL.md",
                      "docs/ACTIONS.md", "docs/ACTION-VALIDATION.md"):
             member = package.getmember(f"{name}/{item}")
@@ -65,13 +91,15 @@ def fixture(root):
     main, draft, spare = (root / name for name in ("main", "draft", "spare"))
     run(root, "git", "init", "-qb", "main", main)
     (main / "Cargo.toml").write_text('[package]\nname="checkdemo"\nversion="0.1.0"\nedition="2021"\n')
-    (main / ".gitignore").write_text("Cargo.lock\ntarget/\n.env\n")
+    (main / ".gitignore").write_text("Cargo.lock\ntarget/\n.env\n.venv/\nnode_modules/\n")
+    (main / "package.json").write_text('{"private":true}\n')
     (main / "tracked").write_text("base")
     (main / "src").mkdir()
     (main / "src/lib.rs").write_text("#[test] fn from_a() { assert_eq!(2+2,4); }\n")
     run(main, "git", "add", ".")
     run(main, "git", "-c", "user.name=Demo", "-c", "user.email=demo@example.org", "commit", "-qm", "base")
     run(main, "git", "update-ref", "refs/remotes/origin/main", "HEAD")
+    run(main, "git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     for tree in (draft, spare):
         run(main, "git", "worktree", "add", "-qb", tree.name, tree)
 
@@ -134,11 +162,99 @@ def check_actions(root, main, draft, cli):
                 f"{direction} failed to preserve the draft, later work or Git index")
 
 
+def check_mixed(root, main, cli):
+    py, js, local, clean = (root / name for name in ("python", "node", "local", "clean"))
+    for tree in (py, js, local, clean):
+        run(main, "git", "worktree", "add", "-qb", tree.name, tree)
+
+    # Install working dependencies without network access. Both native
+    # code and WebAssembly meet the explicit archive reviewer's size floor.
+    venv = py / ".venv"
+    run(py, sys.executable, "-m", "venv", "--without-pip", venv)
+    package = next(venv.glob("lib/python*/site-packages")) / "demo_native"
+    package.mkdir()
+    native = package / "demo.so"
+    source = root / "demo.c"
+    source.write_text("int answer(void) { return 42; }\n")
+    run(py, "cc", "-fPIC", "-shared", source, "-o", native)
+    with native.open("ab") as f:
+        f.write(bytes(1 << 20))
+    (package / "__init__.py").write_text(
+        "import ctypes, pathlib\nanswer = ctypes.CDLL(str(pathlib.Path(__file__).with_name('demo.so'))).answer()\n")
+    dependency = js / "node_modules/demo"
+    dependency.mkdir(parents=True)
+    wasm = dependency / "data.wasm"
+    # Valid custom section of length 2**20, with a three-byte name.
+    wasm.write_bytes(b"\0asm\x01\0\0\0\0\x80\x80\x40\x03tag" + bytes((1 << 20) - 4))
+    (dependency / "index.js").write_text(
+        "const m = new WebAssembly.Module(require('fs').readFileSync(__dirname + '/data.wasm'));\n"
+        "module.exports = WebAssembly.Module.customSections(m, 'tag')[0].byteLength;\n")
+
+    def imports():
+        run(py, venv / "bin/python", "-IB", "-c", "import demo_native; assert demo_native.answer == 42")
+        run(js, "node", "-e", "require('assert').strictEqual(require('demo'), 1048572)")
+
+    imports()
+    (local / "tracked").write_text("unpushed")
+    run(local, "git", "-c", "user.name=Demo", "-c", "user.email=demo@example.org",
+        "commit", "-qam", "unpublished change")
+    head = run(local, "git", "rev-parse", "HEAD").stdout
+    target = local / "target"
+    target.mkdir()
+    (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    artifact = target / "tool"
+    artifact.write_bytes(Path("/usr/bin/true").read_bytes() + bytes(2 << 20))
+    artifact.chmod(0o755)
+    original = digest(artifact)
+    expert = cli("cleanup", "--archive-output", "--idle", "0s")
+    offered = {Path(w["path"]) / f for w in expert["worktrees"] for f in w["evidence"]["archive_files"]}
+    require({native, wasm, artifact} <= offered, f"invalid dependency fixtures {offered}")
+
+    review = cli("cleanup", "review", "--idle", "0s")
+    require({Path(w["path"]) for w in review["worktrees"] if w["in_batch"]} == {clean}, review)
+    require(cli("cleanup", "space", "--idle", "0s")["batch"]["count"] == 1, "different space estimate")
+    recommend = ("cleanup", "recommend", "--idle", "0s")
+    proposal = cli(*recommend)
+    rows = {Path(row["path"]): row for row in proposal["actions"]}
+    require(set(rows) == {local, clean} and rows[local]["action"] == "archive_output"
+            and rows[clean]["action"] == "quarantine", proposal)
+    subset = cli(*recommend, "--drive", local, "--only", rows[local]["selection"], "--estimate")
+    require([r["path"] for r in subset["actions"]] == [str(local)], subset)
+    volume, = subset["filesystems"]
+    require(volume["device"] == local.stat().st_dev and volume["estimated_net_now_bytes"] > 0
+            and volume["temporary_budget_bytes"] >= volume["archive_write_bytes"] > 0
+            and volume["after_purge_additional_bytes"] == 0 and digest(artifact) == original, subset)
+    result, = cli(*subset["apply_argv"][1:])["actions"]
+    require(result["result"] == "output_archived" and not artifact.exists() and clean.is_dir()
+            and run(local, "git", "rev-parse", "HEAD").stdout == head
+            and (local / "tracked").read_text() == "unpushed", result)
+    imports()
+    restored = root / "recovered tool"
+    cli(*result["recovery_argv"][1:-1], restored)
+    require(digest(restored / "target/tool") == original, "selected artifact did not round-trip")
+
+    note = clean / "handoff.md"
+    note.write_text("untracked draft")
+    require(note.name in cli("action", "preview", cwd=clean)["included"], "missing draft before capture")
+    session = cli("agent", "run", "--record", "--", "rm", note.name, cwd=clean)
+    handoff = cli(*session["handoff_argv"][1:], "--path", note.name, cwd=clean)
+    hit = handoff["file_coverage"]
+    require(handoff["actions"]["linked"] == 1 and hit["state"] == "verified" and not note.exists(), handoff)
+    destination = root / "one note"
+    cli(*hit["preview_argv"][1:], "--into", destination)
+    require((destination / note.name).read_text() == "untracked draft" and not note.exists(),
+            "recorded draft recovery failed")
+
+
 def check(root, archive, sums):
     sha = unpack(archive, sums, root)
     ckpt = root / "ckpt"
     version = json.loads(run(root, ckpt, "--version", "--json").stdout)
     require(version["os"] == "linux" and version["arch"] == platform.machine(), version)
+    required = {"action.run", "agent.handoff.path", "agent.run.record", "builds.plan", "cleanup.review",
+                "cleanup.recommend", "cleanup.recommend.drive", "cleanup.recommend.estimate",
+                "cleanup.recommend.only", "cleanup.space", "find.pick"}
+    require(required <= set(version["features"]), version)
     guide = run(root, ckpt, "agent").stdout.encode()
     require(guide and guide == (root / "SKILL.md").read_bytes()
             == (root / "skills/checkpoints/SKILL.md").read_bytes(), "agent guide mismatch")
@@ -243,12 +359,15 @@ def check(root, archive, sums):
     require(not hashes and (draft / "tracked").read_text() == "later edit"
             and run(draft, "git", "show", ":tracked").stdout == "index version"
             and "from_b" in (draft / "src/lib.rs").read_text(), "unfinished work changed")
+    check_mixed(root, main, cli)
     check_actions(root, main, draft, cli)
     print(json.dumps({
         **version,
         "archive_sha256": sha,
         "result": "pass",
         "action_recovery": "pass",
+        "mixed_cleanup": "pass",
+        "dependency_imports": ["python", "node"],
         "cargo_failure_exit": failed.returncode,
         "distinct_targets": len({target, active, other}),
         "recovered_executables": len(output["files"]),
@@ -277,8 +396,10 @@ def main():
     cargo = (sp.check_output(["rustup", "which", "cargo"], text=True).strip()
              if shutil.which("rustup") else shutil.which("cargo"))
     require(cargo, "Cargo is required")
+    node = shutil.which("node")
+    require(node, "Node.js is required")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-        env = dict(PATH=f"{Path(cargo).parent}:/usr/bin:/bin", HOME=tmp, TMPDIR=tmp,
+        env = dict(PATH=f"{Path(cargo).parent}:/usr/bin:/bin:{Path(node).parent}", HOME=tmp, TMPDIR=tmp,
                    LC_ALL="C", GIT_CONFIG_NOSYSTEM="1", CARGO_NET_OFFLINE="true")
         result = sp.run(["bwrap", "--die-with-parent", "--unshare-pid", "--unshare-net",
                          "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",

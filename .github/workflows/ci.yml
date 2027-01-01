@@ -176,6 +176,10 @@ jobs:
         run: |
           python3 -I -m unittest discover -s scripts/reference_gui/tests -p 'test_server.py' -v
           node --test scripts/reference_gui/tests/test_lifecycle.cjs
+      - name: Linux package preflight (every PR, including Rust and guide changes)
+        run: |
+          cargo build --locked -p checkpoint-cli -p checkpoint-recover -p checkpoint-holder-scan
+          python3 scripts/stage-linux.py target/debug "$RUNNER_TEMP/linux-preflight"
       - name: Real repository rehearsal controls (unprivileged)
         shell: bash
         env:
