@@ -231,9 +231,9 @@ pub(super) const AGENT: Verb = Verb {
     ],
     about: "Run ckpt agent to read the bundled instructions. Run wraps a command
 in a session. It finishes on normal exit, including nonzero, unless
-a descendant remains, ownership is uncertain or the final save is pending. Check agent list after
-interruption. Start and finish are for separate runner hooks. Handoff is
-a read-only summary of checkout ownership, build claim and linked actions.
+a descendant remains, ownership is uncertain or the final save is pending.
+After interruption check agent list. Start and finish also work as hooks.
+Handoff is a read-only summary of checkout ownership, build claim and linked actions.
 Finish and run report outstanding work and cleanup blockers. For a wrapped
 job use --json for the receipt or see the summary on terminal stderr.
 Sessions alone save no files. Review ckpt action preview --json at the

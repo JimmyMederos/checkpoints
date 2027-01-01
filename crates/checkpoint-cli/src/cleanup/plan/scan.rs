@@ -78,7 +78,9 @@ impl Plan {
         opts: Options,
         history: bool,
     ) -> Result<Self, CliError> {
-        if history || p.flag_bool("interactive") || p.flag_bool("yes") {
+        // The full-screen picker already owns its progress display. The
+        // one-prompt recommendation still needs feedback while it scans.
+        if history || (p.flag_bool("interactive") && !opts.recommend) || p.flag_bool("yes") {
             return Self::scan(paths, opts, history);
         }
         Self::scan_progress(paths, opts, false, Self::preview_progress(p))

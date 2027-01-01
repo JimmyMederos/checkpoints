@@ -286,9 +286,10 @@ for redirect in (1, 2):
     assert start not in out and not err, (out, err)
 out, err = run(['-i'])
 assert out.count(start) == 1 and not err, (out, err)
-for command in (['recommend', '-i'], ['history']):
-    out, err = run(command)
-    assert not err, (command, err)
+out, err = run(['recommend', '-i'])
+assert err.startswith(start) and start not in out, (out, err)
+out, err = run(['history'])
+assert not err, err
 "#;
     let result = f
         .command("python3")
