@@ -155,6 +155,9 @@ fn cmake_dependency_sources_and_installs_withhold_the_whole_build_root() {
         "build/_deps/ort-src/lib/libort.a",
         "build/external/codec/libnative.a",
         "build/third_party/codec/libnative.a",
+        "build/codec-prefix/lib/libdep.a",
+        "build/codec-prefix/src/codec/lib/libprebuilt.a",
+        "build/install/codec-stamp/complete.a",
     ] {
         write(&w, rel, &contents);
         assert_eq!(paths(&w, true).len(), 3, "{rel}");
@@ -165,6 +168,28 @@ fn cmake_dependency_sources_and_installs_withhold_the_whole_build_root() {
             .unwrap();
         fs::remove_dir_all(w.tree.join(root)).unwrap();
     }
+}
+
+#[test]
+fn cargo_script_outputs_inside_a_cmake_root_are_preserved() {
+    let w = World::new();
+    write(&w, ".gitignore", "target/\nbuild/\n");
+    write(
+        &w,
+        "build/CMakeCache.txt",
+        "# This is the CMakeCache file.\n",
+    );
+    add_build(&w);
+    let contents = fs::read(w.tree.join(CARGO)).unwrap();
+    for rel in [
+        "build/liblocal.a",
+        "build/cargo/build/x86_64-unknown-linux-gnu/release/build/sys-1/out/libssl.a",
+        "build/cargo/release/build/sys/0123456789abcdef/out/libnative.a",
+    ] {
+        write(&w, rel, &contents);
+    }
+    assert_eq!(paths(&w, true).len(), 4);
+    assert_eq!(paths(&w, false), ["build/liblocal.a", CARGO]);
 }
 
 #[test]
@@ -195,10 +220,11 @@ fn build_script_outputs_stay_in_place_without_hiding_independent_cargo_files() {
         "target/debug/build/sys-1/out/libssl.a",
         "target/cross/release/build/sys-2/out/nested/libssl.a",
         "target/debug/build/sys-3/out/vendor/codec/libnative.a",
+        "target/debug/build/sys/0123456789abcdef/out/libssl.a",
     ] {
         write(&w, rel, &contents);
     }
-    assert_eq!(paths(&w, true).len(), 4);
+    assert_eq!(paths(&w, true).len(), 5);
     assert_eq!(paths(&w, false), [CARGO]);
     if reason(&w.only(), "stale/process-unreadable") {
         assert!(std::env::var_os("CKPT_TEST_REQUIRE_SELECTION").is_none());

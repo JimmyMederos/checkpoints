@@ -83,10 +83,9 @@ impl Advice {
         let directory = parts.next().unwrap_or("");
         // Cargo may consider a build script up to date after one of its
         // outputs disappears. Leave OUT_DIR and everything below it intact.
-        if directory == "out"
-            && parts.nth(1) == Some("build")
-            && exclude.is_some_and(|i| facts.excluded[i].source == "cachedir-tag")
-        {
+        // Support both build/<unit>/out and build/<package>/<hash>/out,
+        // even inside another tool's build root (e.g. CMake).
+        if directory == "out" && parts.skip(1).take(2).any(|part| part == "build") {
             self.scope.script_output = true;
             facts.archive_review_required = true;
             return;
@@ -122,6 +121,11 @@ impl Advice {
                     || (exclude.is_some()
                         && (environment(name)
                             || name == "package.json"
+                            // CMake ExternalProject records completion outside
+                            // the installed libraries. Removing one may not
+                            // cause a subsequent build to reinstall it.
+                            || name.ends_with("-prefix")
+                            || name.ends_with("-stamp")
                             || name.ends_with(".node")
                             || name.ends_with(".dist-info")))
             });
