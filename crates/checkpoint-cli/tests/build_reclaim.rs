@@ -322,9 +322,19 @@ fn last_member_that_cannot_save_space_keeps_all_originals() {
     w.release();
     let Some(plan) = w.plan() else { return };
     let before = snapshot(&w.target);
-    let doc = w.apply(text(&plan, &["selection"]), 1);
-    assert_eq!(text(&doc, &["code"]), "builds/archive");
-    assert_eq!(snapshot(&w.target), before);
-    let history = w.run(&["cleanup", "history", "."], &[3]);
-    assert_eq!(get(&history, &["incomplete"]), &true.into());
+    for _ in 0..3 {
+        let doc = w.apply(text(&plan, &["selection"]), 1);
+        assert_eq!(text(&doc, &["code"]), "builds/archive");
+        assert_eq!(snapshot(&w.target), before);
+        let history = w.run(&["cleanup", "history", "."], &[0]);
+        assert_eq!(get(&history, &["incomplete"]), &false.into());
+        let project = &get(&history, &["projects"]).as_array().unwrap()[0];
+        assert!(get(project, &["archives"]).as_array().unwrap().is_empty());
+        for entry in fs::read_dir(w.base.join("state/ckpt")).unwrap() {
+            let output = entry.unwrap();
+            if output.file_name().to_string_lossy().starts_with("output-") {
+                assert_eq!(fs::read_dir(output.path()).unwrap().count(), 0);
+            }
+        }
+    }
 }

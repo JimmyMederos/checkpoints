@@ -9,6 +9,8 @@ use std::io::Read;
 use std::process::Command;
 
 pub mod detected;
+mod pending;
+pub use pending::Pending;
 
 const MAX: u64 = 192 << 20;
 
@@ -219,7 +221,7 @@ impl Binary {
     pub fn copy(
         &self,
         tree: &PlatformRootedDir,
-        dest: &PlatformRootedDir,
+        pending: &mut Pending<'_>,
     ) -> Result<Copy, CheckpointError> {
         let bytes = read(tree, self.source(), self.size)?;
         if bytes.len() as u64 != self.size {
@@ -241,13 +243,9 @@ impl Binary {
         } else {
             format!("{}.gz", self.path)
         };
-        if !dest
-            .durable_write_noreplace(&name, &packed, Some(0o600), PublishOptions::DURABLE)?
-            .dir_synced
-        {
-            return Err(stop("could not sync the archive directory"));
-        }
         let compressed = sha256_hex(&packed);
+        pending.write(&name, &packed, &compressed)?;
+        let dest = pending.dest;
         drop(packed);
         let saved = read(dest, &name, self.size)?;
         unpack_member(saved, self.size, &hash, self.detected())?;

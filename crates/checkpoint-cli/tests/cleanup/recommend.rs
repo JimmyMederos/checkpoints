@@ -30,6 +30,39 @@ fn artifact(w: &World) -> PathBuf {
 }
 
 #[test]
+fn detected_artifacts_leave_no_partial_archive_when_a_later_member_fails() {
+    let w = World::new();
+    if !can_inspect(&w) {
+        return;
+    }
+    let good = artifact(&w);
+    let later = good.with_file_name("z.a");
+    let mut data = fs::read(&good).unwrap();
+    let mut seed = 43_u32;
+    for byte in &mut data[20..] {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        *byte = seed as u8;
+    }
+    fs::write(&later, &data).unwrap();
+    let preview = recommend(&w);
+    let action = &array(&preview, "actions")[0];
+    assert_eq!(array(action, "files").len(), 2);
+    let dir = text(action, &["archive_directory"]);
+    let before = snapshot(&w.tree);
+    let failed = w.run(&argv(&preview, "apply_argv")[1..], &[1]);
+    assert_eq!(
+        text(&array(&failed, "actions")[0], &["code"]),
+        "cleanup/archive"
+    );
+    assert_eq!(snapshot(&w.tree), before);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    let history = w.run(&["cleanup", "history"], &[0]);
+    assert!(array(&array(&history, "projects")[0], "archives").is_empty());
+}
+
+#[test]
 fn a_mixed_approval_rechecks_every_target_and_reports_storage_growth() {
     let w = World::new();
     if !can_inspect(&w) {

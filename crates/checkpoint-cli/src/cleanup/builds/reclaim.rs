@@ -211,7 +211,7 @@ pub(super) fn run(
             error(
                 "builds/archive",
                 format!(
-                    "{why}. Check ckpt cleanup history and the original paths for partial results"
+                    "{why}. Check the original paths. Published archives appear in ckpt cleanup history"
                 ),
             )
         })?;
