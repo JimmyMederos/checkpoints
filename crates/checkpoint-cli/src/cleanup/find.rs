@@ -82,7 +82,16 @@ pub(super) fn before_file(
         let tree = TreeManifest::from_payload(&payload)?;
         let mut row = action_source(root, action, "before");
         row.set("checkpoint", id.into());
-        let state = match tree.entries().iter().find(|e| e.path() == file) {
+        // Only leaves have entries. Infer a directory from saved descendants
+        // and stop at a saved link without following it into today's checkout.
+        let below = |path: &str, parent: &str| {
+            path.strip_prefix(parent)
+                .is_some_and(|tail| tail.starts_with('/'))
+        };
+        let entry = tree.entries().iter().find(|e| {
+            e.path() == file || matches!(e, ManifestEntry::Link { path, .. } if below(file, path))
+        });
+        let state = match entry {
             Some(ManifestEntry::File { hash, .. }) => {
                 if reader.heads.exists(id)? {
                     return Err(unavailable());
@@ -97,6 +106,7 @@ pub(super) fn before_file(
                 "verified"
             }
             Some(ManifestEntry::Link { .. }) => "link",
+            None if tree.entries().iter().any(|e| below(e.path(), file)) => "directory",
             None => {
                 let rules =
                     checkpoint_capture::IgnoreSet::explicit(None, tree.ignore_patterns().to_vec());

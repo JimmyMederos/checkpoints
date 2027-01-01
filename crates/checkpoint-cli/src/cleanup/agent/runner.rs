@@ -246,12 +246,17 @@ pub(super) fn run(
         }
     }
     if pending.is_none() {
-        job.session = finish(&job.session.id, job.lease.as_ref())?;
+        // A catalog write can fail even after publication. Keep the child's
+        // status and report the last known session until release is confirmed.
+        match finish(&job.session.id, job.lease.as_ref()) {
+            Ok(session) => job.session = session,
+            Err(_) => pending = Some("could not confirm session release in the catalog"),
+        }
     }
     drop(job.lease.take());
     if let Some(why) = pending {
         crate::emit::diagnostic(format_args!(
-            "ckpt: {why}. Session {} remains active. Check ckpt agent status before finishing.",
+            "ckpt: {why}. Check ckpt agent status {} before finishing.",
             job.session.id
         ));
     }

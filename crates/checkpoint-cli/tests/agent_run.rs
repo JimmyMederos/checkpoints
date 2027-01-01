@@ -451,6 +451,41 @@ fn runner_handoff_connects_only_explicit_captures_for_this_checkout() {
 }
 
 #[test]
+fn a_failed_catalog_finish_keeps_the_child_status_and_reports_pending_release() {
+    for code in [0, 23] {
+        let w = Job::new();
+        let out = w
+            .cmd(&[
+                "agent",
+                "run",
+                "--register",
+                "--json",
+                "--",
+                "sh",
+                "-ec",
+                r#"cd "$XDG_STATE_HOME/ckpt"
+               mv builds.json held.json
+               exit "$1""#,
+                "test",
+                &code.to_string(),
+            ])
+            .output()
+            .unwrap();
+        let doc = receipt(&out, code);
+        assert_eq!(int(&doc, &["exit_code"]), i64::from(code));
+        assert_eq!(get(&doc, &["release_pending"]), &true.into());
+        assert!(text(&doc, &["pending_reason"]).contains("release"));
+        assert_eq!(get(&doc, &["incomplete"]), &true.into());
+        assert_eq!(text(&doc, &["cleanup_review", "state"]), "unknown");
+        let id = text(&doc, &["session", "session_id"]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains(id));
+        let dir = w.base.join("state/ckpt");
+        fs::rename(dir.join("held.json"), dir.join("builds.json")).unwrap();
+        w.reconcile(id);
+    }
+}
+
+#[test]
 fn a_busy_action_history_cannot_change_the_child_status_or_look_like_zero_captures() {
     let w = Job::new();
     w.json(&["action", "run", "--", "true"], 0);
@@ -563,6 +598,57 @@ fn handoff_can_verify_one_recorded_file_without_disclosing_or_restoring_it() {
         let text = String::from_utf8(shown.stdout).unwrap();
         assert!(text.to_lowercase().contains(state), "{text}");
         assert!(!text.contains("a unique draft"));
+    }
+}
+
+#[test]
+fn handoff_recognizes_directories_and_link_ancestors_in_the_before_save() {
+    let w = Job::new();
+    fs::create_dir(w.tree.join("src")).unwrap();
+    fs::write(w.tree.join("src/a"), "draft").unwrap();
+    std::os::unix::fs::symlink("src", w.tree.join("lnk")).unwrap();
+    let done = w.json(
+        &[
+            "agent",
+            "run",
+            "--register",
+            "--record",
+            "--",
+            "rm",
+            "-r",
+            "src",
+            "lnk",
+        ],
+        0,
+    );
+    let id = text(&done, &["session", "session_id"]);
+    for (path, state) in [
+        ("src", "directory"),
+        ("src/a", "verified"),
+        ("lnk", "link"),
+        ("lnk/a", "link"),
+        ("lnk/other/path", "link"),
+        ("sr", "absent"),
+        ("lnk-other/a", "absent"),
+    ] {
+        let h = w.json(&["agent", "handoff", id, "--path", path], 0);
+        let file = get(&h, &["file_coverage"]);
+        assert_eq!(text(file, &["state"]), state, "{path}");
+        assert_eq!(text(file, &["side"]), "before");
+        assert_eq!(
+            file.as_object().unwrap().get("preview_argv").is_some(),
+            state == "verified"
+        );
+        if matches!(state, "directory" | "link") {
+            let out = w
+                .cmd(&["agent", "handoff", id, "--path", path])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let output = String::from_utf8(out.stdout).unwrap();
+            assert!(output.contains(state), "{output}");
+            assert!(!output.contains("--into"), "{output}");
+        }
     }
 }
 
@@ -688,22 +774,26 @@ fn recording_setup_refusal_or_failed_spawn_cannot_leave_an_active_job() {
 #[test]
 fn bad_saved_bytes_are_unknown_even_with_a_complete_receipt() {
     let w = Job::new();
+    // Force a loose object so this test can damage just this file's copy.
+    let bytes = vec![b'a'; 1_100_000];
+    fs::write(w.tree.join("file"), &bytes).unwrap();
     let done = w.json(
         &["agent", "run", "--register", "--record", "--", "rm", "file"],
         0,
     );
     let id = text(&done, &["session", "session_id"]);
     let history = w.json(&["action", "history"], 0);
-    let hash = checkpoint_format::sha256_hex(b"base");
+    let hash = checkpoint_format::sha256_hex(&bytes);
     let object = Path::new(text(&history, &["store"]))
         .join("objects")
         .join(&hash[..2])
         .join(hash);
     assert!(object.is_file());
-    fs::write(object, "lost").unwrap();
+    fs::write(object, vec![b'b'; bytes.len()]).unwrap();
     let report = w.json(&["agent", "handoff", id, "--path", "file"], 3);
     assert_eq!(text(&report, &["action_capture"]), "recorded");
     assert_eq!(text(&report, &["file_coverage", "state"]), "unknown");
+    assert_eq!(text(&report, &["cleanup_review", "state"]), "unknown");
     assert_eq!(get(&report, &["incomplete"]), &true.into());
     assert!(!get(&report, &["file_coverage"])
         .as_object()

@@ -142,15 +142,22 @@ fn action_summary(items: Option<&JsonObject>, reasons: &mut Vec<&'static str>) -
         .filter(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         .map(|id| format!("  ·  latest {id}"))
         .unwrap_or_default();
-    format!("Explicit actions {linked}{latest}  ·  pending {pending}  ·  before only {before}  ·  coverage unverified")
+    format!("Explicit actions {linked}{latest}  ·  pending {pending}  ·  before only {before}  ·  counts alone cannot confirm file coverage")
 }
 
 impl Evidence {
     // Advisory only. Git status misses ignored files, and the account can
     // change again before the next operation. Never issue a selection here.
-    fn append(self, s: &Session, doc: &mut JsonObject, lines: &mut Vec<String>) -> bool {
+    fn append(
+        self,
+        s: &Session,
+        doc: &mut JsonObject,
+        lines: &mut Vec<String>,
+        file_unknown: bool,
+    ) -> bool {
         let git = self.git.as_deref();
-        let incomplete = !self.bound
+        let incomplete = file_unknown
+            || !self.bound
             || git.is_none_or(|g| g.unpushed.is_none())
             || self.ownership.is_none()
             || self.actions.is_none()
@@ -261,7 +268,7 @@ pub(super) fn terminal(s: &Session, paths_ok: bool, code: i32) {
     let seen = best_effort(s, paths_ok);
     let mut lines = Vec::new();
     git_report(seen.git.as_deref(), &mut lines);
-    seen.append(s, &mut JsonObject::new(), &mut lines);
+    seen.append(s, &mut JsonObject::new(), &mut lines, false);
     crate::emit::diagnostic(format_args!(
         "ckpt  ·  exit {code}  ·  {}",
         lines.join("\n")
@@ -276,7 +283,7 @@ pub(super) fn completion(
 ) {
     let seen = best_effort(s, paths_ok);
     report(doc, lines, s, seen.git.as_deref(), false);
-    seen.append(s, doc, lines);
+    seen.append(s, doc, lines, false);
 }
 
 // A linked receipt counts as evidence of a save, never proof that it
@@ -321,7 +328,8 @@ fn file_coverage(
         "absent" => {
             "Absent from the latest linked action's before save. Check older saves with ckpt find."
         }
-        "link" => "Saved as a link. Use action recover to inspect the whole save.",
+        "directory" => "The before save has entries under this directory. Name one file to verify it.",
+        "link" => "The path or an ancestor was a link in the before save. Use action recover to inspect it.",
         _ => "Could not verify the latest linked before save. Inspect action history.",
     };
     lines.push(format!("{path:?}  ·  {advice}"));
@@ -363,14 +371,12 @@ pub(super) fn show(p: &ParsedArgs, out: &mut impl Write, s: &Session) -> Result<
         ("session", s.summary()),
         ("git", git_report(seen.git.as_deref(), &mut lines)),
     ]);
-    let mut incomplete = seen.append(s, &mut doc, &mut lines);
-    if let Some(path) = p.flag("path") {
-        let actions = doc.get("actions").and_then(Value::as_object);
-        let (file, unknown) = file_coverage(s, actions, path, &mut lines);
-        incomplete |= unknown;
+    let file_unknown = p.flag("path").is_some_and(|path| {
+        let (file, unknown) = file_coverage(s, seen.actions.as_ref(), path, &mut lines);
         doc.set("file_coverage", file.into());
-        doc.set("incomplete", incomplete.into());
-    }
+        unknown
+    });
+    let incomplete = seen.append(s, &mut doc, &mut lines, file_unknown);
     lines.push("Session completion never authorizes cleanup. Check the owner and preserve local work first.".into());
     let bin = executable();
     command(

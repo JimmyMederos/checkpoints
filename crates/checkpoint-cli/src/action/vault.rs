@@ -500,21 +500,23 @@ pub(crate) fn receipt_count(dir: &Dir, key: &str, limit: u64) -> Result<u64, Cli
         .get("project")
         .and_then(JsonValue::as_str)
         .ok_or_else(damaged)?;
-    if doc.get("schema") != Some(&1.into())
-        || sha256_hex(project.as_bytes()) != key
-        || checksum != sha256_hex(&canonical_bytes(&doc.clone().into())?).into()
-    {
-        return Err(damaged());
-    }
-    match doc.get("data") {
-        Some(JsonValue::Null) => Ok(0),
+    let count = match doc.get("data") {
+        Some(JsonValue::Null) => 0,
         Some(JsonValue::Object(data)) => data
             .get("actions")
             .and_then(JsonValue::as_array)
-            .map(|rows| rows.len() as u64)
-            .ok_or_else(damaged),
-        _ => Err(damaged()),
+            .ok_or_else(damaged)?
+            .len() as u64,
+        _ => return Err(damaged()),
+    };
+    if doc.get("schema") != Some(&1.into())
+        || project.len() > 4096
+        || sha256_hex(project.as_bytes()) != key
+        || checksum != sha256_hex(&canonical_bytes(&doc.into())?).into()
+    {
+        return Err(damaged());
     }
+    Ok(count)
 }
 
 fn receipt(dir: &Dir) -> Result<Vec<u8>, CliError> {

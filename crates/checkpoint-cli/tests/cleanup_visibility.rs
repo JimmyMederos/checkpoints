@@ -247,8 +247,11 @@ def run(args, redirect=None):
     pairs = [(os.pipe if redirect==i else os.openpty)() for i in (1, 2)]
     (out, stdout), (err, stderr) = pairs
     data = {out: bytearray(), err: bytearray()}
-    with subprocess.Popen([sys.argv[1], 'cleanup'] + args, stdin=subprocess.DEVNULL,
+    stdin = stdout if '-i' in args else subprocess.DEVNULL
+    with subprocess.Popen([sys.argv[1], 'cleanup'] + args, stdin=stdin,
                           stdout=stdout, stderr=stderr) as proc:
+        if '-i' in args:
+            os.write(out, b'q\n')
         os.close(stdout)
         os.close(stderr)
         pending = [out, err]

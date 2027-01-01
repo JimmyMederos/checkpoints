@@ -66,8 +66,11 @@ jobs whose writers are managed outside that tree.
 
 Pass `--json` before `--` for one receipt on stdout. Both child streams
 then go to stderr. Check `exit_code`, `release_pending` and `pending_reason`.
-The runner returns the child's exit code or 128 plus its signal number
-when it can record the outcome. A zero exit alone does not imply release.
+Once it observes the child's exit, the runner returns the child's code
+or 128 plus its signal number, even if the catalog cannot confirm release.
+In that case `release_pending` is true and `session` shows the last known
+state. Check `ckpt agent status SESSION_ID` before finishing manually.
+A zero exit alone does not imply release.
 
 On a terminal, the runner prints a short handoff on stderr after the job.
 Redirected streams get no extra summary. Use `--json` for automation. The
@@ -127,7 +130,8 @@ contents and leaves the working tree and Git index untouched.
 | `verified` | The saved regular file was read and its digest verified. |
 | `excluded` | The path falls outside the saved rules. This cannot establish whether the file existed. |
 | `absent` | The path was missing from this save. Search older versions separately. |
-| `link` | The save contains a link. Use whole-save recovery to inspect it. |
+| `directory` | The save contains entries below the path. Name a file inside to verify it. Empty directories have no manifest entry. |
+| `link` | The path or an ancestor was a symbolic link. Handoff never follows it. Use whole-save recovery to inspect the link. |
 | `unrecorded` | No linked action was found for this session. |
 | `unknown` | Evidence could not be verified. Handoff exits 3. |
 
