@@ -106,8 +106,12 @@ pub(super) fn run(
         if let Some(context) = &plan.context {
             context.unchanged()?;
         }
-        let fresh =
-            inventory::inspect_archives(project, tree).map_err(|e| error("cleanup/changed", e))?;
+        let fresh = if opts.recommend {
+            inventory::inspect_recommended(project, tree)
+        } else {
+            inventory::inspect_archives(project, tree)
+        }
+        .map_err(|e| error("cleanup/changed", e))?;
         if fresh.fingerprint != before.fingerprint
             || fresh.binaries.is_empty()
             || !fresh.unknown.is_empty()

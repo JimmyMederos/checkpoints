@@ -68,6 +68,7 @@ and file. Review the owner handoffs and stop writers before approving.
   after verifying smaller private copies. Check for files you need in
   place. Rebuilding may be necessary. The combined proposal skips observed
   local edits outside excluded output and open PRs in the supplied context.
+- See [installed dependencies](INSTALLED-DEPENDENCIES.md) for the files kept out of suggestions.
 - No worktree gets both actions. This proposal cannot run an unarchived
   trim, a purge or a scheduled cleanup. For exceptions, use `cleanup plan`
   and [review branch integration](INTEGRATION.md).

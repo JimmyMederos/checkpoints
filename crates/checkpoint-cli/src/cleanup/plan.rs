@@ -414,7 +414,9 @@ impl Row {
         if at.head.is_none() {
             self.problem("cleanup/no-head", "no Git commit was reported");
         }
-        let facts = match if opts.archive_output || opts.recommend {
+        let facts = match if opts.recommend {
+            inventory::inspect_recommended(&repo.project, tree)
+        } else if opts.archive_output {
             inventory::inspect_archives(&repo.project, tree)
         } else {
             inventory::inspect_mode(&repo.project, tree, report)
@@ -442,6 +444,12 @@ impl Row {
         }
         if facts.untracked_excluded > 0 {
             self.block("ws/untracked-ignored", "an exclusion covers untracked files that Git does not ignore. Review the excluded directory first");
+        }
+        if opts.recommend && facts.binaries.is_empty() && facts.archive_review_required {
+            self.block(
+                "cleanup/archive-review-required",
+                "installed dependencies or uncertain output. Review separately with --archive-output",
+            );
         }
         if opts.archive_output && facts.binaries.is_empty() {
             self.block("cleanup/no-archive", "no eligible artifacts to archive");
