@@ -141,7 +141,9 @@ fn radix_number(digits: &str, base: u32) -> f64 {
 
 /// The value-pinned allow-list. A flag missing from it becomes
 /// the boolean `true` and its "value" falls through to the positionals.
-pub(crate) const TAKES_VALUE: [&str; 27] = [
+pub(crate) const TAKES_VALUE: [&str; 29] = [
+    "only",
+    "drive",
     "task",
     "agent",
     "target",
@@ -194,7 +196,8 @@ fn quote_in_a_path(name: &str, value: &str) -> CheckpointError {
 /// (which its tests pin); [`reject_unknown_flags`] is the
 /// separate check that a flag no verb reads is a typo, not a no-op. A verb
 /// that grows a flag must add it here, or it exits 2.
-pub(crate) const BOOLEAN_FLAGS: [&str; 49] = [
+pub(crate) const BOOLEAN_FLAGS: [&str; 50] = [
+    "estimate",
     "exact-id",
     "allocate",
     "record",
@@ -376,10 +379,12 @@ pub(crate) fn parse_for_dispatch(
             if cfg!(windows) && PATHS.contains(&name) && value.contains('"') {
                 return Err(quote_in_a_path(name, value));
             }
-            if name == "pick" && flags.iter().any(|(flag, _)| flag == "pick") {
+            if matches!(name, "pick" | "only" | "drive")
+                && flags.iter().any(|(flag, _)| flag == name)
+            {
                 return Err(refusal(
                     "cli/usage",
-                    "supply --pick only once",
+                    format!("supply --{name} only once"),
                     JsonObject::new(),
                 ));
             }

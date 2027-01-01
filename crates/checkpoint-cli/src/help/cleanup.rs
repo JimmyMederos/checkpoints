@@ -81,6 +81,7 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup review [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup space [--budget <bytes>] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup recommend [<project>...] [--idle <age>] [--sudo-scan]",
+        "                       [--drive <path>] [--only <ids>] [--estimate]",
         "                       [-i | --pick <id> --yes [--handoff]] [--json]",
         "ckpt cleanup [plan] [<project>...] [--idle <age>] [--sudo-scan] [--json]",
         "ckpt cleanup -i [<project>...] [--idle <age>] [--sudo-scan] [--pick <ids>]",
@@ -94,23 +95,31 @@ pub(super) const CLEANUP: Verb = Verb {
         "ckpt cleanup apply <id>... --yes [--handoff] [--root <project>]",
         "                   [--idle <age>] [--sudo-scan] [--json]",
     ],
-    about: "Inventory measures logical bytes on Linux, Windows and macOS.
-Other modes are Linux only. Preview registered projects or the current
-repo. Plan shows evidence. Review lists changes and exclusive commits.
-Space estimates storage and rescue costs per device. Main stays put.
-Recommend lists clean quarantines and verified archives for approval.
-In cleanup -i use batch for clean trees or suggest for released output.
+    about: "Inventory runs on Linux, Windows and macOS. Other modes require Linux.
+Plan shows evidence. Review lists changes. Space estimates costs by device.
+Recommend offers clean quarantines and recoverable archives. Main stays put.
 Scan saves estimates. Status reads them. --auto schedules scans only.
-Policy needs merged, released managed trees, no exclusions and at least
-24h idle. Stop writers and review exclusions before approving any change.
-Apply checks IDs again. Quarantine saves working files before moving the
-tree. Excluded output is lost immediately. Purge is separate after 24h.
-Both output modes keep the tree. --output-only deletes detected output.
---archive-output verifies gzip copies first. Recover writes fresh copies.",
+Policy needs merged, released managed trees, no exclusions and 24h idle.
+Stop writers first. Quarantine saves files and rechecks IDs before moving.
+Excluded output is lost immediately. Purge is separate after 24h.
+--output-only deletes detected output. --archive-output verifies gzip
+copies first. Both keep the tree. Recover writes to a fresh directory.",
     flags: &[
         (
             "--budget <bytes>",
             "report space above this per-device storage limit",
+        ),
+        (
+            "--drive <path>",
+            "recommend only worktrees on the given device",
+        ),
+        (
+            "--only <ids>",
+            "narrow a recommendation to comma-separated tree IDs",
+        ),
+        (
+            "--estimate",
+            "price gzip and shared rescues before approval",
         ),
         ("--auto", "schedule inventory only, every 30 minutes"),
         ("--fresh", "inspect every tree during scan"),
@@ -159,7 +168,7 @@ Both output modes keep the tree. --output-only deletes detected output.
     ],
     exit: "1 for a refused selection, 3 for incomplete inspection or stale status.",
     examples: &[
-        "ckpt cleanup .",
+        "ckpt cleanup recommend --drive . --estimate",
         "ckpt cleanup -i",
         "ckpt cleanup plan --json",
         "ckpt cleanup history",

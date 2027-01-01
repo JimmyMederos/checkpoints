@@ -1,8 +1,10 @@
 //! A single review for the two recoverable actions. Never include an
 //! unarchived trim, purge, or a quarantine that would remove exclusions.
+mod impact;
 use super::*;
 use crate::emit::bytes;
 use checkpoint_format::{hash_canonical, ContentHash};
+use impact::{Action, Scope};
 use std::io::BufRead;
 
 struct Proposal {
@@ -11,10 +13,18 @@ struct Proposal {
     lines: Vec<String>,
     handoffs: usize,
     token: String,
+    filesystems: Value,
+    scope: Value,
+    exclusions: Vec<Value>,
 }
 
-fn propose(plan: &Plan) -> Result<Proposal, CliError> {
-    let clean = batch::indices(plan).collect::<BTreeSet<_>>();
+fn propose(plan: &Plan, p: &ParsedArgs, scope: Scope<'_>) -> Result<Proposal, CliError> {
+    let impact::Selection {
+        candidates,
+        filesystems,
+        mut overview,
+        exclusions,
+    } = impact::select(plan, &scope)?;
     let mut lines = Vec::new();
     let mut rows = Vec::new();
     let mut ids = Vec::new();
@@ -22,25 +32,10 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
     let mut archives = 0;
     let mut input = 0u64;
     let mut rescue = 0u64;
-    for (i, row) in plan.rows.iter().enumerate() {
-        let (Some(id), Some(f)) = (&row.selection, &row.facts) else {
-            continue;
-        };
+    for candidate in candidates {
+        let (row, f, id) = (candidate.row, candidate.facts, candidate.id);
         let project = &plan.projects[row.project];
-        let archive = !f.binaries.is_empty();
-        if archive {
-            if f.changes.partial
-                || !f.changes.paths.is_empty()
-                || f.modified != 0
-                || f.ignored != 0
-                || f.untracked != 0
-                || row.signals.pulls.iter().any(|(_, state)| state == "OPEN")
-            {
-                continue;
-            }
-        } else if !clean.contains(&i) || !f.excluded.is_empty() {
-            continue;
-        }
+        let archive = matches!(candidate.action, Action::Archive { .. });
         let kind = if archive {
             "archive_output"
         } else {
@@ -57,20 +52,36 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
         } else {
             ""
         };
-        lines.push(format!("{label}  ·  {:?}{owner}", row.path));
+        lines.push(format!("{id}  ·  {label}  ·  {:?}{owner}", row.path));
+        lines.push(format!(
+            "  Source device {}  ·  Destination device {}",
+            f.device, candidate.destination
+        ));
         let mut entry = JsonObject::from([
             ("action", kind.into()),
             (
                 "project",
                 project.project.dir.to_string_lossy().as_ref().into(),
             ),
-            ("selection", id.as_str().into()),
+            ("selection", id.into()),
+            ("source_device", view::number(f.device)),
+            ("destination_device", view::number(candidate.destination)),
             ("path", row.path.as_str().into()),
             ("branch", view::text(&row.branch)),
             ("head", view::text(&row.head)),
             ("handoff_required", row.handoff().into()),
         ]);
-        if archive {
+        if let Action::Archive { gzip } = candidate.action {
+            entry.set(
+                "estimated_archive_bytes",
+                gzip.map_or(Value::Null, view::number),
+            );
+            if scope.estimate && gzip.is_none() {
+                entry.set("estimate_issue", "compression_budget".into());
+            }
+            if let Some(cost) = gzip {
+                lines.push(format!("  Estimated archive {}", bytes(cost as f64)));
+            }
             archives += 1;
             let Some(directory) = archive::directory(&project.project) else {
                 return Err(error("cleanup/archive", "no archive directory"));
@@ -122,8 +133,15 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
             entry.set("rescue_logical_bytes", view::number(f.rescue_bytes));
         }
         rows.push(entry.into());
-        ids.push(id.clone());
+        ids.push(id.to_owned());
     }
+    if scope.drive.is_some() || p.flag("only").is_some() {
+        overview.insert(0, "Inspection totals cover all queried projects. Device estimates cover the selected actions only.".into());
+    }
+    if !rows.is_empty() {
+        overview.push("Estimates exclude filesystem and receipt overhead. Review fewer trees with --only tree-ID,tree-ID.".into());
+    }
+    lines.splice(0..0, overview);
     lines.insert(0, format!(
         "{} quarantines  ·  {} archives  ·  {handoffs} owner handoffs  ·  {} other worktrees left alone",
         ids.len() - archives, archives, plan.rows.len() - ids.len()
@@ -138,8 +156,20 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
         }
         lines.push("Stop writers first. Approve only workspaces you control. A later refusal leaves earlier actions in place.".into());
     }
+    // The diagnostic totals describe everything inspected. The approval and
+    // per-device estimates describe only this scope, even on an empty preview.
+    let scope = Value::from(JsonObject::from([
+        (
+            "source_device",
+            scope.drive.map_or(Value::Null, view::number),
+        ),
+        ("only", p.flag("only").map_or(Value::Null, Value::from)),
+        ("estimate", scope.estimate.into()),
+    ]));
     let token = hash_canonical(&Value::Array(vec![
-        "cleanup/recommend-v1".into(),
+        "cleanup/recommend-v2".into(),
+        scope.clone(),
+        filesystems.clone(),
         Value::Array(rows.clone()),
     ]))?;
     Ok(Proposal {
@@ -148,6 +178,9 @@ fn propose(plan: &Plan) -> Result<Proposal, CliError> {
         lines,
         handoffs,
         token,
+        filesystems,
+        exclusions,
+        scope,
     })
 }
 
@@ -180,8 +213,9 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
         recommend: true,
     };
     let scan = |options| Plan::preview(p, paths, options, false)?.with_context(p);
+    let scope = Scope::parse(p)?;
     let mut plan = scan(opts)?;
-    let mut preview = propose(&plan)?;
+    let mut preview = propose(&plan, p, scope)?;
     let observed = if interactive {
         let mut advice = JsonObject::from([("actions", Value::Array(preview.rows))]);
         diagnostics::append(&plan, opts.sudo_scan, &mut advice, &mut preview.lines);
@@ -211,7 +245,7 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
         let confirmed = preview.token;
         drop(plan);
         plan = scan(opts)?;
-        preview = propose(&plan)?;
+        preview = propose(&plan, p, Scope::parse(p)?)?;
         confirmed
     } else if let Some(pick) = pick {
         pick.to_owned()
@@ -222,22 +256,34 @@ pub(super) fn run(p: &ParsedArgs, out: &mut impl Write, paths: &[String]) -> Res
             ("incomplete", plan.incomplete().into()),
             ("handoffs", view::number(preview.handoffs as u64)),
             ("actions", Value::Array(preview.rows)),
+            ("filesystems", preview.filesystems),
+            ("scope", preview.scope),
+            ("estimate_exclusions", Value::Array(preview.exclusions)),
         ]);
         diagnostics::append(&plan, opts.sudo_scan, &mut doc, &mut preview.lines);
         if !preview.ids.is_empty() {
             let mut argv = vec!["ckpt", "cleanup", "recommend"];
             argv.extend(paths.iter().map(String::as_str));
-            for flag in ["idle", "context"] {
-                if let Some(value) = p.flag(flag) {
-                    argv.extend([
-                        if flag == "idle" {
-                            "--idle"
-                        } else {
-                            "--context"
-                        },
-                        value,
-                    ]);
+            let options = [
+                ("idle", "--idle"),
+                ("context", "--context"),
+                ("drive", "--drive"),
+                ("only", "--only"),
+            ];
+            // A path beginning with -- needs the inline spelling on replay.
+            let mut replay = Vec::new();
+            for (key, flag) in options {
+                if let Some(value) = p.flag(key) {
+                    if value.starts_with("--") {
+                        replay.push(format!("{flag}={value}"));
+                    } else {
+                        argv.extend([flag, value]);
+                    }
                 }
+            }
+            argv.extend(replay.iter().map(String::as_str));
+            if p.flag_bool("estimate") {
+                argv.push("--estimate");
             }
             if opts.sudo_scan {
                 argv.push("--sudo-scan");

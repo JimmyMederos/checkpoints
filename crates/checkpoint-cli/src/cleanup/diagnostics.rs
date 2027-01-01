@@ -151,7 +151,7 @@ pub(super) fn append(plan: &Plan, sudo_scan: bool, doc: &mut JsonObject, lines: 
         } else if trees == 0 {
             "No recommended actions. No linked worktrees found.".into()
         } else {
-            "No recommended actions. No worktree met the recommendation criteria.".into()
+            "No recommended actions. No worktree in scope met the recommendation criteria.".into()
         });
     } else if incomplete {
         summary.push("Unresolved projects and worktrees are excluded from the proposal.".into());

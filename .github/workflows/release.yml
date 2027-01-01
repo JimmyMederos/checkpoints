@@ -15,6 +15,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/check-linux-candidate.py
+      - scripts/stage-linux.py
       - scripts/demo-agent-recovery.py
       - scripts/install.sh
       - scripts/install.ps1
@@ -126,16 +127,13 @@ jobs:
           exe=""; [ "$RUNNER_OS" = Windows ] && exe=.exe
           name="ckpt-$TARGET"
           stage="$RUNNER_TEMP/$name"
-          mkdir -p "$stage"
-          cp "target/$TARGET/dist/ckpt$exe" "target/$TARGET/dist/checkpoint-recover$exe" "$stage/"
           if [ "$RUNNER_OS" = Linux ]; then
-            mkdir -p "$stage/docs" "$stage/skills/checkpoints"
-            cp "target/$TARGET/dist/ckpt-holder-scan" skills/checkpoints/SKILL.md "$stage/"
-            cp skills/checkpoints/SKILL.md "$stage/skills/checkpoints/"
-            cp docs/{ACTIONS,ACTION-VALIDATION,AGENT-SESSIONS,AGENT-BUILDS,BUILD-RECLAIM,CLEANUP-PLAN,FIND,STORAGE,CLI}.md "$stage/docs/"
-            "$stage/ckpt" agent | cmp - "$stage/SKILL.md"
+            python3 scripts/stage-linux.py "target/$TARGET/dist" "$stage"
+          else
+            mkdir -p "$stage"
+            cp "target/$TARGET/dist/ckpt$exe" "target/$TARGET/dist/checkpoint-recover$exe" "$stage/"
+            cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
           fi
-          cp LICENSE LICENSE-MIT LICENSE-APACHE README.md "$stage/"
           cd "$RUNNER_TEMP"
           if [ "${{ matrix.archive }}" = zip ]; then
             7z a -tzip "$name.zip" "$name" > /dev/null
@@ -154,9 +152,13 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          if ! command -v bwrap >/dev/null; then
+          packages=()
+          command -v bwrap >/dev/null || packages+=(bubblewrap)
+          command -v node >/dev/null || packages+=(nodejs)
+          python3 -c 'import venv' || packages+=(python3-venv)
+          if (( ${#packages[@]} )); then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends bubblewrap
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
           fi
           python3 scripts/check-linux-candidate.py "${{ steps.package.outputs.file }}" --sums "${{ steps.package.outputs.sums }}"
           python3 scripts/demo-agent-recovery.py "$RUNNER_TEMP/ckpt-$TARGET/ckpt"

@@ -70,7 +70,9 @@ Once it observes the child's exit, the runner returns the child's code
 or 128 plus its signal number, even if the catalog cannot confirm release.
 In that case `release_pending` is true and `session` shows the last known
 state. Check `ckpt agent status SESSION_ID` before finishing manually.
-A zero exit alone does not imply release.
+A zero exit alone does not imply release. If the runner cannot write its
+JSON receipt, it can report an output error instead of the child's code.
+Check the session and any recorded action before retrying the job.
 
 On a terminal, the runner prints a short handoff on stderr after the job.
 Redirected streams get no extra summary. Use `--json` for automation. The

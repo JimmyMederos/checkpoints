@@ -218,11 +218,16 @@ impl Binary {
         self.detected_hash.is_some()
     }
 
-    pub fn copy(
+    /// Read-only projection. Apply always reads and verifies the input again.
+    /// None means these verified bytes would not save enough space.
+    pub fn estimate_gzip(&self, tree: &PlatformRootedDir) -> Result<Option<u64>, CheckpointError> {
+        Ok(self.compress(tree)?.map(|(_, packed)| packed.len() as u64))
+    }
+
+    fn compress(
         &self,
         tree: &PlatformRootedDir,
-        pending: &mut Pending<'_>,
-    ) -> Result<Copy, CheckpointError> {
+    ) -> Result<Option<(String, Vec<u8>)>, CheckpointError> {
         let bytes = read(tree, self.source(), self.size)?;
         if bytes.len() as u64 != self.size {
             return Err(stop("executable changed while archiving"));
@@ -236,8 +241,19 @@ impl Binary {
         // extra blocks were reserved past EOF. Leave room for the receipt too.
         let packed_size = packed.len() as u64;
         if packed_size > self.size || packed_size + 65536 >= self.allocated {
-            return Err(stop("insufficient compression. The original was kept"));
+            return Ok(None);
         }
+        Ok(Some((hash, packed)))
+    }
+
+    pub fn copy(
+        &self,
+        tree: &PlatformRootedDir,
+        pending: &mut Pending<'_>,
+    ) -> Result<Copy, CheckpointError> {
+        let (hash, packed) = self
+            .compress(tree)?
+            .ok_or_else(|| stop("insufficient compression. The original was kept"))?;
         let name = if self.detected() {
             detected::member_name(&self.path)
         } else {

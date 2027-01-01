@@ -15,6 +15,26 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// short commit (`+dirty` when a source it is built from differs), or nothing without git.
 pub(crate) const BUILD_COMMIT: Option<&str> = option_env!("CKPT_BUILD_COMMIT");
 
+// Optional operations for integrations. This says which syntax the binary
+// implements. Filesystem support, inspection and approval are runtime checks.
+const FEATURES: &[&str] = if cfg!(target_os = "linux") {
+    &[
+        "action.run",
+        "agent.handoff.path",
+        "agent.run.record",
+        "builds.plan",
+        "cleanup.recommend",
+        "cleanup.recommend.drive",
+        "cleanup.recommend.estimate",
+        "cleanup.recommend.only",
+        "cleanup.review",
+        "cleanup.space",
+        "find.pick",
+    ]
+} else {
+    &[]
+};
+
 /// The commit to print: an empty recorded value (`CKPT_BUILD_COMMIT=`) is none.
 fn shown(commit: Option<&str>) -> Option<&str> {
     commit.filter(|c| !c.is_empty())
@@ -47,6 +67,10 @@ pub(crate) fn answer(
             ("arch", JsonValue::from(std::env::consts::ARCH)),
         ]);
         object.set("commit", commit.map_or(JsonValue::Null, JsonValue::from));
+        object.set(
+            "features",
+            JsonValue::Array(FEATURES.iter().copied().map(JsonValue::from).collect()),
+        );
         match crate::emit::pretty(&JsonValue::Object(object)) {
             Ok(text) => text,
             Err(err) => {
@@ -108,6 +132,14 @@ mod tests {
             Some(&JsonValue::from(std::env::consts::OS))
         );
         assert!(object.get("commit").is_some());
+        let features = object.get("features").unwrap().as_array().unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(features.contains(&JsonValue::from("cleanup.recommend")));
+            assert!(features.contains(&JsonValue::from("agent.run.record")));
+            assert!(features.contains(&JsonValue::from("find.pick")));
+        } else {
+            assert!(features.is_empty());
+        }
     }
 
     #[test]

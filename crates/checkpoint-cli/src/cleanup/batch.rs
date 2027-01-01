@@ -5,7 +5,7 @@ use inventory::comparison::{self, Changes};
 use view::number;
 mod integration;
 
-fn exception(r: &Row) -> Option<&'static str> {
+pub(super) fn exception(r: &Row) -> Option<&'static str> {
     if r.unknown() {
         return Some("incomplete inspection");
     }

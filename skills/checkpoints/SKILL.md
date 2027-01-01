@@ -76,6 +76,9 @@ Keep paths and file contents private. A proposal never grants consent.
 When available, `ckpt cleanup recommend --json` previews recoverable
 actions together. Show the owner each quarantine, artifact path and
 handoff. Explain which originals will move and where copies will live.
+If supported, use `--drive PATH --estimate` to check both devices and
+`--only ID,ID` to preview a smaller list. Use the new approval arguments.
+Report unknown costs, delayed savings and incomplete process visibility.
 Wait for explicit approval before using `apply_argv`. If the list changes,
 review again. Report outcomes and recovery commands even on partial failure.
 Purge requires separate approval. Always retain the selected `--pick` IDs.

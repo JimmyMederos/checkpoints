@@ -8,12 +8,10 @@ as `.git` and `.checkpoint-workspace`; it is not a backup of Git history,
 index, hooks or local configuration.
 
 The workflow here is Linux `init` / project `save`, then workspace `adopt`,
-`status`, `save`, and independent recovery into fresh directories. Windows NTFS
-supports ordinary project save and restore commands and, as experimental,
-`ws new` without `--recycle` or `--recycle-from`, `ws adopt`,
-`ws save`, `ws list`, `ws status`, `ws path`, `ws release`, `ws forget`, `ws verify`,
-`ws reclaim` and `ws restore`; every other `ckpt ws ...` command refuses with
-`cli/unsupported-on-windows`. Windows also refuses trees
+`status`, `save`, and independent recovery into fresh directories. The
+[platform matrix](../README.md#status) lists the experimental Windows NTFS
+and macOS APFS commands. Windows supports [workspace recycling](CLI.md#ws-new---recycle-on-windows)
+and [foreground jobs](CLI.md#ws-run-on-windows). Windows refuses trees
 containing symbolic links or junctions; see its other limits in
 [HAZARDS.md](HAZARDS.md#windows-ntfs-store-save-and-the-restore-verbs). On macOS
 (APFS, experimental) `init`, `save`, `load`, `restore-files`,
@@ -136,7 +134,7 @@ still match the rescue. A stale reclaim deletes trees. Its process scan (H107)
 and idle rule (H111) are open, its final delete carries the H76/H101 window
 (H108), and it needs `--sudo-scan`, where `sudo -n` succeeds, to see into
 your own non-dumpable processes. No timer ships to run it. See the
-[README](../README.md#agent-boxes-ws-run-ws-release-ws-reclaim---stale) and
+[README](../README.md#agent-workspaces-linux-experimental) and
 [the safety model](HAZARDS.md#agent-box-reclaim-ws-reclaim---stale-the-v1-safety-model).
 
 ## Rehearse with an owned scratch tree

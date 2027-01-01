@@ -12,7 +12,7 @@ back after the job. No service or prior checkpoint should be necessary.
 
 Run the check on a **trusted native Linux archive** with its `SHA256SUMS`
 beside it. Use `--sums FILE` for a separate checksum file. It needs Python
-3.10+, Git, Cargo with rustc and a linker, GNU readelf and Bubblewrap
+3.10+ with venv, Node.js, a C compiler, Git, Cargo with rustc and a linker, GNU readelf and Bubblewrap
 with unprivileged namespaces. These are test dependencies only.
 
 ```sh
@@ -35,6 +35,13 @@ all of the following.
   the tree back with the last edit, ignored settings and branch intact.
 - Archive a real executable, measure fewer allocated blocks for the gzip
   copy, then recover to a new directory and compare SHA-256 with the original.
+- Verify local guide links in the archive and the optional [feature names](CLI.md)
+  advertised by the packaged executable. Run Python and Node imports before
+  and after approving a single artifact archive in the mixed proposal.
+  The explicit archive reviewer must find both installed libraries. The
+  recommended actions must leave them and the unselected checkout alone.
+- Keep the unpushed commit, recover its archived artifact, then record an
+  agent deleting an untracked note and recover just the note from its handoff.
 - Include the action recovery and validation guides. In a linked checkout,
   reject a stale undo, recover an unstaged draft separately and verify that
   excluded files stay out of the copy. Undo and redo must preserve the Git
@@ -95,7 +102,9 @@ again.
 | `ckpt-x86_64-pc-windows-msvc.zip` | windows-2022 | `ckpt.exe`, `checkpoint-recover.exe` (static C runtime) |
 
 Linux archives include `SKILL.md` beside `ckpt`. Packaging verifies that
-it matches the output of `ckpt agent` byte for byte.
+it matches the output of `ckpt agent` byte for byte. The Markdown guides in
+`docs/` ship with the archive. Links to demos and benchmark inputs outside
+the package point to the build's source revision on GitHub.
 
 Every archive also holds the licenses and the README. The binaries come from
 the `dist` profile (stripped, thin LTO) and carry the commit they were built
@@ -115,6 +124,9 @@ one.
 
 ## Trying the workflow without releasing
 
-Pull requests that change the workflow, the Linux acceptance script or
-either installer run the build and test matrix without publishing. A
-manual run does the same (Actions, release, Run workflow).
+Linux CI stages the package from the debug build on every pull request,
+including Rust and documentation changes. This checks the guide links,
+the expected binaries and the embedded agent instructions. Pull requests
+that change the release workflow, Linux staging, acceptance, demo or
+installers run the full build and test matrix without publishing.
+A manual run does the same (Actions, release, Run workflow).

@@ -6,7 +6,7 @@ This page is the contract for scripts and agents that drive `ckpt`. `ckpt
 `ckpt --version` (or `ckpt version`) prints `ckpt <version> (<commit>, <os>
 <arch>)`, or `ckpt <version> (<os> <arch>)` for a build that recorded no
 commit, and exits 0, with no store needed. With `--json` it prints
-`{"version", "os", "arch", "commit"}`, where `commit` is `null` for a build
+`version`, `os`, `arch`, `features` and `commit`, where `commit` is `null` for a build
 that did not record one. Release builds record it. A build from a git
 checkout of this repository records the checkout's short commit, followed by
 `+dirty` when a source the binary is built from (the manifests, or a crate's
@@ -14,6 +14,17 @@ checkout of this repository records the checkout's short commit, followed by
 mark it. A build without git, or from a copy inside another repository (a
 source tarball, `cargo vendor`), records none. Setting `CKPT_BUILD_COMMIT` at
 build time overrides both (empty records none).
+
+For optional Linux operations, check the `features` array before constructing
+a command. Each name identifies supported syntax. For example,
+`cleanup.recommend.only` means this binary understands `cleanup recommend
+--only`. The other cleanup names are `cleanup.recommend`,
+`cleanup.recommend.drive`, `cleanup.recommend.estimate`, `cleanup.review`
+and `cleanup.space`. Agent and recovery names are `action.run`,
+`agent.run.record`, `agent.handoff.path`, `builds.plan` and `find.pick`.
+Treat a missing array or name as unavailable and ignore unknown names.
+An empty array on other platforms says nothing about core store operations.
+Always check the live inspection results and obtain any required approval.
 
 ## Experimental Linux action workflow
 
