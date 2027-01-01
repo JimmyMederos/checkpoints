@@ -763,6 +763,15 @@ fn a_second_binary_that_would_not_save_space_keeps_both_originals() {
     assert_eq!(text(action, &["code"]), "cleanup/archive");
     assert!(text(action, &["message"]).contains("compression"));
     assert!(good.exists() && fs::read(&other).unwrap() == bytes);
+    let dir = text(&array(&plan, "projects")[0], &["archive_directory"]);
+    for _ in 0..2 {
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        w.run(&argv(row, "apply_argv")[1..], &[1]);
+    }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+    assert!(good.exists() && fs::read(&other).unwrap() == bytes);
+    let history = w.run(&["cleanup", "history"], &[0]);
+    assert!(array(&array(&history, "projects")[0], "archives").is_empty());
     w.pristine();
 }
 

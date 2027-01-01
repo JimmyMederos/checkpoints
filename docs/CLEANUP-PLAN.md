@@ -361,8 +361,12 @@ owners, ACLs and extended attributes are outside this format. Only run
 executables you trust.
 
 Archives have no automatic expiry. Keep them until you have verified that
-the files can be replaced. A failure or interruption can leave partial
-archives, and some originals may already have moved if removal had begun.
+the files can be replaced. On a handled failure before the
+manifest appears, Checkpoints withdraws only unchanged copies it created
+during that attempt. It reports the directory if rollback stops. A crash
+can leave incomplete copies. Once the manifest exists, copies stay in
+place even if the sync or the final checks fail. Some originals may have
+moved if removal had begun.
 Check both locations. A retry uses a fresh directory and never overwrites
 a previous archive.
 

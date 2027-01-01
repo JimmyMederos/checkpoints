@@ -255,10 +255,9 @@ fn archive_removal_rechecks_the_original_and_the_verified_copy() {
     use std::os::unix::fs::PermissionsExt;
     let w = World::new();
     let root = PlatformRootedDir::open(&w.tree).unwrap();
-    let dest = PlatformRootedDir::open(&w.base)
-        .unwrap()
-        .create_private_child_root("archive")
-        .unwrap();
+    let folder = PlatformRootedDir::open(&w.base).unwrap();
+    let dest = folder.create_private_child_root("archive").unwrap();
+    let mut pending = archive::Pending::new(&folder, "archive", &dest);
     let file = w.tree.join("target/release/demo");
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     let mut bytes = vec![17; 2 << 20];
@@ -277,7 +276,7 @@ fn archive_removal_rechecks_the_original_and_the_verified_copy() {
         &fs::metadata(&file).unwrap(),
     )
     .unwrap();
-    let copy = entry.copy(&root, &dest).unwrap();
+    let copy = entry.copy(&root, &mut pending).unwrap();
     let zipped = w.base.join("archive").join(&copy.name);
     let valid = fs::read(&zipped).unwrap();
     fs::write(&zipped, "corrupt").unwrap();
@@ -318,11 +317,10 @@ fn overallocated_incompressible_output_leaves_no_unusable_archive_member() {
     // Simulate a linker that reserved extra blocks past EOF.
     artifact.allocated = 2 * artifact.size;
     let root = PlatformRootedDir::open(&w.tree).unwrap();
-    let dest = PlatformRootedDir::open(&w.base)
-        .unwrap()
-        .create_private_child_root("archive")
-        .unwrap();
-    assert!(artifact.copy(&root, &dest).is_err());
+    let folder = PlatformRootedDir::open(&w.base).unwrap();
+    let dest = folder.create_private_child_root("archive").unwrap();
+    let mut pending = archive::Pending::new(&folder, "archive", &dest);
+    assert!(artifact.copy(&root, &mut pending).is_err());
     assert_eq!(fs::read_dir(w.base.join("archive")).unwrap().count(), 0);
     assert!(fs::read(&file).unwrap() == bytes);
 }

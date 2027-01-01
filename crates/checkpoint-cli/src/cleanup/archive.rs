@@ -160,65 +160,89 @@ pub(super) fn save(
     let folder = create(&base, tree, project)?;
     // Never overwrite or reuse an interrupted attempt.
     let (name, dest) = folder.create_private_dir(id)?;
-    let path = base.join(name);
-    if !folder.sync_held_directory()? {
-        return Err(stop("could not sync the new archive directory"));
-    }
-    let mut copies = Vec::new();
-    let mut files = Vec::new();
-    for binary in binaries {
-        let copy = binary.copy(held, &dest)?;
-        let mut file = JsonObject::from([
-            ("source", binary.path.as_str().into()),
-            ("gzip", copy.name.as_str().into()),
-            (
-                "unpack_argv",
-                Value::Array(vec![
-                    "gzip".into(),
-                    "-dk".into(),
-                    "--".into(),
-                    path.join(&copy.name).to_string_lossy().as_ref().into(),
-                ]),
-            ),
-            ("sha256", copy.hash.as_str().into()),
-            ("mode", format!("{:04o}", binary.mode).into()),
-            ("original_bytes", view::number(binary.size)),
-            ("allocated_bytes", view::number(binary.allocated)),
-            ("archive_allocated_bytes", view::number(copy.allocated)),
-        ]);
-        if detected {
-            file.remove("unpack_argv");
-        } else if binary.planned_hash().is_some() {
-            file.set("external_source", binary.source().into());
+    let path = base.join(&name);
+    let mut pending = inventory::archive::Pending::new(&folder, &name, &dest);
+    let staged = (|| -> Result<_, CliError> {
+        if !folder.sync_held_directory()? {
+            return Err(stop("could not sync the new archive directory"));
         }
-        files.push(Value::Object(file));
-        copies.push(copy);
-    }
-    let doc = Value::Object(JsonObject::from([
-        ("schema", Value::Int(if detected { 2 } else { 1 })),
-        ("worktree", tree.to_string_lossy().as_ref().into()),
-        ("directory", path.to_string_lossy().as_ref().into()),
-        ("files", Value::Array(files)),
-    ]));
-    let manifest = canonical_bytes(&doc).map_err(|_| stop("cannot encode archive manifest"))?;
-    if manifest.len() as u64 > ByteBudget::STORE_CONFIG.bytes
-        || ![tree, &path]
-            .iter()
-            .all(|p| p.is_absolute() && p.to_str().is_some_and(|s| s.len() <= 4096))
-    {
-        return Err(stop("archive receipt exceeds recovery limits"));
-    }
-    if !dest
-        .durable_write_noreplace(
-            "manifest.json",
-            &manifest,
-            Some(0o600),
-            PublishOptions::DURABLE,
-        )?
-        .dir_synced
-    {
-        return Err(stop("could not sync the archive receipt"));
-    }
+        let mut copies = Vec::new();
+        let mut files = Vec::new();
+        for binary in binaries {
+            let copy = binary.copy(held, &mut pending)?;
+            let mut file = JsonObject::from([
+                ("source", binary.path.as_str().into()),
+                ("gzip", copy.name.as_str().into()),
+                (
+                    "unpack_argv",
+                    Value::Array(vec![
+                        "gzip".into(),
+                        "-dk".into(),
+                        "--".into(),
+                        path.join(&copy.name).to_string_lossy().as_ref().into(),
+                    ]),
+                ),
+                ("sha256", copy.hash.as_str().into()),
+                ("mode", format!("{:04o}", binary.mode).into()),
+                ("original_bytes", view::number(binary.size)),
+                ("allocated_bytes", view::number(binary.allocated)),
+                ("archive_allocated_bytes", view::number(copy.allocated)),
+            ]);
+            if detected {
+                file.remove("unpack_argv");
+            } else if binary.planned_hash().is_some() {
+                file.set("external_source", binary.source().into());
+            }
+            files.push(Value::Object(file));
+            copies.push(copy);
+        }
+        let doc = Value::Object(JsonObject::from([
+            ("schema", Value::Int(if detected { 2 } else { 1 })),
+            ("worktree", tree.to_string_lossy().as_ref().into()),
+            ("directory", path.to_string_lossy().as_ref().into()),
+            ("files", Value::Array(files)),
+        ]));
+        let manifest = canonical_bytes(&doc).map_err(|_| stop("cannot encode archive manifest"))?;
+        if manifest.len() as u64 > ByteBudget::STORE_CONFIG.bytes
+            || ![tree, &path]
+                .iter()
+                .all(|p| p.is_absolute() && p.to_str().is_some_and(|s| s.len() <= 4096))
+        {
+            return Err(stop("archive receipt exceeds recovery limits"));
+        }
+        if !dest
+            .durable_write_noreplace(
+                "manifest.json",
+                &manifest,
+                Some(0o600),
+                PublishOptions::DURABLE,
+            )?
+            .dir_synced
+        {
+            return Err(stop("could not sync the archive receipt"));
+        }
+        Ok((doc, manifest, copies))
+    })();
+    let (doc, manifest, copies) = match staged {
+        Ok(done) => done,
+        Err(failure) => {
+            if let Err(why) = pending.discard(&path) {
+                let allocated = accounting::walk(&dest, &path, &mut 1024, 0)
+                    .map(|n| format!("{n} allocated bytes"))
+                    .unwrap_or_else(|_| "allocation unknown".to_owned());
+                let message = failure
+                    .checkpoint()
+                    .map(|e| e.message.as_str())
+                    .unwrap_or("archive write failed");
+                return Err(stop(&format!(
+                    "{message}. Inspect {path:?} ({allocated}). Rollback stopped. {}",
+                    why.message
+                )));
+            }
+            return Err(failure);
+        }
+    };
+    drop(pending);
     // No original moves until ALL copies and their manifest are durable.
     // Compression can take time. Repeat the worktree and process checks.
     recheck()?;

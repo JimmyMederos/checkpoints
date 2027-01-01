@@ -82,6 +82,8 @@ path in each member's `external_source`. Duplicate recovery paths are
 refused during planning. Recovery keeps the archive and leaves the
 original target alone. Run only binaries you trust.
 
+A handled refusal before manifest publication rolls back unchanged members
+from this attempt. Check the reported directory if rollback stops.
 An interruption before the manifest is durable leaves the originals in
 place and may leave incomplete copies. An interruption during removal
 can leave some originals and a complete archive. Inspect history and the
